@@ -1,0 +1,1801 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use futures_util::StreamExt;
+use log::{error, info, warn};
+use parking_lot::{Mutex, RwLock};
+use reqwest::header::{
+    HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+};
+use reqwest::{Response, StatusCode};
+use thiserror::Error;
+use tokio::sync::{watch, Semaphore};
+use url::Url;
+
+use crate::integrity_engine::{
+    parse_metalink4_xml, parse_probe_integrity_headers, FinalVerificationOutcome, IntegrityEngine,
+    IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
+};
+use crate::models::{
+    now_epoch_secs, AppSettings, ChecksumAlgorithm, DownloadProtocol, DownloadStatus,
+    DownloadTask, IntegrityTelemetry, PieceHashManifest, PostChecksumStatus, SegmentProgress,
+    SegmentStatus, TaskFileEntry, MAX_CONNECTIONS, MIN_CONNECTIONS,
+};
+use crate::network::{NetworkError, NetworkManager};
+use crate::post_checksum_repair::{
+    parse_expected_checksum_input, ChecksumAlgo, PostChecksumContext, PostChecksumRepairEngine,
+    SegmentRiskProfile, SegmentRiskSnapshot,
+};
+use crate::storage::{crc32c_buffer_fast, NativeFileHandle, StorageDb, StorageError};
+
+/// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
+const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KB
+const MAX_SEGMENT_RETRIES: u32 = 12;
+const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("Storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("Network error: {0}")]
+    Network(#[from] NetworkError),
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Task not found: {0}")]
+    TaskNotFound(String),
+    #[error("Invalid task state: {0}")]
+    InvalidState(String),
+    #[error("Invalid URL: {0}")]
+    InvalidUrl(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTaskRequest {
+    pub id: Option<String>,
+    pub url: String,
+    pub file_name: Option<String>,
+    pub dest_dir: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub max_connections: Option<u8>,
+    pub custom_headers: HashMap<String, String>,
+    pub expected_checksum: Option<String>,
+    pub expected_checksum_algo: ChecksumAlgorithm,
+    pub piece_manifest: Option<PieceHashManifest>,
+    pub integrity_hints: IntegrityHints,
+}
+
+struct WorkerSlot {
+    connection_index: u8,
+    start_byte: AtomicU64,
+    end_byte: AtomicU64,
+    cursor_byte: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    cumulative_written_bytes: AtomicU64,
+    speed_bps: AtomicU64,
+    last_sample_bytes: AtomicU64,
+    status: AtomicU8,
+    retry_count: AtomicU32,
+    last_error: RwLock<Option<String>>,
+    override_url: RwLock<Option<String>>,
+    risk_profile: SegmentRiskProfile,
+    in_flight_crc32c: AtomicU32,
+    crc32c_bytes: AtomicU64,
+    crc32c_valid: AtomicBool,
+}
+
+impl WorkerSlot {
+    fn new(index: u8, start_byte: u64, end_byte: u64) -> Self {
+        Self {
+            connection_index: index,
+            start_byte: AtomicU64::new(start_byte),
+            end_byte: AtomicU64::new(end_byte),
+            cursor_byte: AtomicU64::new(start_byte),
+            downloaded_bytes: AtomicU64::new(0),
+            cumulative_written_bytes: AtomicU64::new(0),
+            speed_bps: AtomicU64::new(0),
+            last_sample_bytes: AtomicU64::new(0),
+            status: AtomicU8::new(SegmentStatus::Connecting.as_u8()),
+            retry_count: AtomicU32::new(0),
+            last_error: RwLock::new(None),
+            override_url: RwLock::new(None),
+            risk_profile: SegmentRiskProfile::default(),
+            in_flight_crc32c: AtomicU32::new(0),
+            crc32c_bytes: AtomicU64::new(0),
+            crc32c_valid: AtomicBool::new(true),
+        }
+    }
+
+    fn from_saved(seg: &SegmentProgress) -> Self {
+        let cursor = seg.start_byte.saturating_add(seg.downloaded_bytes);
+        Self {
+            connection_index: seg.connection_index,
+            start_byte: AtomicU64::new(seg.start_byte),
+            end_byte: AtomicU64::new(seg.end_byte),
+            cursor_byte: AtomicU64::new(cursor),
+            downloaded_bytes: AtomicU64::new(seg.downloaded_bytes),
+            cumulative_written_bytes: AtomicU64::new(seg.downloaded_bytes),
+            speed_bps: AtomicU64::new(0),
+            last_sample_bytes: AtomicU64::new(seg.downloaded_bytes),
+            status: AtomicU8::new(seg.status.as_u8()),
+            retry_count: AtomicU32::new(seg.retry_count),
+            last_error: RwLock::new(seg.last_error.clone()),
+            override_url: RwLock::new(None),
+            risk_profile: SegmentRiskProfile::default(),
+            in_flight_crc32c: AtomicU32::new(0),
+            crc32c_bytes: AtomicU64::new(0),
+            crc32c_valid: AtomicBool::new(seg.downloaded_bytes == 0),
+        }
+    }
+
+    fn reset_crc32c_tracking(&self, valid: bool) {
+        self.in_flight_crc32c.store(0, Ordering::Release);
+        self.crc32c_bytes.store(0, Ordering::Release);
+        self.crc32c_valid.store(valid, Ordering::Release);
+    }
+
+    fn set_status(&self, status: SegmentStatus) {
+        self.status.store(status.as_u8(), Ordering::Release);
+    }
+
+    fn status(&self) -> SegmentStatus {
+        SegmentStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    fn snapshot(&self) -> SegmentProgress {
+        SegmentProgress {
+            connection_index: self.connection_index,
+            start_byte: self.start_byte.load(Ordering::Acquire),
+            end_byte: self.end_byte.load(Ordering::Acquire),
+            downloaded_bytes: self.downloaded_bytes.load(Ordering::Acquire),
+            speed_bps: self.speed_bps.load(Ordering::Acquire),
+            status: self.status(),
+            retry_count: self.retry_count.load(Ordering::Acquire),
+            last_error: self.last_error.read().clone(),
+        }
+    }
+
+    fn risk_snapshot(&self) -> SegmentRiskSnapshot {
+        let start = self.start_byte.load(Ordering::Acquire);
+        let end = self.end_byte.load(Ordering::Acquire);
+        let crc_valid = self.crc32c_valid.load(Ordering::Acquire);
+        let crc_bytes = self.crc32c_bytes.load(Ordering::Acquire);
+        let crc_opt = if crc_valid && crc_bytes > 0 {
+            Some(self.in_flight_crc32c.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        self.risk_profile
+            .snapshot(self.connection_index, start, end, crc_opt, crc_bytes)
+    }
+}
+
+struct TaskState {
+    task: RwLock<DownloadTask>,
+    slots: RwLock<Vec<Arc<WorkerSlot>>>,
+    repair_queue: Mutex<VecDeque<RepairOrder>>,
+    integrity_hints: RwLock<IntegrityHints>,
+    probe_headers: RwLock<Option<ProbeIntegrityHeaders>>,
+    integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
+    total_downloaded: AtomicU64,
+    aggregate_speed_bps: AtomicU64,
+    base_duration_secs: AtomicU64,
+    started_at: RwLock<Option<Instant>>,
+    is_running: AtomicBool,
+    cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl TaskState {
+    fn new(task: DownloadTask, hints: IntegrityHints) -> Arc<Self> {
+        let downloaded = task.downloaded_bytes;
+        let duration = task.duration_secs;
+        let saved_slots: Vec<Arc<WorkerSlot>> = task
+            .segments
+            .iter()
+            .map(|s| Arc::new(WorkerSlot::from_saved(s)))
+            .collect();
+        Arc::new(Self {
+            task: RwLock::new(task),
+            slots: RwLock::new(saved_slots),
+            repair_queue: Mutex::new(VecDeque::new()),
+            integrity_hints: RwLock::new(hints),
+            probe_headers: RwLock::new(None),
+            integrity_engine: RwLock::new(None),
+            total_downloaded: AtomicU64::new(downloaded),
+            aggregate_speed_bps: AtomicU64::new(0),
+            base_duration_secs: AtomicU64::new(duration),
+            started_at: RwLock::new(None),
+            is_running: AtomicBool::new(false),
+            cancel_tx: Mutex::new(None),
+        })
+    }
+
+    fn current_duration_secs(&self) -> u64 {
+        let base = self.base_duration_secs.load(Ordering::Acquire);
+        let live = self
+            .started_at
+            .read()
+            .map(|inst| inst.elapsed().as_secs())
+            .unwrap_or(0);
+        base.saturating_add(live)
+    }
+
+    fn snapshot(&self) -> DownloadTask {
+        let mut t = self.task.read().clone();
+        let slots = self.slots.read();
+        if !slots.is_empty() {
+            t.segments = slots.iter().map(|s| s.snapshot()).collect();
+        }
+        if let Some(ref integrity) = *self.integrity_engine.read() {
+            t.integrity = integrity.telemetry_snapshot();
+        }
+        t.downloaded_bytes = self.total_downloaded.load(Ordering::Acquire);
+        t.speed_bps = self.aggregate_speed_bps.load(Ordering::Acquire);
+        t.duration_secs = self.current_duration_secs();
+        t
+    }
+}
+
+/// IDM-style dynamic work-stealing multi-segment download engine with permanent in-place
+/// pre-allocation and the 4-Tier Adaptive Merkle & Composable Verification Engine.
+pub struct SegmentEngine {
+    storage: Arc<StorageDb>,
+    network: Arc<NetworkManager>,
+    post_repair_engine: Arc<PostChecksumRepairEngine>,
+    settings: Arc<RwLock<AppSettings>>,
+    tasks: DashMap<String, Arc<TaskState>>,
+    concurrency_limit: RwLock<Arc<Semaphore>>,
+    next_id_seq: AtomicU64,
+}
+
+impl SegmentEngine {
+    pub fn new(
+        storage: Arc<StorageDb>,
+        network: Arc<NetworkManager>,
+        settings: Arc<RwLock<AppSettings>>,
+    ) -> Result<Arc<Self>, EngineError> {
+        let max_conc = settings.read().max_concurrent_downloads.clamp(1, 16) as usize;
+        let post_repair_engine = PostChecksumRepairEngine::new(Arc::clone(&network));
+        let engine = Arc::new(Self {
+            storage: Arc::clone(&storage),
+            network,
+            post_repair_engine,
+            settings,
+            tasks: DashMap::new(),
+            concurrency_limit: RwLock::new(Arc::new(Semaphore::new(max_conc))),
+            next_id_seq: AtomicU64::new(1),
+        });
+
+        let restored = storage.load_all_tasks()?;
+        for task in restored {
+            let hints = IntegrityHints {
+                piece_manifest: task.piece_manifest.clone(),
+                expected_checksum: task.expected_checksum.clone(),
+                expected_checksum_algo: Some(task.expected_checksum_algo),
+                ..IntegrityHints::default()
+            };
+            engine.tasks.insert(task.id.clone(), TaskState::new(task, hints));
+        }
+        Ok(engine)
+    }
+
+    fn settings_snapshot(&self) -> AppSettings {
+        self.settings.read().clone()
+    }
+
+    pub fn update_concurrency_limit(&self, max_concurrent: u8) {
+        let clamped = max_concurrent.clamp(1, 16) as usize;
+        *self.concurrency_limit.write() = Arc::new(Semaphore::new(clamped));
+    }
+
+    pub fn create_and_start_task(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        req: CreateTaskRequest,
+    ) -> Result<DownloadTask, EngineError> {
+        let parsed =
+            Url::parse(req.url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
+        let settings_snap = self.settings.read().clone();
+
+        let id = req.id.unwrap_or_else(|| {
+            let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
+            format!("dl_{}_{}", now_epoch_secs(), seq)
+        });
+
+        let file_name = req
+            .file_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| derive_filename_from_url(&parsed));
+
+        let dest_dir = req
+            .dest_dir
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| settings_snap.default_download_dir.clone());
+
+        let final_path = join_download_path(&dest_dir, &file_name);
+        let max_conns = req
+            .max_connections
+            .unwrap_or(settings_snap.default_connections)
+            .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+
+        let expected_algo = match (&req.expected_checksum, req.expected_checksum_algo) {
+            (Some(hex), ChecksumAlgorithm::None) => ChecksumAlgorithm::infer_from_hex(hex),
+            (_, explicit) => explicit,
+        };
+
+        let mut hints = req.integrity_hints;
+        if hints.piece_manifest.is_none() {
+            hints.piece_manifest = req.piece_manifest.clone();
+        }
+        if hints.expected_checksum.is_none() {
+            hints.expected_checksum = req.expected_checksum.clone();
+        }
+        if hints.expected_checksum_algo.is_none() {
+            hints.expected_checksum_algo = Some(expected_algo);
+        }
+
+        let task = DownloadTask {
+            id: id.clone(),
+            name: file_name.clone(),
+            url: req.url.trim().to_string(),
+            final_path,
+            protocol: req.protocol,
+            status: DownloadStatus::Downloading,
+            total_bytes: 0,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            duration_secs: 0,
+            created_at_epoch: now_epoch_secs(),
+            completed_at_epoch: None,
+            max_connections: max_conns,
+            supports_range: false,
+            custom_headers: req.custom_headers,
+            expected_checksum: req.expected_checksum,
+            expected_checksum_algo: expected_algo,
+            computed_checksums: Default::default(),
+            piece_manifest: req.piece_manifest,
+            integrity: IntegrityTelemetry::default(),
+            post_checksum_report: None,
+            files: vec![TaskFileEntry {
+                index: 0,
+                relative_path: file_name,
+                size_bytes: 0,
+                downloaded_bytes: 0,
+                selected: true,
+            }],
+            segments: Vec::new(),
+            error_message: None,
+        };
+
+        self.storage.upsert_task(&task)?;
+        let state = TaskState::new(task.clone(), hints);
+        self.tasks.insert(id.clone(), Arc::clone(&state));
+        self.spawn_task_runner(rt, state);
+        Ok(task)
+    }
+
+    pub fn pause_task(&self, task_id: &str) -> Result<(), EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+
+        if let Some(tx) = state.cancel_tx.lock().as_ref() {
+            let _ = tx.send(true);
+        }
+
+        let snap = {
+            let mut task = state.task.write();
+            if task.status == DownloadStatus::Downloading || task.status == DownloadStatus::Verifying
+            {
+                task.status = DownloadStatus::Paused;
+            }
+            state.aggregate_speed_bps.store(0, Ordering::Release);
+            let dur = state.current_duration_secs();
+            state.base_duration_secs.store(dur, Ordering::Release);
+            *state.started_at.write() = None;
+            task.duration_secs = dur;
+            task.speed_bps = 0;
+            task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
+            if let Some(ref integrity) = *state.integrity_engine.read() {
+                task.integrity = integrity.telemetry_snapshot();
+            }
+            let slots = state.slots.read();
+            if !slots.is_empty() {
+                task.segments = slots.iter().map(|s| s.snapshot()).collect();
+            }
+            task.clone()
+        };
+
+        self.storage.upsert_task(&snap)?;
+        Ok(())
+    }
+
+    pub fn resume_task(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        task_id: &str,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+
+        if state.is_running.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        {
+            let mut task = state.task.write();
+            if task.status == DownloadStatus::Completed {
+                return Ok(());
+            }
+            task.status = DownloadStatus::Downloading;
+            task.error_message = None;
+            let _ = self.storage.upsert_task(&task);
+        }
+
+        self.spawn_task_runner(rt, state);
+        Ok(())
+    }
+
+    /// Refresh Download Address: replaces expired URL/cookies/headers for a Paused or Failed
+    /// task while preserving ALL saved segment byte offsets and already-written bytes on disk.
+    pub fn update_task_url(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        task_id: &str,
+        new_url: &str,
+        new_headers: Option<HashMap<String, String>>,
+        auto_resume: bool,
+    ) -> Result<DownloadTask, EngineError> {
+        let trimmed = new_url.trim();
+        Url::parse(trimmed).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
+
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+
+        if state.is_running.load(Ordering::Acquire) {
+            self.pause_task(task_id)?;
+        }
+
+        let updated = {
+            let mut task = state.task.write();
+            if task.status == DownloadStatus::Completed {
+                return Err(EngineError::InvalidState(
+                    "Cannot refresh URL on an already completed task".into(),
+                ));
+            }
+            task.url = trimmed.to_string();
+            if let Some(ref headers) = new_headers {
+                task.custom_headers = headers.clone();
+            }
+            task.error_message = None;
+            task.status = DownloadStatus::Paused;
+            task.clone()
+        };
+
+        for slot in state.slots.read().iter() {
+            slot.risk_profile.record_url_refresh();
+        }
+
+        self.storage
+            .update_task_url(task_id, trimmed, new_headers.as_ref())?;
+
+        if auto_resume {
+            self.resume_task(rt, task_id)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn delete_task(&self, task_id: &str, remove_file: bool) -> Result<(), EngineError> {
+        let _ = self.pause_task(task_id);
+        if let Some((_, state)) = self.tasks.remove(task_id) {
+            if remove_file {
+                let path = state.task.read().final_path.clone();
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.storage.delete_task(task_id)?;
+        Ok(())
+    }
+
+    pub fn snapshot_tasks(&self) -> Vec<DownloadTask> {
+        let mut list: Vec<DownloadTask> = self.tasks.iter().map(|e| e.value().snapshot()).collect();
+        list.sort_by(|a, b| b.created_at_epoch.cmp(&a.created_at_epoch));
+        list
+    }
+
+    pub fn snapshot_task(&self, task_id: &str) -> Option<DownloadTask> {
+        self.tasks.get(task_id).map(|e| e.value().snapshot())
+    }
+
+    pub fn active_summary(&self) -> (u32, u64) {
+        let mut active = 0u32;
+        let mut total_speed = 0u64;
+        for entry in self.tasks.iter() {
+            let s = entry.value();
+            if s.is_running.load(Ordering::Acquire) {
+                active += 1;
+                total_speed = total_speed.saturating_add(s.aggregate_speed_bps.load(Ordering::Acquire));
+            }
+        }
+        (active, total_speed)
+    }
+
+    /// Sets or updates a task's expected checksum (auto-parsing `"sha256:..."`, `"blake3:..."`,
+    /// or raw hex lengths `8/32/40/64/128`), persists it to SQLite, and immediately triggers
+    /// background verification & 3-stage auto-repair if the task has already finished downloading.
+    pub fn set_expected_checksum(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        task_id: &str,
+        algo_label: &str,
+        expected_hex: &str,
+    ) -> Result<bool, EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+
+        let parsed = parse_expected_checksum_input(expected_hex, ChecksumAlgo::from_label(algo_label))
+            .ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "Unsupported or malformed expected checksum: {expected_hex}"
+                ))
+            })?;
+
+        let should_verify_now = {
+            let mut task = state.task.write();
+            task.expected_checksum = Some(parsed.expected_hex.clone());
+            task.expected_checksum_algo = parsed.algo.to_model();
+            let ready = !state.is_running.load(Ordering::Acquire)
+                && matches!(task.status, DownloadStatus::Completed | DownloadStatus::Failed)
+                && Path::new(&task.final_path).exists();
+            if ready {
+                task.status = DownloadStatus::Verifying;
+                task.error_message = None;
+            }
+            self.storage.upsert_task(&task)?;
+            ready
+        };
+
+        {
+            let mut hints = state.integrity_hints.write();
+            hints.expected_checksum = Some(parsed.expected_hex);
+            hints.expected_checksum_algo = Some(parsed.algo.to_model());
+        }
+
+        if should_verify_now {
+            let engine = Arc::clone(self);
+            rt.spawn(async move {
+                engine.run_manual_post_verification(state).await;
+            });
+        }
+
+        Ok(true)
+    }
+
+    /// Manually triggers background post-download checksum verification and 3-stage smart
+    /// auto-repair on a Completed or Failed task.
+    pub fn trigger_checksum_verify_and_repair(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        task_id: &str,
+    ) -> Result<bool, EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+
+        if state.is_running.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        {
+            let mut task = state.task.write();
+            if !Path::new(&task.final_path).exists() {
+                return Err(EngineError::InvalidState(
+                    "Target file does not exist on disk".into(),
+                ));
+            }
+            task.status = DownloadStatus::Verifying;
+            task.error_message = None;
+            self.storage.upsert_task(&task)?;
+        }
+
+        let engine = Arc::clone(self);
+        rt.spawn(async move {
+            engine.run_manual_post_verification(state).await;
+        });
+
+        Ok(true)
+    }
+
+    async fn run_manual_post_verification(self: Arc<Self>, state: Arc<TaskState>) {
+        if state
+            .is_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let settings = self.settings_snapshot();
+        let ctx = self.build_post_checksum_context(&state, None);
+        let outcome = self.post_repair_engine.verify_and_repair(ctx, &settings).await;
+
+        {
+            let mut task = state.task.write();
+            task.computed_checksums = outcome.computed_checksums;
+            let report = outcome.report;
+            let failed_msg = report.detail_message.clone();
+            let status_ok = matches!(
+                report.status,
+                PostChecksumStatus::Verified
+                    | PostChecksumStatus::RepairedAndVerified
+                    | PostChecksumStatus::Skipped
+            );
+            task.post_checksum_report = Some(report);
+            if let Some(ref integrity) = *state.integrity_engine.read() {
+                task.integrity = integrity.telemetry_snapshot();
+            }
+            if status_ok {
+                task.status = DownloadStatus::Completed;
+                if task.completed_at_epoch.is_none() {
+                    task.completed_at_epoch = Some(now_epoch_secs());
+                }
+                task.error_message = None;
+            } else {
+                task.status = DownloadStatus::Failed;
+                task.error_message = failed_msg.or_else(|| {
+                    Some("Post-download checksum verification failed".to_string())
+                });
+            }
+            let _ = self.storage.upsert_task(&task);
+        }
+
+        state.is_running.store(false, Ordering::Release);
+    }
+
+    fn build_post_checksum_context(
+        &self,
+        state: &TaskState,
+        verified_crc32c_hex: Option<String>,
+    ) -> PostChecksumContext {
+        let task = state.task.read().clone();
+        let probe_headers = state.probe_headers.read().clone();
+        let integrity_engine = state.integrity_engine.read().clone();
+        let segment_risks: Vec<SegmentRiskSnapshot> = state
+            .slots
+            .read()
+            .iter()
+            .map(|s| s.risk_snapshot())
+            .collect();
+        let extra_mirrors = state.integrity_hints.read().mirrors.clone();
+        let mut existing_computed = task.computed_checksums.clone();
+        if existing_computed.crc32c.is_none() {
+            existing_computed.crc32c = verified_crc32c_hex;
+        }
+        let disk_len = std::fs::metadata(&task.final_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_bytes = if task.total_bytes > 0 {
+            task.total_bytes
+        } else {
+            disk_len.max(state.total_downloaded.load(Ordering::Acquire))
+        };
+
+        PostChecksumContext {
+            task_id: task.id,
+            primary_url: task.url,
+            final_path: PathBuf::from(&task.final_path),
+            total_bytes,
+            supports_range: task.supports_range,
+            custom_headers: task.custom_headers,
+            user_expected_checksum: task.expected_checksum,
+            user_expected_algo: task.expected_checksum_algo,
+            probe_headers,
+            integrity_engine,
+            segment_risks,
+            extra_mirrors,
+            existing_computed,
+        }
+    }
+
+    fn spawn_task_runner(self: &Arc<Self>, rt: &tokio::runtime::Handle, state: Arc<TaskState>) {
+        if state
+            .is_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *state.cancel_tx.lock() = Some(cancel_tx);
+
+        let engine = Arc::clone(self);
+        rt.spawn(async move {
+            let sem = Arc::clone(&engine.concurrency_limit.read());
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    state.is_running.store(false, Ordering::Release);
+                    return;
+                }
+            };
+
+            if *cancel_rx.borrow() {
+                state.is_running.store(false, Ordering::Release);
+                return;
+            }
+
+            *state.started_at.write() = Some(Instant::now());
+            let outcome = engine
+                .run_download_task(Arc::clone(&state), cancel_rx.clone())
+                .await;
+
+            // Finalize runtime timing & running flag
+            let elapsed_total = state.current_duration_secs();
+            state
+                .base_duration_secs
+                .store(elapsed_total, Ordering::Release);
+            *state.started_at.write() = None;
+            state.aggregate_speed_bps.store(0, Ordering::Release);
+            state.is_running.store(false, Ordering::Release);
+
+            if let Err(err) = outcome {
+                if !*cancel_rx.borrow() {
+                    let mut task = state.task.write();
+                    task.status = DownloadStatus::Failed;
+                    task.speed_bps = 0;
+                    task.duration_secs = elapsed_total;
+                    task.error_message = Some(err.to_string());
+                    if let Some(ref integrity) = *state.integrity_engine.read() {
+                        task.integrity = integrity.telemetry_snapshot();
+                    }
+                    let slots = state.slots.read();
+                    if !slots.is_empty() {
+                        task.segments = slots.iter().map(|s| s.snapshot()).collect();
+                    }
+                    let _ = engine.storage.upsert_task(&task);
+                    error!("Download task {} failed: {err}", task.id);
+                }
+            }
+        });
+    }
+
+    async fn run_download_task(
+        self: Arc<Self>,
+        state: Arc<TaskState>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(), EngineError> {
+        let initial_task = state.task.read().clone();
+        let settings = self.settings.read().clone();
+        let client = self.network.client_for_url(&initial_task.url)?;
+
+        let mut initial_response_for_seg0: Option<Response> = None;
+        let mut probe_integrity = ProbeIntegrityHeaders::default();
+
+        // Determine if we are resuming from persisted segment offsets or probing fresh
+        let is_resuming = initial_task.total_bytes > 0
+            && initial_task.supports_range
+            && !state.slots.read().is_empty();
+
+        let (total_bytes, supports_range, final_path, target_connections) = if is_resuming {
+            let slot_count = state.slots.read().len().clamp(1, MAX_CONNECTIONS as usize) as u8;
+            (
+                initial_task.total_bytes,
+                true,
+                initial_task.final_path.clone(),
+                slot_count,
+            )
+        } else {
+            // Single-request probe: reuse the active connection & body stream for Segment 0
+            // (zero duplicate connect/login handshake) while extracting 4-Tier Integrity headers.
+            let probe_headers = self.network.build_request_headers(
+                &initial_task.url,
+                &settings,
+                &initial_task.custom_headers,
+                Some("bytes=0-"),
+            );
+            let resp = client
+                .get(&initial_task.url)
+                .headers(probe_headers)
+                .send()
+                .await?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(EngineError::InvalidState(format!(
+                    "Server returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            let probe = inspect_probe_response(&resp);
+            probe_integrity = parse_probe_integrity_headers(resp.headers(), &initial_task.url);
+            *state.probe_headers.write() = Some(probe_integrity.clone());
+
+            let mut updated_path = initial_task.final_path.clone();
+            let mut updated_name = initial_task.name.clone();
+
+            if let Some(disp_name) = probe.suggested_filename {
+                if let Some(parent) = Path::new(&updated_path).parent() {
+                    updated_name = disp_name.clone();
+                    updated_path = join_download_path(&parent.to_string_lossy(), &disp_name);
+                }
+            }
+
+            let configured = initial_task
+                .max_connections
+                .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+            let effective_conns = if probe.supports_range && probe.total_bytes > 0 {
+                let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
+                configured.min(max_by_size.min(MAX_CONNECTIONS as u64) as u8)
+            } else {
+                1
+            };
+
+            {
+                let mut task = state.task.write();
+                task.name = updated_name.clone();
+                task.final_path = updated_path.clone();
+                task.total_bytes = probe.total_bytes;
+                task.supports_range = probe.supports_range;
+                task.max_connections = effective_conns;
+                if let Some(first_file) = task.files.first_mut() {
+                    first_file.relative_path = updated_name;
+                    first_file.size_bytes = probe.total_bytes;
+                }
+            }
+
+            initial_response_for_seg0 = Some(resp);
+            (
+                probe.total_bytes,
+                probe.supports_range,
+                updated_path,
+                effective_conns,
+            )
+        };
+
+        // Optional safe sidecar fetch for Tier 1a (.bao) or Tier 3 (.meta4) discovered via Link headers
+        let mut fetched_bao_outboard: Option<Vec<u8>> = None;
+        let mut parsed_metalink: Option<ParsedMetalink4> = None;
+
+        if settings.adaptive_integrity_enabled {
+            if let Some(ref bao_url) = probe_integrity.bao_outboard_url {
+                fetched_bao_outboard = self
+                    .fetch_safe_sidecar_bytes(bao_url, &settings, MAX_SIDECAR_BAO_BYTES)
+                    .await;
+            }
+            if fetched_bao_outboard.is_none() {
+                if let Some(ref ml_url) = probe_integrity.metalink_url {
+                    if let Some(xml_bytes) = self
+                        .fetch_safe_sidecar_bytes(ml_url, &settings, MAX_SIDECAR_METALINK_BYTES)
+                        .await
+                    {
+                        if let Ok(xml_str) = std::str::from_utf8(&xml_bytes) {
+                            parsed_metalink = parse_metalink4_xml(xml_str);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Negotiate highest tier of the 4-Tier Adaptive Merkle & Composable Verification Engine
+        let integrity_engine = {
+            let hints = state.integrity_hints.read().clone();
+            Arc::new(IntegrityEngine::negotiate(
+                &initial_task.url,
+                total_bytes,
+                &hints,
+                &probe_integrity,
+                parsed_metalink,
+                fetched_bao_outboard,
+                settings.etag_if_range_guard,
+            ))
+        };
+        *state.integrity_engine.write() = Some(Arc::clone(&integrity_engine));
+        {
+            let mut task = state.task.write();
+            task.integrity = integrity_engine.telemetry_snapshot();
+        }
+
+        // Permanent in-place pre-allocation via C++20 fallocate/ftruncate (or Rust fallback)
+        let file_handle = Arc::new(NativeFileHandle::open_and_preallocate(
+            &final_path,
+            total_bytes,
+        )?);
+
+        // Initialize or reuse worker slots
+        let slots: Vec<Arc<WorkerSlot>> = if is_resuming {
+            state.slots.read().clone()
+        } else {
+            let built = build_initial_slots(total_bytes, supports_range, target_connections);
+            *state.slots.write() = built.clone();
+            {
+                let mut task = state.task.write();
+                task.segments = built.iter().map(|s| s.snapshot()).collect();
+                let _ = self.storage.upsert_task(&task);
+            }
+            built
+        };
+
+        // Spawn 1-second checkpoint + per-connection telemetry loop
+        let (checkpoint_stop_tx, mut checkpoint_stop_rx) = watch::channel(false);
+        let cp_engine = Arc::clone(&self);
+        let cp_state = Arc::clone(&state);
+        let cp_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = checkpoint_stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        cp_engine.record_checkpoint_tick(&cp_state);
+                    }
+                }
+            }
+        });
+
+        // Spawn concurrent segment workers (1..=32) with work-stealing dynamic splitting
+        let mut join_handles = Vec::with_capacity(slots.len());
+        let mut seg0_response = initial_response_for_seg0;
+
+        for (idx, slot) in slots.iter().enumerate() {
+            let worker_engine = Arc::clone(&self);
+            let worker_state = Arc::clone(&state);
+            let worker_file = Arc::clone(&file_handle);
+            let worker_slot = Arc::clone(slot);
+            let worker_integrity = Arc::clone(&integrity_engine);
+            let worker_cancel = cancel_rx.clone();
+            let initial_resp = if idx == 0 { seg0_response.take() } else { None };
+
+            join_handles.push(tokio::spawn(async move {
+                worker_engine
+                    .run_worker(
+                        worker_state,
+                        worker_file,
+                        worker_slot,
+                        worker_integrity,
+                        worker_cancel,
+                        initial_resp,
+                        supports_range,
+                    )
+                    .await
+            }));
+        }
+
+        let mut first_error: Option<EngineError> = None;
+        for handle in join_handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_error.is_none() {
+                        first_error = Some(EngineError::InvalidState(join_err.to_string()));
+                    }
+                }
+            }
+        }
+
+        let _ = checkpoint_stop_tx.send(true);
+        let _ = cp_handle.await;
+
+        let _ = file_handle.fsync();
+        self.record_checkpoint_tick(&state);
+
+        if *cancel_rx.borrow() {
+            let _ = file_handle.close();
+            return Ok(());
+        }
+
+        if let Some(err) = first_error {
+            let _ = file_handle.close();
+            return Err(err);
+        }
+
+        // Transition to Verifying while file handle is still open for zero-re-read & pinpoint checks
+        {
+            let mut task = state.task.write();
+            task.status = DownloadStatus::Verifying;
+            task.speed_bps = 0;
+            if task.total_bytes == 0 {
+                task.total_bytes = state.total_downloaded.load(Ordering::Acquire);
+            }
+            task.integrity = integrity_engine.telemetry_snapshot();
+            let _ = self.storage.upsert_task(&task);
+        }
+
+        // 4-Tier Adaptive Completion Verification (with Tier 4 high-risk pinpoint auto-repair pass)
+        let mut final_outcome = integrity_engine.verify_on_completion(&file_handle, supports_range);
+        if let FinalVerificationOutcome::NeedsPinpointRepair(repair_orders) = final_outcome {
+            warn!(
+                "Executing {} Tier-4 high-risk pinpoint repair(s) before final digest re-check",
+                repair_orders.len()
+            );
+            {
+                let mut q = state.repair_queue.lock();
+                for order in repair_orders {
+                    q.push_back(order);
+                }
+            }
+            if let Some(repair_slot) = slots.first() {
+                let repair_res = Arc::clone(&self)
+                    .run_worker(
+                        Arc::clone(&state),
+                        Arc::clone(&file_handle),
+                        Arc::clone(repair_slot),
+                        Arc::clone(&integrity_engine),
+                        cancel_rx.clone(),
+                        None,
+                        supports_range,
+                    )
+                    .await;
+                if let Err(err) = repair_res {
+                    let _ = file_handle.close();
+                    return Err(err);
+                }
+                let _ = file_handle.fsync();
+            }
+            final_outcome = integrity_engine.verify_on_completion(&file_handle, false);
+        }
+
+        // Release file descriptor now that all in-place writes and streaming repairs finished
+        let _ = file_handle.close();
+
+        let (zero_reread_ok, verified_crc32c_hex, precheck_failure) = match final_outcome {
+            FinalVerificationOutcome::Verified {
+                zero_reread,
+                verified_crc32c_hex,
+                ..
+            } => (zero_reread, verified_crc32c_hex, None),
+            FinalVerificationOutcome::Failed(reason) => (false, None, Some(reason)),
+            FinalVerificationOutcome::NeedsPinpointRepair(_) => (false, None, None),
+        };
+
+        // Run Ultra-Fast Post-Download Checksum Verification & 3-Stage Smart Auto-Repair Engine:
+        // - Zero-re-read O(log N) CRC32C when applicable
+        // - Parallel Rayon NEON BLAKE3 over 64 MB sliding windows
+        // - C++20 mmap64 + ARMv8 Crypto SHA-256 / SHA-512 / SHA-1 / MD5 / CRC32
+        // - Stage 1 (Pinpoint Tree) -> Stage 2 (Risk-Scored Segments) -> Stage 3 (Delta-Probe Bisection)
+        let post_ctx = self.build_post_checksum_context(&state, verified_crc32c_hex.clone());
+        let post_outcome = self
+            .post_repair_engine
+            .verify_and_repair(post_ctx, &settings)
+            .await;
+
+        let mut task = state.task.write();
+        task.computed_checksums = post_outcome.computed_checksums;
+        task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
+        task.duration_secs = state.current_duration_secs();
+        task.speed_bps = 0;
+        task.segments = state.slots.read().iter().map(|s| s.snapshot()).collect();
+        task.integrity = integrity_engine.telemetry_snapshot();
+
+        let report = post_outcome.report;
+        let report_status = report.status;
+        let report_detail = report.detail_message.clone();
+        let report_zero_reread = report.zero_reread;
+        task.post_checksum_report = Some(report);
+
+        let failed_reason = match report_status {
+            PostChecksumStatus::Mismatch | PostChecksumStatus::RepairFailed => report_detail
+                .or(precheck_failure)
+                .or_else(|| Some("Post-download checksum verification failed".to_string())),
+            PostChecksumStatus::Skipped => precheck_failure,
+            PostChecksumStatus::Verified | PostChecksumStatus::RepairedAndVerified => None,
+        };
+
+        if let Some(reason) = failed_reason {
+            task.status = DownloadStatus::Failed;
+            task.error_message = Some(reason);
+            let _ = self.storage.upsert_task(&task);
+            return Ok(());
+        }
+
+        task.status = DownloadStatus::Completed;
+        task.completed_at_epoch = Some(now_epoch_secs());
+        task.error_message = None;
+        if let Some(first_file) = task.files.first_mut() {
+            first_file.size_bytes = task.total_bytes;
+            first_file.downloaded_bytes = task.downloaded_bytes;
+        }
+        self.storage.upsert_task(&task)?;
+        info!(
+            "Download task {} completed ({} bytes, tier={}, zero_reread={}, post_status={:?})",
+            task.id,
+            task.downloaded_bytes,
+            task.integrity.active_protocol_name,
+            zero_reread_ok || report_zero_reread,
+            report_status
+        );
+        Ok(())
+    }
+
+    async fn fetch_safe_sidecar_bytes(
+        &self,
+        sidecar_url: &str,
+        settings: &AppSettings,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let client = self.network.client_for_url(sidecar_url).ok()?;
+        let headers = self
+            .network
+            .build_request_headers(sidecar_url, settings, &HashMap::new(), None);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.get(sidecar_url).headers(headers).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > max_bytes {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_worker(
+        self: Arc<Self>,
+        state: Arc<TaskState>,
+        file: Arc<NativeFileHandle>,
+        slot: Arc<WorkerSlot>,
+        integrity: Arc<IntegrityEngine>,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut initial_response: Option<Response>,
+        supports_range: bool,
+    ) -> Result<(), EngineError> {
+        let mut net_rx = self.network.subscribe_network_changes();
+
+        loop {
+            if *cancel_rx.borrow() {
+                slot.set_status(SegmentStatus::Idle);
+                return Ok(());
+            }
+
+            let cur_pos = slot.cursor_byte.load(Ordering::Acquire);
+            let cur_end = slot.end_byte.load(Ordering::Acquire);
+            let is_open_ended = cur_end == u64::MAX;
+
+            // Check whether current slice is already finished
+            if !is_open_ended && cur_pos > cur_end {
+                // 1. Prioritize pinpoint repair orders (16 KiB / 180 KiB / mirror-rotated piece / flaky block)
+                let repair_order = state.repair_queue.lock().pop_front();
+                if let Some(order) = repair_order {
+                    info!(
+                        "Worker {} executing pinpoint repair [{}..{}] ({})",
+                        slot.connection_index, order.start_byte, order.end_byte, order.reason
+                    );
+                    slot.start_byte.store(order.start_byte, Ordering::Release);
+                    slot.end_byte.store(order.end_byte, Ordering::Release);
+                    slot.cursor_byte.store(order.start_byte, Ordering::Release);
+                    slot.downloaded_bytes.store(0, Ordering::Release);
+                    slot.reset_crc32c_tracking(true);
+                    *slot.override_url.write() = if self.settings_snapshot().cross_mirror_failover_repair {
+                        order.override_mirror_url
+                    } else {
+                        None
+                    };
+                    slot.set_status(SegmentStatus::Retrying);
+                    continue;
+                }
+
+                // 2. Work-stealing dynamic splitting: split largest remaining donor range in half
+                if supports_range && self.try_steal_work(&state, &slot) {
+                    *slot.override_url.write() = None;
+                    continue;
+                }
+
+                slot.speed_bps.store(0, Ordering::Release);
+                slot.set_status(SegmentStatus::Completed);
+                return Ok(());
+            }
+
+            // Stream current slice with automatic exponential-backoff retry + If-Range ETag guard
+            let mut attempt: u32 = 0;
+            loop {
+                if *cancel_rx.borrow() {
+                    slot.set_status(SegmentStatus::Idle);
+                    return Ok(());
+                }
+
+                let active_url = slot
+                    .override_url
+                    .read()
+                    .clone()
+                    .unwrap_or_else(|| integrity.current_download_url());
+
+                let response_res: Result<Response, EngineError> =
+                    if let Some(resp) = initial_response.take() {
+                        Ok(resp)
+                    } else {
+                        let req_start = slot.cursor_byte.load(Ordering::Acquire);
+                        let req_end = slot.end_byte.load(Ordering::Acquire);
+                        if req_end != u64::MAX && req_start > req_end {
+                            break;
+                        }
+                        if slot.status() != SegmentStatus::Stolen {
+                            slot.set_status(SegmentStatus::Connecting);
+                        }
+
+                        let custom_headers = state.task.read().custom_headers.clone();
+                        let settings = self.settings.read().clone();
+                        let client = self.network.client_for_url(&active_url)?;
+                        let range_header = if supports_range && req_end != u64::MAX {
+                            Some(format!("bytes={req_start}-{req_end}"))
+                        } else if supports_range && req_start > 0 {
+                            Some(format!("bytes={req_start}-"))
+                        } else {
+                            None
+                        };
+                        let mut headers = self.network.build_request_headers(
+                            &active_url,
+                            &settings,
+                            &custom_headers,
+                            range_header.as_deref(),
+                        );
+
+                        // Tier 4 / Tier 3 ETag Guard: attach `If-Range: <ETag>` on every Range request
+                        let sent_if_range = if range_header.is_some() {
+                            if let Some(etag) = integrity.if_range_etag() {
+                                if let Ok(val) = HeaderValue::from_str(&etag) {
+                                    headers.insert(HeaderName::from_static("if-range"), val);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                        match client.get(&active_url).headers(headers).send().await {
+                            Ok(resp) => {
+                                let code = resp.status();
+                                // Detect remote file mutation: If-Range sent for offset > 0 but server replied 200 OK
+                                if sent_if_range && req_start > 0 && code == StatusCode::OK {
+                                    integrity.mark_version_change_detected();
+                                    return Err(EngineError::InvalidState(
+                                        "Remote file changed on server (If-Range ETag mismatch: 200 OK instead of 206 Partial Content)".into(),
+                                    ));
+                                }
+                                if code.is_success() {
+                                    Ok(resp)
+                                } else if code.is_server_error()
+                                    || code == StatusCode::TOO_MANY_REQUESTS
+                                    || code == StatusCode::REQUEST_TIMEOUT
+                                {
+                                    Err(EngineError::InvalidState(format!(
+                                        "Transient HTTP {}",
+                                        code.as_u16()
+                                    )))
+                                } else {
+                                    return Err(EngineError::InvalidState(format!(
+                                        "Fatal HTTP {} on segment {}",
+                                        code.as_u16(),
+                                        slot.connection_index
+                                    )));
+                                }
+                            }
+                            Err(err) => Err(EngineError::Http(err)),
+                        }
+                    };
+
+                match response_res {
+                    Ok(resp) => {
+                        slot.set_status(SegmentStatus::Active);
+                        *slot.last_error.write() = None;
+
+                        let stream_res = self
+                            .pump_response_stream(
+                                &state,
+                                &file,
+                                &slot,
+                                &integrity,
+                                &active_url,
+                                resp,
+                                &mut cancel_rx,
+                            )
+                            .await;
+
+                        match stream_res {
+                            Ok(()) => break,
+                            Err(err) => {
+                                if *cancel_rx.borrow() {
+                                    slot.set_status(SegmentStatus::Idle);
+                                    return Ok(());
+                                }
+                                let flaky_start = slot.cursor_byte.load(Ordering::Acquire);
+                                let flaky_end = slot.end_byte.load(Ordering::Acquire);
+                                if flaky_end != u64::MAX && flaky_start <= flaky_end {
+                                    integrity.record_flaky_range(flaky_start, flaky_end);
+                                }
+                                attempt += 1;
+                                slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                slot.risk_profile.record_retry();
+                                slot.risk_profile.record_socket_reset();
+                                slot.crc32c_valid.store(false, Ordering::Release);
+                                *slot.last_error.write() = Some(err.to_string());
+                                slot.set_status(SegmentStatus::Retrying);
+
+                                // Rotate healthy mirror on repeated transient failure in Tier 3
+                                if attempt >= 2 {
+                                    if let Some(next_mirror) =
+                                        integrity.rotate_mirror(Some(&active_url))
+                                    {
+                                        *slot.override_url.write() = Some(next_mirror);
+                                    }
+                                }
+
+                                if attempt > MAX_SEGMENT_RETRIES {
+                                    return Err(err);
+                                }
+                                let backoff_ms = (250u64 << attempt.min(6)).min(15_000);
+                                tokio::select! {
+                                    _ = cancel_rx.changed() => {
+                                        slot.set_status(SegmentStatus::Idle);
+                                        return Ok(());
+                                    }
+                                    _ = net_rx.changed() => {
+                                        slot.risk_profile.record_quic_migration();
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if integrity.is_version_change_detected() {
+                            return Err(err);
+                        }
+                        let flaky_start = slot.cursor_byte.load(Ordering::Acquire);
+                        let flaky_end = slot.end_byte.load(Ordering::Acquire);
+                        if flaky_end != u64::MAX && flaky_start <= flaky_end {
+                            integrity.record_flaky_range(flaky_start, flaky_end);
+                        }
+                        attempt += 1;
+                        slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                        slot.risk_profile.record_retry();
+                        match &err {
+                            EngineError::Http(http_err) if http_err.is_timeout() => {
+                                slot.risk_profile.record_stalled_read();
+                            }
+                            _ => {
+                                slot.risk_profile.record_socket_reset();
+                            }
+                        }
+                        slot.crc32c_valid.store(false, Ordering::Release);
+                        *slot.last_error.write() = Some(err.to_string());
+                        slot.set_status(SegmentStatus::Retrying);
+
+                        if attempt >= 2 {
+                            if let Some(next_mirror) = integrity.rotate_mirror(Some(&active_url)) {
+                                *slot.override_url.write() = Some(next_mirror);
+                            }
+                        }
+
+                        if attempt > MAX_SEGMENT_RETRIES {
+                            return Err(err);
+                        }
+                        let backoff_ms = (250u64 << attempt.min(6)).min(15_000);
+                        tokio::select! {
+                            _ = cancel_rx.changed() => {
+                                slot.set_status(SegmentStatus::Idle);
+                                return Ok(());
+                            }
+                            _ = net_rx.changed() => {
+                                slot.risk_profile.record_quic_migration();
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                    }
+                }
+            }
+
+            if is_open_ended {
+                slot.speed_bps.store(0, Ordering::Release);
+                slot.set_status(SegmentStatus::Completed);
+                return Ok(());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pump_response_stream(
+        &self,
+        state: &TaskState,
+        file: &NativeFileHandle,
+        slot: &WorkerSlot,
+        integrity: &IntegrityEngine,
+        active_url: &str,
+        response: Response,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), EngineError> {
+        let mut stream = response.bytes_stream();
+        let span_start = slot.cursor_byte.load(Ordering::Acquire);
+        let mut span_len: u64 = 0;
+        let mut span_crc32c: u32 = 0;
+
+        let commit_span = |len: u64, crc: u32| {
+            if len > 0 {
+                integrity.record_segment_crc32c(span_start, len, crc);
+                if span_start == slot.start_byte.load(Ordering::Acquire)
+                    && slot.crc32c_valid.load(Ordering::Acquire)
+                {
+                    slot.in_flight_crc32c.store(crc, Ordering::Release);
+                    slot.crc32c_bytes.store(len, Ordering::Release);
+                }
+            }
+        };
+
+        loop {
+            let next_item = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    commit_span(span_len, span_crc32c);
+                    return Ok(());
+                }
+                timed = tokio::time::timeout(Duration::from_secs(45), stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            commit_span(span_len, span_crc32c);
+                            slot.risk_profile.record_stalled_read();
+                            return Err(EngineError::InvalidState(format!(
+                                "Stalled read timeout on segment {}",
+                                slot.connection_index
+                            )));
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk_res) = next_item else {
+                commit_span(span_len, span_crc32c);
+                let cur = slot.cursor_byte.load(Ordering::Acquire);
+                let end = slot.end_byte.load(Ordering::Acquire);
+                if end != u64::MAX && cur <= end {
+                    return Err(EngineError::InvalidState(format!(
+                        "Stream ended early at offset {cur} (expected through {end})"
+                    )));
+                }
+                return Ok(());
+            };
+
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    commit_span(span_len, span_crc32c);
+                    return Err(EngineError::Http(e));
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+
+            let cur = slot.cursor_byte.load(Ordering::Acquire);
+            let end = slot.end_byte.load(Ordering::Acquire);
+
+            let write_slice: &[u8] = if end == u64::MAX {
+                &chunk
+            } else {
+                if cur > end {
+                    commit_span(span_len, span_crc32c);
+                    return Ok(());
+                }
+                let max_needed = (end - cur + 1).min(chunk.len() as u64) as usize;
+                &chunk[..max_needed]
+            };
+
+            if !write_slice.is_empty() {
+                if let Err(err) = file.pwrite_all(cur, write_slice) {
+                    commit_span(span_len, span_crc32c);
+                    return Err(EngineError::Storage(err));
+                }
+
+                // Zero-re-read hardware-accelerated CRC32C on the exact written bytes
+                span_crc32c = crc32c_buffer_fast(write_slice, span_crc32c);
+                let written_len = write_slice.len() as u64;
+                span_len = span_len.saturating_add(written_len);
+
+                slot.cursor_byte.fetch_add(written_len, Ordering::AcqRel);
+                slot.downloaded_bytes
+                    .fetch_add(written_len, Ordering::AcqRel);
+                slot.cumulative_written_bytes
+                    .fetch_add(written_len, Ordering::AcqRel);
+                state
+                    .total_downloaded
+                    .fetch_add(written_len, Ordering::AcqRel);
+
+                // Out-of-order block verification & pinpoint repair dispatcher
+                let repair_orders = integrity.on_bytes_written(file, cur, written_len, active_url);
+                if !repair_orders.is_empty() {
+                    let mut q = state.repair_queue.lock();
+                    for order in repair_orders {
+                        q.push_back(order);
+                    }
+                }
+            }
+
+            if end != u64::MAX && slot.cursor_byte.load(Ordering::Acquire) > end {
+                commit_span(span_len, span_crc32c);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Work-stealing dynamic splitter: finds the active worker with the largest remaining byte
+    /// range (> 512 KB), atomically splits its tail in half, and assigns the upper half to `thief`.
+    fn try_steal_work(&self, state: &TaskState, thief: &WorkerSlot) -> bool {
+        let slots = state.slots.read();
+
+        let mut best_donor: Option<(Arc<WorkerSlot>, u64)> = None;
+        for candidate in slots.iter() {
+            if candidate.connection_index == thief.connection_index {
+                continue;
+            }
+            let st = candidate.status();
+            if st != SegmentStatus::Active && st != SegmentStatus::Connecting {
+                continue;
+            }
+            let cur = candidate.cursor_byte.load(Ordering::Acquire);
+            let end = candidate.end_byte.load(Ordering::Acquire);
+            if end == u64::MAX || end <= cur {
+                continue;
+            }
+            let remaining = end - cur + 1;
+            if remaining > MIN_WORK_STEAL_BYTES {
+                let is_better = best_donor
+                    .as_ref()
+                    .map(|(_, best_rem)| remaining > *best_rem)
+                    .unwrap_or(true);
+                if is_better {
+                    best_donor = Some((Arc::clone(candidate), remaining));
+                }
+            }
+        }
+
+        let Some((donor, _)) = best_donor else {
+            return false;
+        };
+
+        // Atomic CAS shrink on donor.end_byte guarantees zero overlapping writes
+        loop {
+            let cur = donor.cursor_byte.load(Ordering::Acquire);
+            let old_end = donor.end_byte.load(Ordering::Acquire);
+            if old_end == u64::MAX || old_end <= cur {
+                return false;
+            }
+            let remaining = old_end - cur + 1;
+            if remaining <= MIN_WORK_STEAL_BYTES {
+                return false;
+            }
+
+            let mid = cur + (remaining / 2);
+            if mid >= old_end {
+                return false;
+            }
+
+            if donor
+                .end_byte
+                .compare_exchange(old_end, mid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let stolen_start = mid + 1;
+                thief.start_byte.store(stolen_start, Ordering::Release);
+                thief.end_byte.store(old_end, Ordering::Release);
+                thief.cursor_byte.store(stolen_start, Ordering::Release);
+                thief.downloaded_bytes.store(0, Ordering::Release);
+                thief.reset_crc32c_tracking(true);
+                thief.set_status(SegmentStatus::Stolen);
+                info!(
+                    "Worker {} stole range [{stolen_start}..{old_end}] from worker {} (new donor end={mid})",
+                    thief.connection_index, donor.connection_index
+                );
+                return true;
+            }
+        }
+    }
+
+    fn record_checkpoint_tick(&self, state: &TaskState) {
+        let slots = state.slots.read();
+        let mut total_speed = 0u64;
+        let mut snapshots = Vec::with_capacity(slots.len());
+
+        for slot in slots.iter() {
+            let now_written = slot.cumulative_written_bytes.load(Ordering::Acquire);
+            let prev = slot.last_sample_bytes.swap(now_written, Ordering::AcqRel);
+            let delta = now_written.saturating_sub(prev);
+            slot.speed_bps.store(delta, Ordering::Release);
+            total_speed = total_speed.saturating_add(delta);
+            snapshots.push(slot.snapshot());
+        }
+
+        state
+            .aggregate_speed_bps
+            .store(total_speed, Ordering::Release);
+        let downloaded = state.total_downloaded.load(Ordering::Acquire);
+        let duration = state.current_duration_secs();
+        let task_id = state.task.read().id.clone();
+
+        if let Err(err) = self.storage.save_segments_checkpoint(
+            &task_id,
+            downloaded,
+            total_speed,
+            duration,
+            &snapshots,
+        ) {
+            warn!("SQLite segment checkpoint warning for {task_id}: {err}");
+        }
+    }
+}
+
+struct ProbeMetadata {
+    total_bytes: u64,
+    supports_range: bool,
+    suggested_filename: Option<String>,
+}
+
+fn inspect_probe_response(resp: &Response) -> ProbeMetadata {
+    let status = resp.status();
+    let headers = resp.headers();
+
+    let mut total_bytes = 0u64;
+    let mut supports_range = false;
+
+    if status == StatusCode::PARTIAL_CONTENT {
+        supports_range = true;
+        if let Some(cr) = headers
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+        {
+            total_bytes = cr;
+        }
+    }
+
+    if total_bytes == 0 {
+        if let Some(cl) = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            total_bytes = cl;
+        }
+    }
+
+    if !supports_range {
+        if let Some(ar) = headers.get(ACCEPT_RANGES).and_then(|v| v.to_str().ok()) {
+            if ar.trim().eq_ignore_ascii_case("bytes") && total_bytes > 0 {
+                supports_range = true;
+            }
+        }
+    }
+
+    let suggested_filename = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename);
+
+    ProbeMetadata {
+        total_bytes,
+        supports_range,
+        suggested_filename,
+    }
+}
+
+fn parse_content_range_total(header_value: &str) -> Option<u64> {
+    let slash_idx = header_value.rfind('/')?;
+    let total_part = header_value[slash_idx + 1..].trim();
+    if total_part == "*" {
+        return None;
+    }
+    total_part.parse::<u64>().ok()
+}
+
+fn parse_content_disposition_filename(header_value: &str) -> Option<String> {
+    for part in header_value.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("filename*=") {
+            let offset = trimmed.len() - rest.len();
+            let raw = trimmed[offset..].trim().trim_matches('"');
+            let value = raw.split("''").nth(1).unwrap_or(raw);
+            let clean = sanitize_filename(value);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        } else if let Some(rest) = lower.strip_prefix("filename=") {
+            let offset = trimmed.len() - rest.len();
+            let raw = trimmed[offset..].trim().trim_matches('"');
+            let clean = sanitize_filename(raw);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn derive_filename_from_url(url: &Url) -> String {
+    if let Some(segments) = url.path_segments() {
+        if let Some(last) = segments.filter(|s| !s.is_empty()).next_back() {
+            let clean = sanitize_filename(last);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    format!("download_{}.bin", now_epoch_secs())
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    cleaned.trim().to_string()
+}
+
+fn join_download_path(dir: &str, filename: &str) -> String {
+    let trimmed_dir = dir.trim_end_matches('/');
+    format!("{trimmed_dir}/{filename}")
+}
+
+fn build_initial_slots(
+    total_bytes: u64,
+    supports_range: bool,
+    connections: u8,
+) -> Vec<Arc<WorkerSlot>> {
+    if !supports_range || total_bytes == 0 || connections <= 1 {
+        let end = if total_bytes > 0 {
+            total_bytes - 1
+        } else {
+            u64::MAX
+        };
+        return vec![Arc::new(WorkerSlot::new(0, 0, end))];
+    }
+
+    let count = u64::from(connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
+    let chunk = total_bytes / count;
+    let mut slots = Vec::with_capacity(count as usize);
+
+    for idx in 0..count {
+        let start = idx * chunk;
+        let end = if idx == count - 1 {
+            total_bytes - 1
+        } else {
+            (idx + 1) * chunk - 1
+        };
+        slots.push(Arc::new(WorkerSlot::new(idx as u8, start, end)));
+    }
+    slots
+}

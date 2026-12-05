@@ -1,0 +1,234 @@
+import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+
+plugins {
+  alias(libs.plugins.android.application)
+  alias(libs.plugins.kotlin.compose)
+  alias(libs.plugins.kotlin.serialization)
+  alias(libs.plugins.secrets)
+  alias(libs.plugins.google.services)
+}
+
+android {
+  namespace = "com.oneforall.oneforall"
+  compileSdk = 37
+  ndkVersion = "28.0.13004108"
+
+  defaultConfig {
+    applicationId = "com.oneforall.oneforall"
+    minSdk = 26
+    targetSdk = 37
+    versionCode = 1
+    versionName = "1.0.0"
+
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+    }
+
+    externalNativeBuild {
+      cmake {
+        arguments += listOf(
+          "-DANDROID_STL=c++_shared",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+        )
+        cppFlags += listOf(
+          "-std=c++20",
+          "-O3",
+          "-fvisibility=hidden",
+          "-flto",
+        )
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+    }
+  }
+
+  // Do not remove or modify these signingConfigs. They are necessary for building, installing,
+  // and updating Android apps in AI Studio.
+  signingConfigs {
+    create("release") {
+      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      storeFile = file(keystorePath)
+      storePassword = System.getenv("STORE_PASSWORD")
+      keyAlias = "upload"
+      keyPassword = System.getenv("KEY_PASSWORD")
+    }
+    create("debugConfig") {
+      storeFile = file("${rootDir}/debug.keystore")
+      storePassword = "android"
+      keyAlias = "androiddebugkey"
+      keyPassword = "android"
+    }
+  }
+
+  buildTypes {
+    release {
+      isCrunchPngs = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+      )
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
+      signingConfig = signingConfigs.getByName("release")
+    }
+    debug {
+      isMinifyEnabled = false
+      isShrinkResources = false
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
+      signingConfig = signingConfigs.getByName("debugConfig")
+    }
+  }
+
+  packaging {
+    jniLibs {
+      // Mandatory for Android 15+/17 16 KB ELF page alignment so native libraries are mmap'd
+      // uncompressed directly from the APK on 16 KB page-size devices.
+      useLegacyPackaging = false
+    }
+    resources {
+      excludes += setOf(
+        "/META-INF/{AL2.0,LGPL2.1}",
+        "/META-INF/DEPENDENCIES",
+        "/META-INF/*.kotlin_module",
+      )
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+  }
+
+  buildFeatures {
+    compose = true
+    buildConfig = true
+  }
+
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+    }
+  }
+
+  dependenciesInfo {
+    includeInApk = false
+    includeInBundle = true
+  }
+}
+
+fun resolveCargoExecutable(): File? {
+  val pathDirs = (System.getenv("PATH") ?: "")
+    .split(File.pathSeparator)
+    .filter { it.isNotBlank() }
+    .map(::File)
+  val homeCargoDir = File(System.getProperty("user.home"), ".cargo/bin")
+  return (pathDirs + homeCargoDir)
+    .flatMap { dir -> listOf(File(dir, "cargo"), File(dir, "cargo.exe")) }
+    .firstOrNull { it.isFile && it.canExecute() }
+}
+
+val cargoExecutable = resolveCargoExecutable()
+val hasCargoToolchain = cargoExecutable != null
+val rustProjectDir = layout.projectDirectory.dir("src/main/rust")
+val jniLibsOutputDir = layout.projectDirectory.dir("src/main/jniLibs")
+
+val buildRustNativeLibs by tasks.registering(Exec::class) {
+  group = "build"
+  description = "Builds liboneforall_rust.so for arm64-v8a and armeabi-v7a via cargo-ndk."
+  workingDir = rustProjectDir.asFile
+
+  inputs.dir(rustProjectDir.dir("src"))
+  inputs.file(rustProjectDir.file("Cargo.toml"))
+  inputs.file(rustProjectDir.file("build.rs"))
+  outputs.dir(jniLibsOutputDir)
+
+  enabled = hasCargoToolchain
+  if (!hasCargoToolchain) {
+    logger.warn(
+      "Disabling :app:buildRustNativeLibs because 'cargo' was not found on PATH or ~/.cargo/bin. " +
+        "Install Rust and cargo-ndk to compile liboneforall_rust.so."
+    )
+  }
+
+  commandLine(
+    cargoExecutable?.absolutePath ?: "cargo",
+    "ndk",
+    "-t",
+    "arm64-v8a",
+    "-t",
+    "armeabi-v7a",
+    "-o",
+    jniLibsOutputDir.asFile.absolutePath,
+    "build",
+    "--release",
+  )
+}
+
+tasks.matching { task ->
+  task.name == "mergeDebugJniLibFolders" || task.name == "mergeReleaseJniLibFolders"
+}.configureEach {
+  dependsOn(buildRustNativeLibs)
+}
+
+secrets {
+  propertiesFileName = ".env"
+  defaultPropertiesFileName = ".env.example"
+  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+}
+
+googleServices {
+  missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN
+}
+
+dependencies {
+  // Compose BOM + Material 3 Expressive 1.6.x
+  implementation(platform(libs.androidx.compose.bom))
+  implementation(libs.androidx.compose.ui)
+  implementation(libs.androidx.compose.ui.graphics)
+  implementation(libs.androidx.compose.ui.tooling.preview)
+  implementation(libs.androidx.compose.material3)
+  implementation(libs.androidx.compose.material3.windowsize)
+  implementation(libs.androidx.compose.material.icons.core)
+  implementation(libs.androidx.compose.material.icons.extended)
+
+  // Thin Android framework glue (Activity, Core, SplashScreen, ProfileInstaller, WebKit)
+  implementation(libs.androidx.activity.compose)
+  implementation(libs.androidx.core.ktx)
+  implementation(libs.androidx.core.splashscreen)
+  implementation(libs.androidx.profileinstaller)
+  implementation(libs.androidx.webkit)
+  implementation(libs.androidx.lifecycle.runtime.ktx)
+  implementation(libs.androidx.lifecycle.runtime.compose)
+  implementation(libs.androidx.lifecycle.viewmodel.compose)
+
+  // Coroutines & minimal Kotlinx Serialization for coarse-grained JNI snapshot decoding
+  implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.kotlinx.coroutines.android)
+  implementation(libs.kotlinx.serialization.json)
+
+  // Test dependencies
+  testImplementation(libs.junit)
+  testImplementation(libs.androidx.junit)
+  testImplementation(libs.androidx.core)
+  testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation(libs.robolectric)
+  testImplementation(libs.androidx.compose.ui.test.junit4)
+
+  androidTestImplementation(platform(libs.androidx.compose.bom))
+  androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+  androidTestImplementation(libs.androidx.espresso.core)
+  androidTestImplementation(libs.androidx.junit)
+  androidTestImplementation(libs.androidx.runner)
+
+  debugImplementation(libs.androidx.compose.ui.tooling)
+  debugImplementation(libs.androidx.compose.ui.test.manifest)
+}

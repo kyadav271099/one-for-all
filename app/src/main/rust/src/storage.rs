@@ -1,0 +1,1312 @@
+use std::collections::HashMap;
+use std::ffi::{c_char, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use crc32fast::Hasher as Crc32Hasher;
+use log::{debug, warn};
+use md5::{Digest as Md5Digest, Md5};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+use sha1::Sha1;
+use sha2::{Sha256, Sha512};
+use thiserror::Error;
+
+use crate::models::{
+    now_epoch_secs, AppSettings, BrowserFavorite, ChecksumAlgorithm, ComputedChecksums,
+    CustomUserAgent, DownloadProtocol, DownloadStatus, DownloadTask, IntegrityTelemetry,
+    PieceHashManifest, PostChecksumReport, SegmentProgress, SegmentStatus, TaskFileEntry,
+    TrackerSubscription,
+};
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("Native C++20 I/O error (errno={0})")]
+    NativeErrno(i64),
+    #[error("Invalid path or argument: {0}")]
+    InvalidArgument(String),
+}
+
+// ============================================================================
+// Direct C-ABI Binding to liboneforall_cpp.so (Zero JVM Round-Trip)
+// ============================================================================
+
+type FnPreallocateFile = unsafe extern "C" fn(path: *const c_char, total_size: i64) -> i64;
+type FnPwriteOffset =
+    unsafe extern "C" fn(handle_id: i64, offset: i64, data: *const u8, len: usize) -> i64;
+type FnPreadOffset =
+    unsafe extern "C" fn(handle_id: i64, offset: i64, out_buf: *mut u8, len: usize) -> i64;
+type FnFsyncFile = unsafe extern "C" fn(handle_id: i64) -> i32;
+type FnCloseFile = unsafe extern "C" fn(handle_id: i64) -> i32;
+type FnHashRange = unsafe extern "C" fn(
+    handle_id: i64,
+    offset: i64,
+    length: i64,
+    algorithm: i32,
+    out_hex_buf: *mut c_char,
+    out_hex_cap: usize,
+) -> i32;
+type FnMmapStreamHash = unsafe extern "C" fn(
+    path: *const c_char,
+    offset: i64,
+    length: i64,
+    algorithm: i32,
+    out_hex_buf: *mut c_char,
+    out_hex_cap: usize,
+) -> i32;
+type FnCrc32cBuffer =
+    unsafe extern "C" fn(data: *const u8, len: usize, initial_crc: u32) -> u32;
+type FnCrc32cCombine = unsafe extern "C" fn(crc1: u32, crc2: u32, len2: u64) -> u32;
+
+struct CppFfiTable {
+    preallocate_file: FnPreallocateFile,
+    pwrite_offset: FnPwriteOffset,
+    pread_offset: FnPreadOffset,
+    fsync_file: FnFsyncFile,
+    close_file: FnCloseFile,
+    hash_range: FnHashRange,
+    mmap_stream_hash: Option<FnMmapStreamHash>,
+    crc32c_buffer: Option<FnCrc32cBuffer>,
+    crc32c_combine: Option<FnCrc32cCombine>,
+}
+
+unsafe impl Send for CppFfiTable {}
+unsafe impl Sync for CppFfiTable {}
+
+static CPP_FFI: OnceLock<Option<CppFfiTable>> = OnceLock::new();
+
+fn resolve_cpp_ffi() -> Option<&'static CppFfiTable> {
+    CPP_FFI
+        .get_or_init(|| unsafe {
+            let lib_name = CString::new("liboneforall_cpp.so").ok()?;
+            let mut handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+            if handle.is_null() {
+                handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY);
+            }
+            if handle.is_null() {
+                handle = libc::RTLD_DEFAULT;
+            }
+
+            macro_rules! load_sym {
+                ($name:literal, $ty:ty) => {{
+                    let sym = CString::new($name).ok()?;
+                    let ptr = libc::dlsym(handle, sym.as_ptr());
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut libc::c_void, $ty>(ptr)
+                }};
+            }
+
+            macro_rules! load_opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    CString::new($name).ok().and_then(|sym| {
+                        let ptr = libc::dlsym(handle, sym.as_ptr());
+                        if ptr.is_null() {
+                            None
+                        } else {
+                            Some(std::mem::transmute::<*mut libc::c_void, $ty>(ptr))
+                        }
+                    })
+                }};
+            }
+
+            let table = CppFfiTable {
+                preallocate_file: load_sym!("ofa_preallocate_file", FnPreallocateFile),
+                pwrite_offset: load_sym!("ofa_pwrite_offset", FnPwriteOffset),
+                pread_offset: load_sym!("ofa_pread_offset", FnPreadOffset),
+                fsync_file: load_sym!("ofa_fsync_file", FnFsyncFile),
+                close_file: load_sym!("ofa_close_file", FnCloseFile),
+                hash_range: load_sym!("ofa_hash_range", FnHashRange),
+                mmap_stream_hash: load_opt_sym!("ofa_mmap_stream_hash", FnMmapStreamHash),
+                crc32c_buffer: load_opt_sym!("ofa_crc32c_buffer", FnCrc32cBuffer),
+                crc32c_combine: load_opt_sym!("ofa_crc32c_combine", FnCrc32cCombine),
+            };
+            debug!("Bound Rust storage directly to liboneforall_cpp.so C-ABI");
+            Some(table)
+        })
+        .as_ref()
+}
+
+/// Zero-copy bounded 64 MB sliding-window `mmap64` file hash via C++20 `ofa_mmap_stream_hash`
+/// (ARMv8 Crypto SHA-256 + ARMv8 CRC32C when available), with pure-Rust streaming fallback.
+pub fn mmap_stream_hash_file(
+    path: &Path,
+    offset: u64,
+    length: Option<u64>,
+    algo: ChecksumAlgorithm,
+) -> Result<String, StorageError> {
+    if algo == ChecksumAlgorithm::None {
+        return Err(StorageError::InvalidArgument("None checksum algorithm".into()));
+    }
+    if let (Some(ffi), Some(abi_code)) = (resolve_cpp_ffi(), algo.cpp_abi_code()) {
+        if let Some(f) = ffi.mmap_stream_hash {
+            if let Some(path_str) = path.to_str() {
+                if let Ok(c_path) = CString::new(path_str) {
+                    let mut out_buf = [0u8; 256];
+                    let len_arg = length.map(|l| l as i64).unwrap_or(-1);
+                    let rc = unsafe {
+                        f(
+                            c_path.as_ptr(),
+                            offset as i64,
+                            len_arg,
+                            abi_code,
+                            out_buf.as_mut_ptr() as *mut c_char,
+                            out_buf.len(),
+                        )
+                    };
+                    if rc >= 0 {
+                        let cstr = unsafe { CStr::from_ptr(out_buf.as_ptr() as *const c_char) };
+                        return Ok(cstr.to_string_lossy().into_owned());
+                    }
+                    warn!("ofa_mmap_stream_hash returned {rc}; falling back to Rust streaming hash");
+                }
+            }
+        }
+    }
+
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let clamped_offset = offset.min(total_len);
+    let avail = total_len.saturating_sub(clamped_offset);
+    let to_read = length.map(|l| l.min(avail)).unwrap_or(avail);
+
+    let mut cursor = clamped_offset;
+    let mut remaining = to_read;
+    let mut buf = vec![0u8; 512 * 1024];
+
+    match algo {
+        ChecksumAlgorithm::Crc32 => {
+            let mut h = Crc32Hasher::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(format!("{:08x}", h.finalize()))
+        }
+        ChecksumAlgorithm::Crc32c => {
+            let mut crc = 0u32;
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                crc = crc32c_buffer_fast(&buf[..n], crc);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(format!("{:08x}", crc))
+        }
+        ChecksumAlgorithm::Md5 => {
+            let mut h = Md5::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(bytes_to_lower_hex(&h.finalize()))
+        }
+        ChecksumAlgorithm::Sha1 => {
+            let mut h = Sha1::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(bytes_to_lower_hex(&h.finalize()))
+        }
+        ChecksumAlgorithm::Sha256 => {
+            let mut h = Sha256::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(bytes_to_lower_hex(&h.finalize()))
+        }
+        ChecksumAlgorithm::Sha512 => {
+            let mut h = Sha512::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(bytes_to_lower_hex(&h.finalize()))
+        }
+        ChecksumAlgorithm::Blake3 | ChecksumAlgorithm::Auto => {
+            let mut h = blake3::Hasher::new();
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = file.read_at(&mut buf[..want], cursor)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                cursor += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(h.finalize().to_hex().to_string())
+        }
+        ChecksumAlgorithm::None => Err(StorageError::InvalidArgument("None checksum algorithm".into())),
+    }
+}
+
+/// Hardware-accelerated CRC32C via C++20 `ofa_crc32c_buffer` when available, with Rust `crc32c` crate fallback.
+pub fn crc32c_buffer_fast(data: &[u8], initial_crc: u32) -> u32 {
+    if let Some(ffi) = resolve_cpp_ffi() {
+        if let Some(f) = ffi.crc32c_buffer {
+            return unsafe { f(data.as_ptr(), data.len(), initial_crc) };
+        }
+    }
+    crc32c::crc32c_append(initial_crc, data)
+}
+
+/// Algebraic O(log N) CRC32C combination via C++20 `ofa_crc32c_combine` when available, with Rust fallback.
+pub fn crc32c_combine_fast(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if let Some(ffi) = resolve_cpp_ffi() {
+        if let Some(f) = ffi.crc32c_combine {
+            return unsafe { f(crc1, crc2, len2) };
+        }
+    }
+    crc32c::crc32c_combine(crc1, crc2, len2 as usize)
+}
+
+// ============================================================================
+// Permanent In-Place Pre-Allocated File Handle (C++20 Primary + Rust Fallback)
+// ============================================================================
+
+enum HandleBackend {
+    CppHandle(i64),
+    RustFile(Arc<File>),
+}
+
+/// Thread-safe, lock-free direct byte-offset file handle enforcing permanent in-place
+/// pre-allocation (0-second completion rebuild, zero temp-file duplication).
+pub struct NativeFileHandle {
+    backend: HandleBackend,
+    path: String,
+    closed: Mutex<bool>,
+}
+
+impl NativeFileHandle {
+    pub fn open_and_preallocate(path: &str, total_size: u64) -> Result<Self, StorageError> {
+        if path.trim().is_empty() {
+            return Err(StorageError::InvalidArgument("Empty destination path".into()));
+        }
+        let signed_size = i64::try_from(total_size)
+            .map_err(|_| StorageError::InvalidArgument("File size exceeds i64::MAX".into()))?;
+
+        // Primary path: C++20 liboneforall_cpp.so permanent fallocate/ftruncate + lock-free slot
+        if let Some(ffi) = resolve_cpp_ffi() {
+            if let Ok(c_path) = CString::new(path) {
+                let rc = unsafe { (ffi.preallocate_file)(c_path.as_ptr(), signed_size) };
+                if rc > 0 {
+                    return Ok(Self {
+                        backend: HandleBackend::CppHandle(rc),
+                        path: path.to_string(),
+                        closed: Mutex::new(false),
+                    });
+                }
+                warn!("ofa_preallocate_file returned {rc} for {path}; falling back to Rust POSIX preallocation");
+            }
+        }
+
+        // Pure-Rust fallback: still enforces permanent in-place fallocate -> set_len
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+
+        if total_size > 0 {
+            let mut allocated = false;
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            {
+                let fd = file.as_raw_fd();
+                let rc = unsafe { libc::fallocate64(fd, 0, 0, signed_size as libc::off64_t) };
+                if rc == 0 {
+                    allocated = true;
+                }
+            }
+            if !allocated {
+                file.set_len(total_size)?;
+            }
+        }
+
+        Ok(Self {
+            backend: HandleBackend::RustFile(Arc::new(file)),
+            path: path.to_string(),
+            closed: Mutex::new(false),
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn pwrite_all(&self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match &self.backend {
+            HandleBackend::CppHandle(handle_id) => {
+                let ffi = resolve_cpp_ffi()
+                    .ok_or_else(|| StorageError::InvalidArgument("C++ FFI unavailable".into()))?;
+                let mut written_total: usize = 0;
+                while written_total < data.len() {
+                    let cur_off = i64::try_from(offset.saturating_add(written_total as u64))
+                        .map_err(|_| StorageError::InvalidArgument("Offset overflow".into()))?;
+                    let slice = &data[written_total..];
+                    let rc = unsafe {
+                        (ffi.pwrite_offset)(*handle_id, cur_off, slice.as_ptr(), slice.len())
+                    };
+                    if rc < 0 {
+                        return Err(StorageError::NativeErrno(rc));
+                    }
+                    if rc == 0 {
+                        return Err(StorageError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "Short pwrite64",
+                        )));
+                    }
+                    written_total += rc as usize;
+                }
+                Ok(())
+            }
+            HandleBackend::RustFile(file) => {
+                file.write_all_at(data, offset)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn pread_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match &self.backend {
+            HandleBackend::CppHandle(handle_id) => {
+                let ffi = resolve_cpp_ffi()
+                    .ok_or_else(|| StorageError::InvalidArgument("C++ FFI unavailable".into()))?;
+                let cur_off = i64::try_from(offset)
+                    .map_err(|_| StorageError::InvalidArgument("Offset overflow".into()))?;
+                let rc = unsafe {
+                    (ffi.pread_offset)(*handle_id, cur_off, buf.as_mut_ptr(), buf.len())
+                };
+                if rc < 0 {
+                    return Err(StorageError::NativeErrno(rc));
+                }
+                Ok(rc as usize)
+            }
+            HandleBackend::RustFile(file) => Ok(file.read_at(buf, offset)?),
+        }
+    }
+
+    pub fn fsync(&self) -> Result<(), StorageError> {
+        match &self.backend {
+            HandleBackend::CppHandle(handle_id) => {
+                if let Some(ffi) = resolve_cpp_ffi() {
+                    let rc = unsafe { (ffi.fsync_file)(*handle_id) };
+                    if rc < 0 {
+                        return Err(StorageError::NativeErrno(rc as i64));
+                    }
+                }
+                Ok(())
+            }
+            HandleBackend::RustFile(file) => {
+                file.sync_all()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Verifies a byte range `[offset, offset + length)` directly on the open handle
+    /// via C++20 `ofa_hash_range` (zero JVM round-trip), falling back to streaming Rust hashers.
+    pub fn hash_range(
+        &self,
+        offset: u64,
+        length: u64,
+        algo: ChecksumAlgorithm,
+    ) -> Result<String, StorageError> {
+        if algo == ChecksumAlgorithm::None {
+            return Err(StorageError::InvalidArgument("No checksum algorithm specified".into()));
+        }
+
+        if let Some(abi_code) = algo.cpp_abi_code() {
+            if let HandleBackend::CppHandle(handle_id) = &self.backend {
+                if let Some(ffi) = resolve_cpp_ffi() {
+                    let mut hex_buf = [0u8; 160];
+                    let off_i64 = i64::try_from(offset)
+                        .map_err(|_| StorageError::InvalidArgument("Offset overflow".into()))?;
+                    let len_i64 = i64::try_from(length)
+                        .map_err(|_| StorageError::InvalidArgument("Length overflow".into()))?;
+                    let rc = unsafe {
+                        (ffi.hash_range)(
+                            *handle_id,
+                            off_i64,
+                            len_i64,
+                            abi_code,
+                            hex_buf.as_mut_ptr() as *mut c_char,
+                            hex_buf.len(),
+                        )
+                    };
+                    if rc > 0 {
+                        let cstr = unsafe { CStr::from_ptr(hex_buf.as_ptr() as *const c_char) };
+                        if let Ok(s) = cstr.to_str() {
+                            return Ok(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Streaming Rust fallback via pread_at
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut remaining = length;
+        let mut cursor = offset;
+
+        match algo {
+            ChecksumAlgorithm::Crc32 => {
+                let mut h = Crc32Hasher::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(format!("{:08x}", h.finalize()))
+            }
+            ChecksumAlgorithm::Crc32c => {
+                let mut crc = 0u32;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    crc = crc32c_buffer_fast(&buf[..n], crc);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(format!("{:08x}", crc))
+            }
+            ChecksumAlgorithm::Md5 => {
+                let mut h = Md5::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(bytes_to_lower_hex(&h.finalize()))
+            }
+            ChecksumAlgorithm::Sha1 => {
+                let mut h = Sha1::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(bytes_to_lower_hex(&h.finalize()))
+            }
+            ChecksumAlgorithm::Sha256 => {
+                let mut h = Sha256::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(bytes_to_lower_hex(&h.finalize()))
+            }
+            ChecksumAlgorithm::Sha512 => {
+                let mut h = Sha512::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(bytes_to_lower_hex(&h.finalize()))
+            }
+            ChecksumAlgorithm::Blake3 | ChecksumAlgorithm::Auto => {
+                let mut h = blake3::Hasher::new();
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = self.pread_at(cursor, &mut buf[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                    cursor += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(h.finalize().to_hex().to_string())
+            }
+            ChecksumAlgorithm::None => Err(StorageError::InvalidArgument("None algorithm".into())),
+        }
+    }
+
+    pub fn close(&self) -> Result<(), StorageError> {
+        let mut closed = self.closed.lock();
+        if *closed {
+            return Ok(());
+        }
+        *closed = true;
+        match &self.backend {
+            HandleBackend::CppHandle(handle_id) => {
+                if let Some(ffi) = resolve_cpp_ffi() {
+                    let rc = unsafe { (ffi.close_file)(*handle_id) };
+                    if rc < 0 {
+                        return Err(StorageError::NativeErrno(rc as i64));
+                    }
+                }
+                Ok(())
+            }
+            HandleBackend::RustFile(file) => {
+                let _ = file.sync_all();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for NativeFileHandle {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Computes CRC32, CRC32C, MD5, SHA-1, SHA-256, BLAKE3, and SHA-512 in a single streaming disk
+/// pass upon download completion.
+pub fn compute_all_file_checksums(path: &str) -> Result<ComputedChecksums, StorageError> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut crc = Crc32Hasher::new();
+    let mut crc32c_val = 0u32;
+    let mut md5 = Md5::new();
+    let mut sha1 = Sha1::new();
+    let mut sha256 = Sha256::new();
+    let mut blake3_h = blake3::Hasher::new();
+    let mut sha512 = Sha512::new();
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        crc.update(chunk);
+        crc32c_val = crc32c_buffer_fast(chunk, crc32c_val);
+        md5.update(chunk);
+        sha1.update(chunk);
+        sha256.update(chunk);
+        blake3_h.update(chunk);
+        sha512.update(chunk);
+    }
+
+    Ok(ComputedChecksums {
+        crc32: Some(format!("{:08x}", crc.finalize())),
+        crc32c: Some(format!("{:08x}", crc32c_val)),
+        md5: Some(bytes_to_lower_hex(&md5.finalize())),
+        sha1: Some(bytes_to_lower_hex(&sha1.finalize())),
+        sha256: Some(bytes_to_lower_hex(&sha256.finalize())),
+        blake3: Some(blake3_h.finalize().to_hex().to_string()),
+        sha512: Some(bytes_to_lower_hex(&sha512.finalize())),
+    })
+}
+
+pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+// ============================================================================
+// SQLite WAL Persistence Layer
+// ============================================================================
+
+pub struct StorageDb {
+    conn: Mutex<Connection>,
+}
+
+impl StorageDb {
+    pub fn open(db_or_dir_path: &Path) -> Result<Self, StorageError> {
+        let db_path = if db_or_dir_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "db" | "sqlite" | "sqlite3"))
+            .unwrap_or(false)
+        {
+            if let Some(parent) = db_or_dir_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            db_or_dir_path.to_path_buf()
+        } else {
+            std::fs::create_dir_all(db_or_dir_path)?;
+            db_or_dir_path.join("oneforall_state.db")
+        };
+        let conn = Connection::open(db_path)?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+
+             CREATE TABLE IF NOT EXISTS app_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 settings_json TEXT NOT NULL,
+                 updated_at_epoch INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS download_tasks (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 final_path TEXT NOT NULL,
+                 protocol TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 total_bytes INTEGER NOT NULL DEFAULT 0,
+                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                 speed_bps INTEGER NOT NULL DEFAULT 0,
+                 duration_secs INTEGER NOT NULL DEFAULT 0,
+                 created_at_epoch INTEGER NOT NULL,
+                 completed_at_epoch INTEGER,
+                 max_connections INTEGER NOT NULL DEFAULT 16,
+                 supports_range INTEGER NOT NULL DEFAULT 0,
+                 custom_headers_json TEXT NOT NULL DEFAULT '{}',
+                 expected_checksum TEXT,
+                 expected_checksum_algo TEXT NOT NULL DEFAULT '\"none\"',
+                 computed_checksums_json TEXT NOT NULL DEFAULT '{}',
+                 piece_manifest_json TEXT,
+                 files_json TEXT NOT NULL DEFAULT '[]',
+                 error_message TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS download_segments (
+                 task_id TEXT NOT NULL,
+                 connection_index INTEGER NOT NULL,
+                 start_byte INTEGER NOT NULL,
+                 end_byte INTEGER NOT NULL,
+                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                 speed_bps INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL,
+                 retry_count INTEGER NOT NULL DEFAULT 0,
+                 last_error TEXT,
+                 PRIMARY KEY (task_id, connection_index),
+                 FOREIGN KEY (task_id) REFERENCES download_tasks(id) ON DELETE CASCADE
+             );
+
+             CREATE TABLE IF NOT EXISTS adblock_whitelist (
+                 domain TEXT PRIMARY KEY NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS custom_user_agents (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT NOT NULL,
+                 value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS browser_favorites (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 title TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 favicon_path TEXT,
+                 created_at_epoch INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS tracker_subscriptions (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 name TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 last_updated_epoch INTEGER NOT NULL DEFAULT 0,
+                 tracker_count INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS custom_trackers (
+                 url TEXT PRIMARY KEY NOT NULL
+             );",
+        )?;
+
+        // Additive non-destructive schema migrations for integrity telemetry & post-checksum reports
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN integrity_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN post_checksum_report_json TEXT",
+            [],
+        );
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM app_settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let mut settings = match raw {
+            Some(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_default(),
+            None => AppSettings::default(),
+        };
+
+        // Reconcile normalized companion tables when populated
+        let mut wl_stmt = conn.prepare("SELECT domain FROM adblock_whitelist ORDER BY domain")?;
+        let wl_rows: Vec<String> = wl_stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        if !wl_rows.is_empty() {
+            settings.adblock_disabled_domains = wl_rows;
+        }
+
+        let mut ua_stmt =
+            conn.prepare("SELECT id, name, value FROM custom_user_agents ORDER BY name")?;
+        let ua_rows: Vec<CustomUserAgent> = ua_stmt
+            .query_map([], |r| {
+                Ok(CustomUserAgent {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    value: r.get(2)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        if !ua_rows.is_empty() {
+            settings.custom_user_agents = ua_rows;
+        }
+
+        let mut fav_stmt = conn.prepare(
+            "SELECT id, title, url, favicon_path, created_at_epoch FROM browser_favorites ORDER BY created_at_epoch DESC",
+        )?;
+        let fav_rows: Vec<BrowserFavorite> = fav_stmt
+            .query_map([], |r| {
+                Ok(BrowserFavorite {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    url: r.get(2)?,
+                    favicon_path: r.get(3)?,
+                    created_at_epoch: r.get::<_, i64>(4)? as u64,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        if !fav_rows.is_empty() {
+            settings.favorites = fav_rows;
+        }
+
+        let mut tr_stmt = conn.prepare(
+            "SELECT id, name, url, enabled, last_updated_epoch, tracker_count FROM tracker_subscriptions ORDER BY name",
+        )?;
+        let tr_rows: Vec<TrackerSubscription> = tr_stmt
+            .query_map([], |r| {
+                Ok(TrackerSubscription {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    url: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    last_updated_epoch: r.get::<_, i64>(4)? as u64,
+                    tracker_count: r.get::<_, i64>(5)? as u32,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        if !tr_rows.is_empty() {
+            settings.torrent_tracker_subscriptions = tr_rows;
+        }
+
+        let mut ct_stmt = conn.prepare("SELECT url FROM custom_trackers ORDER BY url")?;
+        let ct_rows: Vec<String> = ct_stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        if !ct_rows.is_empty() {
+            settings.custom_trackers = ct_rows;
+        }
+
+        settings.sanitize();
+        Ok(settings)
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        let mut sanitized = settings.clone();
+        sanitized.sanitize();
+        let json = serde_json::to_string(&sanitized)?;
+        let now = now_epoch_secs() as i64;
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO app_settings (id, settings_json, updated_at_epoch)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET settings_json = excluded.settings_json, updated_at_epoch = excluded.updated_at_epoch",
+            params![json, now],
+        )?;
+
+        tx.execute("DELETE FROM adblock_whitelist", [])?;
+        for domain in &sanitized.adblock_disabled_domains {
+            tx.execute(
+                "INSERT OR IGNORE INTO adblock_whitelist (domain) VALUES (?1)",
+                params![domain],
+            )?;
+        }
+
+        tx.execute("DELETE FROM custom_user_agents", [])?;
+        for ua in &sanitized.custom_user_agents {
+            tx.execute(
+                "INSERT INTO custom_user_agents (id, name, value) VALUES (?1, ?2, ?3)",
+                params![ua.id, ua.name, ua.value],
+            )?;
+        }
+
+        tx.execute("DELETE FROM browser_favorites", [])?;
+        for fav in &sanitized.favorites {
+            tx.execute(
+                "INSERT INTO browser_favorites (id, title, url, favicon_path, created_at_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    fav.id,
+                    fav.title,
+                    fav.url,
+                    fav.favicon_path,
+                    fav.created_at_epoch as i64
+                ],
+            )?;
+        }
+
+        tx.execute("DELETE FROM tracker_subscriptions", [])?;
+        for sub in &sanitized.torrent_tracker_subscriptions {
+            tx.execute(
+                "INSERT INTO tracker_subscriptions (id, name, url, enabled, last_updated_epoch, tracker_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    sub.id,
+                    sub.name,
+                    sub.url,
+                    if sub.enabled { 1 } else { 0 },
+                    sub.last_updated_epoch as i64,
+                    sub.tracker_count as i64
+                ],
+            )?;
+        }
+
+        tx.execute("DELETE FROM custom_trackers", [])?;
+        for tracker in &sanitized.custom_trackers {
+            tx.execute(
+                "INSERT OR IGNORE INTO custom_trackers (url) VALUES (?1)",
+                params![tracker],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_task(&self, task: &DownloadTask) -> Result<(), StorageError> {
+        let protocol_json = serde_json::to_string(&task.protocol)?;
+        let status_json = serde_json::to_string(&task.status)?;
+        let headers_json = serde_json::to_string(&task.custom_headers)?;
+        let expected_algo_json = serde_json::to_string(&task.expected_checksum_algo)?;
+        let computed_json = serde_json::to_string(&task.computed_checksums)?;
+        let manifest_json = match &task.piece_manifest {
+            Some(m) => Some(serde_json::to_string(m)?),
+            None => None,
+        };
+        let integrity_json = serde_json::to_string(&task.integrity)?;
+        let post_report_json = match &task.post_checksum_report {
+            Some(rep) => Some(serde_json::to_string(rep)?),
+            None => None,
+        };
+        let files_json = serde_json::to_string(&task.files)?;
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO download_tasks (
+                id, name, url, final_path, protocol, status, total_bytes, downloaded_bytes,
+                speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
+                supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
+                computed_checksums_json, piece_manifest_json, files_json, error_message,
+                integrity_json, post_checksum_report_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                url = excluded.url,
+                final_path = excluded.final_path,
+                protocol = excluded.protocol,
+                status = excluded.status,
+                total_bytes = excluded.total_bytes,
+                downloaded_bytes = excluded.downloaded_bytes,
+                speed_bps = excluded.speed_bps,
+                duration_secs = excluded.duration_secs,
+                completed_at_epoch = excluded.completed_at_epoch,
+                max_connections = excluded.max_connections,
+                supports_range = excluded.supports_range,
+                custom_headers_json = excluded.custom_headers_json,
+                expected_checksum = excluded.expected_checksum,
+                expected_checksum_algo = excluded.expected_checksum_algo,
+                computed_checksums_json = excluded.computed_checksums_json,
+                piece_manifest_json = excluded.piece_manifest_json,
+                files_json = excluded.files_json,
+                error_message = excluded.error_message,
+                integrity_json = excluded.integrity_json,
+                post_checksum_report_json = excluded.post_checksum_report_json",
+            params![
+                task.id,
+                task.name,
+                task.url,
+                task.final_path,
+                protocol_json,
+                status_json,
+                task.total_bytes as i64,
+                task.downloaded_bytes as i64,
+                task.speed_bps as i64,
+                task.duration_secs as i64,
+                task.created_at_epoch as i64,
+                task.completed_at_epoch.map(|v| v as i64),
+                task.max_connections as i64,
+                if task.supports_range { 1 } else { 0 },
+                headers_json,
+                task.expected_checksum,
+                expected_algo_json,
+                computed_json,
+                manifest_json,
+                files_json,
+                task.error_message,
+                integrity_json,
+                post_report_json,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM download_segments WHERE task_id = ?1",
+            params![task.id],
+        )?;
+        for seg in &task.segments {
+            let seg_status = serde_json::to_string(&seg.status)?;
+            tx.execute(
+                "INSERT INTO download_segments (
+                    task_id, connection_index, start_byte, end_byte, downloaded_bytes,
+                    speed_bps, status, retry_count, last_error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    task.id,
+                    seg.connection_index as i64,
+                    seg.start_byte as i64,
+                    seg.end_byte as i64,
+                    seg.downloaded_bytes as i64,
+                    seg.speed_bps as i64,
+                    seg_status,
+                    seg.retry_count as i64,
+                    seg.last_error,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// High-frequency 1-second checkpoint persisting exact segment byte offsets for instant
+    /// resume and crash recovery.
+    pub fn save_segments_checkpoint(
+        &self,
+        task_id: &str,
+        downloaded_bytes: u64,
+        speed_bps: u64,
+        duration_secs: u64,
+        segments: &[SegmentProgress],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "UPDATE download_tasks
+             SET downloaded_bytes = ?1, speed_bps = ?2, duration_secs = ?3
+             WHERE id = ?4",
+            params![
+                downloaded_bytes as i64,
+                speed_bps as i64,
+                duration_secs as i64,
+                task_id
+            ],
+        )?;
+
+        for seg in segments {
+            let seg_status = serde_json::to_string(&seg.status)?;
+            tx.execute(
+                "INSERT INTO download_segments (
+                    task_id, connection_index, start_byte, end_byte, downloaded_bytes,
+                    speed_bps, status, retry_count, last_error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(task_id, connection_index) DO UPDATE SET
+                    start_byte = excluded.start_byte,
+                    end_byte = excluded.end_byte,
+                    downloaded_bytes = excluded.downloaded_bytes,
+                    speed_bps = excluded.speed_bps,
+                    status = excluded.status,
+                    retry_count = excluded.retry_count,
+                    last_error = excluded.last_error",
+                params![
+                    task_id,
+                    seg.connection_index as i64,
+                    seg.start_byte as i64,
+                    seg.end_byte as i64,
+                    seg.downloaded_bytes as i64,
+                    seg.speed_bps as i64,
+                    seg_status,
+                    seg.retry_count as i64,
+                    seg.last_error,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces expired download URL/headers while preserving all segment offsets and disk bytes.
+    pub fn update_task_url(
+        &self,
+        task_id: &str,
+        new_url: &str,
+        new_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        if let Some(headers) = new_headers {
+            let headers_json = serde_json::to_string(headers)?;
+            conn.execute(
+                "UPDATE download_tasks
+                 SET url = ?1, custom_headers_json = ?2, error_message = NULL
+                 WHERE id = ?3",
+                params![new_url, headers_json, task_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE download_tasks
+                 SET url = ?1, error_message = NULL
+                 WHERE id = ?2",
+                params![new_url, task_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM download_tasks WHERE id = ?1", params![task_id])?;
+        Ok(())
+    }
+
+    pub fn load_all_tasks(&self) -> Result<Vec<DownloadTask>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT
+                id, name, url, final_path, protocol, status, total_bytes, downloaded_bytes,
+                speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
+                supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
+                computed_checksums_json, piece_manifest_json, files_json, error_message,
+                integrity_json, post_checksum_report_json
+             FROM download_tasks
+             ORDER BY created_at_epoch DESC",
+        )?;
+
+        let task_rows = stmt.query_map([], |r| {
+            let protocol_str: String = r.get(4)?;
+            let status_str: String = r.get(5)?;
+            let headers_str: String = r.get(14)?;
+            let expected_algo_str: String = r.get(16)?;
+            let computed_str: String = r.get(17)?;
+            let manifest_opt: Option<String> = r.get(18)?;
+            let files_str: String = r.get(19)?;
+            let integrity_str: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
+            let post_report_opt: Option<String> = r.get(22)?;
+
+            Ok(DownloadTask {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                final_path: r.get(3)?,
+                protocol: serde_json::from_str(&protocol_str).unwrap_or(DownloadProtocol::Http),
+                status: match serde_json::from_str(&status_str).unwrap_or(DownloadStatus::Paused) {
+                    // Any task active before process termination resumes cleanly from Paused
+                    DownloadStatus::Downloading | DownloadStatus::Verifying => {
+                        DownloadStatus::Paused
+                    }
+                    other => other,
+                },
+                total_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+                speed_bps: 0,
+                duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
+                created_at_epoch: r.get::<_, i64>(10)?.max(0) as u64,
+                completed_at_epoch: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                max_connections: (r.get::<_, i64>(12)?.clamp(1, 32)) as u8,
+                supports_range: r.get::<_, i64>(13)? != 0,
+                custom_headers: serde_json::from_str(&headers_str).unwrap_or_default(),
+                expected_checksum: r.get(15)?,
+                expected_checksum_algo: serde_json::from_str(&expected_algo_str)
+                    .unwrap_or(ChecksumAlgorithm::None),
+                computed_checksums: serde_json::from_str(&computed_str).unwrap_or_default(),
+                piece_manifest: manifest_opt
+                    .and_then(|s| serde_json::from_str::<PieceHashManifest>(&s).ok()),
+                integrity: serde_json::from_str::<IntegrityTelemetry>(&integrity_str)
+                    .unwrap_or_default(),
+                post_checksum_report: post_report_opt
+                    .and_then(|s| serde_json::from_str::<PostChecksumReport>(&s).ok()),
+                files: serde_json::from_str::<Vec<TaskFileEntry>>(&files_str).unwrap_or_default(),
+                segments: Vec::new(),
+                error_message: r.get(20)?,
+            })
+        })?;
+
+        let mut tasks = Vec::new();
+        for row in task_rows {
+            if let Ok(mut task) = row {
+                let mut seg_stmt = conn.prepare(
+                    "SELECT connection_index, start_byte, end_byte, downloaded_bytes, speed_bps,
+                            status, retry_count, last_error
+                     FROM download_segments
+                     WHERE task_id = ?1
+                     ORDER BY connection_index ASC",
+                )?;
+                let segs: Vec<SegmentProgress> = seg_stmt
+                    .query_map(params![task.id], |sr| {
+                        let st_str: String = sr.get(5)?;
+                        let parsed_status =
+                            serde_json::from_str(&st_str).unwrap_or(SegmentStatus::Idle);
+                        Ok(SegmentProgress {
+                            connection_index: sr.get::<_, i64>(0)?.clamp(0, 31) as u8,
+                            start_byte: sr.get::<_, i64>(1)?.max(0) as u64,
+                            end_byte: sr.get::<_, i64>(2)?.max(0) as u64,
+                            downloaded_bytes: sr.get::<_, i64>(3)?.max(0) as u64,
+                            speed_bps: 0,
+                            status: if parsed_status == SegmentStatus::Completed {
+                                SegmentStatus::Completed
+                            } else {
+                                SegmentStatus::Idle
+                            },
+                            retry_count: sr.get::<_, i64>(6)?.max(0) as u32,
+                            last_error: sr.get(7)?,
+                        })
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                task.segments = segs;
+                tasks.push(task);
+            }
+        }
+
+        Ok(tasks)
+    }
+
+    pub fn set_adblock_domain_disabled(
+        &self,
+        domain: &str,
+        disabled: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        let normalized = domain.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(StorageError::InvalidArgument("Empty domain".into()));
+        }
+        let mut settings = self.load_settings()?;
+        if disabled {
+            if !settings.adblock_disabled_domains.contains(&normalized) {
+                settings.adblock_disabled_domains.push(normalized);
+            }
+        } else {
+            settings
+                .adblock_disabled_domains
+                .retain(|d| d != &normalized);
+        }
+        self.save_settings(&settings)?;
+        Ok(settings.adblock_disabled_domains)
+    }
+}

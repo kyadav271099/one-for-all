@@ -1,0 +1,53 @@
+[package]
+name = "oneforall_rust"
+version = "1.0.0"
+edition = "2021"
+build = "build.rs"
+description = "Native Rust engine for One for all (HTTP/3 QUIC, segmented downloader, 4-tier adaptive Merkle verification, Tor/Orbot, adblock-rust, InnerTube, trackers, persistence)"
+
+[lib]
+name = "oneforall_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["http3", "rustls-tls", "socks", "stream", "gzip", "brotli", "json"] }
+quinn = "0.11"
+h3 = "0.0.6"
+h3-quinn = "0.0.7"
+adblock = { version = "0.10", default-features = false, features = ["embedded-domain-resolver", "resource-assembler"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+crc32fast = "1.4"
+blake3 = { version = "1.5", features = ["rayon"] }
+rayon = "1.10"
+hex = "0.4"
+bao-tree = "0.14"
+crc32c = "0.6"
+base64 = "0.22"
+url = "2.5"
+dashmap = "6"
+parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+android_logger = "0.14"
+log = "0.4"
+thiserror = "2"
+bytes = "1"
+futures-util = "0.3"
+regex = "1"
+libc = "0.2"
+
+# Enable ARM64 NEON SIMD acceleration for BLAKE3 on arm64-v8a while keeping armeabi-v7a clean.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+blake3 = { version = "1.5", features = ["neon", "rayon"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

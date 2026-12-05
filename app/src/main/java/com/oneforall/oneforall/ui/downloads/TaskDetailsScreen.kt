@@ -1,0 +1,1442 @@
+package com.oneforall.oneforall.ui.downloads
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.webkit.MimeTypeMap
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.oneforall.oneforall.R
+import com.oneforall.oneforall.nativebridge.DownloadTaskDto
+import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
+import com.oneforall.oneforall.nativebridge.SegmentProgressDto
+import com.oneforall.oneforall.nativebridge.TaskFileEntryDto
+import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
+import java.io.File
+import kotlinx.coroutines.launch
+
+private enum class DetailsTab(val titleRes: Int) {
+  DETAILS(R.string.tab_details),
+  FILES(R.string.tab_files),
+  STATISTICS(R.string.tab_statistics),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TaskDetailsScreen(
+  task: DownloadTaskDto,
+  snapshot: EngineSnapshotDto,
+  onBack: () -> Unit,
+  onPauseResume: (String) -> Unit,
+  onSetExpectedChecksum: (taskId: String, algo: String, expectedHex: String) -> Unit = { _, _, _ -> },
+  onTriggerVerifyAndRepair: (taskId: String) -> Unit = {},
+  modifier: Modifier = Modifier,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  val tabs = DetailsTab.entries
+  val pagerState = rememberPagerState(pageCount = { tabs.size })
+  val coroutineScope = rememberCoroutineScope()
+
+  BackHandler(onBack = onBack)
+
+  Column(modifier = modifier.fillMaxSize()) {
+    // Compact Top Bar (50.dp + status bar insets)
+    Surface(
+      color = MaterialTheme.colorScheme.surface,
+      tonalElevation = 1.dp,
+      modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
+    ) {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .height(spacing.topBarHeight)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        IconButton(
+          onClick = onBack,
+          modifier = Modifier.testTag("details_back_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = stringResource(R.string.action_back),
+          )
+        }
+        Text(
+          text = task.name.ifBlank { task.url },
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        if (!task.isCompleted) {
+          IconButton(
+            onClick = { onPauseResume(task.id) },
+            modifier = Modifier.testTag("details_pause_resume_button"),
+          ) {
+            Icon(
+              imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              contentDescription =
+                stringResource(
+                  if (task.isActive) R.string.action_pause else R.string.action_resume
+                ),
+            )
+          }
+        }
+      }
+    }
+
+    // Swipeable 3-tab switcher: Details | Files | Statistics
+    PrimaryTabRow(
+      selectedTabIndex = pagerState.currentPage,
+      containerColor = MaterialTheme.colorScheme.surface,
+      modifier = Modifier.fillMaxWidth().testTag("task_details_tab_row"),
+    ) {
+      tabs.forEachIndexed { index, tab ->
+        Tab(
+          selected = pagerState.currentPage == index,
+          onClick = { coroutineScope.launch { pagerState.animateScrollToPage(index) } },
+          modifier = Modifier.height(44.dp).testTag("task_details_tab_${tab.name.lowercase()}"),
+          text = {
+            Text(
+              text = stringResource(tab.titleRes),
+              maxLines = 1,
+              style = MaterialTheme.typography.labelLarge,
+            )
+          },
+        )
+      }
+    }
+
+    HorizontalPager(
+      state = pagerState,
+      modifier = Modifier.fillMaxSize().weight(1f).testTag("task_details_pager"),
+    ) { page ->
+      when (tabs[page]) {
+        DetailsTab.DETAILS ->
+          TaskDetailsTabContent(
+            task = task,
+            onSetExpectedChecksum = onSetExpectedChecksum,
+            onTriggerVerifyAndRepair = onTriggerVerifyAndRepair,
+          )
+        DetailsTab.FILES -> TaskFilesTabContent(task = task)
+        DetailsTab.STATISTICS -> TaskStatisticsTabContent(task = task, snapshot = snapshot)
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TaskDetailsTabContent(
+  task: DownloadTaskDto,
+  onSetExpectedChecksum: (taskId: String, algo: String, expectedHex: String) -> Unit,
+  onTriggerVerifyAndRepair: (taskId: String) -> Unit,
+) {
+  val context = LocalContext.current
+  val spacing = LocalOneForAllSpacing.current
+  var showExpectedHashDialog by remember { mutableStateOf(false) }
+
+  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+      contentPadding = PaddingValues(spacing.screenHorizontal),
+      verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
+    ) {
+      item {
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_name),
+              value = task.name.ifBlank { "—" },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_status),
+              value = Formatters.formatStatusLabel(task.status),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_protocol),
+              value = Formatters.formatProtocolLabel(task.protocol),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_size),
+              value =
+                if (task.totalBytes > 0L) {
+                  "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
+                } else {
+                  Formatters.formatBytes(task.downloadedBytes)
+                },
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_speed),
+              value = Formatters.formatSpeed(task.speedBps),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_duration),
+              value = Formatters.formatDuration(task.durationSecs),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_created),
+              value = Formatters.formatEpochTimestamp(task.createdAtEpoch),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_completed_at),
+              value = Formatters.formatEpochTimestamp(task.completedAtEpoch),
+            )
+            DetailKeyValueRow(
+              label = stringResource(R.string.detail_save_path),
+              value = task.finalPath.ifBlank { "—" },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            TaskDetailsIntegrityRows(task = task)
+          }
+        }
+      }
+
+      // Download Link card with copy action
+      item {
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = stringResource(R.string.detail_download_link),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+              )
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = task.url,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            IconButton(
+              onClick = { copyTextToClipboard(context, "Download Link", task.url) },
+              modifier = Modifier.testTag("details_copy_link_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.ContentCopy,
+                contentDescription = stringResource(R.string.action_copy_link),
+              )
+            }
+          }
+        }
+      }
+
+      // Post-Download Checksum & Auto-Repair Card (pure presentation over Rust PostChecksumReport)
+      item {
+        PostDownloadChecksumRepairCard(
+          task = task,
+          context = context,
+          onOpenExpectedHashDialog = { showExpectedHashDialog = true },
+          onTriggerVerifyAndRepair = { onTriggerVerifyAndRepair(task.id) },
+        )
+      }
+
+      // All Computed Digests (BLAKE3, CRC32C, CRC32, MD5, SHA-1, SHA-256, SHA-512)
+      item {
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier = Modifier.fillMaxWidth().testTag("details_checksums_card"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.section_all_computed_digests),
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            ChecksumRow(context = context, label = "BLAKE3", value = task.computedChecksums.blake3)
+            ChecksumRow(context = context, label = "CRC32C", value = task.computedChecksums.crc32c)
+            ChecksumRow(context = context, label = "CRC32", value = task.computedChecksums.crc32)
+            ChecksumRow(context = context, label = "MD5", value = task.computedChecksums.md5)
+            ChecksumRow(context = context, label = "SHA-1", value = task.computedChecksums.sha1)
+            ChecksumRow(context = context, label = "SHA-256", value = task.computedChecksums.sha256)
+            if (!task.computedChecksums.sha512.isNullOrBlank()) {
+              ChecksumRow(context = context, label = "SHA-512", value = task.computedChecksums.sha512)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (showExpectedHashDialog) {
+    SetExpectedChecksumDialog(
+      context = context,
+      initialValue = task.expectedChecksum.orEmpty(),
+      onDismiss = { showExpectedHashDialog = false },
+      onConfirm = { rawInput ->
+        onSetExpectedChecksum(task.id, "auto", rawInput)
+        showExpectedHashDialog = false
+      },
+    )
+  }
+}
+
+@Composable
+private fun PostDownloadChecksumRepairCard(
+  task: DownloadTaskDto,
+  context: Context,
+  onOpenExpectedHashDialog: () -> Unit,
+  onTriggerVerifyAndRepair: () -> Unit,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  val report = task.postChecksumReport
+
+  val primaryComputedHash =
+    report?.computedHash?.takeIf { it.isNotBlank() }
+      ?: task.computedChecksums.blake3
+      ?: task.computedChecksums.sha256
+      ?: task.computedChecksums.crc32c
+      ?: task.computedChecksums.sha512
+      ?: task.computedChecksums.sha1
+      ?: task.computedChecksums.md5
+      ?: task.computedChecksums.crc32
+
+  val primaryAlgoLabel =
+    if (report != null) {
+      Formatters.formatChecksumAlgorithmLabel(report.algorithmUsed, report.zeroReread)
+    } else if (task.integrity.zeroRereadCrc32cVerified) {
+      Formatters.formatChecksumAlgorithmLabel("crc32c", zeroReread = true)
+    } else if (!task.computedChecksums.blake3.isNullOrBlank()) {
+      Formatters.formatChecksumAlgorithmLabel("blake3", zeroReread = false)
+    } else {
+      Formatters.formatChecksumAlgorithmLabel(task.expectedChecksumAlgo, zeroReread = false)
+    }
+
+  val expectedHash =
+    report?.expectedHash?.takeIf { it.isNotBlank() }
+      ?: task.expectedChecksum?.takeIf { it.isNotBlank() }
+
+  val canTriggerVerify = !task.isActive && (task.isCompleted || task.isFailed)
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier = Modifier.fillMaxWidth().testTag("details_post_checksum_repair_card"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.VerifiedUser,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.tertiary,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.section_post_checksum_repair),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        ChecksumVerificationBadge(task = task)
+      }
+
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+      DetailKeyValueRow(
+        label = stringResource(R.string.post_checksum_algo_label),
+        value = primaryAlgoLabel,
+      )
+
+      if (report != null && (report.verificationTimeMs > 0L || report.zeroReread || report.throughputMbps > 0.0)) {
+        DetailKeyValueRow(
+          label = stringResource(R.string.post_checksum_speed_label),
+          value =
+            Formatters.formatVerificationSpeedSummary(
+              timeMs = report.verificationTimeMs,
+              throughputMbps = report.throughputMbps,
+              zeroReread = report.zeroReread,
+            ),
+        )
+      }
+
+      // Computed hash with one-tap Copy Hash button
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+          text = stringResource(R.string.post_checksum_computed_label),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = primaryComputedHash ?: stringResource(R.string.checksum_pending),
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = FontFamily.Monospace,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            if (!primaryComputedHash.isNullOrBlank()) {
+              TextButton(
+                onClick = { copyTextToClipboard(context, primaryAlgoLabel, primaryComputedHash) },
+                modifier = Modifier.testTag("details_copy_computed_hash_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.ContentCopy,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(stringResource(R.string.action_copy_hash))
+              }
+            }
+          }
+        }
+      }
+
+      // Expected hash display OR compact "Paste Expected Hash to Verify" button
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+          text = stringResource(R.string.post_checksum_expected_label),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (expectedHash != null) {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = expectedHash,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(
+                onClick = onOpenExpectedHashDialog,
+                modifier = Modifier.testTag("details_edit_expected_hash_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.Edit,
+                  contentDescription = stringResource(R.string.action_edit_expected_hash),
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+          }
+        } else {
+          FilledTonalButton(
+            onClick = onOpenExpectedHashDialog,
+            modifier = Modifier.fillMaxWidth().testTag("details_paste_expected_hash_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.ContentPaste,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.action_paste_expected_hash))
+          }
+        }
+      }
+
+      // Auto-Repair telemetry badge & detail message
+      if (report != null && (report.repairedBytes > 0L || report.repairAttempts > 0 || !report.detailMessage.isNullOrBlank())) {
+        val isError = report.status == "mismatch" || report.status == "repair_failed"
+        val isRepaired = report.status == "repaired_and_verified"
+        val bannerBg =
+          when {
+            isError -> MaterialTheme.colorScheme.errorContainer
+            isRepaired -> MaterialTheme.colorScheme.tertiaryContainer
+            else -> MaterialTheme.colorScheme.secondaryContainer
+          }
+        val bannerFg =
+          when {
+            isError -> MaterialTheme.colorScheme.onErrorContainer
+            isRepaired -> MaterialTheme.colorScheme.onTertiaryContainer
+            else -> MaterialTheme.colorScheme.onSecondaryContainer
+          }
+        val repairHeadline =
+          when {
+            isRepaired -> {
+              val repairedStr = Formatters.formatBytes(report.repairedBytes)
+              val stageStr = Formatters.formatRepairStageLabel(report.repairStageUsed)
+              "Auto-Repaired $repairedStr ($stageStr) · Verified ✓"
+            }
+            report.repairAttempts > 0 && isError ->
+              "Auto-Repair attempted (${report.repairAttempts}×) · ${Formatters.formatRepairStageLabel(report.repairStageUsed)}"
+            else -> report.detailMessage.orEmpty()
+          }
+
+        if (repairHeadline.isNotBlank()) {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = bannerBg,
+            modifier = Modifier.fillMaxWidth().testTag("details_auto_repair_status_banner"),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Build,
+                contentDescription = null,
+                tint = bannerFg,
+                modifier = Modifier.size(16.dp),
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = repairHeadline,
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = bannerFg,
+                )
+                if (report.detailMessage != null && report.detailMessage != repairHeadline) {
+                  Text(
+                    text = report.detailMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = bannerFg,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Manual Verify / Auto-Repair button calling nativeTriggerChecksumVerifyAndRepair
+      OutlinedButton(
+        onClick = onTriggerVerifyAndRepair,
+        enabled = canTriggerVerify,
+        modifier = Modifier.fillMaxWidth().testTag("details_trigger_verify_repair_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Refresh,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(stringResource(R.string.action_verify_auto_repair))
+      }
+    }
+  }
+}
+
+@Composable
+private fun SetExpectedChecksumDialog(
+  context: Context,
+  initialValue: String,
+  onDismiss: () -> Unit,
+  onConfirm: (String) -> Unit,
+) {
+  var hashInput by remember { mutableStateOf(initialValue) }
+  val detectedHint = remember(hashInput) { Formatters.hintChecksumFormatLabel(hashInput) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(stringResource(R.string.dialog_expected_hash_title)) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+          value = hashInput,
+          onValueChange = { hashInput = it },
+          label = { Text(stringResource(R.string.post_checksum_expected_label)) },
+          placeholder = { Text(stringResource(R.string.field_checksum_placeholder)) },
+          textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+          maxLines = 3,
+          trailingIcon = {
+            IconButton(
+              onClick = {
+                val cm =
+                  context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!clipText.isNullOrBlank()) {
+                  hashInput = clipText.trim()
+                }
+              },
+              modifier = Modifier.testTag("expected_hash_dialog_paste_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.ContentPaste,
+                contentDescription = stringResource(R.string.action_paste_expected_hash),
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth().testTag("expected_hash_dialog_input"),
+        )
+        if (detectedHint != null) {
+          IntegrityBadge(
+            label = detectedHint,
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+          )
+        }
+        Text(
+          text = stringResource(R.string.field_checksum_helper),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(hashInput.trim()) },
+        enabled = hashInput.isNotBlank(),
+        modifier = Modifier.testTag("expected_hash_dialog_confirm"),
+      ) {
+        Text(stringResource(R.string.dialog_expected_hash_confirm))
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text(stringResource(R.string.action_cancel))
+      }
+    },
+  )
+}
+
+@Composable
+private fun TaskDetailsIntegrityRows(task: DownloadTaskDto) {
+  val integrity = task.integrity
+  val protocolBadge =
+    Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
+
+  Row(
+    modifier = Modifier.fillMaxWidth().testTag("details_integrity_protocol_row"),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = stringResource(R.string.detail_integrity_protocol),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.padding(end = 8.dp),
+    )
+    IntegrityBadge(
+      label = protocolBadge,
+      containerColor = MaterialTheme.colorScheme.primaryContainer,
+      contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    )
+  }
+
+  Row(
+    modifier = Modifier.fillMaxWidth().testTag("details_etag_guard_row"),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = stringResource(R.string.detail_etag_guard),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.padding(end = 8.dp),
+    )
+    when {
+      integrity.versionChangeDetected ->
+        IntegrityBadge(
+          label = stringResource(R.string.etag_guard_version_changed),
+          containerColor = MaterialTheme.colorScheme.errorContainer,
+          contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        )
+      integrity.etagGuardActive ->
+        IntegrityBadge(
+          label = stringResource(R.string.etag_guard_active),
+          containerColor = MaterialTheme.colorScheme.secondaryContainer,
+          contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+      else ->
+        IntegrityBadge(
+          label = stringResource(R.string.etag_guard_inactive),
+          containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+          contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+  }
+
+  Row(
+    modifier = Modifier.fillMaxWidth().testTag("details_checksum_result_row"),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = stringResource(R.string.detail_checksum_result),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.padding(end = 8.dp),
+    )
+    ChecksumVerificationBadge(task = task)
+  }
+}
+
+/**
+ * Pure presentation badge mapping Rust verification status snapshots (zero hashing in Kotlin).
+ */
+@Composable
+private fun ChecksumVerificationBadge(task: DownloadTaskDto) {
+  val report = task.postChecksumReport
+  val hasChecksumMismatch =
+    report?.status == "mismatch" ||
+      (task.isFailed && task.errorMessage?.contains("checksum", ignoreCase = true) == true)
+  val hasAnyComputed =
+    !task.computedChecksums.blake3.isNullOrBlank() ||
+      !task.computedChecksums.crc32c.isNullOrBlank() ||
+      !task.computedChecksums.sha256.isNullOrBlank() ||
+      !task.computedChecksums.sha512.isNullOrBlank() ||
+      !task.computedChecksums.sha1.isNullOrBlank() ||
+      !task.computedChecksums.md5.isNullOrBlank() ||
+      !task.computedChecksums.crc32.isNullOrBlank()
+
+  when {
+    task.status == "verifying" ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_verifying),
+        containerColor = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+      )
+    report?.status == "repaired_and_verified" ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_repaired),
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+      )
+    report?.status == "repair_failed" ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_repair_failed),
+        containerColor = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+      )
+    hasChecksumMismatch ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_mismatch),
+        containerColor = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+      )
+    (report?.status == "verified" && report.zeroReread) ||
+      (task.isCompleted && task.integrity.zeroRereadCrc32cVerified) ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_zero_reread),
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+      )
+    report?.status == "verified" || (task.isCompleted && hasAnyComputed) ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_verified),
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+      )
+    else ->
+      IntegrityBadge(
+        label = stringResource(R.string.checksum_result_pending),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+  }
+}
+
+@Composable
+private fun IntegrityBadge(
+  label: String,
+  containerColor: androidx.compose.ui.graphics.Color,
+  contentColor: androidx.compose.ui.graphics.Color,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.extraSmall,
+    color = containerColor,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      color = contentColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+  }
+}
+
+@Composable
+private fun TelemetryMetricTile(
+  label: String,
+  value: String,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.small,
+    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    modifier = modifier,
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = value,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+private fun DetailKeyValueRow(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.Top,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.padding(end = 12.dp),
+    )
+    Text(
+      text = value,
+      style = MaterialTheme.typography.bodySmall,
+      fontWeight = FontWeight.Medium,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
+private fun ChecksumRow(context: Context, label: String, value: String?) {
+  val pendingText = stringResource(R.string.checksum_pending)
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.width(68.dp),
+    )
+    Text(
+      text = value ?: pendingText,
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = FontFamily.Monospace,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+    if (!value.isNullOrBlank()) {
+      IconButton(
+        onClick = { copyTextToClipboard(context, label, value) },
+        modifier = Modifier.size(36.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.ContentCopy,
+          contentDescription = stringResource(R.string.action_copy_link),
+          modifier = Modifier.size(16.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun TaskFilesTabContent(task: DownloadTaskDto) {
+  val context = LocalContext.current
+  val spacing = LocalOneForAllSpacing.current
+
+  val displayFiles =
+    remember(task) {
+      if (task.files.isNotEmpty()) {
+        task.files
+      } else if (task.finalPath.isNotBlank()) {
+        listOf(
+          TaskFileEntryDto(
+            index = 0,
+            relativePath = task.name.ifBlank { File(task.finalPath).name },
+            sizeBytes = task.totalBytes,
+            downloadedBytes = task.downloadedBytes,
+            selected = true,
+          )
+        )
+      } else {
+        emptyList()
+      }
+    }
+
+  if (displayFiles.isEmpty()) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+      Text(
+        text = stringResource(R.string.files_empty),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+    return
+  }
+
+  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+      contentPadding = PaddingValues(spacing.screenHorizontal),
+      verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
+    ) {
+      items(items = displayFiles, key = { "${it.index}_${it.relativePath}" }) { entry ->
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier =
+            Modifier.fillMaxWidth()
+              .testTag("task_file_row_${entry.index}")
+              .clickable { openTaskFile(context, task, entry) },
+        ) {
+          Column(modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = entry.relativePath,
+                  style = MaterialTheme.typography.bodyMedium,
+                  fontWeight = FontWeight.Medium,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text =
+                    "${Formatters.formatBytes(entry.downloadedBytes)} / ${Formatters.formatBytes(entry.sizeBytes)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                contentDescription = stringResource(R.string.action_open_file),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            LinearProgressIndicator(
+              progress = { entry.progressFraction },
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun TaskStatisticsTabContent(
+  task: DownloadTaskDto,
+  snapshot: EngineSnapshotDto,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  val activeSegmentCount =
+    remember(task.segments) {
+      task.segments.count { it.status == "active" || it.status == "connecting" }
+    }
+
+  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+      contentPadding = PaddingValues(spacing.screenHorizontal),
+      verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
+    ) {
+      // Real-time Connection Status header (HTTP/3 QUIC / Tor Orbot badges + Active count)
+      item {
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier = Modifier.fillMaxWidth().testTag("stats_connection_status_card"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = stringResource(R.string.stats_connection_status),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                text = Formatters.formatSpeed(task.speedBps),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
+
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              if (snapshot.torSocks5hEnabled) {
+                TransportBadge(
+                  label = stringResource(R.string.stats_orbot_badge),
+                  icon = Icons.Filled.Security,
+                  containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+              } else if (snapshot.quicEnabled) {
+                TransportBadge(
+                  label = stringResource(R.string.stats_quic_badge),
+                  icon = Icons.Filled.Bolt,
+                  containerColor = MaterialTheme.colorScheme.primaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+              } else {
+                TransportBadge(
+                  label = stringResource(R.string.stats_direct_badge),
+                  icon = Icons.Filled.Bolt,
+                  containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                  contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+
+              Surface(
+                shape = MaterialTheme.shapes.extraSmall,
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+              ) {
+                Text(
+                  text =
+                    "${stringResource(R.string.stats_active_connections)}: $activeSegmentCount / ${task.maxConnections}",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onTertiaryContainer,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Compact Integrity & Auto-Repair Telemetry card
+      item {
+        val integrity = task.integrity
+        val protocolBadge =
+          Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
+        val blockSizeLabel = Formatters.formatBinaryBlockSize(integrity.repairUnitBytes)
+        val savedLabel = Formatters.formatBytes(integrity.bytesSavedByPinpointRepair)
+
+        Card(
+          shape = MaterialTheme.shapes.medium,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+          modifier = Modifier.fillMaxWidth().testTag("stats_integrity_telemetry_card"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  imageVector = Icons.Filled.VerifiedUser,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(R.string.section_integrity_telemetry),
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+              IntegrityBadge(
+                label = blockSizeLabel,
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
+
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              IntegrityBadge(
+                label = protocolBadge,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+              if (integrity.etagGuardActive) {
+                IntegrityBadge(
+                  label = stringResource(R.string.integrity_etag_guard_badge),
+                  containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+              }
+              if (integrity.zeroRereadCrc32cVerified) {
+                IntegrityBadge(
+                  label = stringResource(R.string.integrity_zero_reread_badge),
+                  containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+              }
+              if (integrity.versionChangeDetected) {
+                IntegrityBadge(
+                  label = stringResource(R.string.integrity_version_changed_badge),
+                  containerColor = MaterialTheme.colorScheme.errorContainer,
+                  contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                )
+              }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              TelemetryMetricTile(
+                label = stringResource(R.string.integrity_verified_blocks),
+                value = integrity.verifiedBlocks.toString(),
+                modifier = Modifier.weight(1f).testTag("stats_verified_blocks_tile"),
+              )
+              TelemetryMetricTile(
+                label = stringResource(R.string.integrity_repaired_blocks),
+                value = "${integrity.repairedBlocks} · $savedLabel",
+                modifier = Modifier.weight(1f).testTag("stats_repaired_blocks_tile"),
+              )
+            }
+
+            if (!integrity.activeMirrorUrl.isNullOrBlank()) {
+              DetailKeyValueRow(
+                label = stringResource(R.string.integrity_active_mirror),
+                value = integrity.activeMirrorUrl,
+              )
+            }
+          }
+        }
+      }
+
+      item {
+        Text(
+          text = stringResource(R.string.stats_segments_title, task.segments.size),
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.padding(top = 4.dp),
+        )
+      }
+
+      if (task.segments.isEmpty()) {
+        item {
+          Text(
+            text = stringResource(R.string.stats_no_segments),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      } else {
+        // Live list of ALL connections (e.g., all 16 segments) with individual progress bars
+        // and exact downloaded amount formatted cleanly in MB / GB
+        items(items = task.segments, key = { it.connectionIndex }) { segment ->
+          SegmentProgressRow(segment = segment)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TransportBadge(
+  label: String,
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  containerColor: androidx.compose.ui.graphics.Color,
+  contentColor: androidx.compose.ui.graphics.Color,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.extraSmall,
+    color = containerColor,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = contentColor,
+        modifier = Modifier.size(14.dp),
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color = contentColor,
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun SegmentProgressRow(segment: SegmentProgressDto) {
+  val spacing = LocalOneForAllSpacing.current
+  val isRunning = segment.status == "active"
+
+  Card(
+    shape = MaterialTheme.shapes.small,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier = Modifier.fillMaxWidth().testTag("segment_row_${segment.connectionIndex}"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.cardPadding, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = stringResource(R.string.stats_segment_label, segment.connectionIndex + 1),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+          )
+          Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color =
+              when (segment.status) {
+                "active" -> MaterialTheme.colorScheme.primaryContainer
+                "completed" -> MaterialTheme.colorScheme.tertiaryContainer
+                "retrying" -> MaterialTheme.colorScheme.errorContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+              },
+          ) {
+            Text(
+              text = Formatters.formatStatusLabel(segment.status),
+              style = MaterialTheme.typography.labelSmall,
+              color =
+                when (segment.status) {
+                  "active" -> MaterialTheme.colorScheme.onPrimaryContainer
+                  "completed" -> MaterialTheme.colorScheme.onTertiaryContainer
+                  "retrying" -> MaterialTheme.colorScheme.onErrorContainer
+                  else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+        }
+
+        // Exact downloaded amount in MB / GB + segment speed
+        val downloadedStr = Formatters.formatMegabytesOrGigabytes(segment.downloadedBytes)
+        val totalStr = Formatters.formatMegabytesOrGigabytes(segment.totalBytes)
+        val amountText =
+          if (segment.totalBytes > 0L) "$downloadedStr / $totalStr" else downloadedStr
+        Text(
+          text =
+            if (isRunning && segment.speedBps > 0L) {
+              "$amountText • ${Formatters.formatSpeed(segment.speedBps)}"
+            } else {
+              amountText
+            },
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      if (isRunning) {
+        LinearWavyProgressIndicator(
+          progress = { segment.progressFraction },
+          modifier = Modifier.fillMaxWidth(),
+        )
+      } else {
+        LinearProgressIndicator(
+          progress = { segment.progressFraction },
+          modifier = Modifier.fillMaxWidth(),
+          color =
+            when (segment.status) {
+              "completed" -> MaterialTheme.colorScheme.tertiary
+              "retrying" -> MaterialTheme.colorScheme.error
+              else -> MaterialTheme.colorScheme.primary
+            },
+        )
+      }
+    }
+  }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+  val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+  cm.setPrimaryClip(ClipData.newPlainText(label, text))
+  Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
+}
+
+private fun openTaskFile(context: Context, task: DownloadTaskDto, entry: TaskFileEntryDto) {
+  val baseFile = File(task.finalPath)
+  val targetFile =
+    when {
+      baseFile.isFile -> baseFile
+      baseFile.isDirectory -> File(baseFile, entry.relativePath)
+      else -> File(baseFile.parentFile ?: File("/"), entry.relativePath)
+    }
+
+  if (!targetFile.exists()) {
+    Toast.makeText(context, context.getString(R.string.error_file_not_found), Toast.LENGTH_SHORT)
+      .show()
+    return
+  }
+
+  val uri =
+    runCatching {
+      FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", targetFile)
+    }.getOrNull() ?: return
+
+  val ext = targetFile.extension.lowercase()
+  val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+  val intent =
+    Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(uri, mime)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+
+  runCatching { context.startActivity(intent) }.onFailure {
+    Toast.makeText(context, context.getString(R.string.error_no_app_to_open), Toast.LENGTH_SHORT)
+      .show()
+  }
+}

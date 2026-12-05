@@ -1,0 +1,326 @@
+package com.oneforall.oneforall.nativebridge
+
+import androidx.annotation.Keep
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/**
+ * Immutable Kotlin DTOs mirroring the Rust `models.rs`, `torrent_trackers.rs`,
+ * `adblock_engine.rs`, and `media_fetcher.rs` structs transferred across JNI as
+ * compact JSON byte buffers.
+ */
+@Keep
+@Serializable
+data class EngineSnapshotDto(
+  @SerialName("engine_version") val engineVersion: String = "0.0.0",
+  val initialized: Boolean = false,
+  @SerialName("active_downloads") val activeDownloads: Int = 0,
+  @SerialName("total_speed_bps") val totalSpeedBps: Long = 0L,
+  @SerialName("quic_enabled") val quicEnabled: Boolean = true,
+  @SerialName("tor_socks5h_enabled") val torSocks5hEnabled: Boolean = false,
+  @SerialName("adblock_rules_loaded") val adblockRulesLoaded: Int = 0,
+  @SerialName("network_generation") val networkGeneration: Long = 0L,
+  @SerialName("network_type") val networkType: String = "unknown",
+  val tasks: List<DownloadTaskDto> = emptyList(),
+  val settings: AppSettingsDto = AppSettingsDto(),
+)
+
+@Keep
+@Serializable
+data class DownloadTaskDto(
+  val id: String = "",
+  val name: String = "",
+  val url: String = "",
+  @SerialName("final_path") val finalPath: String = "",
+  val protocol: String = "http",
+  val status: String = "downloading",
+  @SerialName("total_bytes") val totalBytes: Long = 0L,
+  @SerialName("downloaded_bytes") val downloadedBytes: Long = 0L,
+  @SerialName("speed_bps") val speedBps: Long = 0L,
+  @SerialName("duration_secs") val durationSecs: Long = 0L,
+  @SerialName("created_at_epoch") val createdAtEpoch: Long = 0L,
+  @SerialName("completed_at_epoch") val completedAtEpoch: Long? = null,
+  @SerialName("max_connections") val maxConnections: Int = 16,
+  @SerialName("supports_range") val supportsRange: Boolean = false,
+  @SerialName("custom_headers") val customHeaders: Map<String, String> = emptyMap(),
+  @SerialName("expected_checksum") val expectedChecksum: String? = null,
+  @SerialName("expected_checksum_algo") val expectedChecksumAlgo: String = "none",
+  @SerialName("computed_checksums") val computedChecksums: ComputedChecksumsDto = ComputedChecksumsDto(),
+  val integrity: IntegrityTelemetryDto = IntegrityTelemetryDto(),
+  @SerialName("post_checksum_report") val postChecksumReport: PostChecksumReportDto? = null,
+  val files: List<TaskFileEntryDto> = emptyList(),
+  val segments: List<SegmentProgressDto> = emptyList(),
+  @SerialName("error_message") val errorMessage: String? = null,
+) {
+  val progressFraction: Float
+    get() =
+      if (totalBytes > 0L) {
+        (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+      } else {
+        0f
+      }
+
+  val isActive: Boolean
+    get() = status == "downloading" || status == "verifying"
+
+  val isPaused: Boolean
+    get() = status == "paused"
+
+  val isCompleted: Boolean
+    get() = status == "completed"
+
+  val isFailed: Boolean
+    get() = status == "failed"
+}
+
+@Keep
+@Serializable
+data class ComputedChecksumsDto(
+  val crc32: String? = null,
+  val crc32c: String? = null,
+  val md5: String? = null,
+  val sha1: String? = null,
+  val sha256: String? = null,
+  val blake3: String? = null,
+  val sha512: String? = null,
+)
+
+@Keep
+@Serializable
+data class IntegrityTelemetryDto(
+  @SerialName("tier_id") val tierId: String = "tier4_http_composable",
+  @SerialName("active_protocol_name")
+  val activeProtocolName: String = "Tier 4 · HTTP Composable + ETag Guard",
+  @SerialName("repair_unit_bytes") val repairUnitBytes: Long = 0L,
+  @SerialName("verified_blocks") val verifiedBlocks: Long = 0L,
+  @SerialName("repaired_blocks") val repairedBlocks: Long = 0L,
+  @SerialName("bytes_saved_by_pinpoint_repair") val bytesSavedByPinpointRepair: Long = 0L,
+  @SerialName("etag_guard_active") val etagGuardActive: Boolean = false,
+  @SerialName("zero_reread_crc32c_verified") val zeroRereadCrc32cVerified: Boolean = false,
+  @SerialName("version_change_detected") val versionChangeDetected: Boolean = false,
+  @SerialName("active_mirror_url") val activeMirrorUrl: String? = null,
+)
+
+@Keep
+@Serializable
+data class PostChecksumReportDto(
+  @SerialName("algorithm_used") val algorithmUsed: String = "auto",
+  @SerialName("expected_hash") val expectedHash: String? = null,
+  @SerialName("computed_hash") val computedHash: String? = null,
+  @SerialName("verification_time_ms") val verificationTimeMs: Long = 0L,
+  @SerialName("throughput_mbps") val throughputMbps: Double = 0.0,
+  val status: String = "skipped",
+  @SerialName("repair_stage_used") val repairStageUsed: String? = null,
+  @SerialName("repaired_bytes") val repairedBytes: Long = 0L,
+  @SerialName("repair_attempts") val repairAttempts: Int = 0,
+  @SerialName("detail_message") val detailMessage: String? = null,
+  @SerialName("zero_reread") val zeroReread: Boolean = false,
+)
+
+@Keep
+@Serializable
+data class TaskFileEntryDto(
+  val index: Int = 0,
+  @SerialName("relative_path") val relativePath: String = "",
+  @SerialName("size_bytes") val sizeBytes: Long = 0L,
+  @SerialName("downloaded_bytes") val downloadedBytes: Long = 0L,
+  val selected: Boolean = true,
+) {
+  val progressFraction: Float
+    get() =
+      if (sizeBytes > 0L) {
+        (downloadedBytes.toDouble() / sizeBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+      } else {
+        0f
+      }
+}
+
+@Keep
+@Serializable
+data class SegmentProgressDto(
+  @SerialName("connection_index") val connectionIndex: Int = 0,
+  @SerialName("start_byte") val startByte: Long = 0L,
+  @SerialName("end_byte") val endByte: Long = 0L,
+  @SerialName("downloaded_bytes") val downloadedBytes: Long = 0L,
+  @SerialName("speed_bps") val speedBps: Long = 0L,
+  val status: String = "idle",
+  @SerialName("retry_count") val retryCount: Int = 0,
+  @SerialName("last_error") val lastError: String? = null,
+) {
+  val totalBytes: Long
+    get() = if (endByte >= startByte) (endByte - startByte + 1L) else 0L
+
+  val progressFraction: Float
+    get() =
+      if (totalBytes > 0L) {
+        (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+      } else {
+        0f
+      }
+}
+
+@Keep
+@Serializable
+data class CustomUserAgentDto(
+  val id: String = "",
+  val name: String = "",
+  val value: String = "",
+)
+
+@Keep
+@Serializable
+data class TrackerSubscriptionDto(
+  val id: String = "",
+  val name: String = "",
+  val url: String = "",
+  val enabled: Boolean = true,
+  @SerialName("last_updated_epoch") val lastUpdatedEpoch: Long = 0L,
+  @SerialName("tracker_count") val trackerCount: Int = 0,
+)
+
+@Keep
+@Serializable
+data class BrowserFavoriteDto(
+  val id: String = "",
+  val title: String = "",
+  val url: String = "",
+  @SerialName("favicon_path") val faviconPath: String? = null,
+  @SerialName("created_at_epoch") val createdAtEpoch: Long = 0L,
+)
+
+@Keep
+@Serializable
+data class AppSettingsDto(
+  @SerialName("default_download_dir")
+  val defaultDownloadDir: String = "/storage/emulated/0/Download/One for all",
+  @SerialName("default_connections") val defaultConnections: Int = 16,
+  @SerialName("max_concurrent_downloads") val maxConcurrentDownloads: Int = 3,
+  @SerialName("quic_enabled") val quicEnabled: Boolean = true,
+  @SerialName("orbot_enabled") val orbotEnabled: Boolean = false,
+  @SerialName("orbot_socks_host") val orbotSocksHost: String = "127.0.0.1",
+  @SerialName("orbot_socks_port") val orbotSocksPort: Int = 9050,
+  @SerialName("orbot_http_port") val orbotHttpPort: Int = 8118,
+  @SerialName("active_http_ua") val activeHttpUa: String = "chrome_android",
+  @SerialName("active_https_ua") val activeHttpsUa: String = "chrome_android",
+  @SerialName("custom_user_agents") val customUserAgents: List<CustomUserAgentDto> = emptyList(),
+  @SerialName("auto_checksum_algo") val autoChecksumAlgo: String = "auto",
+  @SerialName("piece_size_bytes") val pieceSizeBytes: Long = 0L,
+  @SerialName("adaptive_integrity_enabled") val adaptiveIntegrityEnabled: Boolean = true,
+  @SerialName("etag_if_range_guard") val etagIfRangeGuard: Boolean = true,
+  @SerialName("cross_mirror_failover_repair") val crossMirrorFailoverRepair: Boolean = true,
+  @SerialName("post_checksum_enabled") val postChecksumEnabled: Boolean = true,
+  @SerialName("post_checksum_algo") val postChecksumAlgo: String = "auto",
+  @SerialName("post_checksum_auto_repair") val postChecksumAutoRepair: Boolean = true,
+  @SerialName("post_checksum_max_repair_attempts") val postChecksumMaxRepairAttempts: Int = 2,
+  @SerialName("post_checksum_always_compute_blake3")
+  val postChecksumAlwaysComputeBlake3: Boolean = true,
+  @SerialName("aria2_enabled") val aria2Enabled: Boolean = true,
+  @SerialName("yt_dlp_enabled") val ytDlpEnabled: Boolean = true,
+  @SerialName("ed2k_enabled") val ed2kEnabled: Boolean = true,
+  @SerialName("adblock_global_enabled") val adblockGlobalEnabled: Boolean = true,
+  @SerialName("adblock_disabled_domains") val adblockDisabledDomains: List<String> = emptyList(),
+  @SerialName("torrent_tracker_subscriptions")
+  val torrentTrackerSubscriptions: List<TrackerSubscriptionDto> = emptyList(),
+  @SerialName("custom_trackers") val customTrackers: List<String> = emptyList(),
+  val favorites: List<BrowserFavoriteDto> = emptyList(),
+)
+
+@Keep
+@Serializable
+data class EnqueueDownloadRequestDto(
+  val url: String,
+  @SerialName("audio_url") val audioUrl: String? = null,
+  @SerialName("file_name") val fileName: String? = null,
+  @SerialName("dest_dir") val destDir: String? = null,
+  val protocol: String = "http",
+  @SerialName("max_connections") val maxConnections: Int? = null,
+  @SerialName("custom_headers") val customHeaders: Map<String, String> = emptyMap(),
+  @SerialName("expected_checksum") val expectedChecksum: String? = null,
+  @SerialName("expected_checksum_algo") val expectedChecksumAlgo: String = "none",
+  @SerialName("torrent_base64") val torrentBase64: String? = null,
+  @SerialName("blake3_root_hex") val blake3RootHex: String? = null,
+  @SerialName("bao_outboard_base64") val baoOutboardBase64: String? = null,
+  @SerialName("bt_v2_pieces_root_hex") val btV2PiecesRootHex: String? = null,
+  @SerialName("bt_v2_leaf_hashes_hex") val btV2LeafHashesHex: List<String> = emptyList(),
+  @SerialName("aich_root_hash") val aichRootHash: String? = null,
+  val mirrors: List<String> = emptyList(),
+)
+
+@Keep
+@Serializable
+data class TrackerRefreshSummaryDto(
+  val subscriptions: List<TrackerSubscriptionDto> = emptyList(),
+  @SerialName("custom_trackers") val customTrackers: List<String> = emptyList(),
+  @SerialName("total_unique_trackers") val totalUniqueTrackers: Int = 0,
+  @SerialName("updated_at_epoch") val updatedAtEpoch: Long = 0L,
+)
+
+@Keep
+@Serializable
+data class CosmeticPayloadDto(
+  val enabled: Boolean = false,
+  @SerialName("hide_selectors") val hideSelectors: List<String> = emptyList(),
+  @SerialName("injected_script") val injectedScript: String = "",
+  val exceptions: List<String> = emptyList(),
+  val generichide: Boolean = false,
+)
+
+@Keep
+@Serializable
+data class MediaStreamFormatDto(
+  val itag: Int? = null,
+  val url: String = "",
+  @SerialName("audio_url") val audioUrl: String? = null,
+  @SerialName("mime_type") val mimeType: String = "",
+  val container: String = "",
+  @SerialName("quality_label") val qualityLabel: String = "",
+  val width: Int? = null,
+  val height: Int? = null,
+  val fps: Int? = null,
+  @SerialName("bitrate_bps") val bitrateBps: Long = 0L,
+  @SerialName("content_length_bytes") val contentLengthBytes: Long = 0L,
+  @SerialName("size_mb") val sizeMb: Double = 0.0,
+  @SerialName("is_progressive") val isProgressive: Boolean = false,
+  @SerialName("has_video") val hasVideo: Boolean = false,
+  @SerialName("has_audio") val hasAudio: Boolean = false,
+  @SerialName("needs_ffmpeg_mux") val needsFfmpegMux: Boolean = false,
+  val codec: String? = null,
+)
+
+@Keep
+@Serializable
+data class MediaFetchResultDto(
+  @SerialName("source_url") val sourceUrl: String = "",
+  val extractor: String = "",
+  @SerialName("video_id") val videoId: String? = null,
+  val title: String = "",
+  val author: String? = null,
+  @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
+  @SerialName("duration_secs") val durationSecs: Long = 0L,
+  @SerialName("progressive_streams") val progressiveStreams: List<MediaStreamFormatDto> = emptyList(),
+  @SerialName("adaptive_video_streams")
+  val adaptiveVideoStreams: List<MediaStreamFormatDto> = emptyList(),
+  @SerialName("adaptive_audio_streams")
+  val adaptiveAudioStreams: List<MediaStreamFormatDto> = emptyList(),
+  val error: String? = null,
+)
+
+/**
+ * Built-in User-Agent keys matching Rust `network.rs::BUILTIN_USER_AGENTS`.
+ */
+data class BuiltinUserAgentOption(
+  val id: String,
+  val label: String,
+)
+
+val BUILTIN_USER_AGENT_OPTIONS: List<BuiltinUserAgentOption> =
+  listOf(
+    BuiltinUserAgentOption("chrome_android", "Chrome Android 134"),
+    BuiltinUserAgentOption("chrome_desktop", "Chrome Desktop"),
+    BuiltinUserAgentOption("tor_browser", "Tor Browser"),
+    BuiltinUserAgentOption("firefox_android", "Firefox Android"),
+    BuiltinUserAgentOption("firefox_desktop", "Firefox Desktop"),
+    BuiltinUserAgentOption("brave", "Brave"),
+    BuiltinUserAgentOption("edge", "Microsoft Edge"),
+    BuiltinUserAgentOption("safari", "Safari"),
+  )

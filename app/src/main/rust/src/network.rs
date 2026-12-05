@@ -1,0 +1,362 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use log::{info, warn};
+use parking_lot::RwLock;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
+use reqwest::{Client, Proxy};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::watch;
+use url::Url;
+
+use crate::models::{AppSettings, NetworkType};
+
+#[derive(Debug, Error)]
+pub enum NetworkError {
+    #[error("HTTP client build error: {0}")]
+    ClientBuild(#[from] reqwest::Error),
+    #[error("Invalid proxy URI: {0}")]
+    InvalidProxy(String),
+    #[error("Invalid URL: {0}")]
+    InvalidUrl(#[from] url::ParseError),
+    #[error("QUIC socket error: {0}")]
+    QuicSocket(#[from] std::io::Error),
+    #[error("Onion address requires Orbot SOCKS5h proxy to prevent DNS leaks")]
+    OnionRequiresOrbot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinUserAgent {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub value: &'static str,
+}
+
+pub const BUILTIN_USER_AGENTS: &[BuiltinUserAgent] = &[
+    BuiltinUserAgent {
+        id: "chrome_android",
+        name: "Chrome Android 134",
+        value: "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36",
+    },
+    BuiltinUserAgent {
+        id: "chrome_desktop",
+        name: "Chrome Desktop",
+        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Safari/537.36",
+    },
+    BuiltinUserAgent {
+        id: "tor_browser",
+        name: "Tor Browser",
+        value: "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
+    },
+    BuiltinUserAgent {
+        id: "firefox_android",
+        name: "Firefox Android",
+        value: "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0",
+    },
+    BuiltinUserAgent {
+        id: "firefox_desktop",
+        name: "Firefox Desktop",
+        value: "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+    },
+    BuiltinUserAgent {
+        id: "brave",
+        name: "Brave",
+        value: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+    },
+    BuiltinUserAgent {
+        id: "edge",
+        name: "Microsoft Edge",
+        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+    },
+    BuiltinUserAgent {
+        id: "safari",
+        name: "Safari",
+        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+    },
+];
+
+pub fn lookup_user_agent(id_or_literal: &str, settings: &AppSettings) -> String {
+    let key = id_or_literal.trim();
+    if let Some(builtin) = BUILTIN_USER_AGENTS.iter().find(|ua| ua.id == key) {
+        return builtin.value.to_string();
+    }
+    if let Some(custom) = settings
+        .custom_user_agents
+        .iter()
+        .find(|ua| ua.id == key || ua.name.eq_ignore_ascii_case(key))
+    {
+        if !custom.value.trim().is_empty() {
+            return custom.value.clone();
+        }
+    }
+    if !key.is_empty() && key.contains('/') {
+        return key.to_string();
+    }
+    BUILTIN_USER_AGENTS[0].value.to_string()
+}
+
+/// Resolves distinct User-Agent strings for HTTP vs HTTPS requests per user settings.
+pub fn resolve_user_agent_for_url(url_str: &str, settings: &AppSettings) -> String {
+    let is_https = Url::parse(url_str)
+        .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+        .unwrap_or(true);
+    let selected_key = if is_https {
+        &settings.active_https_ua
+    } else {
+        &settings.active_http_ua
+    };
+    lookup_user_agent(selected_key, settings)
+}
+
+pub fn is_onion_url(url_str: &str) -> bool {
+    Url::parse(url_str)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|host| host.ends_with(".onion"))
+        .unwrap_or(false)
+}
+
+fn bind_quic_udp_socket() -> std::io::Result<UdpSocket> {
+    // Prefer dual-stack IPv6 wildcard; fall back cleanly to IPv4 on IPv4-only cellular networks.
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    if let Ok(sock) = UdpSocket::bind(v6_addr) {
+        let _ = sock.set_nonblocking(true);
+        return Ok(sock);
+    }
+    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sock = UdpSocket::bind(v4_addr)?;
+    let _ = sock.set_nonblocking(true);
+    Ok(sock)
+}
+
+fn build_direct_http_client() -> Result<Client, NetworkError> {
+    let client = Client::builder()
+        .use_rustls_tls()
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(20))
+        .gzip(true)
+        .brotli(true)
+        .redirect(reqwest::redirect::Policy::limited(12))
+        .build()?;
+    Ok(client)
+}
+
+fn build_orbot_socks5h_client(socks_host: &str, socks_port: u16) -> Result<Client, NetworkError> {
+    // socks5h:// guarantees remote DNS resolution via Tor (zero DNS leaks + .onion support).
+    let proxy_uri = format!("socks5h://{socks_host}:{socks_port}");
+    let proxy = Proxy::all(&proxy_uri)
+        .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
+
+    let client = Client::builder()
+        .proxy(proxy)
+        .use_rustls_tls()
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(120))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(45))
+        .gzip(true)
+        .brotli(true)
+        .redirect(reqwest::redirect::Policy::limited(12))
+        .build()?;
+    Ok(client)
+}
+
+struct OrbotConfigState {
+    host: String,
+    port: u16,
+    client: Client,
+}
+
+/// Centralized async networking hub managing HTTP/3 QUIC connection migration,
+/// pooled HTTP/2 + HTTP/1.1 ALPN clients, and deep Orbot `socks5h://` routing.
+pub struct NetworkManager {
+    direct_client: RwLock<Client>,
+    orbot_state: RwLock<OrbotConfigState>,
+    orbot_enabled: AtomicBool,
+    quic_enabled: AtomicBool,
+    quic_endpoint: RwLock<Option<quinn::Endpoint>>,
+    network_generation: AtomicU64,
+    network_type: RwLock<NetworkType>,
+    migration_tx: watch::Sender<u64>,
+}
+
+impl NetworkManager {
+    pub fn new(settings: &AppSettings) -> Result<Arc<Self>, NetworkError> {
+        let direct_client = build_direct_http_client()?;
+        let orbot_client =
+            build_orbot_socks5h_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
+        let (migration_tx, _rx) = watch::channel(1u64);
+
+        let quic_endpoint = if settings.quic_enabled {
+            Self::create_quic_endpoint()
+        } else {
+            None
+        };
+
+        Ok(Arc::new(Self {
+            direct_client: RwLock::new(direct_client),
+            orbot_state: RwLock::new(OrbotConfigState {
+                host: settings.orbot_socks_host.clone(),
+                port: settings.orbot_socks_port,
+                client: orbot_client,
+            }),
+            orbot_enabled: AtomicBool::new(settings.orbot_enabled),
+            quic_enabled: AtomicBool::new(settings.quic_enabled),
+            quic_endpoint: RwLock::new(quic_endpoint),
+            network_generation: AtomicU64::new(1),
+            network_type: RwLock::new(NetworkType::Unknown),
+            migration_tx,
+        }))
+    }
+
+    fn create_quic_endpoint() -> Option<quinn::Endpoint> {
+        let sock = bind_quic_udp_socket().ok()?;
+        let runtime = quinn::default_runtime()?;
+        let endpoint =
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime).ok()?;
+        Some(endpoint)
+    }
+
+    pub fn apply_settings(&self, settings: &AppSettings) -> Result<(), NetworkError> {
+        self.orbot_enabled
+            .store(settings.orbot_enabled, Ordering::Release);
+        self.quic_enabled
+            .store(settings.quic_enabled, Ordering::Release);
+        if settings.quic_enabled {
+            let mut ep = self.quic_endpoint.write();
+            if ep.is_none() {
+                *ep = Self::create_quic_endpoint();
+            }
+        } else {
+            *self.quic_endpoint.write() = None;
+        }
+
+        let needs_rebuild = {
+            let state = self.orbot_state.read();
+            state.host != settings.orbot_socks_host || state.port != settings.orbot_socks_port
+        };
+
+        if needs_rebuild {
+            let rebuilt =
+                build_orbot_socks5h_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
+            let mut state = self.orbot_state.write();
+            state.host = settings.orbot_socks_host.clone();
+            state.port = settings.orbot_socks_port;
+            state.client = rebuilt;
+            info!(
+                "Reconfigured Orbot SOCKS5h proxy to socks5h://{}:{}",
+                settings.orbot_socks_host, settings.orbot_socks_port
+            );
+        }
+        Ok(())
+    }
+
+    /// Invoked from Android's `ConnectivityManager.NetworkCallback` on Wi-Fi <-> Cellular
+    /// handoffs. Rebinds the QUIC UDP socket for seamless HTTP/3 connection migration without
+    /// terminating in-flight transfers, and signals workers via watch channel.
+    pub fn notify_network_changed(&self, network_type: NetworkType) -> u64 {
+        *self.network_type.write() = network_type;
+        let gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // Rebind QUIC endpoint onto a fresh UDP socket bound to the active default interface
+        if let Some(endpoint) = self.quic_endpoint.read().as_ref() {
+            match bind_quic_udp_socket() {
+                Ok(new_socket) => {
+                    if let Err(err) = endpoint.rebind(new_socket) {
+                        warn!("QUIC endpoint rebind warning (gen={gen}): {err}");
+                    } else {
+                        info!(
+                            "QUIC connection migration rebind succeeded (type={network_type:?}, gen={gen})"
+                        );
+                    }
+                }
+                Err(err) => warn!("Failed to bind fresh UDP socket for QUIC migration: {err}"),
+            }
+        } else if let Some(new_ep) = Self::create_quic_endpoint() {
+            *self.quic_endpoint.write() = Some(new_ep);
+        }
+
+        // Refresh idle direct client pool so newly opened TCP sockets bind to the new interface
+        if let Ok(fresh_direct) = build_direct_http_client() {
+            *self.direct_client.write() = fresh_direct;
+        }
+
+        let _ = self.migration_tx.send(gen);
+        gen
+    }
+
+    pub fn subscribe_network_changes(&self) -> watch::Receiver<u64> {
+        self.migration_tx.subscribe()
+    }
+
+    pub fn network_generation(&self) -> u64 {
+        self.network_generation.load(Ordering::Acquire)
+    }
+
+    pub fn network_type(&self) -> NetworkType {
+        *self.network_type.read()
+    }
+
+    pub fn is_orbot_enabled(&self) -> bool {
+        self.orbot_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_quic_available(&self) -> bool {
+        self.quic_enabled.load(Ordering::Acquire) && self.quic_endpoint.read().is_some()
+    }
+
+    /// Returns the appropriate HTTP client for `url_str`.
+    /// When Orbot is enabled, ALL requests (HTTP/HTTPS/media/trackers) route via `socks5h://`.
+    /// `.onion` destinations ALWAYS require Orbot SOCKS5h so DNS never leaks.
+    pub fn client_for_url(&self, url_str: &str) -> Result<Client, NetworkError> {
+        let onion = is_onion_url(url_str);
+        if self.orbot_enabled.load(Ordering::Acquire) {
+            return Ok(self.orbot_state.read().client.clone());
+        }
+        if onion {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        Ok(self.direct_client.read().clone())
+    }
+
+    pub fn build_request_headers(
+        &self,
+        url_str: &str,
+        settings: &AppSettings,
+        extra_headers: &HashMap<String, String>,
+        range_spec: Option<&str>,
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+
+        let ua_str = resolve_user_agent_for_url(url_str, settings);
+        if let Ok(ua_val) = HeaderValue::from_str(&ua_str) {
+            headers.insert(USER_AGENT, ua_val);
+        }
+
+        for (k, v) in extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+
+        if let Some(range) = range_spec {
+            if let Ok(range_val) = HeaderValue::from_str(range) {
+                headers.insert(RANGE, range_val);
+            }
+        }
+
+        headers
+    }
+}

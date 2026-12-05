@@ -1,0 +1,271 @@
+<resources>
+    <string name="app_name">One for all</string>
+
+    <!-- Navigation -->
+    <string name="nav_downloads">Downloads</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_open_browser">Open Browser</string>
+    <string name="action_back">Navigate back</string>
+    <string name="action_close">Close</string>
+
+    <!-- Top Bar & Orbot -->
+    <string name="orbot_label">Orbot</string>
+    <string name="orbot_on_cd">Orbot Tor routing enabled. Tap to disable.</string>
+    <string name="orbot_off_cd">Orbot Tor routing disabled. Tap to enable.</string>
+    <string name="browser_deferred_title">Private Browser</string>
+    <string name="browser_deferred_notice">WebView remains completely uninitialized and paused until opened to keep cold start instantaneous.</string>
+
+    <!-- Downloads Tabs -->
+    <string name="tab_downloading">Downloading</string>
+    <string name="tab_completed">Completed</string>
+    <string name="tab_failed">Failed</string>
+
+    <!-- Downloads Empty States -->
+    <string name="empty_downloading_title">No active downloads</string>
+    <string name="empty_downloading_subtitle">Tap + to add an HTTP/HTTPS, YouTube, Magnet, .torrent, or ed2k:// link.</string>
+    <string name="empty_completed_title">No completed downloads</string>
+    <string name="empty_completed_subtitle">Completed transfers with instant 0-second pre-allocation appear here.</string>
+    <string name="empty_failed_title">No failed downloads</string>
+    <string name="empty_failed_subtitle">Any paused or errored tasks that need URL refresh or retry appear here.</string>
+
+    <!-- Add Download Dialog -->
+    <string name="action_add_download">Add download</string>
+    <string name="dialog_add_title">New Download</string>
+    <string name="field_url_label">URL, Magnet, YouTube, or ed2k://</string>
+    <string name="field_url_placeholder">https://..., magnet:?xt=..., ed2k://...</string>
+    <string name="field_filename_optional">File name (optional)</string>
+    <string name="field_connections_label">Connections: %1$d</string>
+    <string name="field_checksum_optional">Expected Checksum (Optional)</string>
+    <string name="field_checksum_placeholder">MD5 / SHA-1 / SHA-256 / BLAKE3 / SHA-512 / CRC32C or algo:hash</string>
+    <string name="field_checksum_helper">Parsed &amp; verified natively in Rust after download completes</string>
+    <string name="action_start_download">Start</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_confirm">Confirm</string>
+
+    <!-- Context Menu & Multi-Select (All 6 Required Actions) -->
+    <string name="action_select_all">Select All</string>
+    <string name="action_select">Select</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_update_url">Update URL</string>
+    <string name="action_details">Details</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_pause_resume">Pause / Resume</string>
+    <string name="selected_count">%1$d selected</string>
+    <string name="action_more_options">More options</string>
+
+    <!-- Delete Dialog -->
+    <string name="dialog_delete_title">Delete download?</string>
+    <string name="dialog_delete_title_multi">Delete %1$d downloads?</string>
+    <string name="dialog_delete_message">This removes the selected task from the download queue.</string>
+    <string name="dialog_delete_also_file">Also delete file from storage</string>
+
+    <!-- Update URL Dialog -->
+    <string name="dialog_update_url_title">Update Download URL</string>
+    <string name="field_new_url_label">Refreshed URL</string>
+    <string name="field_cookie_optional">Cookie header (optional)</string>
+    <string name="field_referer_optional">Referer header (optional)</string>
+    <string name="action_update_and_resume">Update &amp; Resume</string>
+
+    <!-- Task Details Screen -->
+    <string name="tab_details">Details</string>
+    <string name="tab_files">Files</string>
+    <string name="tab_statistics">Statistics</string>
+    <string name="detail_name">Name</string>
+    <string name="detail_status">Status</string>
+    <string name="detail_size">Size</string>
+    <string name="detail_speed">Speed</string>
+    <string name="detail_duration">Download duration</string>
+    <string name="detail_created">Created</string>
+    <string name="detail_completed_at">Completed at</string>
+    <string name="detail_download_link">Download Link</string>
+    <string name="detail_save_path">Save path</string>
+    <string name="detail_protocol">Protocol</string>
+    <string name="action_copy_link">Copy link</string>
+    <string name="section_checksums">Post-Download Checksums</string>
+    <string name="checksum_pending">Pending completion</string>
+    <string name="detail_integrity_protocol">Integrity protocol</string>
+    <string name="detail_etag_guard">If-Range ETag Guard</string>
+    <string name="detail_checksum_result">Checksum verification</string>
+    <string name="etag_guard_active">Active</string>
+    <string name="etag_guard_version_changed">Version changed</string>
+    <string name="etag_guard_inactive">Standby</string>
+    <string name="checksum_result_zero_reread">Verified · 0-Re-Read CRC32C</string>
+    <string name="checksum_result_verified">Verified ✓</string>
+    <string name="checksum_result_repaired">Auto-Repaired · Verified ✓</string>
+    <string name="checksum_result_mismatch">Checksum Mismatch</string>
+    <string name="checksum_result_repair_failed">Auto-Repair Failed</string>
+    <string name="checksum_result_verifying">Verifying…</string>
+    <string name="checksum_result_pending">Pending</string>
+    <string name="card_pill_verifying_algo">Verifying %1$s…</string>
+    <string name="card_pill_auto_repairing">Auto-Repairing %1$s…</string>
+    <string name="card_pill_verified">Verified ✓</string>
+    <string name="card_pill_repaired_verified">Auto-Repaired · Verified ✓</string>
+    <string name="card_pill_mismatch">Checksum Mismatch</string>
+    <string name="section_post_checksum_repair">Post-Download Checksum &amp; Auto-Repair</string>
+    <string name="post_checksum_algo_label">Algorithm</string>
+    <string name="post_checksum_speed_label">Verification speed</string>
+    <string name="post_checksum_computed_label">Computed hash</string>
+    <string name="post_checksum_expected_label">Expected hash</string>
+    <string name="action_copy_hash">Copy Hash</string>
+    <string name="action_paste_expected_hash">Paste Expected Hash to Verify</string>
+    <string name="action_edit_expected_hash">Change Expected Hash</string>
+    <string name="action_verify_auto_repair">Verify / Auto-Repair</string>
+    <string name="dialog_expected_hash_title">Verify Against Expected Hash</string>
+    <string name="dialog_expected_hash_confirm">Verify</string>
+    <string name="section_all_computed_digests">All Computed Digests</string>
+    <string name="section_integrity_telemetry">Integrity &amp; Auto-Repair Telemetry</string>
+    <string name="integrity_tier_label">Active protocol</string>
+    <string name="integrity_repair_unit">Repair block size</string>
+    <string name="integrity_verified_blocks">Verified blocks</string>
+    <string name="integrity_repaired_blocks">Auto-repaired blocks</string>
+    <string name="integrity_bytes_saved">Bandwidth saved</string>
+    <string name="integrity_active_mirror">Active mirror</string>
+    <string name="integrity_etag_guard_badge">If-Range ETag Guard</string>
+    <string name="integrity_zero_reread_badge">0-Re-Read CRC32C</string>
+    <string name="integrity_version_changed_badge">Server Version Changed</string>
+    <string name="integrity_adaptive_auto">Adaptive</string>
+    <string name="files_empty">No file entries recorded yet.</string>
+    <string name="action_open_file">Open file</string>
+    <string name="error_no_app_to_open">No app installed to open this file type.</string>
+    <string name="error_file_not_found">File not found on storage.</string>
+
+    <!-- Statistics Tab -->
+    <string name="stats_connection_status">Connection Status</string>
+    <string name="stats_active_connections">Active Connections</string>
+    <string name="stats_quic_badge">HTTP/3 QUIC</string>
+    <string name="stats_orbot_badge">Tor Orbot</string>
+    <string name="stats_direct_badge">Direct TCP/TLS</string>
+    <string name="stats_segments_title">Live Connections (%1$d)</string>
+    <string name="stats_segment_label">Conn #%1$d</string>
+    <string name="stats_no_segments">Waiting for segment allocation from Rust engine…</string>
+
+    <!-- Settings Hub Categories -->
+    <string name="settings_category_engine">Download Engine</string>
+    <string name="settings_category_engine_desc">Save directory, 1–32 connections, 4-tier adaptive Merkle repair, BLAKE3/CRC32C, pre-allocation</string>
+    <string name="settings_category_network">Network &amp; User-Agent</string>
+    <string name="settings_category_network_desc">HTTP/3 QUIC, Tor/Orbot host &amp; ports, HTTP &amp; HTTPS User-Agents</string>
+    <string name="settings_category_torrent">Torrent &amp; Protocols</string>
+    <string name="settings_category_torrent_desc">Subscribe Tracker (9 feeds), custom trackers, aria2, yt-dlp + ffmpeg, ed2k</string>
+    <string name="settings_category_adblock">Browser &amp; AdBlock</string>
+    <string name="settings_category_adblock_desc">Global Brave AdBlock, per-site disabled domains, filter list refresh</string>
+
+    <!-- Download Engine Settings -->
+    <string name="setting_save_directory">Save directory</string>
+    <string name="setting_choose_folder">Pick folder</string>
+    <string name="setting_storage_permission">All-files storage access</string>
+    <string name="setting_storage_permission_granted">Granted (direct POSIX fallocate enabled)</string>
+    <string name="setting_storage_permission_needed">Grant for direct /Download/One for all access (SAF fallback available)</string>
+    <string name="setting_connections_per_file">Connections per file (%1$d)</string>
+    <string name="setting_max_concurrent">Max concurrent downloads (%1$d)</string>
+    <string name="setting_adaptive_integrity_section">Adaptive Integrity &amp; Auto-Repair</string>
+    <string name="setting_piece_repair_title">Auto-Negotiate Best Protocol</string>
+    <string name="setting_piece_repair_desc">BLAKE3 Bao / BEP 52 / AICH / Metalink4 / RFC 9530</string>
+    <string name="setting_etag_guard_title">Strict If-Range ETag Protection</string>
+    <string name="setting_etag_guard_desc">Prevents silent server file mismatch on resume</string>
+    <string name="setting_cross_mirror_title">Cross-Mirror Auto-Failover Repair</string>
+    <string name="setting_cross_mirror_desc">Rotates pinpoint repair blocks across verified mirrors on corruption</string>
+    <string name="setting_preallocation_title">In-place POSIX fallocate pre-allocation</string>
+    <string name="setting_preallocation_badge">Permanently ON</string>
+    <string name="setting_preallocation_desc">Zero temp files and 0-second completion rebuild across all protocols.</string>
+    <string name="setting_checksum_algo">Preferred Checksum Algorithm</string>
+    <string name="setting_post_checksum_section">Post-Download Checksum &amp; Auto-Repair</string>
+    <string name="setting_post_checksum_enabled_title">Post-Download Checksum Verification</string>
+    <string name="setting_post_checksum_enabled_desc">Runs zero-re-read CRC32C, parallel NEON BLAKE3, or mmap64 hardware hashing</string>
+    <string name="setting_post_checksum_auto_repair_title">Auto-Repair on Checksum Mismatch</string>
+    <string name="setting_post_checksum_auto_repair_desc">3-stage pinpoint Merkle, risk-scored segment, and delta-probe in-place repair</string>
+    <string name="setting_max_repair_attempts_title">Max Auto-Repair Attempts</string>
+    <string name="setting_max_repair_attempts_desc">Maximum auto-repair passes before marking checksum mismatch (1–5)</string>
+    <string name="setting_always_blake3_title">Always Compute Fast BLAKE3 Fingerprint</string>
+    <string name="setting_always_blake3_desc">Generates a multi-core NEON BLAKE3 hash even when no expected hash is supplied</string>
+    <string name="action_decrease_attempts">Decrease max repair attempts</string>
+    <string name="action_increase_attempts">Increase max repair attempts</string>
+
+    <!-- Network & User-Agent Settings -->
+    <string name="setting_quic_title">HTTP/3 QUIC transport</string>
+    <string name="setting_quic_desc">Enables QUIC socket rebinding for seamless Wi-Fi / Cellular migration.</string>
+    <string name="setting_orbot_section">Tor / Orbot Proxy (socks5h://)</string>
+    <string name="setting_orbot_toggle">Route all traffic via Orbot</string>
+    <string name="setting_orbot_host">Orbot host</string>
+    <string name="setting_orbot_socks_port">SOCKS5h port</string>
+    <string name="setting_orbot_http_port">HTTP proxy port</string>
+    <string name="setting_http_ua">HTTP User-Agent</string>
+    <string name="setting_https_ua">HTTPS User-Agent</string>
+    <string name="setting_custom_ua_section">Custom User-Agents</string>
+    <string name="action_add_custom_ua">Add Custom User-Agent</string>
+    <string name="dialog_custom_ua_title">Custom User-Agent</string>
+    <string name="field_ua_name">Label</string>
+    <string name="field_ua_value">User-Agent string</string>
+
+    <!-- Torrent & Protocols (Subscribe Tracker) -->
+    <string name="setting_subscribe_tracker_title">Subscribe Tracker</string>
+    <string name="setting_subscribe_tracker_desc">Auto-injected into BitTorrent / aria2 tasks (%1$d feeds)</string>
+    <string name="action_refresh_now">Refresh Now</string>
+    <string name="action_add_subscription">Add URL</string>
+    <string name="dialog_add_tracker_sub_title">Add Tracker Subscription URL</string>
+    <string name="field_tracker_sub_url">Subscription URL (https://...)</string>
+    <string name="setting_custom_trackers_title">Custom Trackers</string>
+    <string name="setting_custom_trackers_hint">One tracker URL per line (udp://, http://, https://, wss://)</string>
+    <string name="action_save_trackers">Save Trackers</string>
+    <string name="setting_protocols_section">Protocol Engines</string>
+    <string name="setting_aria2_title">aria2 BitTorrent / Magnet engine</string>
+    <string name="setting_ytdlp_title">yt-dlp + ffmpeg media muxing</string>
+    <string name="setting_ed2k_title">eD2k (ed2k://) protocol handler</string>
+    <string name="tracker_count_badge">%1$d trackers</string>
+
+    <!-- Browser & AdBlock Settings -->
+    <string name="setting_adblock_global">Global Brave AdBlock</string>
+    <string name="setting_adblock_global_desc">Rust adblock-rust engine (%1$d rules loaded)</string>
+    <string name="action_refresh_filters">Refresh Filter Lists</string>
+    <string name="setting_disabled_sites_title">Disabled Sites (Per-Site Exceptions)</string>
+    <string name="setting_disabled_sites_empty">AdBlock is active on all websites.</string>
+    <string name="action_add_disabled_site">Disable on domain</string>
+    <string name="dialog_add_domain_title">Disable AdBlock on Site</string>
+    <string name="field_domain_label">Domain (e.g. example.com)</string>
+    <string name="action_re_enable_adblock">Re-enable AdBlock</string>
+
+    <!-- Foreground Notification -->
+    <string name="notif_channel_downloads">Active Downloads</string>
+    <string name="notif_channel_downloads_desc">Progress, speed, and pause/resume controls for native downloads</string>
+    <string name="notif_downloading_title">%1$d active • %2$s</string>
+    <string name="notif_paused_title">Downloads paused</string>
+    <string name="notif_pause_all">Pause</string>
+    <string name="notif_resume_all">Resume</string>
+
+    <!-- Built-in Private Browser -->
+    <string name="browser_url_hint">Search or enter URL (.onion supported)</string>
+    <string name="browser_back_to_downloads">Back to Downloads</string>
+    <string name="browser_shield_on_cd">AdBlock active on this site. Tap to disable permanently for this domain.</string>
+    <string name="browser_shield_off_cd">AdBlock disabled for this site. Tap to re-enable.</string>
+    <string name="browser_tabs_cd">Open tabs (%1$d)</string>
+    <string name="browser_nav_back">Back</string>
+    <string name="browser_nav_forward">Forward</string>
+    <string name="browser_nav_home">Home</string>
+    <string name="browser_nav_reload">Reload</string>
+    <string name="browser_nav_stop">Stop</string>
+    <string name="browser_bookmark_add">Add favorite</string>
+    <string name="browser_bookmark_remove">Remove favorite</string>
+    <string name="browser_home_title">Favorites</string>
+    <string name="browser_home_subtitle">Private Blink + V8 browser with Brave AdBlock &amp; Orbot</string>
+    <string name="browser_add_shortcut">Add Shortcut</string>
+    <string name="browser_edit_shortcut">Edit Shortcut</string>
+    <string name="browser_shortcut_title">Title</string>
+    <string name="browser_shortcut_url">Website URL</string>
+    <string name="browser_tabs_title">Open Tabs (%1$d)</string>
+    <string name="browser_new_tab">New Tab</string>
+    <string name="browser_swipe_close_hint">Swipe any tab left or right to close</string>
+    <string name="browser_tab_home_title">New Tab</string>
+    <string name="browser_onion_requires_orbot">Enable Orbot to open .onion sites safely without DNS leaks.</string>
+    <string name="browser_blob_saved">Saved encrypted download: %1$s</string>
+
+    <!-- Instant Video/Audio Media Fetcher -->
+    <string name="media_fetcher_fab_cd">Fetch downloadable video and audio qualities</string>
+    <string name="media_fetcher_title">Available Media Qualities</string>
+    <string name="media_fetcher_video_section">Video Qualities</string>
+    <string name="media_fetcher_audio_section">Audio Qualities</string>
+    <string name="media_fetcher_loading">Resolving streams via native Rust engine…</string>
+    <string name="media_fetcher_empty">No downloadable streams detected on this page yet. Play the video or tap Refresh.</string>
+    <string name="media_fetcher_refresh">Refresh</string>
+    <string name="media_fetcher_mux_badge">ffmpeg mux</string>
+</resources>

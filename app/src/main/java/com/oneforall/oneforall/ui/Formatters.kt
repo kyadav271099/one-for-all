@@ -1,0 +1,198 @@
+package com.oneforall.oneforall.ui
+
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Pure presentation formatters for immutable Rust snapshot values.
+ */
+object Formatters {
+  private const val KB = 1024.0
+  private const val MB = 1024.0 * 1024.0
+  private const val GB = 1024.0 * 1024.0 * 1024.0
+
+  fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val d = bytes.toDouble()
+    return when {
+      d >= GB -> String.format(Locale.US, "%.2f GB", d / GB)
+      d >= MB -> String.format(Locale.US, "%.2f MB", d / MB)
+      d >= KB -> String.format(Locale.US, "%.1f KB", d / KB)
+      else -> "$bytes B"
+    }
+  }
+
+  /**
+   * Formats exact downloaded amounts in MB or GB for per-connection statistics rows.
+   */
+  fun formatMegabytesOrGigabytes(bytes: Long): String {
+    val clamped = bytes.coerceAtLeast(0L).toDouble()
+    return if (clamped >= GB) {
+      String.format(Locale.US, "%.2f GB", clamped / GB)
+    } else {
+      String.format(Locale.US, "%.2f MB", clamped / MB)
+    }
+  }
+
+  fun formatSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "0 B/s"
+    return "${formatBytes(bytesPerSec)}/s"
+  }
+
+  fun formatDuration(seconds: Long): String {
+    val total = seconds.coerceAtLeast(0L)
+    val hrs = total / 3600L
+    val mins = (total % 3600L) / 60L
+    val secs = total % 60L
+    return if (hrs > 0L) {
+      String.format(Locale.US, "%dh %02dm %02ds", hrs, mins, secs)
+    } else if (mins > 0L) {
+      String.format(Locale.US, "%dm %02ds", mins, secs)
+    } else {
+      String.format(Locale.US, "%ds", secs)
+    }
+  }
+
+  fun formatEpochTimestamp(epochSecs: Long?): String {
+    if (epochSecs == null || epochSecs <= 0L) return "—"
+    val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+    return formatter.format(Date(epochSecs * 1000L))
+  }
+
+  fun formatProtocolLabel(protocol: String): String =
+    when (protocol.lowercase(Locale.US)) {
+      "http" -> "HTTP / QUIC"
+      "youtube" -> "YouTube"
+      "torrent" -> "BitTorrent"
+      "aria2" -> "aria2"
+      "ed2k" -> "eD2k"
+      else -> protocol.uppercase(Locale.US)
+    }
+
+  fun formatStatusLabel(status: String): String =
+    when (status.lowercase(Locale.US)) {
+      "downloading" -> "Downloading"
+      "paused" -> "Paused"
+      "completed" -> "Completed"
+      "failed" -> "Failed"
+      "verifying" -> "Verifying"
+      "active" -> "Active"
+      "connecting" -> "Connecting"
+      "stolen" -> "Work-Stolen"
+      "retrying" -> "Retrying"
+      "idle" -> "Idle"
+      else -> status.replaceFirstChar { it.uppercase() }
+    }
+
+  /**
+   * Formats exact power-of-two / protocol block sizes (16 KiB, 180 KiB, 256 KiB, 1 MiB, 2 MiB).
+   */
+  fun formatBinaryBlockSize(bytes: Long): String {
+    if (bytes <= 0L) return "Adaptive"
+    val mib = 1024L * 1024L
+    val kib = 1024L
+    return when {
+      bytes >= mib && bytes % mib == 0L -> "${bytes / mib} MiB"
+      bytes >= mib -> String.format(Locale.US, "%.1f MiB", bytes.toDouble() / mib.toDouble())
+      bytes >= kib && bytes % kib == 0L -> "${bytes / kib} KiB"
+      bytes >= kib -> String.format(Locale.US, "%.1f KiB", bytes.toDouble() / kib.toDouble())
+      else -> "$bytes B"
+    }
+  }
+
+  /**
+   * Maps Rust `IntegrityTelemetry.tier_id` to concise Material 3 badge labels.
+   */
+  fun formatNegotiatedProtocolBadge(tierId: String, fallbackName: String): String =
+    when (tierId.lowercase(Locale.US)) {
+      "tier1_blake3_bao" -> "BLAKE3 Bao · 16 KiB Merkle"
+      "tier1_bt_v2_merkle" -> "BitTorrent v2 · 16 KiB"
+      "tier2_ed2k_aich" -> "eD2k AICH · 180 KiB"
+      "tier3_metalink4_cloud" -> "Metalink4 · Multi-Mirror"
+      "tier4_http_composable" -> "HTTP RFC 9530 + HW CRC32C"
+      else -> fallbackName.ifBlank { "HTTP RFC 9530 + HW CRC32C" }
+    }
+
+  /**
+   * Formats Rust `PostChecksumReport.algorithm_used` for Material 3 display badges.
+   */
+  fun formatChecksumAlgorithmLabel(algo: String, zeroReread: Boolean = false): String =
+    when (algo.lowercase(Locale.US)) {
+      "crc32c" -> if (zeroReread) "CRC32C (0ms In-Flight)" else "CRC32C (HW Castagnoli)"
+      "blake3" -> "BLAKE3 (NEON)"
+      "sha256" -> "SHA-256"
+      "sha512" -> "SHA-512"
+      "sha1" -> "SHA-1"
+      "md5" -> "MD5"
+      "crc32" -> "CRC32"
+      "auto" -> "Auto"
+      "none" -> "Disabled"
+      else -> algo.uppercase(Locale.US)
+    }
+
+  /**
+   * Formats verification latency and throughput from Rust `PostChecksumReport`.
+   */
+  fun formatVerificationSpeedSummary(
+    timeMs: Long,
+    throughputMbps: Double,
+    zeroReread: Boolean,
+  ): String {
+    if (zeroReread) {
+      return if (timeMs <= 0L) "Verified in <1 ms · 0-Re-Read" else "Verified in $timeMs ms · 0-Re-Read"
+    }
+    val timePart =
+      if (timeMs >= 1000L) {
+        String.format(Locale.US, "%.2f s", timeMs / 1000.0)
+      } else {
+        "$timeMs ms"
+      }
+    return if (throughputMbps >= 1.0) {
+      val speedPart = String.format(Locale.US, "%,.0f MB/s", throughputMbps)
+      "Verified in $timePart · $speedPart"
+    } else {
+      "Verified in $timePart"
+    }
+  }
+
+  /**
+   * Maps Rust 3-stage auto-repair identifiers to human-readable labels.
+   */
+  fun formatRepairStageLabel(stage: String?): String =
+    when (stage?.lowercase(Locale.US)) {
+      "stage1_pinpoint_tree" -> "Pinpoint Merkle / Piece Repair"
+      "stage2_risk_scored_segments" -> "Risk-Scored Segment Repair"
+      "stage3_delta_probe_bisection" -> "Delta-Probe Bisection"
+      else -> "Auto-Repair"
+    }
+
+  /**
+   * Lightweight visual hint for optional checksum input fields (purely cosmetic UI feedback;
+   * actual parsing and validation are delegated exclusively to Rust).
+   */
+  fun hintChecksumFormatLabel(rawInput: String): String? {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty()) return null
+    val lower = trimmed.lowercase(Locale.US)
+    val prefix = lower.substringBefore(':', "").ifEmpty { lower.substringBefore('=', "") }
+    when (prefix) {
+      "blake3", "b3" -> return "BLAKE3"
+      "sha256", "sha-256" -> return "SHA-256"
+      "sha512", "sha-512" -> return "SHA-512"
+      "sha1", "sha-1" -> return "SHA-1"
+      "md5" -> return "MD5"
+      "crc32c", "crc-32c" -> return "CRC32C"
+      "crc32", "crc-32" -> return "CRC32"
+    }
+    val hexLen = trimmed.filterNot(Char::isWhitespace).length
+    return when (hexLen) {
+      8 -> "CRC32 / CRC32C"
+      32 -> "MD5"
+      40 -> "SHA-1"
+      64 -> "SHA-256 / BLAKE3"
+      128 -> "SHA-512"
+      else -> "Auto-detect in Rust"
+    }
+  }
+}

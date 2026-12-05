@@ -1,0 +1,1196 @@
+pub mod adblock_engine;
+pub mod integrity_engine;
+pub mod media_fetcher;
+pub mod models;
+pub mod network;
+pub mod post_checksum_repair;
+pub mod protocols;
+pub mod segment_engine;
+pub mod storage;
+pub mod torrent_trackers;
+
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jbyteArray, jint, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+use log::{error, info, warn, LevelFilter};
+use parking_lot::RwLock;
+use serde::Deserialize;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+
+use crate::adblock_engine::AdblockManager;
+use crate::integrity_engine::IntegrityHints;
+use crate::media_fetcher::MediaFetcher;
+use crate::models::{
+    now_epoch_secs, AppSettings, BrowserFavorite, ChecksumAlgorithm, DownloadProtocol,
+    DownloadStatus, EngineSnapshot, NetworkType, PieceHashManifest,
+};
+use crate::network::NetworkManager;
+use crate::protocols::{
+    build_ed2k_task, cancel_all_native_tools, fetch_and_cache_favicon, parse_ed2k_uri,
+    Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
+};
+use crate::segment_engine::{CreateTaskRequest, SegmentEngine};
+use crate::storage::StorageDb;
+use crate::torrent_trackers::TrackerManager;
+
+pub struct AppEngine {
+    runtime: Runtime,
+    storage: Arc<StorageDb>,
+    network: Arc<NetworkManager>,
+    segment_engine: Arc<SegmentEngine>,
+    adblock: Arc<AdblockManager>,
+    trackers: Arc<TrackerManager>,
+    media_fetcher: Arc<MediaFetcher>,
+    aria2: Arc<Aria2RpcClient>,
+    settings: Arc<RwLock<AppSettings>>,
+    cache_dir: PathBuf,
+    tools_dir: PathBuf,
+}
+
+static ENGINE: OnceLock<AppEngine> = OnceLock::new();
+
+fn read_jstring(env: &mut JNIEnv, input: &JString) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    env.get_string(input).ok().map(|s| s.into())
+}
+
+fn vec_to_jbyte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
+    match env.byte_array_from_slice(bytes) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EnqueueDownloadPayload {
+    pub id: Option<String>,
+    pub url: String,
+    pub audio_url: Option<String>,
+    pub file_name: Option<String>,
+    pub dest_dir: Option<String>,
+    #[serde(default = "default_protocol_http")]
+    pub protocol: DownloadProtocol,
+    pub max_connections: Option<u8>,
+    #[serde(default)]
+    pub custom_headers: HashMap<String, String>,
+    pub expected_checksum: Option<String>,
+    #[serde(default = "default_algo_none")]
+    pub expected_checksum_algo: ChecksumAlgorithm,
+    pub piece_manifest: Option<PieceHashManifest>,
+    pub torrent_base64: Option<String>,
+    pub blake3_root_hex: Option<String>,
+    pub bao_outboard_base64: Option<String>,
+    pub bt_v2_pieces_root_hex: Option<String>,
+    #[serde(default)]
+    pub bt_v2_leaf_hashes_hex: Vec<String>,
+    pub aich_root_hash: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+}
+
+fn default_protocol_http() -> DownloadProtocol {
+    DownloadProtocol::Http
+}
+
+fn default_algo_none() -> ChecksumAlgorithm {
+    ChecksumAlgorithm::None
+}
+
+// ============================================================================
+// Unified Panic-Safe JNI Bridge for com.oneforall.oneforall.nativebridge.NativeRustBridge
+// ============================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+    cache_dir: JString,
+    tools_dir: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(LevelFilter::Info)
+                .with_tag("OneForAllRust"),
+        );
+
+        if ENGINE.get().is_some() {
+            return 0;
+        }
+
+        let Some(db_str) = read_jstring(&mut env, &db_path) else {
+            return -1;
+        };
+        let Some(cache_str) = read_jstring(&mut env, &cache_dir) else {
+            return -2;
+        };
+        let tools_str = read_jstring(&mut env, &tools_dir).unwrap_or_else(|| cache_str.clone());
+
+        let db_pb = PathBuf::from(&db_str);
+        let cache_pb = PathBuf::from(&cache_str);
+        let tools_pb = PathBuf::from(&tools_str);
+        let _ = std::fs::create_dir_all(&cache_pb);
+
+        let runtime = match RuntimeBuilder::new_multi_thread()
+            .enable_all()
+            .thread_name("oneforall-rust")
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                error!("Tokio runtime init failed: {err}");
+                return -3;
+            }
+        };
+
+        let storage = match StorageDb::open(&db_pb) {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                error!("SQLite open failed: {err}");
+                return -4;
+            }
+        };
+
+        let loaded_settings = storage.load_settings().unwrap_or_default();
+        let network = match runtime.block_on(async { NetworkManager::new(&loaded_settings) }) {
+            Ok(net) => net,
+            Err(err) => {
+                error!("NetworkManager init failed: {err}");
+                return -5;
+            }
+        };
+
+        let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
+        let segment_engine = match SegmentEngine::new(
+            Arc::clone(&storage),
+            Arc::clone(&network),
+            Arc::clone(&settings_lock),
+        ) {
+            Ok(eng) => eng,
+            Err(err) => {
+                error!("SegmentEngine init failed: {err}");
+                return -6;
+            }
+        };
+
+        let adblock = AdblockManager::new(
+            Arc::clone(&storage),
+            &cache_pb,
+            &loaded_settings.adblock_disabled_domains,
+        );
+        let trackers = TrackerManager::new(
+            Arc::clone(&storage),
+            Arc::clone(&settings_lock),
+            &cache_pb,
+        );
+        let media_fetcher = MediaFetcher::new(Arc::clone(&network), &tools_pb);
+        let aria2 = Arc::new(Aria2RpcClient::new(DEFAULT_ARIA2_RPC_PORT, None));
+
+        let app_engine = AppEngine {
+            runtime,
+            storage,
+            network,
+            segment_engine,
+            adblock,
+            trackers,
+            media_fetcher,
+            aria2,
+            settings: settings_lock,
+            cache_dir: cache_pb,
+            tools_dir: tools_pb,
+        };
+
+        let _ = ENGINE.set(app_engine);
+        info!("One for all unified Rust AppEngine initialized");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetSnapshotJson(
+    env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let snapshot = if let Some(app) = ENGINE.get() {
+            let (active_downloads, total_speed_bps) = app.segment_engine.active_summary();
+            let settings = app.settings.read().clone();
+            EngineSnapshot {
+                engine_version: env!("CARGO_PKG_VERSION").to_string(),
+                initialized: true,
+                active_downloads,
+                total_speed_bps,
+                quic_enabled: app.network.is_quic_available(),
+                tor_socks5h_enabled: app.network.is_orbot_enabled(),
+                adblock_rules_loaded: app.adblock.rules_count(),
+                network_generation: app.network.network_generation(),
+                network_type: app.network.network_type(),
+                tasks: app.segment_engine.snapshot_tasks(),
+                settings,
+            }
+        } else {
+            EngineSnapshot {
+                engine_version: env!("CARGO_PKG_VERSION").to_string(),
+                initialized: false,
+                active_downloads: 0,
+                total_speed_bps: 0,
+                quic_enabled: true,
+                tor_socks5h_enabled: false,
+                adblock_rules_loaded: 0,
+                network_generation: 0,
+                network_type: NetworkType::Unknown,
+                tasks: Vec::new(),
+                settings: AppSettings::default(),
+            }
+        };
+
+        match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeEnqueueDownload(
+    mut env: JNIEnv,
+    _class: JClass,
+    request_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw) = read_jstring(&mut env, &request_json) else {
+            return -2;
+        };
+        let Ok(payload) = serde_json::from_str::<EnqueueDownloadPayload>(&raw) else {
+            return -3;
+        };
+
+        let url_trimmed = payload.url.trim();
+        let settings_snap = app.settings.read().clone();
+        let dest_dir = payload
+            .dest_dir
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| settings_snap.default_download_dir.clone());
+
+        // 1. eD2k protocol URI handling
+        if url_trimmed.to_ascii_lowercase().starts_with("ed2k://")
+            || payload.protocol == DownloadProtocol::Ed2k
+        {
+            if !settings_snap.ed2k_enabled {
+                return -10;
+            }
+            let Ok(parsed_ed2k) = parse_ed2k_uri(url_trimmed) else {
+                return -11;
+            };
+            let task = build_ed2k_task(
+                &parsed_ed2k,
+                &dest_dir,
+                payload
+                    .max_connections
+                    .unwrap_or(settings_snap.default_connections),
+            );
+            let _ = app.storage.upsert_task(&task);
+            if let Some(first_mirror) = parsed_ed2k.http_mirrors.first() {
+                let ed2k_hints = IntegrityHints {
+                    aich_root_hash: parsed_ed2k.aich_root_hash.clone(),
+                    mirrors: parsed_ed2k.http_mirrors.clone(),
+                    piece_manifest: task.piece_manifest.clone(),
+                    expected_checksum: task.expected_checksum.clone(),
+                    expected_checksum_algo: Some(task.expected_checksum_algo),
+                    ..IntegrityHints::default()
+                };
+                let req = CreateTaskRequest {
+                    id: Some(task.id),
+                    url: first_mirror.clone(),
+                    file_name: Some(parsed_ed2k.file_name),
+                    dest_dir: Some(dest_dir),
+                    protocol: DownloadProtocol::Ed2k,
+                    max_connections: payload.max_connections,
+                    custom_headers: payload.custom_headers,
+                    expected_checksum: task.expected_checksum,
+                    expected_checksum_algo: task.expected_checksum_algo,
+                    piece_manifest: task.piece_manifest,
+                    integrity_hints: ed2k_hints,
+                };
+                return if app
+                    .segment_engine
+                    .create_and_start_task(app.runtime.handle(), req)
+                    .is_ok()
+                {
+                    0
+                } else {
+                    -12
+                };
+            }
+            return 0;
+        }
+
+        // 2. BitTorrent / Magnet / Aria2 protocol dispatch with automatic tracker injection
+        if url_trimmed.to_ascii_lowercase().starts_with("magnet:?")
+            || payload.protocol == DownloadProtocol::Torrent
+            || payload.protocol == DownloadProtocol::Aria2
+            || payload.torrent_base64.is_some()
+        {
+            let trackers_csv = app.trackers.merged_bt_tracker_csv();
+            let _ = app.aria2.ensure_daemon_running(
+                &app.tools_dir,
+                &dest_dir,
+                &settings_snap,
+                &trackers_csv,
+            );
+            let aria2 = Arc::clone(&app.aria2);
+            let task_id = payload
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("bt_{}", now_epoch_secs()));
+            let uris = vec![url_trimmed.to_string()];
+            let max_conns = payload
+                .max_connections
+                .unwrap_or(settings_snap.default_connections);
+            let torrent_b64 = payload.torrent_base64.clone();
+
+            app.runtime.spawn(async move {
+                let res = if let Some(b64) = torrent_b64 {
+                    aria2
+                        .add_torrent_base64(&task_id, &b64, &dest_dir, &trackers_csv)
+                        .await
+                } else {
+                    aria2
+                        .add_uri(&task_id, &uris, &dest_dir, &trackers_csv, max_conns)
+                        .await
+                };
+                if let Err(err) = res {
+                    warn!("aria2 dispatch warning for {task_id}: {err}");
+                }
+            });
+            return 0;
+        }
+
+        // 3. Adaptive YouTube/Video + Audio pair -> download streams & auto-mux via C++20 ffmpeg
+        if let Some(audio_url) = payload.audio_url.filter(|s| !s.trim().is_empty()) {
+            let base_name = payload
+                .file_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("media_{}.mp4", now_epoch_secs()));
+            let video_tmp = format!("{base_name}.video.part");
+            let audio_tmp = format!("{base_name}.audio.part");
+            let final_out = format!("{}/{}", dest_dir.trim_end_matches('/'), base_name);
+            let video_path = format!("{}/{}", dest_dir.trim_end_matches('/'), video_tmp);
+            let audio_path = format!("{}/{}", dest_dir.trim_end_matches('/'), audio_tmp);
+
+            let v_req = CreateTaskRequest {
+                id: payload.id.clone(),
+                url: url_trimmed.to_string(),
+                file_name: Some(video_tmp),
+                dest_dir: Some(dest_dir.clone()),
+                protocol: payload.protocol,
+                max_connections: payload.max_connections,
+                custom_headers: payload.custom_headers.clone(),
+                expected_checksum: None,
+                expected_checksum_algo: ChecksumAlgorithm::None,
+                piece_manifest: None,
+                integrity_hints: IntegrityHints::default(),
+            };
+            let a_req = CreateTaskRequest {
+                id: None,
+                url: audio_url,
+                file_name: Some(audio_tmp),
+                dest_dir: Some(dest_dir),
+                protocol: payload.protocol,
+                max_connections: Some(4),
+                custom_headers: payload.custom_headers,
+                expected_checksum: None,
+                expected_checksum_algo: ChecksumAlgorithm::None,
+                piece_manifest: None,
+                integrity_hints: IntegrityHints::default(),
+            };
+
+            let Ok(v_task) = app
+                .segment_engine
+                .create_and_start_task(app.runtime.handle(), v_req)
+            else {
+                return -13;
+            };
+            let Ok(a_task) = app
+                .segment_engine
+                .create_and_start_task(app.runtime.handle(), a_req)
+            else {
+                return -14;
+            };
+
+            let engine_ref = Arc::clone(&app.segment_engine);
+            let fetcher_ref = Arc::clone(&app.media_fetcher);
+            let settings_ref = Arc::clone(&app.settings);
+            let v_id = v_task.id;
+            let a_id = a_task.id;
+
+            app.runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let v_done = engine_ref
+                        .snapshot_task(&v_id)
+                        .map(|t| t.status == DownloadStatus::Completed)
+                        .unwrap_or(false);
+                    let a_done = engine_ref
+                        .snapshot_task(&a_id)
+                        .map(|t| t.status == DownloadStatus::Completed)
+                        .unwrap_or(false);
+                    let any_failed = engine_ref
+                        .snapshot_task(&v_id)
+                        .map(|t| t.status == DownloadStatus::Failed)
+                        .unwrap_or(true)
+                        || engine_ref
+                            .snapshot_task(&a_id)
+                            .map(|t| t.status == DownloadStatus::Failed)
+                            .unwrap_or(true);
+                    if any_failed {
+                        break;
+                    }
+                    if v_done && a_done {
+                        let snap = settings_ref.read().clone();
+                        match fetcher_ref
+                            .mux_video_audio_with_ffmpeg(&video_path, &audio_path, &final_out, &snap)
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&video_path);
+                                let _ = std::fs::remove_file(&audio_path);
+                            }
+                            Err(err) => warn!("Auto ffmpeg mux failed: {err}"),
+                        }
+                        break;
+                    }
+                }
+            });
+            return 0;
+        }
+
+        // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot download with 4-Tier Integrity hints
+        let hints = IntegrityHints {
+            blake3_root_hex: payload.blake3_root_hex,
+            bao_outboard_base64: payload.bao_outboard_base64,
+            bt_v2_pieces_root_hex: payload.bt_v2_pieces_root_hex,
+            bt_v2_leaf_hashes_hex: payload.bt_v2_leaf_hashes_hex,
+            aich_root_hash: payload.aich_root_hash,
+            mirrors: payload.mirrors,
+            piece_manifest: payload.piece_manifest.clone(),
+            expected_checksum: payload.expected_checksum.clone(),
+            expected_checksum_algo: Some(payload.expected_checksum_algo),
+        };
+        let req = CreateTaskRequest {
+            id: payload.id,
+            url: url_trimmed.to_string(),
+            file_name: payload.file_name,
+            dest_dir: Some(dest_dir),
+            protocol: payload.protocol,
+            max_connections: payload.max_connections,
+            custom_headers: payload.custom_headers,
+            expected_checksum: payload.expected_checksum,
+            expected_checksum_algo: payload.expected_checksum_algo,
+            piece_manifest: payload.piece_manifest,
+            integrity_hints: hints,
+        };
+
+        match app
+            .segment_engine
+            .create_and_start_task(app.runtime.handle(), req)
+        {
+            Ok(_) => 0,
+            Err(err) => {
+                error!("nativeEnqueueDownload failed: {err}");
+                -4
+            }
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativePauseResume(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return -2;
+        };
+        let Some(task) = app.segment_engine.snapshot_task(&id) else {
+            return -3;
+        };
+
+        let rc = match task.status {
+            DownloadStatus::Downloading | DownloadStatus::Verifying => {
+                app.segment_engine.pause_task(&id)
+            }
+            DownloadStatus::Paused | DownloadStatus::Failed => {
+                app.segment_engine.resume_task(app.runtime.handle(), &id)
+            }
+            DownloadStatus::Completed => Ok(()),
+        };
+        if rc.is_ok() {
+            0
+        } else {
+            -4
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeDeleteTasks(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_ids_json: JString,
+    delete_files: jboolean,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw) = read_jstring(&mut env, &task_ids_json) else {
+            return -2;
+        };
+        let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) else {
+            return -3;
+        };
+        let remove_disk = delete_files == JNI_TRUE;
+        for id in ids {
+            let _ = app.segment_engine.delete_task(&id, remove_disk);
+        }
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateTaskUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    new_url: JString,
+    headers_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return -2;
+        };
+        let Some(url) = read_jstring(&mut env, &new_url) else {
+            return -3;
+        };
+        let headers = read_jstring(&mut env, &headers_json)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok());
+
+        match app
+            .segment_engine
+            .update_task_url(app.runtime.handle(), &id, &url, headers, true)
+        {
+            Ok(_) => 0,
+            Err(err) => {
+                error!("nativeUpdateTaskUrl error: {err}");
+                -4
+            }
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetTaskDetailsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            return std::ptr::null_mut();
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return std::ptr::null_mut();
+        };
+        let Some(task) = app.segment_engine.snapshot_task(&id) else {
+            return std::ptr::null_mut();
+        };
+        match serde_json::to_vec(&task) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetOrbotEnabled(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let flag = enabled == JNI_TRUE;
+        let updated = {
+            let mut s = app.settings.write();
+            s.orbot_enabled = flag;
+            s.clone()
+        };
+        if app.storage.save_settings(&updated).is_err() {
+            return -2;
+        }
+        if app.network.apply_settings(&updated).is_err() {
+            return -3;
+        }
+        info!("Orbot SOCKS5h routing set to enabled={flag}");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeOnNetworkChanged(
+    _env: JNIEnv,
+    _class: JClass,
+    network_type: jint,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let net_type = NetworkType::from_code(network_type);
+        let gen = app.network.notify_network_changed(net_type);
+        info!("QUIC connection migration notified (type={net_type:?}, gen={gen})");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetSettingsJson(
+    env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let settings = ENGINE
+            .get()
+            .map(|app| app.settings.read().clone())
+            .unwrap_or_default();
+        match serde_json::to_vec(&settings) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveSettingsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    settings_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw) = read_jstring(&mut env, &settings_json) else {
+            return -2;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) else {
+            return -3;
+        };
+        parsed.sanitize();
+
+        if app.storage.save_settings(&parsed).is_err() {
+            return -4;
+        }
+        if app.network.apply_settings(&parsed).is_err() {
+            return -5;
+        }
+        app.segment_engine
+            .update_concurrency_limit(parsed.max_concurrent_downloads);
+        app.adblock
+            .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
+        *app.settings.write() = parsed;
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAdblockShouldBlock(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    source_url: JString,
+    resource_type: JString,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        let Some(app) = ENGINE.get() else {
+            return JNI_FALSE;
+        };
+        let Some(req_url) = read_jstring(&mut env, &url) else {
+            return JNI_FALSE;
+        };
+        let src_url = read_jstring(&mut env, &source_url).unwrap_or_default();
+        let res_type = read_jstring(&mut env, &resource_type).unwrap_or_else(|| "other".into());
+        let global_enabled = app.settings.read().adblock_global_enabled;
+
+        if app
+            .adblock
+            .should_block_request(global_enabled, &req_url, &src_url, &res_type)
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAdblockCosmetic(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            return std::ptr::null_mut();
+        };
+        let Some(page_url) = read_jstring(&mut env, &url) else {
+            return std::ptr::null_mut();
+        };
+        let global_enabled = app.settings.read().adblock_global_enabled;
+        let payload = app
+            .adblock
+            .get_cosmetic_resources(global_enabled, &page_url);
+        match serde_json::to_vec(&payload) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetSiteAdblock(
+    mut env: JNIEnv,
+    _class: JClass,
+    domain: JString,
+    enabled: jboolean,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(dom) = read_jstring(&mut env, &domain) else {
+            return -2;
+        };
+        match app
+            .adblock
+            .set_site_adblock_enabled(&dom, enabled == JNI_TRUE)
+        {
+            Ok(updated_disabled) => {
+                app.settings.write().adblock_disabled_domains = updated_disabled;
+                0
+            }
+            Err(_) => -3,
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRefreshAdblockFilters(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let settings_snap = app.settings.read().clone();
+        match app
+            .runtime
+            .block_on(async { app.adblock.refresh_filter_lists(&app.network, &settings_snap).await })
+        {
+            Ok(count) => count as i32,
+            Err(_) => -2,
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeFetchMediaFormats(
+    mut env: JNIEnv,
+    _class: JClass,
+    page_url: JString,
+    sniffed_urls_json: JString,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            return std::ptr::null_mut();
+        };
+        let Some(url) = read_jstring(&mut env, &page_url) else {
+            return std::ptr::null_mut();
+        };
+        let sniffed: Vec<String> = read_jstring(&mut env, &sniffed_urls_json)
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        let settings_snap = app.settings.read().clone();
+
+        let media_res = app.runtime.block_on(async {
+            app.media_fetcher
+                .fetch_media_formats(&url, &sniffed, &settings_snap)
+                .await
+        });
+
+        match serde_json::to_vec(&media_res) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRefreshTrackers(
+    env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            return std::ptr::null_mut();
+        };
+        let summary_res = app
+            .runtime
+            .block_on(async { app.trackers.refresh_all_enabled(&app.network).await });
+
+        match summary_res {
+            Ok(summary) => {
+                // Push updated tracker list into running aria2c daemon if active
+                let csv = app.trackers.merged_bt_tracker_csv();
+                let aria2 = Arc::clone(&app.aria2);
+                app.runtime.spawn(async move {
+                    let _ = aria2.update_global_trackers(&csv).await;
+                });
+                match serde_json::to_vec(&summary) {
+                    Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+                    Err(_) => std::ptr::null_mut(),
+                }
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAddTrackerSub(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(sub_url) = read_jstring(&mut env, &url) else {
+            return -2;
+        };
+        if app.trackers.add_subscription(&sub_url).is_ok() {
+            0
+        } else {
+            -3
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRemoveTrackerSub(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(sub_url) = read_jstring(&mut env, &url) else {
+            return -2;
+        };
+        if app.trackers.remove_subscription(&sub_url).is_ok() {
+            0
+        } else {
+            -3
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeToggleTrackerSub(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    enabled: jboolean,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(sub_url) = read_jstring(&mut env, &url) else {
+            return -2;
+        };
+        if app
+            .trackers
+            .toggle_subscription(&sub_url, enabled == JNI_TRUE)
+            .is_ok()
+        {
+            0
+        } else {
+            -3
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveCustomTrackers(
+    mut env: JNIEnv,
+    _class: JClass,
+    trackers_text: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let raw = read_jstring(&mut env, &trackers_text).unwrap_or_default();
+        if app.trackers.save_custom_trackers(&raw).is_ok() {
+            0
+        } else {
+            -2
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAddFavorite(
+    mut env: JNIEnv,
+    _class: JClass,
+    title: JString,
+    url: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw_url) = read_jstring(&mut env, &url) else {
+            return -2;
+        };
+        let trimmed_url = raw_url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return -3;
+        }
+        let fav_title = read_jstring(&mut env, &title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| trimmed_url.clone());
+
+        let fav_id = format!("fav_{}", now_epoch_secs());
+        let settings_snap = {
+            let mut s = app.settings.write();
+            s.favorites
+                .retain(|f| !f.url.eq_ignore_ascii_case(&trimmed_url));
+            s.favorites.insert(
+                0,
+                BrowserFavorite {
+                    id: fav_id.clone(),
+                    title: fav_title,
+                    url: trimmed_url.clone(),
+                    favicon_path: None,
+                    created_at_epoch: now_epoch_secs(),
+                },
+            );
+            let _ = app.storage.save_settings(&s);
+            s.clone()
+        };
+
+        // Asynchronously fetch and cache site favicon via NetworkManager (honors Orbot)
+        let cache_dir = app.cache_dir.clone();
+        let network = Arc::clone(&app.network);
+        let storage = Arc::clone(&app.storage);
+        let settings_lock = Arc::clone(&app.settings);
+        app.runtime.spawn(async move {
+            if let Some(icon_path) =
+                fetch_and_cache_favicon(&trimmed_url, &cache_dir, &network, &settings_snap).await
+            {
+                let mut s = settings_lock.write();
+                if let Some(fav) = s.favorites.iter_mut().find(|f| f.id == fav_id) {
+                    fav.favicon_path = Some(icon_path);
+                    let _ = storage.save_settings(&s);
+                }
+            }
+        });
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRemoveFavorite(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw_url) = read_jstring(&mut env, &url) else {
+            return -2;
+        };
+        let trimmed = raw_url.trim();
+        let mut s = app.settings.write();
+        s.favorites
+            .retain(|f| !f.url.eq_ignore_ascii_case(trimmed) && f.id != trimmed);
+        if app.storage.save_settings(&s).is_ok() {
+            0
+        } else {
+            -3
+        }
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetExpectedChecksum(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    algo: JString,
+    expected_hex: JString,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        let Some(app) = ENGINE.get() else {
+            return JNI_FALSE;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return JNI_FALSE;
+        };
+        let algo_str = read_jstring(&mut env, &algo).unwrap_or_else(|| "auto".to_string());
+        let Some(hex_str) = read_jstring(&mut env, &expected_hex) else {
+            return JNI_FALSE;
+        };
+
+        match app.segment_engine.set_expected_checksum(
+            app.runtime.handle(),
+            &id,
+            &algo_str,
+            &hex_str,
+        ) {
+            Ok(true) => JNI_TRUE,
+            _ => JNI_FALSE,
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeTriggerChecksumVerifyAndRepair(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        let Some(app) = ENGINE.get() else {
+            return JNI_FALSE;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return JNI_FALSE;
+        };
+
+        match app
+            .segment_engine
+            .trigger_checksum_verify_and_repair(app.runtime.handle(), &id)
+        {
+            Ok(true) => JNI_TRUE,
+            _ => JNI_FALSE,
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeShutdown(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        if let Some(app) = ENGINE.get() {
+            for task in app.segment_engine.snapshot_tasks() {
+                if task.status == DownloadStatus::Downloading
+                    || task.status == DownloadStatus::Verifying
+                {
+                    let _ = app.segment_engine.pause_task(&task.id);
+                }
+            }
+            app.aria2.shutdown_daemon();
+        }
+        cancel_all_native_tools();
+        info!("One for all Rust AppEngine shutdown complete");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}

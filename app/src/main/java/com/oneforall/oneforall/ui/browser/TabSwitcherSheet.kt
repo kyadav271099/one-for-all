@@ -1,0 +1,219 @@
+package com.oneforall.oneforall.ui.browser
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.oneforall.oneforall.R
+
+/**
+ * Multi-tab switcher bottom sheet with horizontal Compose [SwipeToDismissBox] tab removal
+ * and one-tap New Tab creation.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TabSwitcherSheet(
+  tabs: List<BrowserTabState>,
+  activeTabId: String?,
+  onDismiss: () -> Unit,
+  onSelectTab: (String) -> Unit,
+  onCloseTab: (String) -> Unit,
+  onNewTab: () -> Unit,
+) {
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+  ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = sheetState,
+    modifier = Modifier.testTag("tab_switcher_sheet"),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column {
+          Text(
+            text = stringResource(R.string.browser_tabs_title, tabs.size),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text = stringResource(R.string.browser_swipe_close_hint),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        FilledTonalButton(
+          onClick = {
+            onNewTab()
+            onDismiss()
+          },
+          modifier = Modifier.testTag("tab_switcher_new_tab_button"),
+        ) {
+          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(stringResource(R.string.browser_new_tab))
+        }
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      LazyColumn(
+        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        items(items = tabs, key = { it.id }) { tab ->
+          val isActive = tab.id == activeTabId
+          val dismissState = rememberSwipeToDismissBoxState()
+
+          LaunchedEffect(dismissState.currentValue) {
+            if (
+              dismissState.currentValue == SwipeToDismissBoxValue.StartToEnd ||
+                dismissState.currentValue == SwipeToDismissBoxValue.EndToStart
+            ) {
+              onCloseTab(tab.id)
+            }
+          }
+
+          SwipeToDismissBox(
+            state = dismissState,
+            enableDismissFromStartToEnd = true,
+            enableDismissFromEndToStart = true,
+            backgroundContent = {
+              val align =
+                if (dismissState.dismissDirection == SwipeToDismissBoxValue.StartToEnd) {
+                  Alignment.CenterStart
+                } else {
+                  Alignment.CenterEnd
+                }
+              Box(
+                modifier =
+                  Modifier.fillMaxSize()
+                    .clip(MaterialTheme.shapes.medium)
+                    .background(MaterialTheme.colorScheme.errorContainer)
+                    .padding(horizontal = 18.dp),
+                contentAlignment = align,
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.Delete,
+                  contentDescription = stringResource(R.string.action_delete),
+                  tint = MaterialTheme.colorScheme.onErrorContainer,
+                )
+              }
+            },
+            modifier = Modifier.testTag("tab_swipe_item_${tab.id}"),
+          ) {
+            Card(
+              shape = MaterialTheme.shapes.medium,
+              colors =
+                CardDefaults.cardColors(
+                  containerColor =
+                    if (isActive) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+              border =
+                if (isActive) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                else null,
+              modifier =
+                Modifier.fillMaxWidth().clickable {
+                  onSelectTab(tab.id)
+                  onDismiss()
+                },
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = if (tab.isHomePage) Icons.Filled.Home else Icons.Filled.Public,
+                  contentDescription = null,
+                  tint =
+                    if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text =
+                      if (tab.isHomePage) stringResource(R.string.browser_tab_home_title)
+                      else tab.title.ifBlank { tab.url },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  if (!tab.isHomePage && tab.url.isNotBlank()) {
+                    Text(
+                      text = tab.url,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+                IconButton(
+                  onClick = { onCloseTab(tab.id) },
+                  modifier = Modifier.testTag("tab_close_button_${tab.id}"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.action_close),
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

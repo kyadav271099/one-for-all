@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Base configuration for configurable HTTP/HTTPS downloads without relying on the
+        deprecated android:usesCleartextTraffic manifest attribute.
+        Rust's reqwest/quinn engine enforces TLS/QUIC by default and permits plaintext HTTP
+        only when explicitly requested by a user download URL.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!--
+        Explicitly allow cleartext loopback connections for Orbot (Tor SOCKS5/HTTP),
+        local proxy bridges, and native aria2c JSON-RPC supervision.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">::1</domain>
+    </domain-config>
+
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

@@ -1,0 +1,290 @@
+package com.oneforall.oneforall.ui.settings
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.oneforall.oneforall.R
+import com.oneforall.oneforall.nativebridge.AppSettingsDto
+import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
+import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
+
+enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: ImageVector) {
+  DOWNLOAD_ENGINE(
+    R.string.settings_category_engine,
+    R.string.settings_category_engine_desc,
+    Icons.Filled.Download,
+  ),
+  NETWORK_USER_AGENT(
+    R.string.settings_category_network,
+    R.string.settings_category_network_desc,
+    Icons.Filled.Language,
+  ),
+  TORRENT_PROTOCOLS(
+    R.string.settings_category_torrent,
+    R.string.settings_category_torrent_desc,
+    Icons.Filled.Hub,
+  ),
+  BROWSER_ADBLOCK(
+    R.string.settings_category_adblock,
+    R.string.settings_category_adblock_desc,
+    Icons.Filled.Shield,
+  ),
+}
+
+/**
+ * Categorized Settings Hub — never dumps all settings onto one screen.
+ * Each category opens its own focused sub-screen with hardware/gesture BackHandler support.
+ * Zero presets: always reads and persists the user's exact last saved settings via Rust SQLite.
+ */
+@Composable
+fun SettingsHubScreen(
+  snapshot: EngineSnapshotDto,
+  onSelectCategory: (SettingsCategory) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val spacing = LocalOneForAllSpacing.current
+
+  Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+      contentPadding =
+        PaddingValues(
+          horizontal = spacing.screenHorizontal,
+          vertical = spacing.itemGap,
+        ),
+      verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
+    ) {
+      SettingsCategory.entries.forEach { category ->
+        item(key = category.name) {
+          val badgeText =
+            when (category) {
+              SettingsCategory.DOWNLOAD_ENGINE ->
+                when {
+                  snapshot.settings.postChecksumEnabled ->
+                    "${snapshot.settings.defaultConnections} conn • ${
+                      snapshot.settings.postChecksumAlgo.uppercase()
+                    }"
+                  snapshot.settings.adaptiveIntegrityEnabled ->
+                    "${snapshot.settings.defaultConnections} conn • Adaptive"
+                  else -> "${snapshot.settings.defaultConnections} conn"
+                }
+              SettingsCategory.NETWORK_USER_AGENT ->
+                if (snapshot.torSocks5hEnabled) "Orbot ON"
+                else if (snapshot.quicEnabled) "HTTP/3" else "Direct"
+              SettingsCategory.TORRENT_PROTOCOLS -> {
+                val subCount = snapshot.settings.torrentTrackerSubscriptions.size.coerceAtLeast(9)
+                "$subCount feeds"
+              }
+              SettingsCategory.BROWSER_ADBLOCK ->
+                if (snapshot.settings.adblockGlobalEnabled) "Active" else "Off"
+            }
+
+          SettingsCategoryCard(
+            category = category,
+            badgeText = badgeText,
+            onClick = { onSelectCategory(category) },
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsCategoryCard(
+  category: SettingsCategory,
+  badgeText: String,
+  onClick: () -> Unit,
+) {
+  val spacing = LocalOneForAllSpacing.current
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier =
+      Modifier.fillMaxWidth()
+        .testTag("settings_category_${category.name.lowercase()}")
+        .clickable(onClick = onClick),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.size(44.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = category.icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(12.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = stringResource(category.titleRes),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          ) {
+            Text(
+              text = badgeText,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+          text = stringResource(category.descRes),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Icon(
+        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+  }
+}
+
+@Composable
+fun SettingsSubScreenHost(
+  category: SettingsCategory,
+  snapshot: EngineSnapshotDto,
+  isRefreshingTrackers: Boolean,
+  isRefreshingFilters: Boolean,
+  onBack: () -> Unit,
+  onSaveSettings: (AppSettingsDto) -> Unit,
+  onRefreshTrackers: () -> Unit,
+  onAddTrackerSub: (String) -> Unit,
+  onRemoveTrackerSub: (String) -> Unit,
+  onToggleTrackerSub: (String, Boolean) -> Unit,
+  onSaveCustomTrackers: (String) -> Unit,
+  onSetSiteAdblock: (String, Boolean) -> Unit,
+  onRefreshAdblockFilters: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  BackHandler(onBack = onBack)
+
+  Column(modifier = modifier.fillMaxSize()) {
+    Surface(
+      color = MaterialTheme.colorScheme.surface,
+      tonalElevation = 1.dp,
+      modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth().height(spacing.topBarHeight).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        IconButton(
+          onClick = onBack,
+          modifier = Modifier.testTag("settings_sub_back_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = stringResource(R.string.action_back),
+          )
+        }
+        Text(
+          text = stringResource(category.titleRes),
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+
+    when (category) {
+      SettingsCategory.DOWNLOAD_ENGINE ->
+        DownloadEngineSettingsSubScreen(
+          settings = snapshot.settings,
+          onSaveSettings = onSaveSettings,
+        )
+      SettingsCategory.NETWORK_USER_AGENT ->
+        NetworkUserAgentSettingsSubScreen(
+          settings = snapshot.settings,
+          onSaveSettings = onSaveSettings,
+        )
+      SettingsCategory.TORRENT_PROTOCOLS ->
+        TorrentProtocolsSettingsSubScreen(
+          settings = snapshot.settings,
+          isRefreshingTrackers = isRefreshingTrackers,
+          onSaveSettings = onSaveSettings,
+          onRefreshTrackers = onRefreshTrackers,
+          onAddTrackerSub = onAddTrackerSub,
+          onRemoveTrackerSub = onRemoveTrackerSub,
+          onToggleTrackerSub = onToggleTrackerSub,
+          onSaveCustomTrackers = onSaveCustomTrackers,
+        )
+      SettingsCategory.BROWSER_ADBLOCK ->
+        BrowserAdblockSettingsSubScreen(
+          snapshot = snapshot,
+          isRefreshingFilters = isRefreshingFilters,
+          onSaveSettings = onSaveSettings,
+          onSetSiteAdblock = onSetSiteAdblock,
+          onRefreshAdblockFilters = onRefreshAdblockFilters,
+        )
+    }
+  }
+}

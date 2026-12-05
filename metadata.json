@@ -1,0 +1,6 @@
+{
+  "name": "One for all",
+  "description": "Ultra-fast native Android download manager and private browser powered by Rust and C++20 with Material 3 Expressive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
