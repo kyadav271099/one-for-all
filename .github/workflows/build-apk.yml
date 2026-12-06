@@ -39,19 +39,33 @@ jobs:
       - name: Verify JDK 21
         run: java -version
 
-      - name: Set up Android SDK (API 37 + NDK 28.0.13004108 + CMake)
+      - name: Set up Android SDK cmdline-tools & accept licenses
         uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platform-tools
-            build-tools;37.0.0
-            platforms;android-37.0
-            ndk;28.0.13004108
-            cmake;3.31.6
 
-      - name: Configure Android 17 path alias & NDK environment
+      - name: Install Android 17 SDK, NDK 28.0.13004108 & CMake
         run: |
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager)"
+
+          AVAILABLE="$("$SDKMANAGER" --list)"
+          PLATFORM_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^platforms;android-37(\.[0-9]+)?$' | sort -V | head -n 1)"
+          BUILD_TOOLS_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^build-tools;37\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E "^cmake;${CMAKE_VERSION}$" | head -n 1)"
+          if [ -z "$CMAKE_PKG" ]; then
+            CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^cmake;[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          fi
+
+          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37}"
+          BUILD_TOOLS_PKG="${BUILD_TOOLS_PKG:-build-tools;37.0.0}"
+
+          echo "Installing: platform-tools $BUILD_TOOLS_PKG $PLATFORM_PKG ndk;${NDK_VERSION} $CMAKE_PKG"
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "$BUILD_TOOLS_PKG" \
+            "$PLATFORM_PKG" \
+            "ndk;${NDK_VERSION}" \
+            "$CMAKE_PKG"
+
           if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
             ln -sfn "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
           fi
