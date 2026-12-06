@@ -10,6 +10,7 @@ name = "oneforall_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
+rmp = "=0.8.14"
 jni = "0.21"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["http3", "rustls-tls", "socks", "stream", "gzip", "brotli", "json"] }
