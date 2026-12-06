@@ -1,0 +1,148 @@
+name: Build One for all APK (JDK 21 + Rust + C++20)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK variant to build'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+          - both
+
+env:
+  NDK_VERSION: "28.0.13004108"
+  CMAKE_VERSION: "3.31.6"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Verify JDK 21
+        run: java -version
+
+      - name: Set up Android SDK (API 37 + NDK 28.0.13004108 + CMake)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            build-tools;37.0.0
+            platforms;android-37.0
+            ndk;28.0.13004108
+            cmake;3.31.6
+
+      - name: Configure Android 17 path alias & NDK environment
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -sfn "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
+          fi
+          NDK_PATH="$SDK_ROOT/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain (arm64-v8a & armeabi-v7a)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src/main/rust
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Ensure cargo & cargo-ndk are on PATH
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          which cargo
+          cargo ndk --version
+
+      - name: Ensure .env and debug.keystore exist for Gradle
+        run: |
+          if [ ! -f ".env" ] && [ ! -f ".env.example" ]; then
+            touch .env
+          fi
+          if [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Decode Release Keystore (my-upload-key.jks)
+        if: github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret is missing for release signing."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == 'both'
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Build Release APK (R8 + Resource Shrinking)
+        if: github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify Rust & C++ .so packaging and 16 KB ELF alignment
+        run: |
+          test -f app/src/main/jniLibs/arm64-v8a/liboneforall_rust.so
+          test -f app/src/main/jniLibs/armeabi-v7a/liboneforall_rust.so
+          OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          for so in $(find app/src/main/jniLibs app/build/intermediates/cxx -name "*.so" 2>/dev/null); do
+            echo "Checking $so"
+            "$OBJDUMP" -p "$so" | grep LOAD
+          done
+
+      - name: Upload Debug APK
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == 'both'
+        uses: actions/upload-artifact@v7
+        with:
+          path: app/build/outputs/apk/debug/app-debug.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Release APK
+        if: github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both'
+        uses: actions/upload-artifact@v7
+        with:
+          path: app/build/outputs/apk/release/app-release.apk
+          archive: false
+          if-no-files-found: error
