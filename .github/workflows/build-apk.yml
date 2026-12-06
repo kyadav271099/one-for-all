@@ -20,6 +20,7 @@ on:
 env:
   NDK_VERSION: "28.0.13004108"
   CMAKE_VERSION: "3.31.6"
+  RUSTFLAGS: "--cfg reqwest_unstable"
 
 jobs:
   build-apk:
