@@ -70,7 +70,9 @@ jobs:
           workspaces: app/src/main/rust
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Ensure cargo & cargo-ndk are on PATH
         run: |
@@ -135,6 +137,7 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == 'both'
         uses: actions/upload-artifact@v7
         with:
+          name: app-debug.apk
           path: app/build/outputs/apk/debug/app-debug.apk
           archive: false
           if-no-files-found: error
@@ -143,6 +146,7 @@ jobs:
         if: github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both'
         uses: actions/upload-artifact@v7
         with:
+          name: app-release.apk
           path: app/build/outputs/apk/release/app-release.apk
           archive: false
           if-no-files-found: error
