@@ -210,7 +210,7 @@ pub fn extract_expected_from_probe_headers(
 ) -> Vec<ExpectedChecksumSpec> {
     let mut out = Vec::new();
 
-    for digest in &probe.rfc9530_digests {
+    for digest in &probe.digests {
         let algo = ChecksumAlgo::from_hash_algo(digest.algo);
         let expected_hex = hex::encode(&digest.digest_bytes);
         out.push(ExpectedChecksumSpec {
@@ -792,8 +792,11 @@ impl PostChecksumRepairEngine {
         let mut last_hash_outcome = initial_hash;
         let mut last_failure_reason: Option<String> = None;
 
-        let handle = match NativeFileHandle::open_and_preallocate(&ctx.final_path, ctx.total_bytes)
-        {
+        let final_path_str = ctx.final_path.to_string_lossy();
+        let handle = match NativeFileHandle::open_and_preallocate(
+            final_path_str.as_ref(),
+            ctx.total_bytes,
+        ) {
             Ok(h) => Arc::new(h),
             Err(err) => {
                 return PostChecksumOutcome {

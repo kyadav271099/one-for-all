@@ -175,7 +175,7 @@ pub fn mmap_stream_hash_file(
         }
     }
 
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let total_len = file.metadata()?.len();
     let clamped_offset = offset.min(total_len);
     let avail = total_len.saturating_sub(clamped_offset);

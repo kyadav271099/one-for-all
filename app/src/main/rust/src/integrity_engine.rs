@@ -12,7 +12,7 @@ use regex::Regex;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::{Digest as Sha2Digest, Sha256, Sha512};
+use sha2::{Sha256, Sha512};
 use url::Url;
 
 use crate::models::{ChecksumAlgorithm, IntegrityTelemetry, PieceHashManifest};
@@ -270,6 +270,7 @@ pub struct ProbeIntegrityHeaders {
     pub etag: Option<String>,
     pub digests: Vec<ParsedRfc9530Digest>,
     pub cloud_crc32c: Option<u32>,
+    pub cloud_md5: Option<[u8; 16]>,
     pub metalink_url: Option<String>,
     pub bao_outboard_url: Option<String>,
     pub mirror_urls: Vec<String>,
@@ -374,7 +375,8 @@ pub fn parse_probe_integrity_headers(headers: &HeaderMap, base_url: &str) -> Pro
                     .or_else(|| trimmed.strip_prefix("MD5="))
                 {
                     if let Some(bytes) = decode_base64_flexible(b64.trim()) {
-                        if bytes.len() == 16 {
+                        if let Ok(md5_arr) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                            out.cloud_md5 = Some(md5_arr);
                             out.digests.push(ParsedRfc9530Digest {
                                 algo: HashAlgo::Md5,
                                 digest_bytes: bytes,
@@ -383,6 +385,20 @@ pub fn parse_probe_integrity_headers(headers: &HeaderMap, base_url: &str) -> Pro
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 3b. Standard HTTP `Content-MD5` header (base64-encoded 16-byte MD5 digest)
+    if let Some(raw) = headers.get("content-md5").and_then(|v| v.to_str().ok()) {
+        if let Some(bytes) = decode_base64_flexible(raw.trim()) {
+            if let Ok(md5_arr) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                out.cloud_md5 = Some(md5_arr);
+                out.digests.push(ParsedRfc9530Digest {
+                    algo: HashAlgo::Md5,
+                    digest_bytes: bytes,
+                    raw_header_source: "content-md5".to_string(),
+                });
             }
         }
     }

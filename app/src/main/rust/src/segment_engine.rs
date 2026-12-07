@@ -743,7 +743,7 @@ impl SegmentEngine {
             }
 
             *state.started_at.write() = Some(Instant::now());
-            let outcome = engine
+            let outcome = Arc::clone(&engine)
                 .run_download_task(Arc::clone(&state), cancel_rx.clone())
                 .await;
 
@@ -1100,6 +1100,9 @@ impl SegmentEngine {
             PostChecksumStatus::Mismatch | PostChecksumStatus::RepairFailed => report_detail
                 .or(precheck_failure)
                 .or_else(|| Some("Post-download checksum verification failed".to_string())),
+            PostChecksumStatus::AutoRepairing => report_detail
+                .or(precheck_failure)
+                .or_else(|| Some("Post-download auto-repair interrupted before completion".to_string())),
             PostChecksumStatus::Skipped => precheck_failure,
             PostChecksumStatus::Verified | PostChecksumStatus::RepairedAndVerified => None,
         };
