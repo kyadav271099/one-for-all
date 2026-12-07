@@ -452,7 +452,7 @@ pub fn parallel_blake3_file(path: &Path) -> Result<String, StorageError> {
         return Ok(blake3::Hasher::new().finalize().to_hex().to_string());
     }
 
-    let window_cap = (total_len as usize).min(BLAKE3_SLIDING_WINDOW_BYTES).max(1);
+    let window_cap = total_len.min(BLAKE3_SLIDING_WINDOW_BYTES as u64).max(1) as usize;
     let mut window_buf = vec![0u8; window_cap];
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0u64;

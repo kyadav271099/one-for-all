@@ -458,11 +458,13 @@ impl SegmentEngine {
         let trimmed = new_url.trim();
         Url::parse(trimmed).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
 
-        let entry = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
-        let state = Arc::clone(entry.value());
+        let state = {
+            let entry = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+            Arc::clone(entry.value())
+        };
 
         if state.is_running.load(Ordering::Acquire) {
             self.pause_task(task_id)?;
@@ -1117,9 +1119,11 @@ impl SegmentEngine {
         task.status = DownloadStatus::Completed;
         task.completed_at_epoch = Some(now_epoch_secs());
         task.error_message = None;
+        let final_total_bytes = task.total_bytes;
+        let final_downloaded_bytes = task.downloaded_bytes;
         if let Some(first_file) = task.files.first_mut() {
-            first_file.size_bytes = task.total_bytes;
-            first_file.downloaded_bytes = task.downloaded_bytes;
+            first_file.size_bytes = final_total_bytes;
+            first_file.downloaded_bytes = final_downloaded_bytes;
         }
         self.storage.upsert_task(&task)?;
         info!(
