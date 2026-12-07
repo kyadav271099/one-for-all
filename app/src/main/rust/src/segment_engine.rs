@@ -10,27 +10,34 @@ use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{
     HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE,
 };
 use reqwest::{Response, StatusCode};
 use thiserror::Error;
 use tokio::sync::{watch, Semaphore};
 use url::Url;
 
+use crate::hls_downloader::{
+    is_hls_mime, is_hls_url, run_hls_download, HlsProgressSink,
+};
 use crate::integrity_engine::{
     parse_metalink4_xml, parse_probe_integrity_headers, FinalVerificationOutcome, IntegrityEngine,
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::models::{
     now_epoch_secs, AppSettings, ChecksumAlgorithm, DownloadProtocol, DownloadStatus,
-    DownloadTask, IntegrityTelemetry, PieceHashManifest, PostChecksumStatus, SegmentProgress,
-    SegmentStatus, TaskFileEntry, MAX_CONNECTIONS, MIN_CONNECTIONS,
+    DownloadTask, IntegrityTelemetry, PendingMux, PendingMuxStatus, PieceHashManifest,
+    PostChecksumStatus, SegmentProgress, SegmentStatus, TaskFileEntry, MAX_CONNECTIONS,
+    MIN_CONNECTIONS,
 };
 use crate::network::{NetworkError, NetworkManager};
 use crate::post_checksum_repair::{
     parse_expected_checksum_input, ChecksumAlgo, PostChecksumContext, PostChecksumRepairEngine,
     SegmentRiskProfile, SegmentRiskSnapshot,
 };
-use crate::storage::{crc32c_buffer_fast, NativeFileHandle, StorageDb, StorageError};
+use crate::storage::{
+    crc32c_buffer_fast, resolve_writable_download_dir, NativeFileHandle, StorageDb, StorageError,
+};
 
 /// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
 const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KB
@@ -247,6 +254,7 @@ pub struct SegmentEngine {
     network: Arc<NetworkManager>,
     post_repair_engine: Arc<PostChecksumRepairEngine>,
     settings: Arc<RwLock<AppSettings>>,
+    fallback_download_dir: PathBuf,
     tasks: DashMap<String, Arc<TaskState>>,
     concurrency_limit: RwLock<Arc<Semaphore>>,
     next_id_seq: AtomicU64,
@@ -257,6 +265,7 @@ impl SegmentEngine {
         storage: Arc<StorageDb>,
         network: Arc<NetworkManager>,
         settings: Arc<RwLock<AppSettings>>,
+        fallback_download_dir: PathBuf,
     ) -> Result<Arc<Self>, EngineError> {
         let max_conc = settings.read().max_concurrent_downloads.clamp(1, 16) as usize;
         let post_repair_engine = PostChecksumRepairEngine::new(Arc::clone(&network));
@@ -265,6 +274,7 @@ impl SegmentEngine {
             network,
             post_repair_engine,
             settings,
+            fallback_download_dir,
             tasks: DashMap::new(),
             concurrency_limit: RwLock::new(Arc::new(Semaphore::new(max_conc))),
             next_id_seq: AtomicU64::new(1),
@@ -281,6 +291,13 @@ impl SegmentEngine {
             engine.tasks.insert(task.id.clone(), TaskState::new(task, hints));
         }
         Ok(engine)
+    }
+
+    pub fn resolve_writable_dir(&self, preferred: &str) -> Result<(String, bool), EngineError> {
+        Ok(resolve_writable_download_dir(
+            preferred,
+            &self.fallback_download_dir,
+        )?)
     }
 
     fn settings_snapshot(&self) -> AppSettings {
@@ -306,17 +323,31 @@ impl SegmentEngine {
             format!("dl_{}_{}", now_epoch_secs(), seq)
         });
 
-        let file_name = req
+        let effective_protocol = if req.protocol == DownloadProtocol::Hls
+            || is_hls_url(req.url.trim())
+        {
+            DownloadProtocol::Hls
+        } else {
+            req.protocol
+        };
+
+        let mut file_name = req
             .file_name
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| derive_filename_from_url(&parsed));
 
-        let dest_dir = req
+        if effective_protocol == DownloadProtocol::Hls {
+            file_name = normalize_hls_filename(&file_name);
+        }
+
+        let preferred_dir = req
             .dest_dir
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| settings_snap.default_download_dir.clone());
 
-        let final_path = join_download_path(&dest_dir, &file_name);
+        let (resolved_dir, used_fallback) = self.resolve_writable_dir(&preferred_dir)?;
+        let final_path = join_download_path(&resolved_dir, &file_name);
+
         let max_conns = req
             .max_connections
             .unwrap_or(settings_snap.default_connections)
@@ -338,12 +369,22 @@ impl SegmentEngine {
             hints.expected_checksum_algo = Some(expected_algo);
         }
 
+        info!(
+            "Enqueuing download task {} (protocol={:?}, conns={}, fallback_dir={}, path='{}', url='{}')",
+            id,
+            effective_protocol,
+            max_conns,
+            used_fallback,
+            final_path,
+            req.url.trim()
+        );
+
         let task = DownloadTask {
             id: id.clone(),
             name: file_name.clone(),
             url: req.url.trim().to_string(),
             final_path,
-            protocol: req.protocol,
+            protocol: effective_protocol,
             status: DownloadStatus::Downloading,
             total_bytes: 0,
             downloaded_bytes: 0,
@@ -360,6 +401,7 @@ impl SegmentEngine {
             piece_manifest: req.piece_manifest,
             integrity: IntegrityTelemetry::default(),
             post_checksum_report: None,
+            pending_mux: None,
             files: vec![TaskFileEntry {
                 index: 0,
                 relative_path: file_name,
@@ -625,6 +667,80 @@ impl SegmentEngine {
         Ok(true)
     }
 
+    /// Persists pending Android `MediaMuxer` handoff metadata on the primary video task when
+    /// adaptive video + audio tracks both finish and no bundled `ffmpeg` binary is present.
+    pub fn set_pending_mux(
+        &self,
+        task_id: &str,
+        pending_mux: PendingMux,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+        let mut task = state.task.write();
+        task.pending_mux = Some(pending_mux);
+        self.storage.upsert_task(&task)?;
+        Ok(())
+    }
+
+    /// Updates task metadata after Kotlin's `MediaMuxer` (or `ffmpeg`) completes muxing.
+    pub fn mark_mux_finished(
+        &self,
+        task_id: &str,
+        final_output_path: Option<&str>,
+        ok: bool,
+        err_msg: Option<String>,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+        let mut task = state.task.write();
+
+        if let Some(ref mut mux) = task.pending_mux {
+            mux.status = if ok {
+                PendingMuxStatus::Completed
+            } else {
+                PendingMuxStatus::Failed
+            };
+            mux.error_message = err_msg.clone();
+        }
+        if ok {
+            if let Some(out_path) = final_output_path.filter(|s| !s.trim().is_empty()) {
+                task.final_path = out_path.to_string();
+                if let Some(file_name) = Path::new(out_path).file_name().and_then(|n| n.to_str()) {
+                    task.name = file_name.to_string();
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.relative_path = file_name.to_string();
+                    }
+                }
+                if let Ok(meta) = std::fs::metadata(out_path) {
+                    let sz = meta.len();
+                    task.total_bytes = sz;
+                    task.downloaded_bytes = sz;
+                    state.total_downloaded.store(sz, Ordering::Release);
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.size_bytes = sz;
+                        first_file.downloaded_bytes = sz;
+                    }
+                }
+            }
+            task.status = DownloadStatus::Completed;
+            task.error_message = None;
+            info!("Muxing finalized for task {}: '{}'", task.id, task.final_path);
+        } else {
+            let reason = err_msg.unwrap_or_else(|| "Adaptive stream muxing failed".to_string());
+            warn!("Muxing failed for task {}: {}", task.id, reason);
+            task.error_message = Some(reason);
+        }
+
+        self.storage.upsert_task(&task)?;
+        Ok(())
+    }
+
     async fn run_manual_post_verification(self: Arc<Self>, state: Arc<TaskState>) {
         if state
             .is_running
@@ -785,6 +901,12 @@ impl SegmentEngine {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
         let initial_task = state.task.read().clone();
+
+        // Dispatch HLS playlists directly to the native Rust parallel HLS downloader
+        if initial_task.protocol == DownloadProtocol::Hls || is_hls_url(&initial_task.url) {
+            return self.run_hls_task(state, cancel_rx).await;
+        }
+
         let settings = self.settings.read().clone();
         let client = self.network.client_for_url(&initial_task.url)?;
 
@@ -820,11 +942,52 @@ impl SegmentEngine {
                 .await?;
 
             let status = resp.status();
+            info!(
+                "Task {} initial probe HTTP {} for {}",
+                initial_task.id,
+                status.as_u16(),
+                initial_task.url
+            );
             if !status.is_success() {
+                error!(
+                    "Task {} rejected by server with HTTP {} for {}",
+                    initial_task.id,
+                    status.as_u16(),
+                    initial_task.url
+                );
                 return Err(EngineError::InvalidState(format!(
                     "Server returned HTTP {}",
                     status.as_u16()
                 )));
+            }
+
+            // Auto-promote extensionless HLS URLs discovered via Content-Type header
+            let resp_ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if is_hls_mime(resp_ct) {
+                info!(
+                    "Task {} detected HLS Content-Type '{}'; switching to native Rust HLS downloader",
+                    initial_task.id, resp_ct
+                );
+                {
+                    let mut task = state.task.write();
+                    task.protocol = DownloadProtocol::Hls;
+                    let norm_name = normalize_hls_filename(&task.name);
+                    if let Some(parent) = Path::new(&task.final_path).parent() {
+                        task.final_path =
+                            join_download_path(&parent.to_string_lossy(), &norm_name);
+                    }
+                    task.name = norm_name.clone();
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.relative_path = norm_name;
+                    }
+                    let _ = self.storage.upsert_task(&task);
+                }
+                drop(resp);
+                return self.run_hls_task(state, cancel_rx).await;
             }
 
             let probe = inspect_probe_response(&resp);
@@ -916,8 +1079,9 @@ impl SegmentEngine {
             task.integrity = integrity_engine.telemetry_snapshot();
         }
 
-        // Permanent in-place pre-allocation via C++20 fallocate/ftruncate (or Rust fallback)
-        let file_handle = Arc::new(NativeFileHandle::open_and_preallocate(
+        // Permanent in-place pre-allocation via C++20 fallocate/ftruncate (with EACCES fallback)
+        let file_handle = Arc::new(self.open_output_file_with_fallback(
+            &state,
             &final_path,
             total_bytes,
         )?);
@@ -1133,6 +1297,147 @@ impl SegmentEngine {
             task.integrity.active_protocol_name,
             zero_reread_ok || report_zero_reread,
             report_status
+        );
+        Ok(())
+    }
+
+    fn open_output_file_with_fallback(
+        &self,
+        state: &TaskState,
+        preferred_path: &str,
+        total_bytes: u64,
+    ) -> Result<NativeFileHandle, EngineError> {
+        match NativeFileHandle::open_and_preallocate(preferred_path, total_bytes) {
+            Ok(h) => Ok(h),
+            Err(primary_err) => {
+                warn!(
+                    "Opening '{}' failed ({}); retrying in fallback download dir '{}'",
+                    preferred_path,
+                    primary_err,
+                    self.fallback_download_dir.display()
+                );
+                let _ = std::fs::create_dir_all(&self.fallback_download_dir);
+                let file_name = Path::new(preferred_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("download.bin");
+                let fallback_path = join_download_path(
+                    &self.fallback_download_dir.to_string_lossy(),
+                    file_name,
+                );
+                let handle = NativeFileHandle::open_and_preallocate(&fallback_path, total_bytes)?;
+                {
+                    let mut task = state.task.write();
+                    task.final_path = fallback_path.clone();
+                    let _ = self.storage.upsert_task(&task);
+                }
+                info!("Opened output file in fallback storage: '{fallback_path}'");
+                Ok(handle)
+            }
+        }
+    }
+
+    async fn run_hls_task(
+        self: Arc<Self>,
+        state: Arc<TaskState>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(), EngineError> {
+        let initial_task = state.task.read().clone();
+        let settings = self.settings.read().clone();
+
+        // Reset live byte counters when starting an HLS download pass
+        state.total_downloaded.store(0, Ordering::Release);
+
+        let file_handle = Arc::new(self.open_output_file_with_fallback(
+            &state,
+            &initial_task.final_path,
+            0,
+        )?);
+
+        let sink = Arc::new(SegmentHlsSink {
+            state: Arc::clone(&state),
+            storage: Arc::clone(&self.storage),
+        });
+
+        let (checkpoint_stop_tx, mut checkpoint_stop_rx) = watch::channel(false);
+        let cp_engine = Arc::clone(&self);
+        let cp_state = Arc::clone(&state);
+        let cp_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = checkpoint_stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        cp_engine.record_checkpoint_tick(&cp_state);
+                    }
+                }
+            }
+        });
+
+        let hls_res = run_hls_download(
+            Arc::clone(&self.network),
+            settings,
+            &initial_task.url,
+            initial_task.custom_headers.clone(),
+            Arc::clone(&file_handle),
+            initial_task.max_connections,
+            cancel_rx.clone(),
+            sink,
+        )
+        .await;
+
+        let _ = checkpoint_stop_tx.send(true);
+        let _ = cp_handle.await;
+        let _ = file_handle.fsync();
+        self.record_checkpoint_tick(&state);
+        let _ = file_handle.close();
+
+        if *cancel_rx.borrow() {
+            return Ok(());
+        }
+
+        let summary = hls_res.map_err(|err| EngineError::InvalidState(err.to_string()))?;
+
+        // Rename `.ts` -> `.mp4` automatically if stream was fMP4 (init segment + `.m4s`)
+        let mut final_path = state.task.read().final_path.clone();
+        let mut final_name = state.task.read().name.clone();
+        if summary.is_fmp4 && final_path.to_ascii_lowercase().ends_with(".ts") {
+            let mp4_path = format!("{}.mp4", &final_path[..final_path.len() - 3]);
+            if std::fs::rename(&final_path, &mp4_path).is_ok() {
+                final_path = mp4_path;
+                if final_name.to_ascii_lowercase().ends_with(".ts") {
+                    final_name = format!("{}.mp4", &final_name[..final_name.len() - 3]);
+                }
+            }
+        }
+
+        let mut task = state.task.write();
+        task.final_path = final_path;
+        task.name = final_name.clone();
+        task.total_bytes = summary.total_bytes_written;
+        task.downloaded_bytes = summary.total_bytes_written;
+        state
+            .total_downloaded
+            .store(summary.total_bytes_written, Ordering::Release);
+        task.duration_secs = state.current_duration_secs();
+        task.speed_bps = 0;
+        task.segments = state.slots.read().iter().map(|s| s.snapshot()).collect();
+        task.status = DownloadStatus::Completed;
+        task.completed_at_epoch = Some(now_epoch_secs());
+        task.error_message = None;
+        let final_total_bytes = task.total_bytes;
+        let final_downloaded_bytes = task.downloaded_bytes;
+        if let Some(first_file) = task.files.first_mut() {
+            first_file.relative_path = final_name;
+            first_file.size_bytes = final_total_bytes;
+            first_file.downloaded_bytes = final_downloaded_bytes;
+        }
+        self.storage.upsert_task(&task)?;
+        info!(
+            "HLS task {} completed ({} segments, {} bytes, path='{}')",
+            task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
         );
         Ok(())
     }
@@ -1806,3 +2111,137 @@ fn build_initial_slots(
     }
     slots
 }
+
+fn normalize_hls_filename(raw: &str) -> String {
+    let clean = sanitize_filename(raw);
+    let lower = clean.to_ascii_lowercase();
+    if lower.ends_with(".m3u8") {
+        let stem = &clean[..clean.len() - 5];
+        return format!("{}.ts", if stem.is_empty() { "hls_video" } else { stem });
+    }
+    if lower.ends_with(".m3u") {
+        let stem = &clean[..clean.len() - 4];
+        return format!("{}.ts", if stem.is_empty() { "hls_video" } else { stem });
+    }
+    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".mkv") {
+        return clean;
+    }
+    if clean.is_empty() {
+        format!("hls_{}.ts", now_epoch_secs())
+    } else {
+        format!("{clean}.ts")
+    }
+}
+
+struct SegmentHlsSink {
+    state: Arc<TaskState>,
+    storage: Arc<StorageDb>,
+}
+
+impl HlsProgressSink for SegmentHlsSink {
+    fn on_playlist_ready(&self, total_segments: usize, estimated_bytes: u64, worker_count: u8) {
+        let count = worker_count.clamp(1, MAX_CONNECTIONS);
+        let segs_per_slot =
+            ((total_segments as u64).max(1) + u64::from(count) - 1) / u64::from(count);
+        let mut built = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let start = u64::from(idx) * segs_per_slot;
+            let end = start.saturating_add(segs_per_slot).saturating_sub(1);
+            built.push(Arc::new(WorkerSlot::new(idx, start, end)));
+        }
+        *self.state.slots.write() = built.clone();
+
+        let mut task = self.state.task.write();
+        task.max_connections = count;
+        task.supports_range = false;
+        if estimated_bytes > 0 {
+            task.total_bytes = estimated_bytes;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.size_bytes = estimated_bytes;
+            }
+        }
+        task.segments = built.iter().map(|s| s.snapshot()).collect();
+        let _ = self.storage.upsert_task(&task);
+    }
+
+    fn on_worker_status(&self, worker_idx: u8, status: SegmentStatus, last_error: Option<String>) {
+        let slots = self.state.slots.read();
+        if let Some(slot) = slots.get(worker_idx as usize) {
+            slot.set_status(status);
+            if status == SegmentStatus::Completed || status == SegmentStatus::Idle {
+                slot.speed_bps.store(0, Ordering::Release);
+            }
+            if last_error.is_some() {
+                *slot.last_error.write() = last_error;
+            } else if status == SegmentStatus::Active {
+                *slot.last_error.write() = None;
+            }
+        }
+    }
+
+    fn on_worker_bytes(&self, worker_idx: u8, delta_bytes: u64) {
+        if delta_bytes == 0 {
+            return;
+        }
+        let slots = self.state.slots.read();
+        if let Some(slot) = slots.get(worker_idx as usize) {
+            slot.cumulative_written_bytes
+                .fetch_add(delta_bytes, Ordering::AcqRel);
+        }
+        let new_total = self
+            .state
+            .total_downloaded
+            .fetch_add(delta_bytes, Ordering::AcqRel)
+            .saturating_add(delta_bytes);
+        let current_est = self.state.task.read().total_bytes;
+        if current_est > 0 && new_total > current_est {
+            self.state.task.write().total_bytes = new_total;
+        }
+    }
+
+    fn on_worker_retry(&self, worker_idx: u8, err: &str) {
+        let slots = self.state.slots.read();
+        if let Some(slot) = slots.get(worker_idx as usize) {
+            slot.retry_count.fetch_add(1, Ordering::AcqRel);
+            slot.set_status(SegmentStatus::Retrying);
+            *slot.last_error.write() = Some(err.to_string());
+        }
+    }
+
+    fn on_segment_committed(
+        &self,
+        worker_idx: u8,
+        committed_segments: usize,
+        total_segments: usize,
+        total_written_bytes: u64,
+    ) {
+        let slots = self.state.slots.read();
+        if let Some(slot) = slots.get(worker_idx as usize) {
+            let max_span = slot
+                .end_byte
+                .load(Ordering::Acquire)
+                .saturating_sub(slot.start_byte.load(Ordering::Acquire))
+                .saturating_add(1);
+            let prev = slot.downloaded_bytes.load(Ordering::Acquire);
+            let next = prev.saturating_add(1).min(max_span);
+            slot.downloaded_bytes.store(next, Ordering::Release);
+            slot.cursor_byte.store(
+                slot.start_byte.load(Ordering::Acquire).saturating_add(next),
+                Ordering::Release,
+            );
+        }
+        if total_segments > 0 && committed_segments > 0 {
+            let avg_seg_bytes = total_written_bytes / (committed_segments as u64);
+            let projected_total = avg_seg_bytes
+                .saturating_mul(total_segments as u64)
+                .max(total_written_bytes);
+            let mut task = self.state.task.write();
+            task.total_bytes = projected_total;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.size_bytes = projected_total;
+                first_file.downloaded_bytes = total_written_bytes;
+            }
+        }
+    }
+}
+

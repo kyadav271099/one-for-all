@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use adblock::lists::ParseOptions;
 use adblock::request::Request;
 use adblock::Engine as BraveAdblockEngine;
 use dashmap::DashSet;
+use futures_util::future::join_all;
 use log::{info, warn};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -29,8 +31,13 @@ pub const DEFAULT_FILTER_LIST_URLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Automatically re-fetch EasyList / EasyPrivacy / uBlock filter lists when cache is missing
+/// or older than 24 hours.
+const CACHE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+const FILTER_FETCH_TIMEOUT_SECS: u64 = 30;
+
 /// Baseline filter rules bundled directly in binary so AdBlock protects immediately on
-/// cold start before any remote list update completes.
+/// cold start (~1 ms compile) before background EasyList/EasyPrivacy loading completes.
 const BUNDLED_DEFAULT_RULES: &str = r#"
 ! EasyList / EasyPrivacy / uBlock Core Baseline Rules
 ||doubleclick.net^
@@ -130,25 +137,32 @@ pub struct CosmeticPayload {
 }
 
 /// Native Brave `adblock-rust` (MPL-2.0) filter engine with SQLite-backed per-site
-/// persistent whitelist and updatable EasyList/EasyPrivacy/uBlock lists.
+/// persistent whitelist, instant cold-start baseline rules, and automatic non-blocking
+/// background EasyList/EasyPrivacy/uBlock loading & hot-swap.
 pub struct AdblockManager {
     engine: RwLock<BraveAdblockEngine>,
     whitelisted_domains: DashSet<String>,
     rules_count: AtomicU32,
     cache_dir: PathBuf,
+    legacy_cache_dir: PathBuf,
     storage: Arc<StorageDb>,
+    refresh_in_progress: AtomicBool,
 }
 
 impl AdblockManager {
+    /// Initializes instantly with bundled baseline rules (~1 ms, zero cold-start disk/network I/O).
+    /// Call `spawn_background_bootstrap` immediately afterward to load cached EasyList/EasyPrivacy
+    /// lists and auto-download fresh lists in the background without blocking startup.
     pub fn new(
         storage: Arc<StorageDb>,
         cache_dir: &Path,
         initial_disabled_domains: &[String],
     ) -> Arc<Self> {
-        let lists_dir = cache_dir.join("adblock_lists");
-        let _ = std::fs::create_dir_all(&lists_dir);
+        let primary_dir = cache_dir.join("adblock");
+        let legacy_dir = cache_dir.join("adblock_lists");
+        let _ = std::fs::create_dir_all(&primary_dir);
 
-        let (compiled, count) = Self::compile_from_cache_and_bundled(&lists_dir);
+        let (compiled, count) = Self::compile_bundled_only();
 
         let whitelisted = DashSet::new();
         for domain in initial_disabled_domains {
@@ -159,7 +173,7 @@ impl AdblockManager {
         }
 
         info!(
-            "Brave AdBlock engine compiled with {count} rules ({} whitelisted domains)",
+            "Brave AdBlock baseline engine ready with {count} rules ({} whitelisted domains); scheduling background EasyList/EasyPrivacy bootstrap",
             whitelisted.len()
         );
 
@@ -167,13 +181,122 @@ impl AdblockManager {
             engine: RwLock::new(compiled),
             whitelisted_domains: whitelisted,
             rules_count: AtomicU32::new(count),
-            cache_dir: lists_dir,
+            cache_dir: primary_dir,
+            legacy_cache_dir: legacy_dir,
             storage,
+            refresh_in_progress: AtomicBool::new(false),
         })
     }
 
-    fn compile_from_cache_and_bundled(lists_dir: &Path) -> (BraveAdblockEngine, u32) {
-        let mut all_rules: Vec<String> = Vec::with_capacity(2048);
+    /// Spawns a non-blocking background task that:
+    /// 1. Loads any existing cached EasyList/EasyPrivacy/uBlock lists off-thread and hot-swaps.
+    /// 2. If EasyList/EasyPrivacy cache is absent or older than 24h, downloads fresh filter lists
+    ///    via `NetworkManager` (honoring Orbot `socks5h://`), caches them under `cacheDir/adblock/`,
+    ///    compiles on a blocking pool thread, and atomically hot-swaps the active engine.
+    pub fn spawn_background_bootstrap(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        network: Arc<NetworkManager>,
+        settings: Arc<RwLock<AppSettings>>,
+    ) {
+        let manager = Arc::clone(self);
+        rt.spawn(async move {
+            // Step 1: Load already-cached lists from disk off the main thread
+            let primary = manager.cache_dir.clone();
+            let legacy = manager.legacy_cache_dir.clone();
+            let has_cached = Self::has_any_cached_list(&primary, &legacy);
+            if has_cached {
+                let p_clone = primary.clone();
+                let l_clone = legacy.clone();
+                if let Ok((compiled, count)) = tokio::task::spawn_blocking(move || {
+                    Self::compile_from_cache_and_bundled(&p_clone, &l_clone)
+                })
+                .await
+                {
+                    if count > manager.rules_count() {
+                        *manager.engine.write() = compiled;
+                        manager.rules_count.store(count, Ordering::Release);
+                        info!(
+                            "Brave AdBlock loaded cached filter lists in background ({count} rules)"
+                        );
+                    }
+                }
+            }
+
+            // Step 2: Fetch fresh EasyList/EasyPrivacy/uBlock lists if missing or stale (> 24h)
+            if Self::cache_needs_refresh(&primary, &legacy) {
+                let settings_snap = settings.read().clone();
+                info!(
+                    "Brave AdBlock cache missing or stale; downloading EasyList/EasyPrivacy/uBlock in background"
+                );
+                match manager.refresh_filter_lists(&network, &settings_snap).await {
+                    Ok(count) => {
+                        info!("Brave AdBlock background bootstrap active with {count} rules");
+                    }
+                    Err(err) => {
+                        warn!("Brave AdBlock background bootstrap warning: {err}");
+                    }
+                }
+            }
+        });
+    }
+
+    fn has_any_cached_list(primary_dir: &Path, legacy_dir: &Path) -> bool {
+        DEFAULT_FILTER_LIST_URLS.iter().any(|(id, _)| {
+            let fname = format!("{id}.txt");
+            primary_dir.join(&fname).is_file() || legacy_dir.join(&fname).is_file()
+        })
+    }
+
+    fn cache_needs_refresh(primary_dir: &Path, legacy_dir: &Path) -> bool {
+        let now = SystemTime::now();
+        for required_id in ["easylist", "easyprivacy"] {
+            let fname = format!("{required_id}.txt");
+            let candidate = if primary_dir.join(&fname).is_file() {
+                primary_dir.join(&fname)
+            } else if legacy_dir.join(&fname).is_file() {
+                legacy_dir.join(&fname)
+            } else {
+                return true;
+            };
+
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                return true;
+            };
+            if meta.len() < 1024 {
+                return true;
+            }
+            let age_secs = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(CACHE_MAX_AGE_SECS + 1);
+            if age_secs > CACHE_MAX_AGE_SECS {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compile_bundled_only() -> (BraveAdblockEngine, u32) {
+        let mut rules = Vec::with_capacity(128);
+        for line in BUNDLED_DEFAULT_RULES.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('!') {
+                rules.push(trimmed.to_string());
+            }
+        }
+        let count = rules.len().min(u32::MAX as usize) as u32;
+        let engine = BraveAdblockEngine::from_rules(rules, ParseOptions::default());
+        (engine, count)
+    }
+
+    fn compile_from_cache_and_bundled(
+        primary_dir: &Path,
+        legacy_dir: &Path,
+    ) -> (BraveAdblockEngine, u32) {
+        let mut all_rules: Vec<String> = Vec::with_capacity(120_000);
 
         for line in BUNDLED_DEFAULT_RULES.lines() {
             let trimmed = line.trim();
@@ -183,11 +306,23 @@ impl AdblockManager {
         }
 
         for (id, _) in DEFAULT_FILTER_LIST_URLS {
-            let path = lists_dir.join(format!("{id}.txt"));
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            let fname = format!("{id}.txt");
+            let primary_path = primary_dir.join(&fname);
+            let legacy_path = legacy_dir.join(&fname);
+            let chosen = if primary_path.is_file() {
+                primary_path
+            } else if legacy_path.is_file() {
+                legacy_path
+            } else {
+                continue;
+            };
+
+            if let Ok(content) = std::fs::read_to_string(&chosen) {
                 for line in content.lines() {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('!') && !trimmed.starts_with('[')
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with('!')
+                        && !trimmed.starts_with('[')
                     {
                         all_rules.push(trimmed.to_string());
                     }
@@ -297,45 +432,105 @@ impl AdblockManager {
         }
     }
 
-    /// Downloads fresh EasyList / EasyPrivacy / uBlock filter lists via `NetworkManager`
-    /// (honoring Orbot `socks5h://` when Tor is active) and hot-swaps the compiled engine.
+    /// Downloads fresh EasyList / EasyPrivacy / uBlock filter lists concurrently via
+    /// `NetworkManager` (honoring Orbot `socks5h://` when Tor is active), writes them
+    /// atomically to `cacheDir/adblock/`, compiles off-thread, and hot-swaps the engine.
     pub async fn refresh_filter_lists(
         &self,
         network: &NetworkManager,
         settings: &AppSettings,
     ) -> Result<u32, String> {
-        let mut fetched_any = false;
-        for (id, url) in DEFAULT_FILTER_LIST_URLS {
-            let client = match network.client_for_url(url) {
-                Ok(c) => c,
-                Err(err) => {
-                    warn!("Skipping filter list {id}: {err}");
-                    continue;
-                }
-            };
-            let headers = network.build_request_headers(url, settings, &Default::default(), None);
-            match client.get(*url).headers(headers).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(body) = resp.text().await {
-                        if body.len() > 256 {
-                            let target = self.cache_dir.join(format!("{id}.txt"));
-                            if std::fs::write(&target, body.as_bytes()).is_ok() {
-                                fetched_any = true;
-                            }
-                        }
-                    }
-                }
-                Ok(resp) => warn!("Filter list {id} HTTP {}", resp.status().as_u16()),
-                Err(err) => warn!("Filter list {id} fetch error: {err}"),
+        if self
+            .refresh_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(self.rules_count());
+        }
+        struct ResetFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
             }
         }
+        let _reset_guard = ResetFlagGuard(&self.refresh_in_progress);
+
+        let _ = std::fs::create_dir_all(&self.cache_dir);
+
+        let fetch_futs = DEFAULT_FILTER_LIST_URLS.iter().map(|&(id, url)| {
+            let cache_dir = self.cache_dir.clone();
+            let settings_clone = settings.clone();
+            async move {
+                let client = match network.client_for_url(url) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!("Skipping filter list {id}: {err}");
+                        return false;
+                    }
+                };
+                let headers =
+                    network.build_request_headers(url, &settings_clone, &Default::default(), None);
+                let resp_res = tokio::time::timeout(
+                    Duration::from_secs(FILTER_FETCH_TIMEOUT_SECS),
+                    client.get(url).headers(headers).send(),
+                )
+                .await;
+
+                match resp_res {
+                    Ok(Ok(resp)) if resp.status().is_success() => {
+                        if let Ok(body) = resp.text().await {
+                            if body.len() > 256 {
+                                let tmp_path = cache_dir.join(format!("{id}.txt.tmp"));
+                                let final_path = cache_dir.join(format!("{id}.txt"));
+                                if std::fs::write(&tmp_path, body.as_bytes()).is_ok()
+                                    && std::fs::rename(&tmp_path, &final_path).is_ok()
+                                {
+                                    info!(
+                                        "Cached AdBlock filter list '{id}' ({} bytes)",
+                                        body.len()
+                                    );
+                                    return true;
+                                }
+                                let _ = std::fs::remove_file(&tmp_path);
+                            }
+                        }
+                        false
+                    }
+                    Ok(Ok(resp)) => {
+                        warn!("Filter list {id} HTTP {}", resp.status().as_u16());
+                        false
+                    }
+                    Ok(Err(err)) => {
+                        warn!("Filter list {id} fetch error: {err}");
+                        false
+                    }
+                    Err(_) => {
+                        warn!("Filter list {id} timed out after {FILTER_FETCH_TIMEOUT_SECS}s");
+                        false
+                    }
+                }
+            }
+        });
+
+        let results = join_all(fetch_futs).await;
+        let fetched_any = results.into_iter().any(|ok| ok);
 
         if fetched_any {
-            let (compiled, count) = Self::compile_from_cache_and_bundled(&self.cache_dir);
-            *self.engine.write() = compiled;
-            self.rules_count.store(count, Ordering::Release);
-            info!("Refreshed Brave AdBlock engine ({count} rules)");
-            Ok(count)
+            let primary = self.cache_dir.clone();
+            let legacy = self.legacy_cache_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                Self::compile_from_cache_and_bundled(&primary, &legacy)
+            })
+            .await
+            {
+                Ok((compiled, count)) => {
+                    *self.engine.write() = compiled;
+                    self.rules_count.store(count, Ordering::Release);
+                    info!("Refreshed Brave AdBlock engine ({count} rules)");
+                    Ok(count)
+                }
+                Err(err) => Err(format!("AdBlock compile join error: {err}")),
+            }
         } else {
             Ok(self.rules_count())
         }

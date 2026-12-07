@@ -24,6 +24,7 @@ pub fn now_epoch_secs() -> u64 {
 #[serde(rename_all = "snake_case")]
 pub enum DownloadProtocol {
     Http,
+    Hls,
     YouTube,
     Torrent,
     Aria2,
@@ -280,6 +281,54 @@ impl SegmentProgress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingMuxStatus {
+    Pending,
+    Muxing,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingMux {
+    pub video_path: String,
+    pub audio_path: String,
+    pub output_path: String,
+    pub video_task_id: String,
+    pub audio_task_id: String,
+    pub status: PendingMuxStatus,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnqueueResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl EnqueueResponse {
+    pub fn success(task_id: String) -> Self {
+        Self {
+            ok: true,
+            task_id: Some(task_id),
+            error: None,
+        }
+    }
+
+    pub fn failure(err: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            task_id: None,
+            error: Some(err.into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: String,
@@ -309,6 +358,8 @@ pub struct DownloadTask {
     pub integrity: IntegrityTelemetry,
     #[serde(default)]
     pub post_checksum_report: Option<PostChecksumReport>,
+    #[serde(default)]
+    pub pending_mux: Option<PendingMux>,
     #[serde(default)]
     pub files: Vec<TaskFileEntry>,
     #[serde(default)]

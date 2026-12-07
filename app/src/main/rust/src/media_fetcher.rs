@@ -1,26 +1,77 @@
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use futures_util::future::join_all;
 use log::{info, warn};
 use regex::Regex;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use url::Url;
 
+use crate::hls_downloader::{
+    is_hls_mime, is_hls_url, looks_like_m3u8_body, probe_hls_playlist, HlsError,
+};
 use crate::models::AppSettings;
 use crate::network::NetworkManager;
 use crate::protocols::{run_supervised_tool, ProtocolError};
 
-const INNERTUBE_PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_PLAYER_ENDPOINT: &str =
+    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const MEDIA_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SniffedMediaInput {
+    pub url: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+/// Accepts BOTH legacy `["https://..."]` JSON arrays and structured sniffed objects
+/// `[{"url":"...","mime_type":"...","referer":"...","origin":"...","cookie":"...","user_agent":"..."}]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum SniffedMediaEntry {
+    Structured(SniffedMediaInput),
+    RawUrl(String),
+}
+
+impl SniffedMediaEntry {
+    pub fn into_input(self) -> SniffedMediaInput {
+        match self {
+            SniffedMediaEntry::Structured(item) => item,
+            SniffedMediaEntry::RawUrl(url) => SniffedMediaInput {
+                url,
+                ..SniffedMediaInput::default()
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaStreamFormat {
     pub itag: Option<u32>,
     pub url: String,
     pub audio_url: Option<String>,
+    #[serde(default)]
+    pub paired_audio_url: Option<String>,
+    #[serde(default)]
+    pub paired_audio_mime: Option<String>,
+    #[serde(default)]
+    pub paired_audio_bytes: u64,
     pub mime_type: String,
     pub container: String,
     pub quality_label: String,
@@ -34,7 +85,11 @@ pub struct MediaStreamFormat {
     pub has_video: bool,
     pub has_audio: bool,
     pub needs_ffmpeg_mux: bool,
+    #[serde(default)]
+    pub is_hls: bool,
     pub codec: Option<String>,
+    #[serde(default)]
+    pub required_headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,37 +107,53 @@ pub struct MediaFetchResult {
     pub error: Option<String>,
 }
 
+impl MediaFetchResult {
+    fn has_any_streams(&self) -> bool {
+        !self.progressive_streams.is_empty()
+            || !self.adaptive_video_streams.is_empty()
+            || !self.adaptive_audio_streams.is_empty()
+    }
+}
+
+struct CachedMediaEntry {
+    result: MediaFetchResult,
+    cached_at: Instant,
+}
+
+struct InflightGuard<'a> {
+    inflight: &'a DashMap<String, watch::Receiver<bool>>,
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.remove(&self.key);
+        let _ = self.tx.send(true);
+    }
+}
+
 struct InnerTubeClientProfile {
     name: &'static str,
     version: &'static str,
     client_header_id: &'static str,
     user_agent: &'static str,
+    include_third_party_embed: bool,
     extra_client_fields: fn() -> Value,
 }
 
+/// InnerTube client fallback order tuned for zero `LOGIN_REQUIRED` churn:
+/// 1. `IOS` (reliable high-res adaptive streams + HLS/progressive without sign-in)
+/// 2. `TV_EMBEDDED` (`TVHTML5_SIMPLY_EMBEDDED_PLAYER`, strong fallback for age/bot checks)
+/// 3. `WEB`
+/// 4. `ANDROID_VR` (last-resort fallback)
 const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
-    InnerTubeClientProfile {
-        name: "ANDROID_VR",
-        version: "1.61.48",
-        client_header_id: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        extra_client_fields: || {
-            json!({
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "osName": "Android",
-                "osVersion": "12L",
-                "androidSdkVersion": 32,
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
     InnerTubeClientProfile {
         name: "IOS",
         version: "20.10.4",
         client_header_id: "5",
         user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        include_third_party_embed: false,
         extra_client_fields: || {
             json!({
                 "deviceMake": "Apple",
@@ -95,12 +166,45 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
+        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version: "2.0",
+        client_header_id: "85",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        include_third_party_embed: true,
+        extra_client_fields: || {
+            json!({
+                "clientScreen": "EMBED",
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
         name: "WEB",
         version: "2.20250312.01.00",
         client_header_id: "1",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        include_third_party_embed: false,
         extra_client_fields: || {
             json!({
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
+        name: "ANDROID_VR",
+        version: "1.61.48",
+        client_header_id: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        include_third_party_embed: false,
+        extra_client_fields: || {
+            json!({
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
                 "hl": "en",
                 "gl": "US"
             })
@@ -109,10 +213,13 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
 ];
 
 /// Native Rust port of Flow / NewPipeExtractor's direct YouTube InnerTube extraction pipeline
-/// combined with parallel browser-sniffed media HEAD probes and C++20 `yt-dlp`/`ffmpeg` support.
+/// with 10-minute result caching, in-flight request deduplication, native HLS master playlist
+/// quality expansion, captured request headers, and C++20 `yt-dlp`/`ffmpeg` support.
 pub struct MediaFetcher {
     network: Arc<NetworkManager>,
     tools_dir: PathBuf,
+    cache: DashMap<String, CachedMediaEntry>,
+    inflight: DashMap<String, watch::Receiver<bool>>,
 }
 
 impl MediaFetcher {
@@ -120,27 +227,119 @@ impl MediaFetcher {
         Arc::new(Self {
             network,
             tools_dir: tools_dir.to_path_buf(),
+            cache: DashMap::new(),
+            inflight: DashMap::new(),
         })
+    }
+
+    pub fn has_ffmpeg_binary(&self) -> bool {
+        self.tools_dir.join("ffmpeg").is_file()
+    }
+
+    fn get_cached(&self, key: &str) -> Option<MediaFetchResult> {
+        if let Some(entry) = self.cache.get(key) {
+            if entry.cached_at.elapsed() < MEDIA_CACHE_TTL {
+                return Some(entry.result.clone());
+            }
+        }
+        self.cache.remove(key);
+        None
+    }
+
+    fn put_cached(&self, key: String, result: MediaFetchResult) {
+        if !result.has_any_streams() {
+            return;
+        }
+        // Evict expired entries if cache grows above soft cap
+        if self.cache.len() >= MAX_MEDIA_CACHE_ENTRIES {
+            let expired: Vec<String> = self
+                .cache
+                .iter()
+                .filter(|e| e.value().cached_at.elapsed() >= MEDIA_CACHE_TTL)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in expired {
+                self.cache.remove(&k);
+            }
+        }
+        self.cache.insert(
+            key,
+            CachedMediaEntry {
+                result,
+                cached_at: Instant::now(),
+            },
+        );
     }
 
     pub async fn fetch_media_formats(
         &self,
         page_url: &str,
-        sniffed_urls: &[String],
+        sniffed_entries: &[SniffedMediaEntry],
         settings: &AppSettings,
     ) -> MediaFetchResult {
         let trimmed = page_url.trim();
-        if let Some(video_id) = extract_youtube_video_id(trimmed) {
-            if let Some(mut yt_res) = self.fetch_youtube_innertube(trimmed, &video_id, settings).await
+        let yt_video_id = extract_youtube_video_id(trimmed);
+        let cache_key = build_cache_key(trimmed, yt_video_id.as_deref(), sniffed_entries);
+
+        // 1. Fast path: 10-minute in-memory cache hit
+        if let Some(cached) = self.get_cached(&cache_key) {
+            info!("MediaFetcher cache hit for {cache_key}");
+            return cached;
+        }
+
+        // 2. Race-free in-flight coalescing via level-triggered watch::channel
+        loop {
+            if let Some(mut existing_rx) = self.inflight.get(&cache_key).map(|e| e.value().clone())
             {
-                if !yt_res.progressive_streams.is_empty()
-                    || !yt_res.adaptive_video_streams.is_empty()
-                    || !yt_res.adaptive_audio_streams.is_empty()
-                {
+                info!("MediaFetcher coalescing duplicate in-flight request for {cache_key}");
+                let _ = existing_rx.wait_for(|done| *done).await;
+                if let Some(cached) = self.get_cached(&cache_key) {
+                    return cached;
+                }
+                continue;
+            }
+
+            let (tx, rx) = watch::channel(false);
+            let mut acquired = false;
+            self.inflight.entry(cache_key.clone()).or_insert_with(|| {
+                acquired = true;
+                rx
+            });
+
+            if acquired {
+                let _guard = InflightGuard {
+                    inflight: &self.inflight,
+                    key: cache_key.clone(),
+                    tx,
+                };
+                let result = self
+                    .fetch_media_formats_uncached(
+                        trimmed,
+                        yt_video_id.as_deref(),
+                        sniffed_entries,
+                        settings,
+                    )
+                    .await;
+                self.put_cached(cache_key, result.clone());
+                return result;
+            }
+        }
+    }
+
+    async fn fetch_media_formats_uncached(
+        &self,
+        trimmed: &str,
+        yt_video_id: Option<&str>,
+        sniffed_entries: &[SniffedMediaEntry],
+        settings: &AppSettings,
+    ) -> MediaFetchResult {
+        if let Some(video_id) = yt_video_id {
+            if let Some(mut yt_res) = self.fetch_youtube_innertube(trimmed, video_id, settings).await
+            {
+                if yt_res.has_any_streams() {
                     return yt_res;
                 }
-                // Fall back to yt-dlp if InnerTube returned no playable stream URLs
-                if settings.yt_dlp_enabled {
+                if settings.yt_dlp_enabled && self.tools_dir.join("yt-dlp").is_file() {
                     if let Ok(dlp_res) = self.fetch_via_yt_dlp(trimmed, settings).await {
                         return dlp_res;
                     }
@@ -150,36 +349,35 @@ impl MediaFetcher {
             }
         }
 
-        // Non-YouTube path: combine browser-intercepted media URLs + parallel HEAD probes + yt-dlp fallback
-        let mut probed = self.probe_sniffed_urls(trimmed, sniffed_urls, settings).await;
+        // Non-YouTube path: structured browser-sniffed media + native HLS expansion + yt-dlp fallback
+        let mut probed = self
+            .probe_sniffed_entries(trimmed, sniffed_entries, settings)
+            .await;
 
-        if settings.yt_dlp_enabled {
-            let yt_dlp_bin = self.tools_dir.join("yt-dlp");
-            if yt_dlp_bin.exists() {
-                if let Ok(dlp_res) = self.fetch_via_yt_dlp(trimmed, settings).await {
-                    if !dlp_res.title.is_empty() {
-                        probed.title = dlp_res.title;
-                    }
-                    if dlp_res.thumbnail_url.is_some() {
-                        probed.thumbnail_url = dlp_res.thumbnail_url;
-                    }
-                    if dlp_res.duration_secs > 0 {
-                        probed.duration_secs = dlp_res.duration_secs;
-                    }
-                    if dlp_res.author.is_some() {
-                        probed.author = dlp_res.author;
-                    }
-                    merge_unique_streams(&mut probed.progressive_streams, dlp_res.progressive_streams);
-                    merge_unique_streams(
-                        &mut probed.adaptive_video_streams,
-                        dlp_res.adaptive_video_streams,
-                    );
-                    merge_unique_streams(
-                        &mut probed.adaptive_audio_streams,
-                        dlp_res.adaptive_audio_streams,
-                    );
-                    probed.extractor = "sniffed_probe+yt_dlp".to_string();
+        if settings.yt_dlp_enabled && self.tools_dir.join("yt-dlp").is_file() {
+            if let Ok(dlp_res) = self.fetch_via_yt_dlp(trimmed, settings).await {
+                if !dlp_res.title.is_empty() {
+                    probed.title = dlp_res.title;
                 }
+                if dlp_res.thumbnail_url.is_some() {
+                    probed.thumbnail_url = dlp_res.thumbnail_url;
+                }
+                if dlp_res.duration_secs > 0 {
+                    probed.duration_secs = dlp_res.duration_secs;
+                }
+                if dlp_res.author.is_some() {
+                    probed.author = dlp_res.author;
+                }
+                merge_unique_streams(&mut probed.progressive_streams, dlp_res.progressive_streams);
+                merge_unique_streams(
+                    &mut probed.adaptive_video_streams,
+                    dlp_res.adaptive_video_streams,
+                );
+                merge_unique_streams(
+                    &mut probed.adaptive_audio_streams,
+                    dlp_res.adaptive_audio_streams,
+                );
+                probed.extractor = "sniffed_probe+yt_dlp".to_string();
             }
         }
 
@@ -201,11 +399,21 @@ impl MediaFetcher {
                 map.insert("clientVersion".into(), json!(profile.version));
             }
 
+            let mut context_obj = json!({
+                "client": client_obj
+            });
+            if profile.include_third_party_embed {
+                if let Some(ctx_map) = context_obj.as_object_mut() {
+                    ctx_map.insert(
+                        "thirdParty".into(),
+                        json!({ "embedUrl": "https://www.youtube.com/" }),
+                    );
+                }
+            }
+
             let payload = json!({
                 "videoId": video_id,
-                "context": {
-                    "client": client_obj
-                },
+                "context": context_obj,
                 "contentCheckOk": true,
                 "racyCheckOk": true
             });
@@ -216,6 +424,7 @@ impl MediaFetcher {
                 .header("X-YouTube-Client-Name", profile.client_header_id)
                 .header("X-YouTube-Client-Version", profile.version)
                 .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/")
                 .header("Content-Type", "application/json")
                 .json(&payload)
                 .send()
@@ -226,6 +435,11 @@ impl MediaFetcher {
                 continue;
             };
             if !resp.status().is_success() {
+                warn!(
+                    "InnerTube {} returned HTTP {} for {video_id}",
+                    profile.name,
+                    resp.status().as_u16()
+                );
                 continue;
             }
             let Ok(root) = resp.json::<Value>().await else {
@@ -266,6 +480,12 @@ impl MediaFetcher {
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
 
+            // Attach the exact client headers required by YouTube's googlevideo CDN
+            let mut stream_headers = HashMap::new();
+            stream_headers.insert("User-Agent".to_string(), profile.user_agent.to_string());
+            stream_headers.insert("Origin".to_string(), "https://www.youtube.com".to_string());
+            stream_headers.insert("Referer".to_string(), "https://www.youtube.com/".to_string());
+
             let mut progressive = Vec::new();
             let mut adaptive_video = Vec::new();
             let mut adaptive_audio = Vec::new();
@@ -275,7 +495,7 @@ impl MediaFetcher {
                 .and_then(Value::as_array)
             {
                 for item in formats {
-                    if let Some(stream) = parse_innertube_format(item, true, duration_secs) {
+                    if let Some(stream) = parse_innertube_format(item, true, &stream_headers) {
                         progressive.push(stream);
                     }
                 }
@@ -286,11 +506,63 @@ impl MediaFetcher {
                 .and_then(Value::as_array)
             {
                 for item in adaptive {
-                    if let Some(stream) = parse_innertube_format(item, false, duration_secs) {
+                    if let Some(stream) = parse_innertube_format(item, false, &stream_headers) {
                         if stream.has_video {
                             adaptive_video.push(stream);
                         } else if stream.has_audio {
                             adaptive_audio.push(stream);
+                        }
+                    }
+                }
+            }
+
+            // Also inspect iOS HLS manifest URL if InnerTube provided one and progressive is empty
+            if progressive.is_empty() {
+                if let Some(hls_manifest_url) = root
+                    .pointer("/streamingData/hlsManifestUrl")
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    if let Ok(hls_probe) =
+                        probe_hls_playlist(&self.network, hls_manifest_url, &stream_headers, settings)
+                            .await
+                    {
+                        for v in hls_probe.variants {
+                            let est_bytes = if v.estimated_bytes > 0 {
+                                v.estimated_bytes
+                            } else if v.bandwidth_bps > 0 && duration_secs > 0 {
+                                (v.bandwidth_bps / 8).saturating_mul(duration_secs)
+                            } else {
+                                0
+                            };
+                            progressive.push(MediaStreamFormat {
+                                itag: None,
+                                url: v.url,
+                                audio_url: v.audio_url.clone(),
+                                paired_audio_url: v.audio_url,
+                                paired_audio_mime: None,
+                                paired_audio_bytes: 0,
+                                mime_type: "application/vnd.apple.mpegurl".to_string(),
+                                container: if v.is_fmp4 {
+                                    "mp4".to_string()
+                                } else {
+                                    "ts".to_string()
+                                },
+                                quality_label: v.label,
+                                width: v.width,
+                                height: v.height,
+                                fps: v.fps,
+                                bitrate_bps: v.bandwidth_bps,
+                                content_length_bytes: est_bytes,
+                                size_mb: bytes_to_mb(est_bytes),
+                                is_progressive: true,
+                                has_video: true,
+                                has_audio: true,
+                                needs_ffmpeg_mux: false,
+                                is_hls: true,
+                                codec: v.codecs,
+                                required_headers: stream_headers.clone(),
+                            });
                         }
                     }
                 }
@@ -308,7 +580,7 @@ impl MediaFetcher {
             self.fill_missing_sizes(&mut adaptive_audio, duration_secs, settings)
                 .await;
 
-            // Attach best adaptive audio URL to each adaptive video stream for 1-tap ffmpeg muxing
+            // Sort streams cleanly by resolution / fps / bitrate DESC
             adaptive_audio.sort_by(|a, b| b.bitrate_bps.cmp(&a.bitrate_bps));
             adaptive_video.sort_by(|a, b| {
                 b.height
@@ -317,13 +589,16 @@ impl MediaFetcher {
                     .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
                     .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
             });
-            progressive.sort_by(|a, b| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)));
+            progressive.sort_by(|a, b| {
+                b.height
+                    .unwrap_or(0)
+                    .cmp(&a.height.unwrap_or(0))
+                    .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+            });
 
-            let best_audio_url = adaptive_audio.first().map(|a| a.url.clone());
-            for v in &mut adaptive_video {
-                v.audio_url = best_audio_url.clone();
-                v.needs_ffmpeg_mux = best_audio_url.is_some();
-            }
+            // Pair every adaptive video stream (360p-2160p) with best container-matched audio track
+            // (MP4/M4A AAC for MP4 video -> lossless Android MediaMuxer / ffmpeg copy; WebM/Opus for WebM)
+            pair_adaptive_video_with_audio(&mut adaptive_video, &adaptive_audio);
 
             info!(
                 "InnerTube {} extracted {} progressive, {} video, {} audio streams for {}",
@@ -361,7 +636,7 @@ impl MediaFetcher {
         let indices_to_probe: Vec<usize> = streams
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.content_length_bytes == 0 && !s.url.is_empty())
+            .filter(|(_, s)| !s.is_hls && s.content_length_bytes == 0 && !s.url.is_empty())
             .take(8)
             .map(|(i, _)| i)
             .collect();
@@ -369,9 +644,12 @@ impl MediaFetcher {
         if !indices_to_probe.is_empty() {
             let futs = indices_to_probe.iter().map(|&idx| {
                 let url = streams[idx].url.clone();
+                let req_headers = streams[idx].required_headers.clone();
                 let settings_clone = settings.clone();
                 async move {
-                    let size = self.head_content_length(&url, &settings_clone).await;
+                    let size = self
+                        .head_content_length(&url, &req_headers, &settings_clone)
+                        .await;
                     (idx, size)
                 }
             });
@@ -394,45 +672,94 @@ impl MediaFetcher {
         }
     }
 
-    async fn head_content_length(&self, url: &str, settings: &AppSettings) -> Option<u64> {
+    async fn head_content_length(
+        &self,
+        url: &str,
+        extra_headers: &HashMap<String, String>,
+        settings: &AppSettings,
+    ) -> Option<u64> {
         let client = self.network.client_for_url(url).ok()?;
         let headers = self
             .network
-            .build_request_headers(url, settings, &Default::default(), None);
-        let resp = client.head(url).headers(headers).send().await.ok()?;
+            .build_request_headers(url, settings, extra_headers, None);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.head(url).headers(headers).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         resp.headers()
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
     }
 
-    async fn probe_sniffed_urls(
+    async fn probe_sniffed_entries(
         &self,
         page_url: &str,
-        sniffed_urls: &[String],
+        sniffed_entries: &[SniffedMediaEntry],
         settings: &AppSettings,
     ) -> MediaFetchResult {
-        let mut unique = BTreeSet::new();
-        for u in sniffed_urls {
-            let trimmed = u.trim();
-            if is_candidate_media_url(trimmed) {
-                unique.insert(trimmed.to_string());
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut candidates: Vec<SniffedMediaInput> = Vec::new();
+
+        for entry in sniffed_entries {
+            let mut input = entry.clone().into_input();
+            input.url = input.url.trim().to_string();
+            if !(input.url.starts_with("http://") || input.url.starts_with("https://")) {
+                continue;
+            }
+            // Accept ALL explicitly sniffed URLs that have a media/HLS MIME type OR media extension
+            // OR playlist/stream indicators (including extensionless HLS endpoints like vabiou.com).
+            let mime_hint = input.mime_type.as_deref().unwrap_or("");
+            let is_media_hint = is_hls_mime(mime_hint)
+                || mime_hint.to_ascii_lowercase().starts_with("video/")
+                || mime_hint.to_ascii_lowercase().starts_with("audio/")
+                || mime_hint.to_ascii_lowercase().contains("dash+xml");
+            if is_media_hint || is_candidate_media_url(&input.url) || looks_like_stream_endpoint(&input.url)
+            {
+                if seen_urls.insert(input.url.clone()) {
+                    candidates.push(input);
+                }
             }
         }
-        if is_candidate_media_url(page_url) {
-            unique.insert(page_url.to_string());
+
+        if (is_candidate_media_url(page_url) || is_hls_url(page_url))
+            && seen_urls.insert(page_url.to_string())
+        {
+            candidates.push(SniffedMediaInput {
+                url: page_url.to_string(),
+                ..SniffedMediaInput::default()
+            });
         }
 
-        let probe_futs = unique.into_iter().take(24).map(|url| {
+        let probe_futs = candidates.into_iter().take(24).map(|input| {
+            let page_owned = page_url.to_string();
             let settings_clone = settings.clone();
-            async move { self.probe_single_media_url(&url, &settings_clone).await }
+            async move {
+                self.probe_single_sniffed_item(&input, &page_owned, &settings_clone)
+                    .await
+            }
         });
 
         let mut progressive = Vec::new();
         let mut audio = Vec::new();
+        let mut max_duration: u64 = 0;
+        let mut drm_error: Option<String> = None;
+        let mut found_hls = false;
 
-        for maybe_fmt in join_all(probe_futs).await {
-            if let Some(fmt) = maybe_fmt {
+        for outcome in join_all(probe_futs).await {
+            if let Some(err) = outcome.drm_error {
+                drm_error = Some(err);
+            }
+            if outcome.duration_secs > max_duration {
+                max_duration = outcome.duration_secs;
+            }
+            if outcome.was_hls {
+                found_hls = true;
+            }
+            for fmt in outcome.streams {
                 if fmt.has_video {
                     progressive.push(fmt);
                 } else {
@@ -441,43 +768,88 @@ impl MediaFetcher {
             }
         }
 
+        // Deduplicate & sort highest quality first
+        let mut unique_prog = Vec::new();
+        merge_unique_streams(&mut unique_prog, progressive);
+        unique_prog.sort_by(|a, b| {
+            b.height
+                .unwrap_or(0)
+                .cmp(&a.height.unwrap_or(0))
+                .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                .then_with(|| b.content_length_bytes.cmp(&a.content_length_bytes))
+        });
+
+        let mut unique_audio = Vec::new();
+        merge_unique_streams(&mut unique_audio, audio);
+        unique_audio.sort_by(|a, b| b.bitrate_bps.cmp(&a.bitrate_bps));
+
         let fallback_title = Url::parse(page_url)
             .ok()
             .and_then(|u| {
                 u.path_segments()
                     .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
-                    .map(ToString::to_string)
+                    .map(|s| s.to_string())
                     .or_else(|| u.host_str().map(ToString::to_string))
             })
             .unwrap_or_else(|| "Media Download".to_string());
 
+        let extractor = if found_hls {
+            "hls_native_probe".to_string()
+        } else {
+            "sniffed_probe".to_string()
+        };
+
+        let error = if unique_prog.is_empty() && unique_audio.is_empty() {
+            drm_error
+        } else {
+            None
+        };
+
         MediaFetchResult {
             source_url: page_url.to_string(),
-            extractor: "sniffed_probe".to_string(),
+            extractor,
             video_id: None,
             title: fallback_title,
             author: None,
             thumbnail_url: None,
-            duration_secs: 0,
-            progressive_streams: progressive,
+            duration_secs: max_duration,
+            progressive_streams: unique_prog,
             adaptive_video_streams: Vec::new(),
-            adaptive_audio_streams: audio,
-            error: None,
+            adaptive_audio_streams: unique_audio,
+            error,
         }
     }
 
-    async fn probe_single_media_url(
+    async fn probe_single_sniffed_item(
         &self,
-        url: &str,
+        input: &SniffedMediaInput,
+        page_url: &str,
         settings: &AppSettings,
-    ) -> Option<MediaStreamFormat> {
-        let client = self.network.client_for_url(url).ok()?;
+    ) -> SingleProbeOutcome {
+        let req_headers = build_sniffed_headers(input, page_url);
+        let mime_hint = input.mime_type.as_deref().unwrap_or("");
+        let is_obvious_hls = is_hls_url(&input.url) || is_hls_mime(mime_hint);
+
+        if is_obvious_hls {
+            return self
+                .probe_as_hls(&input.url, &req_headers, settings)
+                .await;
+        }
+
+        let Ok(client) = self.network.client_for_url(&input.url) else {
+            return SingleProbeOutcome::empty();
+        };
         let headers = self
             .network
-            .build_request_headers(url, settings, &Default::default(), None);
+            .build_request_headers(&input.url, settings, &req_headers, None);
 
-        let (mime, content_len) = match client.head(url).headers(headers).send().await {
-            Ok(resp) if resp.status().is_success() => {
+        let (mut mime, content_len) = match tokio::time::timeout(
+            Duration::from_secs(10),
+            client.head(&input.url).headers(headers).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => {
                 let m = resp
                     .headers()
                     .get(CONTENT_TYPE)
@@ -496,10 +868,59 @@ impl MediaFetcher {
                     .unwrap_or(0);
                 (m, len)
             }
-            _ => (infer_mime_from_extension(url).to_string(), 0),
+            _ => (
+                if !mime_hint.is_empty() {
+                    mime_hint.to_ascii_lowercase()
+                } else {
+                    infer_mime_from_extension(&input.url).to_string()
+                },
+                0,
+            ),
         };
 
-        let container = infer_container(&mime, url);
+        // Detect extensionless HLS playlists via Content-Type header or small #EXTM3U body peek
+        if is_hls_mime(&mime) {
+            return self
+                .probe_as_hls(&input.url, &req_headers, settings)
+                .await;
+        }
+        if (mime.is_empty()
+            || mime == "application/octet-stream"
+            || mime.starts_with("text/plain"))
+            && (content_len == 0 || content_len <= 512 * 1024)
+        {
+            if let Some(peek_text) = self
+                .peek_small_text_prefix(&input.url, &req_headers, settings)
+                .await
+            {
+                if looks_like_m3u8_body(&peek_text) {
+                    return self
+                        .probe_as_hls(&input.url, &req_headers, settings)
+                        .await;
+                }
+            }
+        }
+
+        if mime.is_empty() {
+            mime = infer_mime_from_extension(&input.url).to_string();
+        }
+        // Reject non-media HTML/JSON/JS pages unless extension matched explicitly
+        if mime.starts_with("text/html")
+            || mime.contains("javascript")
+            || mime.contains("application/json")
+            || mime.starts_with("image/")
+        {
+            return SingleProbeOutcome::empty();
+        }
+        if content_len == 0
+            && !is_candidate_media_url(&input.url)
+            && !mime.starts_with("video/")
+            && !mime.starts_with("audio/")
+        {
+            return SingleProbeOutcome::empty();
+        }
+
+        let container = infer_container(&mime, &input.url);
         let is_audio_only = mime.starts_with("audio/")
             || matches!(container.as_str(), "m4a" | "mp3" | "opus" | "ogg" | "aac");
         let quality_label = match container.as_str() {
@@ -509,29 +930,131 @@ impl MediaFetcher {
             _ => format!("Video ({})", container.to_uppercase()),
         };
 
-        Some(MediaStreamFormat {
-            itag: None,
-            url: url.to_string(),
-            audio_url: None,
-            mime_type: if mime.is_empty() {
-                infer_mime_from_extension(url).to_string()
-            } else {
-                mime
+        SingleProbeOutcome {
+            streams: vec![MediaStreamFormat {
+                itag: None,
+                url: input.url.clone(),
+                audio_url: None,
+                paired_audio_url: None,
+                paired_audio_mime: None,
+                paired_audio_bytes: 0,
+                mime_type: mime,
+                container,
+                quality_label,
+                width: None,
+                height: None,
+                fps: None,
+                bitrate_bps: 0,
+                content_length_bytes: content_len,
+                size_mb: bytes_to_mb(content_len),
+                is_progressive: true,
+                has_video: !is_audio_only,
+                has_audio: true,
+                needs_ffmpeg_mux: false,
+                is_hls: false,
+                codec: None,
+                required_headers: req_headers,
+            }],
+            duration_secs: 0,
+            was_hls: false,
+            drm_error: None,
+        }
+    }
+
+    async fn peek_small_text_prefix(
+        &self,
+        url: &str,
+        req_headers: &HashMap<String, String>,
+        settings: &AppSettings,
+    ) -> Option<String> {
+        let client = self.network.client_for_url(url).ok()?;
+        let headers = self
+            .network
+            .build_request_headers(url, settings, req_headers, Some("bytes=0-1023"));
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.get(url).headers(headers).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let slice = &bytes[..bytes.len().min(1024)];
+        Some(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    async fn probe_as_hls(
+        &self,
+        url: &str,
+        req_headers: &HashMap<String, String>,
+        settings: &AppSettings,
+    ) -> SingleProbeOutcome {
+        match probe_hls_playlist(&self.network, url, req_headers, settings).await {
+            Ok(probe) => {
+                info!(
+                    "Native Rust HLS probe expanded {} variant(s) for {} (duration={:.1}s, fmp4={})",
+                    probe.variants.len(),
+                    url,
+                    probe.total_duration_secs,
+                    probe.is_fmp4
+                );
+                let streams = probe
+                    .variants
+                    .into_iter()
+                    .map(|v| {
+                        let container = if v.is_fmp4 {
+                            "mp4".to_string()
+                        } else {
+                            "ts".to_string()
+                        };
+                        MediaStreamFormat {
+                            itag: None,
+                            url: v.url,
+                            audio_url: v.audio_url.clone(),
+                            paired_audio_url: v.audio_url,
+                            paired_audio_mime: None,
+                            paired_audio_bytes: 0,
+                            mime_type: "application/vnd.apple.mpegurl".to_string(),
+                            container,
+                            quality_label: v.label,
+                            width: v.width,
+                            height: v.height,
+                            fps: v.fps,
+                            bitrate_bps: v.bandwidth_bps,
+                            content_length_bytes: v.estimated_bytes,
+                            size_mb: bytes_to_mb(v.estimated_bytes),
+                            is_progressive: true,
+                            has_video: true,
+                            has_audio: true,
+                            needs_ffmpeg_mux: false,
+                            is_hls: true,
+                            codec: v.codecs,
+                            required_headers: req_headers.clone(),
+                        }
+                    })
+                    .collect();
+
+                SingleProbeOutcome {
+                    streams,
+                    duration_secs: probe.total_duration_secs.round().max(0.0) as u64,
+                    was_hls: true,
+                    drm_error: None,
+                }
+            }
+            Err(HlsError::DrmUnsupported) => SingleProbeOutcome {
+                streams: Vec::new(),
+                duration_secs: 0,
+                was_hls: true,
+                drm_error: Some(HlsError::DrmUnsupported.to_string()),
             },
-            container,
-            quality_label,
-            width: None,
-            height: None,
-            fps: None,
-            bitrate_bps: 0,
-            content_length_bytes: content_len,
-            size_mb: bytes_to_mb(content_len),
-            is_progressive: true,
-            has_video: !is_audio_only,
-            has_audio: true,
-            needs_ffmpeg_mux: false,
-            codec: None,
-        })
+            Err(err) => {
+                warn!("Native Rust HLS probe failed for {url}: {err}");
+                SingleProbeOutcome::empty()
+            }
+        }
     }
 
     async fn fetch_via_yt_dlp(
@@ -558,10 +1081,7 @@ impl MediaFetcher {
         let cleaned_json: String = raw_output
             .lines()
             .filter_map(|line| {
-                let l = line
-                    .strip_prefix("[out] ")
-                    .unwrap_or(line)
-                    .trim();
+                let l = line.strip_prefix("[out] ").unwrap_or(line).trim();
                 if l.starts_with('{') {
                     Some(l)
                 } else {
@@ -633,6 +1153,15 @@ impl MediaFetcher {
                     content_len = (bitrate_bps / 8).saturating_mul(duration_secs);
                 }
 
+                let mut req_headers = HashMap::new();
+                if let Some(hdr_map) = f.get("http_headers").and_then(Value::as_object) {
+                    for (k, v) in hdr_map {
+                        if let Some(vs) = v.as_str() {
+                            req_headers.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                }
+
                 let quality_label = f
                     .get("format_note")
                     .and_then(Value::as_str)
@@ -647,6 +1176,9 @@ impl MediaFetcher {
                         }
                     });
 
+                let protocol_str = f.get("protocol").and_then(Value::as_str).unwrap_or("");
+                let is_hls = protocol_str.contains("m3u8") || is_hls_url(url);
+
                 let stream = MediaStreamFormat {
                     itag: f
                         .get("format_id")
@@ -654,7 +1186,14 @@ impl MediaFetcher {
                         .and_then(|s| s.parse::<u32>().ok()),
                     url: url.to_string(),
                     audio_url: None,
-                    mime_type: infer_mime_from_extension(&format!("file.{ext}")).to_string(),
+                    paired_audio_url: None,
+                    paired_audio_mime: None,
+                    paired_audio_bytes: 0,
+                    mime_type: if is_hls {
+                        "application/vnd.apple.mpegurl".to_string()
+                    } else {
+                        infer_mime_from_extension(&format!("file.{ext}")).to_string()
+                    },
                     container: ext,
                     quality_label,
                     width,
@@ -667,11 +1206,13 @@ impl MediaFetcher {
                     has_video,
                     has_audio,
                     needs_ffmpeg_mux: has_video && !has_audio,
+                    is_hls,
                     codec: Some(if has_video {
                         vcodec.to_string()
                     } else {
                         acodec.to_string()
                     }),
+                    required_headers: req_headers,
                 };
 
                 if stream.is_progressive {
@@ -684,14 +1225,8 @@ impl MediaFetcher {
             }
         }
 
-        let best_audio = adaptive_audio
-            .iter()
-            .max_by_key(|a| a.bitrate_bps)
-            .map(|a| a.url.clone());
-        for v in &mut adaptive_video {
-            v.audio_url = best_audio.clone();
-            v.needs_ffmpeg_mux = best_audio.is_some();
-        }
+        adaptive_audio.sort_by(|a, b| b.bitrate_bps.cmp(&a.bitrate_bps));
+        pair_adaptive_video_with_audio(&mut adaptive_video, &adaptive_audio);
 
         Ok(MediaFetchResult {
             source_url: page_url.to_string(),
@@ -743,6 +1278,145 @@ impl MediaFetcher {
     }
 }
 
+struct SingleProbeOutcome {
+    streams: Vec<MediaStreamFormat>,
+    duration_secs: u64,
+    was_hls: bool,
+    drm_error: Option<String>,
+}
+
+impl SingleProbeOutcome {
+    fn empty() -> Self {
+        Self {
+            streams: Vec::new(),
+            duration_secs: 0,
+            was_hls: false,
+            drm_error: None,
+        }
+    }
+}
+
+fn build_cache_key(
+    page_url: &str,
+    yt_video_id: Option<&str>,
+    sniffed_entries: &[SniffedMediaEntry],
+) -> String {
+    if let Some(vid) = yt_video_id {
+        return format!("yt:{vid}");
+    }
+    let mut urls: Vec<&str> = sniffed_entries
+        .iter()
+        .map(|e| match e {
+            SniffedMediaEntry::Structured(s) => s.url.trim(),
+            SniffedMediaEntry::RawUrl(u) => u.trim(),
+        })
+        .filter(|u| !u.is_empty())
+        .collect();
+    urls.sort_unstable();
+    urls.dedup();
+    format!("page:{page_url}|n:{}|{}", urls.len(), urls.join("|"))
+}
+
+fn build_sniffed_headers(
+    input: &SniffedMediaInput,
+    fallback_page_url: &str,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let referer = input
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = fallback_page_url.trim();
+            if p.starts_with("http://") || p.starts_with("https://") {
+                Some(p)
+            } else {
+                None
+            }
+        });
+    if let Some(r) = referer {
+        map.insert("Referer".to_string(), r.to_string());
+    }
+
+    let origin = input
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            referer.and_then(|r| {
+                Url::parse(r).ok().and_then(|u| {
+                    let host = u.host_str()?;
+                    let mut orig = format!("{}://{host}", u.scheme());
+                    if let Some(port) = u.port() {
+                        orig.push_str(&format!(":{port}"));
+                    }
+                    Some(orig)
+                })
+            })
+        });
+    if let Some(o) = origin {
+        map.insert("Origin".to_string(), o);
+    }
+
+    if let Some(cookie) = input
+        .cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("Cookie".to_string(), cookie.to_string());
+    }
+
+    if let Some(ua) = input
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("User-Agent".to_string(), ua.to_string());
+    }
+
+    map
+}
+
+fn pair_adaptive_video_with_audio(
+    adaptive_video: &mut [MediaStreamFormat],
+    adaptive_audio: &[MediaStreamFormat],
+) {
+    if adaptive_audio.is_empty() {
+        return;
+    }
+
+    let best_mp4_audio = adaptive_audio
+        .iter()
+        .find(|a| a.container == "m4a" || a.mime_type.contains("mp4"));
+    let best_webm_audio = adaptive_audio
+        .iter()
+        .find(|a| a.container == "webm" || a.mime_type.contains("webm"));
+    let best_overall = adaptive_audio.first();
+
+    for v in adaptive_video.iter_mut() {
+        let chosen = if v.container == "mp4" || v.mime_type.contains("mp4") {
+            best_mp4_audio.or(best_overall)
+        } else if v.container == "webm" || v.mime_type.contains("webm") {
+            best_webm_audio.or(best_overall)
+        } else {
+            best_overall
+        };
+
+        if let Some(audio) = chosen {
+            v.audio_url = Some(audio.url.clone());
+            v.paired_audio_url = Some(audio.url.clone());
+            v.paired_audio_mime = Some(audio.mime_type.clone());
+            v.paired_audio_bytes = audio.content_length_bytes;
+            v.needs_ffmpeg_mux = true;
+        }
+    }
+}
+
 pub fn extract_youtube_video_id(url_str: &str) -> Option<String> {
     let parsed = Url::parse(url_str).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -787,7 +1461,7 @@ fn validate_yt_id(candidate: &str) -> Option<String> {
 fn parse_innertube_format(
     item: &Value,
     is_progressive: bool,
-    duration_secs: u64,
+    stream_headers: &HashMap<String, String>,
 ) -> Option<MediaStreamFormat> {
     let url = item.get("url").and_then(Value::as_str)?.to_string();
     if url.is_empty() {
@@ -823,17 +1497,12 @@ fn parse_innertube_format(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    let mut content_length_bytes = item
+    let content_length_bytes = item
         .get("contentLength")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| item.get("contentLength").and_then(Value::as_u64))
         .unwrap_or(0);
-
-    if content_length_bytes == 0 && bitrate_bps > 0 && duration_secs > 0 {
-        // Will be refined by HEAD probe if available; bitrate estimate serves as immediate baseline
-        content_length_bytes = 0;
-    }
 
     let quality_label = item
         .get("qualityLabel")
@@ -853,6 +1522,9 @@ fn parse_innertube_format(
         itag,
         url,
         audio_url: None,
+        paired_audio_url: None,
+        paired_audio_mime: None,
+        paired_audio_bytes: 0,
         mime_type: mime_base,
         container,
         quality_label,
@@ -866,7 +1538,9 @@ fn parse_innertube_format(
         has_video,
         has_audio,
         needs_ffmpeg_mux: has_video && !has_audio,
+        is_hls: false,
         codec,
+        required_headers: stream_headers.clone(),
     })
 }
 
@@ -877,19 +1551,31 @@ fn is_candidate_media_url(url: &str) -> bool {
     }
     let path_part = lower.split('?').next().unwrap_or(&lower);
     [
-        ".m3u8", ".mpd", ".mp4", ".webm", ".m4a", ".mp3", ".opus", ".ogg", ".mkv", ".ts", ".m4v",
-        ".mov", ".aac",
+        ".m3u8", ".m3u", ".mpd", ".mp4", ".webm", ".m4a", ".mp3", ".opus", ".ogg", ".mkv", ".ts",
+        ".m4s", ".m4v", ".mov", ".aac",
     ]
     .iter()
     .any(|ext| path_part.ends_with(ext))
         || lower.contains("mime=video")
         || lower.contains("mime=audio")
+        || is_hls_url(url)
+}
+
+fn looks_like_stream_endpoint(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("playlist")
+        || lower.contains("manifest")
+        || lower.contains("master")
+        || lower.contains("/hls/")
+        || lower.contains("m3u8")
+        || lower.contains("videoplayback")
+        || lower.contains("stream")
 }
 
 fn infer_mime_from_extension(url: &str) -> &'static str {
     let lower = url.to_ascii_lowercase();
     let path_part = lower.split('?').next().unwrap_or(&lower);
-    if path_part.ends_with(".m3u8") {
+    if path_part.ends_with(".m3u8") || path_part.ends_with(".m3u") {
         "application/vnd.apple.mpegurl"
     } else if path_part.ends_with(".mpd") {
         "application/dash+xml"
@@ -903,6 +1589,8 @@ fn infer_mime_from_extension(url: &str) -> &'static str {
         "audio/mpeg"
     } else if path_part.ends_with(".opus") || path_part.ends_with(".ogg") {
         "audio/ogg"
+    } else if path_part.ends_with(".ts") {
+        "video/mp2t"
     } else {
         "video/mp4"
     }
@@ -928,6 +1616,9 @@ fn infer_container(mime: &str, url: &str) -> String {
     }
     if mime.contains("ogg") || path_part.ends_with(".opus") {
         return "opus".to_string();
+    }
+    if mime.contains("mp2t") || path_part.ends_with(".ts") {
+        return "ts".to_string();
     }
     "mp4".to_string()
 }

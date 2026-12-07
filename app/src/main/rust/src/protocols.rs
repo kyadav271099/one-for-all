@@ -775,6 +775,7 @@ pub fn build_ed2k_task(uri: &Ed2kUri, download_dir: &str, max_connections: u8) -
             IntegrityTelemetry::default()
         },
         post_checksum_report: None,
+        pending_mux: None,
         files: vec![TaskFileEntry {
             index: 0,
             relative_path: uri.file_name.clone(),

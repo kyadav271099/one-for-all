@@ -1,4 +1,5 @@
 pub mod adblock_engine;
+pub mod hls_downloader;
 pub mod integrity_engine;
 pub mod media_fetcher;
 pub mod models;
@@ -23,11 +24,13 @@ use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::adblock_engine::AdblockManager;
+use crate::hls_downloader::is_hls_url;
 use crate::integrity_engine::IntegrityHints;
-use crate::media_fetcher::MediaFetcher;
+use crate::media_fetcher::{MediaFetcher, SniffedMediaEntry};
 use crate::models::{
     now_epoch_secs, AppSettings, BrowserFavorite, ChecksumAlgorithm, DownloadProtocol,
-    DownloadStatus, EngineSnapshot, NetworkType, PieceHashManifest,
+    DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux, PendingMuxStatus,
+    PieceHashManifest,
 };
 use crate::network::NetworkManager;
 use crate::protocols::{
@@ -68,11 +71,23 @@ fn vec_to_jbyte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
     }
 }
 
+fn encode_enqueue_response(env: &JNIEnv, resp: EnqueueResponse) -> jbyteArray {
+    match serde_json::to_vec(&resp) {
+        Ok(bytes) => vec_to_jbyte_array(env, &bytes),
+        Err(_) => vec_to_jbyte_array(
+            env,
+            br#"{"ok":false,"error":"Failed to serialize enqueue response"}"#,
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EnqueueDownloadPayload {
     pub id: Option<String>,
     pub url: String,
     pub audio_url: Option<String>,
+    #[serde(default)]
+    pub paired_audio_url: Option<String>,
     pub file_name: Option<String>,
     pub dest_dir: Option<String>,
     #[serde(default = "default_protocol_http")]
@@ -80,6 +95,8 @@ struct EnqueueDownloadPayload {
     pub max_connections: Option<u8>,
     #[serde(default)]
     pub custom_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub required_headers: HashMap<String, String>,
     pub expected_checksum: Option<String>,
     #[serde(default = "default_algo_none")]
     pub expected_checksum_algo: ChecksumAlgorithm,
@@ -168,11 +185,19 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             }
         };
 
+        let fallback_download_dir = db_pb
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&cache_pb)
+            .join("downloads");
+        let _ = std::fs::create_dir_all(&fallback_download_dir);
+
         let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
         let segment_engine = match SegmentEngine::new(
             Arc::clone(&storage),
             Arc::clone(&network),
             Arc::clone(&settings_lock),
+            fallback_download_dir,
         ) {
             Ok(eng) => eng,
             Err(err) => {
@@ -186,6 +211,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             &cache_pb,
             &loaded_settings.adblock_disabled_domains,
         );
+        adblock.spawn_background_bootstrap(
+            runtime.handle(),
+            Arc::clone(&network),
+            Arc::clone(&settings_lock),
+        );
+
         let trackers = TrackerManager::new(
             Arc::clone(&storage),
             Arc::clone(&settings_lock),
@@ -268,43 +299,101 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     mut env: JNIEnv,
     _class: JClass,
     request_json: JString,
-) -> jint {
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
         let Some(app) = ENGINE.get() else {
-            return -1;
+            error!("nativeEnqueueDownload rejected: Rust engine not initialized");
+            return encode_enqueue_response(
+                &env,
+                EnqueueResponse::failure("Rust engine is not initialized"),
+            );
         };
         let Some(raw) = read_jstring(&mut env, &request_json) else {
-            return -2;
+            error!("nativeEnqueueDownload rejected: null or invalid UTF-8 request_json");
+            return encode_enqueue_response(
+                &env,
+                EnqueueResponse::failure("Invalid or null download request JSON"),
+            );
         };
-        let Ok(payload) = serde_json::from_str::<EnqueueDownloadPayload>(&raw) else {
-            return -3;
+        let payload = match serde_json::from_str::<EnqueueDownloadPayload>(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                error!("nativeEnqueueDownload JSON parse error: {err}");
+                return encode_enqueue_response(
+                    &env,
+                    EnqueueResponse::failure(format!("Malformed download request JSON: {err}")),
+                );
+            }
         };
 
         let url_trimmed = payload.url.trim();
+        if url_trimmed.is_empty() && payload.torrent_base64.is_none() {
+            error!("nativeEnqueueDownload rejected: empty URL");
+            return encode_enqueue_response(
+                &env,
+                EnqueueResponse::failure("Download URL cannot be empty"),
+            );
+        }
+
+        let mut merged_headers = payload.required_headers;
+        for (k, v) in payload.custom_headers {
+            merged_headers.insert(k, v);
+        }
+
         let settings_snap = app.settings.read().clone();
-        let dest_dir = payload
+        let preferred_dest_dir = payload
             .dest_dir
             .clone()
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| settings_snap.default_download_dir.clone());
+
+        info!(
+            "nativeEnqueueDownload received (protocol={:?}, headers={}, has_audio={}, url='{}')",
+            payload.protocol,
+            merged_headers.len(),
+            payload.audio_url.is_some() || payload.paired_audio_url.is_some(),
+            url_trimmed
+        );
 
         // 1. eD2k protocol URI handling
         if url_trimmed.to_ascii_lowercase().starts_with("ed2k://")
             || payload.protocol == DownloadProtocol::Ed2k
         {
             if !settings_snap.ed2k_enabled {
-                return -10;
+                error!("nativeEnqueueDownload rejected: eD2k protocol disabled in settings");
+                return encode_enqueue_response(
+                    &env,
+                    EnqueueResponse::failure("eD2k protocol support is disabled in Settings"),
+                );
             }
-            let Ok(parsed_ed2k) = parse_ed2k_uri(url_trimmed) else {
-                return -11;
+            let parsed_ed2k = match parse_ed2k_uri(url_trimmed) {
+                Ok(p) => p,
+                Err(err) => {
+                    error!("nativeEnqueueDownload invalid eD2k URI: {err}");
+                    return encode_enqueue_response(
+                        &env,
+                        EnqueueResponse::failure(format!("Invalid eD2k URI: {err}")),
+                    );
+                }
+            };
+            let resolved_dir = match app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
+                Ok((d, _)) => d,
+                Err(err) => {
+                    error!("nativeEnqueueDownload storage error for eD2k: {err}");
+                    return encode_enqueue_response(
+                        &env,
+                        EnqueueResponse::failure(format!("Download directory error: {err}")),
+                    );
+                }
             };
             let task = build_ed2k_task(
                 &parsed_ed2k,
-                &dest_dir,
+                &resolved_dir,
                 payload
                     .max_connections
                     .unwrap_or(settings_snap.default_connections),
             );
+            let task_id = task.id.clone();
             let _ = app.storage.upsert_task(&task);
             if let Some(first_mirror) = parsed_ed2k.http_mirrors.first() {
                 let ed2k_hints = IntegrityHints {
@@ -316,29 +405,32 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     ..IntegrityHints::default()
                 };
                 let req = CreateTaskRequest {
-                    id: Some(task.id),
+                    id: Some(task_id.clone()),
                     url: first_mirror.clone(),
                     file_name: Some(parsed_ed2k.file_name),
-                    dest_dir: Some(dest_dir),
+                    dest_dir: Some(resolved_dir),
                     protocol: DownloadProtocol::Ed2k,
                     max_connections: payload.max_connections,
-                    custom_headers: payload.custom_headers,
+                    custom_headers: merged_headers,
                     expected_checksum: task.expected_checksum,
                     expected_checksum_algo: task.expected_checksum_algo,
                     piece_manifest: task.piece_manifest,
                     integrity_hints: ed2k_hints,
                 };
-                return if app
+                return match app
                     .segment_engine
                     .create_and_start_task(app.runtime.handle(), req)
-                    .is_ok()
                 {
-                    0
-                } else {
-                    -12
+                    Ok(created) => {
+                        encode_enqueue_response(&env, EnqueueResponse::success(created.id))
+                    }
+                    Err(err) => {
+                        error!("nativeEnqueueDownload eD2k mirror start failed: {err}");
+                        encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()))
+                    }
                 };
             }
-            return 0;
+            return encode_enqueue_response(&env, EnqueueResponse::success(task_id));
         }
 
         // 2. BitTorrent / Magnet / Aria2 protocol dispatch with automatic tracker injection
@@ -347,10 +439,20 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             || payload.protocol == DownloadProtocol::Aria2
             || payload.torrent_base64.is_some()
         {
+            let resolved_dir = match app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
+                Ok((d, _)) => d,
+                Err(err) => {
+                    error!("nativeEnqueueDownload storage error for BitTorrent/aria2: {err}");
+                    return encode_enqueue_response(
+                        &env,
+                        EnqueueResponse::failure(format!("Download directory error: {err}")),
+                    );
+                }
+            };
             let trackers_csv = app.trackers.merged_bt_tracker_csv();
             let _ = app.aria2.ensure_daemon_running(
                 &app.tools_dir,
-                &dest_dir,
+                &resolved_dir,
                 &settings_snap,
                 &trackers_csv,
             );
@@ -359,6 +461,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .id
                 .clone()
                 .unwrap_or_else(|| format!("bt_{}", now_epoch_secs()));
+            let task_id_ret = task_id.clone();
             let uris = vec![url_trimmed.to_string()];
             let max_conns = payload
                 .max_connections
@@ -368,22 +471,40 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             app.runtime.spawn(async move {
                 let res = if let Some(b64) = torrent_b64 {
                     aria2
-                        .add_torrent_base64(&task_id, &b64, &dest_dir, &trackers_csv)
+                        .add_torrent_base64(&task_id, &b64, &resolved_dir, &trackers_csv)
                         .await
                 } else {
                     aria2
-                        .add_uri(&task_id, &uris, &dest_dir, &trackers_csv, max_conns)
+                        .add_uri(&task_id, &uris, &resolved_dir, &trackers_csv, max_conns)
                         .await
                 };
                 if let Err(err) = res {
                     warn!("aria2 dispatch warning for {task_id}: {err}");
                 }
             });
-            return 0;
+            return encode_enqueue_response(&env, EnqueueResponse::success(task_id_ret));
         }
 
-        // 3. Adaptive YouTube/Video + Audio pair -> download streams & auto-mux via C++20 ffmpeg
-        if let Some(audio_url) = payload.audio_url.filter(|s| !s.trim().is_empty()) {
+        // 3. Adaptive YouTube/Video + Audio pair -> download both streams in parallel & mux
+        //    (uses C++20 ffmpeg if installed, otherwise persists PendingMux for Android MediaMuxer)
+        let resolved_audio_url = payload
+            .audio_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| payload.paired_audio_url.filter(|s| !s.trim().is_empty()));
+
+        if let Some(audio_url) = resolved_audio_url {
+            let (resolved_dir, used_fallback) =
+                match app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        error!("nativeEnqueueDownload storage error for adaptive pair: {err}");
+                        return encode_enqueue_response(
+                            &env,
+                            EnqueueResponse::failure(format!("Download directory error: {err}")),
+                        );
+                    }
+                };
+
             let base_name = payload
                 .file_name
                 .clone()
@@ -391,18 +512,16 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .unwrap_or_else(|| format!("media_{}.mp4", now_epoch_secs()));
             let video_tmp = format!("{base_name}.video.part");
             let audio_tmp = format!("{base_name}.audio.part");
-            let final_out = format!("{}/{}", dest_dir.trim_end_matches('/'), base_name);
-            let video_path = format!("{}/{}", dest_dir.trim_end_matches('/'), video_tmp);
-            let audio_path = format!("{}/{}", dest_dir.trim_end_matches('/'), audio_tmp);
+            let final_out = format!("{}/{}", resolved_dir.trim_end_matches('/'), base_name);
 
             let v_req = CreateTaskRequest {
                 id: payload.id.clone(),
                 url: url_trimmed.to_string(),
                 file_name: Some(video_tmp),
-                dest_dir: Some(dest_dir.clone()),
+                dest_dir: Some(resolved_dir.clone()),
                 protocol: payload.protocol,
                 max_connections: payload.max_connections,
-                custom_headers: payload.custom_headers.clone(),
+                custom_headers: merged_headers.clone(),
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
                 piece_manifest: None,
@@ -410,79 +529,151 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             };
             let a_req = CreateTaskRequest {
                 id: None,
-                url: audio_url,
+                url: audio_url.trim().to_string(),
                 file_name: Some(audio_tmp),
-                dest_dir: Some(dest_dir),
+                dest_dir: Some(resolved_dir),
                 protocol: payload.protocol,
                 max_connections: Some(4),
-                custom_headers: payload.custom_headers,
+                custom_headers: merged_headers,
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
                 piece_manifest: None,
                 integrity_hints: IntegrityHints::default(),
             };
 
-            let Ok(v_task) = app
+            let v_task = match app
                 .segment_engine
                 .create_and_start_task(app.runtime.handle(), v_req)
-            else {
-                return -13;
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    error!("nativeEnqueueDownload failed creating adaptive video task: {err}");
+                    return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
+                }
             };
-            let Ok(a_task) = app
+            let a_task = match app
                 .segment_engine
                 .create_and_start_task(app.runtime.handle(), a_req)
-            else {
-                return -14;
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    error!("nativeEnqueueDownload failed creating adaptive audio task: {err}");
+                    let _ = app.segment_engine.pause_task(&v_task.id);
+                    return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
+                }
             };
+
+            info!(
+                "Enqueued adaptive pair: video_task={} audio_task={} out='{}' (fallback_dir={})",
+                v_task.id, a_task.id, final_out, used_fallback
+            );
 
             let engine_ref = Arc::clone(&app.segment_engine);
             let fetcher_ref = Arc::clone(&app.media_fetcher);
             let settings_ref = Arc::clone(&app.settings);
-            let v_id = v_task.id;
-            let a_id = a_task.id;
+            let v_id = v_task.id.clone();
+            let a_id = a_task.id.clone();
 
             app.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    let v_done = engine_ref
-                        .snapshot_task(&v_id)
+                    let v_snap = engine_ref.snapshot_task(&v_id);
+                    let a_snap = engine_ref.snapshot_task(&a_id);
+                    let v_done = v_snap
+                        .as_ref()
                         .map(|t| t.status == DownloadStatus::Completed)
                         .unwrap_or(false);
-                    let a_done = engine_ref
-                        .snapshot_task(&a_id)
+                    let a_done = a_snap
+                        .as_ref()
                         .map(|t| t.status == DownloadStatus::Completed)
                         .unwrap_or(false);
-                    let any_failed = engine_ref
-                        .snapshot_task(&v_id)
+                    let any_failed = v_snap
+                        .as_ref()
                         .map(|t| t.status == DownloadStatus::Failed)
                         .unwrap_or(true)
-                        || engine_ref
-                            .snapshot_task(&a_id)
+                        || a_snap
+                            .as_ref()
                             .map(|t| t.status == DownloadStatus::Failed)
                             .unwrap_or(true);
                     if any_failed {
+                        warn!(
+                            "Adaptive mux watcher exiting: video_task={} or audio_task={} failed/removed",
+                            v_id, a_id
+                        );
                         break;
                     }
                     if v_done && a_done {
-                        let snap = settings_ref.read().clone();
-                        match fetcher_ref
-                            .mux_video_audio_with_ffmpeg(&video_path, &audio_path, &final_out, &snap)
-                            .await
-                        {
-                            Ok(()) => {
-                                let _ = std::fs::remove_file(&video_path);
-                                let _ = std::fs::remove_file(&audio_path);
+                        let actual_v_path = v_snap
+                            .map(|t| t.final_path)
+                            .unwrap_or_default();
+                        let actual_a_path = a_snap
+                            .map(|t| t.final_path)
+                            .unwrap_or_default();
+
+                        if fetcher_ref.has_ffmpeg_binary() {
+                            let snap = settings_ref.read().clone();
+                            match fetcher_ref
+                                .mux_video_audio_with_ffmpeg(
+                                    &actual_v_path,
+                                    &actual_a_path,
+                                    &final_out,
+                                    &snap,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = std::fs::remove_file(&actual_v_path);
+                                    let _ = std::fs::remove_file(&actual_a_path);
+                                    let _ = engine_ref.mark_mux_finished(
+                                        &v_id,
+                                        Some(&final_out),
+                                        true,
+                                        None,
+                                    );
+                                    break;
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "Auto ffmpeg mux failed ({err}); falling back to Android MediaMuxer handoff"
+                                    );
+                                }
                             }
-                            Err(err) => warn!("Auto ffmpeg mux failed: {err}"),
+                        }
+
+                        // Persist PendingMux metadata so Kotlin's Android MediaMuxer glue muxes cleanly
+                        let pending = PendingMux {
+                            video_path: actual_v_path.clone(),
+                            audio_path: actual_a_path.clone(),
+                            output_path: final_out.clone(),
+                            video_task_id: v_id.clone(),
+                            audio_task_id: a_id.clone(),
+                            status: PendingMuxStatus::Pending,
+                            error_message: None,
+                        };
+                        if let Err(err) = engine_ref.set_pending_mux(&v_id, pending) {
+                            error!("Failed persisting pending_mux for {v_id}: {err}");
+                        } else {
+                            info!(
+                                "Marked task {} ready for Android MediaMuxer handoff: video='{}' + audio='{}' -> '{}'",
+                                v_id, actual_v_path, actual_a_path, final_out
+                            );
                         }
                         break;
                     }
                 }
             });
-            return 0;
+            return encode_enqueue_response(&env, EnqueueResponse::success(v_task.id));
         }
 
-        // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot download with 4-Tier Integrity hints
+        // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
+        let effective_protocol = if payload.protocol == DownloadProtocol::Hls
+            || is_hls_url(url_trimmed)
+        {
+            DownloadProtocol::Hls
+        } else {
+            payload.protocol
+        };
+
         let hints = IntegrityHints {
             blake3_root_hex: payload.blake3_root_hex,
             bao_outboard_base64: payload.bao_outboard_base64,
@@ -498,10 +689,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             id: payload.id,
             url: url_trimmed.to_string(),
             file_name: payload.file_name,
-            dest_dir: Some(dest_dir),
-            protocol: payload.protocol,
+            dest_dir: Some(preferred_dest_dir),
+            protocol: effective_protocol,
             max_connections: payload.max_connections,
-            custom_headers: payload.custom_headers,
+            custom_headers: merged_headers,
             expected_checksum: payload.expected_checksum,
             expected_checksum_algo: payload.expected_checksum_algo,
             piece_manifest: payload.piece_manifest,
@@ -512,15 +703,24 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .segment_engine
             .create_and_start_task(app.runtime.handle(), req)
         {
-            Ok(_) => 0,
+            Ok(task) => {
+                info!(
+                    "nativeEnqueueDownload started task {} (protocol={:?}, path='{}')",
+                    task.id, task.protocol, task.final_path
+                );
+                encode_enqueue_response(&env, EnqueueResponse::success(task.id))
+            }
             Err(err) => {
                 error!("nativeEnqueueDownload failed: {err}");
-                -4
+                encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()))
             }
         }
     }));
 
-    result.unwrap_or(-99)
+    result.unwrap_or_else(|_| {
+        error!("nativeEnqueueDownload caught unexpected Rust panic");
+        std::ptr::null_mut()
+    })
 }
 
 #[no_mangle]
@@ -873,8 +1073,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let Some(url) = read_jstring(&mut env, &page_url) else {
             return std::ptr::null_mut();
         };
-        let sniffed: Vec<String> = read_jstring(&mut env, &sniffed_urls_json)
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        // Accepts BOTH legacy `["https://..."]` and structured `[{"url":...,"referer":...}]`
+        let sniffed: Vec<SniffedMediaEntry> = read_jstring(&mut env, &sniffed_urls_json)
+            .and_then(|s| serde_json::from_str::<Vec<SniffedMediaEntry>>(&s).ok())
             .unwrap_or_default();
         let settings_snap = app.settings.read().clone();
 
@@ -1169,6 +1370,41 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCompleteMux(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    output_path: JString,
+    success: jboolean,
+    error_msg: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return -2;
+        };
+        let out_opt = read_jstring(&mut env, &output_path).filter(|s| !s.trim().is_empty());
+        let err_opt = read_jstring(&mut env, &error_msg).filter(|s| !s.trim().is_empty());
+        let ok = success == JNI_TRUE;
+
+        match app
+            .segment_engine
+            .mark_mux_finished(&id, out_opt.as_deref(), ok, err_opt)
+        {
+            Ok(()) => 0,
+            Err(err) => {
+                error!("nativeCompleteMux failed for {id}: {err}");
+                -3
+            }
+        }
+    }));
+
+    result.unwrap_or(-99)
 }
 
 #[no_mangle]

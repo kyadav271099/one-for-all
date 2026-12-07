@@ -5,10 +5,11 @@ use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crc32fast::Hasher as Crc32Hasher;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use md5::{Digest as Md5Digest, Md5};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,8 +20,8 @@ use thiserror::Error;
 use crate::models::{
     now_epoch_secs, AppSettings, BrowserFavorite, ChecksumAlgorithm, ComputedChecksums,
     CustomUserAgent, DownloadProtocol, DownloadStatus, DownloadTask, IntegrityTelemetry,
-    PieceHashManifest, PostChecksumReport, SegmentProgress, SegmentStatus, TaskFileEntry,
-    TrackerSubscription,
+    PendingMux, PieceHashManifest, PostChecksumReport, SegmentProgress, SegmentStatus,
+    TaskFileEntry, TrackerSubscription,
 };
 
 #[derive(Debug, Error)]
@@ -323,6 +324,65 @@ pub struct NativeFileHandle {
     backend: HandleBackend,
     path: String,
     closed: Mutex<bool>,
+}
+
+static PROBE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn test_directory_writable(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let seq = PROBE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".ofa_write_probe_{}_{}", std::process::id(), seq));
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe_path)?;
+    drop(f);
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(())
+}
+
+/// Ensures the requested download directory exists and is writable. If Android scoped-storage
+/// permissions (e.g., `EACCES` on `/storage/emulated/0/Download/One for all`) reject creation or
+/// writing, automatically falls back to `fallback_dir` (the app's guaranteed-writable private
+/// downloads directory) and logs the exact resolved path.
+pub fn resolve_writable_download_dir(
+    preferred_dir: &str,
+    fallback_dir: &Path,
+) -> Result<(String, bool), StorageError> {
+    let preferred_trimmed = preferred_dir.trim();
+    if !preferred_trimmed.is_empty() {
+        let preferred_path = Path::new(preferred_trimmed);
+        match test_directory_writable(preferred_path) {
+            Ok(()) => {
+                return Ok((preferred_trimmed.to_string(), false));
+            }
+            Err(err) => {
+                warn!(
+                    "Preferred download directory '{}' is not writable ({}); falling back to '{}'",
+                    preferred_trimmed,
+                    err,
+                    fallback_dir.display()
+                );
+            }
+        }
+    }
+
+    test_directory_writable(fallback_dir).map_err(|err| {
+        StorageError::Io(io::Error::new(
+            err.kind(),
+            format!(
+                "Neither preferred dir '{}' nor fallback dir '{}' is writable: {}",
+                preferred_trimmed,
+                fallback_dir.display(),
+                err
+            ),
+        ))
+    })?;
+
+    let fallback_str = fallback_dir.to_string_lossy().into_owned();
+    info!("Using writable fallback download directory: {fallback_str}");
+    Ok((fallback_str, true))
 }
 
 impl NativeFileHandle {
@@ -800,13 +860,17 @@ impl StorageDb {
              );",
         )?;
 
-        // Additive non-destructive schema migrations for integrity telemetry & post-checksum reports
+        // Additive non-destructive schema migrations for integrity telemetry, post-checksum & muxing
         let _ = conn.execute(
             "ALTER TABLE download_tasks ADD COLUMN integrity_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
         let _ = conn.execute(
             "ALTER TABLE download_tasks ADD COLUMN post_checksum_report_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN pending_mux_json TEXT",
             [],
         );
 
@@ -998,6 +1062,10 @@ impl StorageDb {
             Some(rep) => Some(serde_json::to_string(rep)?),
             None => None,
         };
+        let pending_mux_json = match &task.pending_mux {
+            Some(mux) => Some(serde_json::to_string(mux)?),
+            None => None,
+        };
         let files_json = serde_json::to_string(&task.files)?;
 
         let mut conn = self.conn.lock();
@@ -1009,12 +1077,12 @@ impl StorageDb {
                 speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
                 supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
                 computed_checksums_json, piece_manifest_json, files_json, error_message,
-                integrity_json, post_checksum_report_json
+                integrity_json, post_checksum_report_json, pending_mux_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24
             )
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
@@ -1037,7 +1105,8 @@ impl StorageDb {
                 files_json = excluded.files_json,
                 error_message = excluded.error_message,
                 integrity_json = excluded.integrity_json,
-                post_checksum_report_json = excluded.post_checksum_report_json",
+                post_checksum_report_json = excluded.post_checksum_report_json,
+                pending_mux_json = excluded.pending_mux_json",
             params![
                 task.id,
                 task.name,
@@ -1062,6 +1131,7 @@ impl StorageDb {
                 task.error_message,
                 integrity_json,
                 post_report_json,
+                pending_mux_json,
             ],
         )?;
 
@@ -1193,7 +1263,7 @@ impl StorageDb {
                 speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
                 supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
                 computed_checksums_json, piece_manifest_json, files_json, error_message,
-                integrity_json, post_checksum_report_json
+                integrity_json, post_checksum_report_json, pending_mux_json
              FROM download_tasks
              ORDER BY created_at_epoch DESC",
         )?;
@@ -1208,6 +1278,7 @@ impl StorageDb {
             let files_str: String = r.get(19)?;
             let integrity_str: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
             let post_report_opt: Option<String> = r.get(22)?;
+            let pending_mux_opt: Option<String> = r.get(23)?;
 
             Ok(DownloadTask {
                 id: r.get(0)?,
@@ -1241,6 +1312,8 @@ impl StorageDb {
                     .unwrap_or_default(),
                 post_checksum_report: post_report_opt
                     .and_then(|s| serde_json::from_str::<PostChecksumReport>(&s).ok()),
+                pending_mux: pending_mux_opt
+                    .and_then(|s| serde_json::from_str::<PendingMux>(&s).ok()),
                 files: serde_json::from_str::<Vec<TaskFileEntry>>(&files_str).unwrap_or_default(),
                 segments: Vec::new(),
                 error_message: r.get(20)?,

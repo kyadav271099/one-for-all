@@ -343,9 +343,14 @@ impl NetworkManager {
         }
 
         for (k, v) in extra_headers {
+            let trimmed_key = k.trim().to_ascii_lowercase();
+            let trimmed_val = v.trim();
+            if trimmed_key.is_empty() || trimmed_val.is_empty() {
+                continue;
+            }
             if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
+                HeaderName::from_bytes(trimmed_key.as_bytes()),
+                HeaderValue::from_str(trimmed_val),
             ) {
                 headers.insert(name, val);
             }
