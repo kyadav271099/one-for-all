@@ -43,7 +43,7 @@ use crate::protocols::{
 use crate::segment_engine::{
     gvs_connection_cap, normalize_download_protocol, CreateTaskRequest, SegmentEngine,
 };
-use crate::storage::StorageDb;
+use crate::storage::{resolve_non_colliding_public_path, StorageDb};
 use crate::torrent_trackers::TrackerManager;
 
 pub struct AppEngine {
@@ -518,6 +518,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     piece_manifest: task.piece_manifest,
                     integrity_hints: ed2k_hints,
                     source_video_id: None,
+                    internal_hidden: false,
+                    parent_task_id: None,
+                    child_task_id: None,
+                    storage_path: None,
                 };
                 return match app
                     .segment_engine
@@ -648,9 +652,28 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             } else {
                 base_name
             };
-            let video_tmp = format!("{base_name}.video.part");
-            let audio_tmp = format!("{base_name}.audio.part");
-            let final_out = format!("{}/{}", resolved_dir.trim_end_matches('/'), base_name);
+            let raw_final_out = format!("{}/{}", resolved_dir.trim_end_matches('/'), base_name);
+            let final_out = resolve_non_colliding_public_path(&raw_final_out);
+            let clean_base_name = std::path::Path::new(&final_out)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| base_name.clone());
+            let video_part_path = resolve_non_colliding_public_path(&format!(
+                "{}/{clean_base_name}.video.part",
+                resolved_dir.trim_end_matches('/')
+            ));
+            let audio_part_path = resolve_non_colliding_public_path(&format!(
+                "{}/{clean_base_name}.audio.part",
+                resolved_dir.trim_end_matches('/')
+            ));
+            let audio_tmp = std::path::Path::new(&audio_part_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{clean_base_name}.audio.part"));
 
             let audio_trimmed = audio_url.trim();
             let audio_headers = if is_googlevideo_url(audio_trimmed) {
@@ -671,10 +694,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 Some(4)
             };
 
+            let v_id = payload
+                .id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| app.segment_engine.next_generated_task_id());
+            let a_id = app.segment_engine.next_generated_task_id();
+
+            // Parent visible task: shows clean final name/path in UI, writes raw video stream to `storage_path` (`.video.part`)
             let v_req = CreateTaskRequest {
-                id: payload.id.clone(),
+                id: Some(v_id.clone()),
                 url: url_trimmed.to_string(),
-                file_name: Some(video_tmp),
+                file_name: Some(clean_base_name),
                 dest_dir: Some(resolved_dir.clone()),
                 protocol: normalized_protocol,
                 mime_type: payload.mime_type.clone(),
@@ -685,9 +716,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 piece_manifest: None,
                 integrity_hints: IntegrityHints::default(),
                 source_video_id: source_video_id.clone(),
+                internal_hidden: false,
+                parent_task_id: None,
+                child_task_id: Some(a_id.clone()),
+                storage_path: Some(video_part_path),
             };
+            // Hidden audio child task: filtered out of UI snapshots; bytes/speed aggregated into parent
             let a_req = CreateTaskRequest {
-                id: None,
+                id: Some(a_id.clone()),
                 url: audio_trimmed.to_string(),
                 file_name: Some(audio_tmp),
                 dest_dir: Some(resolved_dir),
@@ -700,6 +736,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 piece_manifest: None,
                 integrity_hints: IntegrityHints::default(),
                 source_video_id,
+                internal_hidden: true,
+                parent_task_id: Some(v_id.clone()),
+                child_task_id: None,
+                storage_path: None,
             };
 
             let v_task = match app
@@ -708,7 +748,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             {
                 Ok(t) => t,
                 Err(err) => {
-                    error!("nativeEnqueueDownload failed creating adaptive video task: {err}");
+                    error!("nativeEnqueueDownload failed creating adaptive video parent task: {err}");
                     return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
                 }
             };
@@ -718,14 +758,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             {
                 Ok(t) => t,
                 Err(err) => {
-                    error!("nativeEnqueueDownload failed creating adaptive audio task: {err}");
+                    error!("nativeEnqueueDownload failed creating hidden adaptive audio child: {err}");
                     let _ = app.segment_engine.delete_task(&v_task.id, true);
                     return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
                 }
             };
 
             info!(
-                "nativeEnqueueDownload enqueued adaptive pair: task_id={} (conns={}) audio_task_id={} (conns={}) protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
+                "nativeEnqueueDownload enqueued single logical adaptive task: parent_id={} (conns={}) hidden_audio_child={} (conns={}) protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
                 v_task.id, v_task.max_connections, a_task.id, a_task.max_connections, v_task.protocol, final_out, url_trimmed, used_fallback
             );
 
@@ -738,41 +778,47 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             app.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    let v_snap = engine_ref.snapshot_task(&v_id);
-                    let a_snap = engine_ref.snapshot_task(&a_id);
+                    let v_snap = engine_ref.snapshot_task_raw(&v_id);
+                    let a_snap = engine_ref.snapshot_task_raw(&a_id);
 
-                    // If the video task self-healed to combined HLS (e.g. YouTube IOS hlsManifestUrl),
-                    // the separate audio stream is redundant — cancel and delete it cleanly.
+                    // If the video parent self-healed to combined HLS (e.g. YouTube IOS hlsManifestUrl),
+                    // the hidden audio child is redundant — remove it cleanly and clear child linkage.
                     if v_snap
                         .as_ref()
                         .map(|t| t.protocol == DownloadProtocol::Hls)
                         .unwrap_or(false)
                     {
                         let _ = engine_ref.delete_task(&a_id, true);
+                        engine_ref.clear_child_linkage(&v_id);
                         info!(
-                            "Adaptive video task {} self-healed to combined HLS; removed redundant audio task {}",
+                            "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
                             v_id, a_id
                         );
                         break;
                     }
 
-                    // Immediate sibling cancellation/cleanup: never leave an orphaned .video.part
-                    // or .audio.part downloading after its paired track fails or is deleted!
                     match (&v_snap, &a_snap) {
                         (None, Some(_)) => {
                             warn!(
-                                "Adaptive video task {} was removed; deleting orphaned audio sibling {}",
+                                "Adaptive parent task {} was removed; deleting orphaned hidden audio child {}",
                                 v_id, a_id
                             );
                             let _ = engine_ref.delete_task(&a_id, true);
                             break;
                         }
-                        (Some(_), None) => {
+                        (Some(v), None) => {
+                            if v.status == DownloadStatus::Completed || v.child_task_id.is_none() {
+                                break;
+                            }
                             warn!(
-                                "Adaptive audio task {} was removed; deleting orphaned video sibling {}",
+                                "Hidden audio child {} disappeared while parent {} was active; failing parent cleanly",
                                 a_id, v_id
                             );
-                            let _ = engine_ref.delete_task(&v_id, true);
+                            let _ = engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                &v_id,
+                                &a_id,
+                                "Adaptive audio track was cancelled",
+                            );
                             break;
                         }
                         (None, None) => {
@@ -782,96 +828,100 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                             let v_failed = v.status == DownloadStatus::Failed;
                             let a_failed = a.status == DownloadStatus::Failed;
                             if v_failed || a_failed {
-                                if v_failed && !a_failed {
-                                    warn!(
-                                        "Adaptive video task {} failed; cancelling sibling audio task {}",
-                                        v_id, a_id
-                                    );
-                                    let _ = engine_ref.cancel_and_fail_task(
-                                        &a_id,
-                                        "Cancelled: paired video track failed",
-                                    );
+                                let root_error = if v_failed {
+                                    v.error_message
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            a.error_message
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                        .unwrap_or("Adaptive video stream failed")
+                                        .to_string()
+                                } else {
+                                    a.error_message
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            v.error_message
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                        .unwrap_or("Adaptive audio stream failed")
+                                        .to_string()
+                                };
+                                warn!(
+                                    "Adaptive pair failed (parent={} {:?}, hidden_child={} {:?}); failing single parent and cleaning up temp files: {}",
+                                    v_id, v.status, a_id, a.status, root_error
+                                );
+                                let _ = engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                    &v_id,
+                                    &a_id,
+                                    &root_error,
+                                );
+                                break;
+                            }
+
+                            let v_done = v.status == DownloadStatus::Completed;
+                            let a_done = a.status == DownloadStatus::Completed;
+                            if v_done && a_done {
+                                let actual_v_path = v.active_disk_path().to_string();
+                                let actual_a_path = a.active_disk_path().to_string();
+                                let actual_final_out =
+                                    resolve_non_colliding_public_path(&v.final_path);
+
+                                if fetcher_ref.has_ffmpeg_binary() {
+                                    let snap = settings_ref.read().clone();
+                                    match fetcher_ref
+                                        .mux_video_audio_with_ffmpeg(
+                                            &actual_v_path,
+                                            &actual_a_path,
+                                            &actual_final_out,
+                                            &snap,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let _ = std::fs::remove_file(&actual_v_path);
+                                            let _ = std::fs::remove_file(&actual_a_path);
+                                            let _ = engine_ref.mark_mux_finished(
+                                                &v_id,
+                                                Some(&actual_final_out),
+                                                true,
+                                                None,
+                                            );
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "Auto ffmpeg mux failed ({err}); falling back to Android MediaMuxer handoff"
+                                            );
+                                        }
+                                    }
                                 }
-                                if a_failed && !v_failed {
-                                    warn!(
-                                        "Adaptive audio task {} failed; cancelling sibling video task {}",
-                                        a_id, v_id
-                                    );
-                                    let _ = engine_ref.cancel_and_fail_task(
-                                        &v_id,
-                                        "Cancelled: paired audio track failed",
+
+                                // Persist PendingMux metadata so Kotlin's Android MediaMuxer glue muxes cleanly
+                                let pending = PendingMux {
+                                    video_path: actual_v_path.clone(),
+                                    audio_path: actual_a_path.clone(),
+                                    output_path: actual_final_out.clone(),
+                                    video_task_id: v_id.clone(),
+                                    audio_task_id: a_id.clone(),
+                                    status: PendingMuxStatus::Pending,
+                                    error_message: None,
+                                };
+                                if let Err(err) = engine_ref.set_pending_mux(&v_id, pending) {
+                                    error!("Failed persisting pending_mux for {v_id}: {err}");
+                                } else {
+                                    info!(
+                                        "Marked adaptive parent {} ready for Android MediaMuxer handoff: video='{}' + audio='{}' -> '{}'",
+                                        v_id, actual_v_path, actual_a_path, actual_final_out
                                     );
                                 }
                                 break;
                             }
                         }
-                    }
-
-                    let v_done = v_snap
-                        .as_ref()
-                        .map(|t| t.status == DownloadStatus::Completed)
-                        .unwrap_or(false);
-                    let a_done = a_snap
-                        .as_ref()
-                        .map(|t| t.status == DownloadStatus::Completed)
-                        .unwrap_or(false);
-                    if v_done && a_done {
-                        let actual_v_path = v_snap
-                            .map(|t| t.final_path)
-                            .unwrap_or_default();
-                        let actual_a_path = a_snap
-                            .map(|t| t.final_path)
-                            .unwrap_or_default();
-
-                        if fetcher_ref.has_ffmpeg_binary() {
-                            let snap = settings_ref.read().clone();
-                            match fetcher_ref
-                                .mux_video_audio_with_ffmpeg(
-                                    &actual_v_path,
-                                    &actual_a_path,
-                                    &final_out,
-                                    &snap,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    let _ = std::fs::remove_file(&actual_v_path);
-                                    let _ = std::fs::remove_file(&actual_a_path);
-                                    let _ = engine_ref.mark_mux_finished(
-                                        &v_id,
-                                        Some(&final_out),
-                                        true,
-                                        None,
-                                    );
-                                    break;
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "Auto ffmpeg mux failed ({err}); falling back to Android MediaMuxer handoff"
-                                    );
-                                }
-                            }
-                        }
-
-                        // Persist PendingMux metadata so Kotlin's Android MediaMuxer glue muxes cleanly
-                        let pending = PendingMux {
-                            video_path: actual_v_path.clone(),
-                            audio_path: actual_a_path.clone(),
-                            output_path: final_out.clone(),
-                            video_task_id: v_id.clone(),
-                            audio_task_id: a_id.clone(),
-                            status: PendingMuxStatus::Pending,
-                            error_message: None,
-                        };
-                        if let Err(err) = engine_ref.set_pending_mux(&v_id, pending) {
-                            error!("Failed persisting pending_mux for {v_id}: {err}");
-                        } else {
-                            info!(
-                                "Marked task {} ready for Android MediaMuxer handoff: video='{}' + audio='{}' -> '{}'",
-                                v_id, actual_v_path, actual_a_path, final_out
-                            );
-                        }
-                        break;
                     }
                 }
             });
@@ -904,6 +954,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             piece_manifest: payload.piece_manifest,
             integrity_hints: hints,
             source_video_id,
+            internal_hidden: false,
+            parent_task_id: None,
+            child_task_id: None,
+            storage_path: None,
         };
 
         match app
@@ -1106,6 +1160,44 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeOnNetworkAvailable(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let cur_type = app.network.network_type();
+        let gen = app.network.notify_network_changed(cur_type);
+        bump_state_version();
+        info!("Network available notified; triggered socket/QUIC wakeup (type={cur_type:?}, gen={gen})");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetDownloadsJson(
+    env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let tasks = ENGINE
+            .get()
+            .map(|app| app.segment_engine.snapshot_tasks())
+            .unwrap_or_default();
+        match serde_json::to_vec(&tasks) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetSettingsJson(
     env: JNIEnv,
     _class: JClass,
@@ -1126,6 +1218,42 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 
 #[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveSettingsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    settings_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(raw) = read_jstring(&mut env, &settings_json) else {
+            return -2;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) else {
+            return -3;
+        };
+        parsed.sanitize();
+
+        if app.storage.save_settings(&parsed).is_err() {
+            return -4;
+        }
+        if app.network.apply_settings(&parsed).is_err() {
+            return -5;
+        }
+        app.segment_engine
+            .update_concurrency_limit(parsed.max_concurrent_downloads);
+        app.adblock
+            .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
+        *app.settings.write() = parsed;
+        bump_state_version();
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateSettingsJson(
     mut env: JNIEnv,
     _class: JClass,
     settings_json: JString,

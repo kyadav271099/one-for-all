@@ -233,6 +233,7 @@ fun AppScaffold(
           RootDestination.DOWNLOADS ->
             DownloadsScreen(
               tasks = snapshot.tasks,
+              continueDownloadsScreenOff = snapshot.settings.continueDownloadsScreenOff,
               onOpenTaskDetails = { id -> selectedTaskId = id },
               onPauseResumeTask = viewModel::pauseOrResume,
               onPauseResumeTasks = viewModel::pauseOrResumeTasks,
@@ -243,6 +244,7 @@ fun AppScaffold(
             SettingsHubScreen(
               snapshot = snapshot,
               onSelectCategory = { cat -> selectedSettingsCategory = cat },
+              onSaveSettings = viewModel::saveSettings,
             )
         }
       }

@@ -97,6 +97,9 @@ class OneForAllApp : Application() {
         override fun onAvailable(network: Network) {
           val caps = cm.getNetworkCapabilities(network)
           notifyRustNetworkType(classifyNetwork(caps))
+          appScope.launch {
+            NativeRustBridge.safeOnNetworkAvailable()
+          }
         }
 
         override fun onCapabilitiesChanged(

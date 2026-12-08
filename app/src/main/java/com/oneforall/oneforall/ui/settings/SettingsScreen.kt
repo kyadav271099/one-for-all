@@ -22,29 +22,44 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
+import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 
 enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: ImageVector) {
@@ -72,13 +87,14 @@ enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: Image
 
 /**
  * Categorized Settings Hub — never dumps all settings onto one screen.
- * Each category opens its own focused sub-screen with hardware/gesture BackHandler support.
+ * Surfaces the Screen-Off Download Continuation card directly alongside the 4 focused categories.
  * Zero presets: always reads and persists the user's exact last saved settings via Rust SQLite.
  */
 @Composable
 fun SettingsHubScreen(
   snapshot: EngineSnapshotDto,
   onSelectCategory: (SettingsCategory) -> Unit,
+  onSaveSettings: (AppSettingsDto) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
@@ -93,6 +109,13 @@ fun SettingsHubScreen(
         ),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
+      item(key = "screen_off_downloads_card") {
+        ScreenOffDownloadsCard(
+          settings = snapshot.settings,
+          onSaveSettings = onSaveSettings,
+        )
+      }
+
       SettingsCategory.entries.forEach { category ->
         item(key = category.name) {
           val badgeText =
@@ -123,6 +146,152 @@ fun SettingsHubScreen(
             badgeText = badgeText,
             onClick = { onSelectCategory(category) },
           )
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Material 3 card controlling Rust's `continue_downloads_screen_off` toggle plus live
+ * Android `PowerManager.isIgnoringBatteryOptimizations` status badge and one-tap exemption launch.
+ */
+@Composable
+fun ScreenOffDownloadsCard(
+  settings: AppSettingsDto,
+  onSaveSettings: (AppSettingsDto) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val spacing = LocalOneForAllSpacing.current
+
+  var isBatteryExempt by remember {
+    mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
+  }
+
+  DisposableEffect(lifecycleOwner, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        isBatteryExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier = modifier.fillMaxWidth().testTag("setting_screen_off_card"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = MaterialTheme.colorScheme.secondaryContainer,
+          modifier = Modifier.size(44.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Filled.BatteryChargingFull,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = stringResource(R.string.setting_screen_off_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          Text(
+            text = stringResource(R.string.setting_screen_off_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+          checked = settings.continueDownloadsScreenOff,
+          onCheckedChange = { enabled ->
+            onSaveSettings(settings.copy(continueDownloadsScreenOff = enabled))
+          },
+          modifier = Modifier.testTag("setting_screen_off_switch"),
+        )
+      }
+
+      // Live Android battery optimization status badge
+      Surface(
+        shape = MaterialTheme.shapes.small,
+        color =
+          if (isBatteryExempt) {
+            MaterialTheme.colorScheme.tertiaryContainer
+          } else {
+            MaterialTheme.colorScheme.errorContainer
+          },
+        modifier = Modifier.fillMaxWidth().testTag("setting_battery_opt_status_badge"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector =
+              if (isBatteryExempt) Icons.Filled.CheckCircle else Icons.Filled.WarningAmber,
+            contentDescription = null,
+            tint =
+              if (isBatteryExempt) {
+                MaterialTheme.colorScheme.onTertiaryContainer
+              } else {
+                MaterialTheme.colorScheme.onErrorContainer
+              },
+            modifier = Modifier.size(18.dp),
+          )
+          Text(
+            text =
+              stringResource(
+                if (isBatteryExempt) {
+                  R.string.battery_opt_unrestricted
+                } else {
+                  R.string.battery_opt_restricted
+                },
+              ),
+            style = MaterialTheme.typography.labelMedium,
+            color =
+              if (isBatteryExempt) {
+                MaterialTheme.colorScheme.onTertiaryContainer
+              } else {
+                MaterialTheme.colorScheme.onErrorContainer
+              },
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+
+      if (!isBatteryExempt) {
+        FilledTonalButton(
+          onClick = {
+            BatteryOptimizationHelper.launchRequestIgnoreBatteryOptimizations(context)
+          },
+          modifier =
+            Modifier.fillMaxWidth()
+              .testTag("setting_allow_unrestricted_bg_button"),
+        ) {
+          Text(text = stringResource(R.string.action_allow_unrestricted_bg))
         }
       }
     }

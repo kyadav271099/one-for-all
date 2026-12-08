@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
@@ -53,6 +54,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +70,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -77,14 +80,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
+import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import kotlin.math.roundToInt
@@ -109,21 +117,42 @@ fun DownloadsScreen(
   onDeleteTasks: (Collection<String>, Boolean) -> Unit,
   onUpdateTaskUrl: (String, String, String?, String?) -> Unit,
   modifier: Modifier = Modifier,
+  continueDownloadsScreenOff: Boolean = true,
 ) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val spacing = LocalOneForAllSpacing.current
   val tabs = DownloadsTab.entries
   val pagerState = rememberPagerState(pageCount = { tabs.size })
   val coroutineScope = rememberCoroutineScope()
 
+  var isBatteryExempt by remember {
+    mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
+  }
+  var batteryBannerDismissed by remember { mutableStateOf(false) }
+
+  DisposableEffect(lifecycleOwner, context) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        isBatteryExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
   val latestTasks by rememberUpdatedState(tasks)
   val downloadingTasks by remember {
-    derivedStateOf { latestTasks.filter { it.isActive || it.isPaused } }
+    derivedStateOf { latestTasks.filter { !it.internalHidden && (it.isActive || it.isPaused) } }
+  }
+  val hasActiveDownload by remember {
+    derivedStateOf { downloadingTasks.any { it.isActive || it.isMuxing } }
   }
   val completedTasks by remember {
-    derivedStateOf { latestTasks.filter { it.isCompleted } }
+    derivedStateOf { latestTasks.filter { !it.internalHidden && it.isCompleted } }
   }
   val failedTasks by remember {
-    derivedStateOf { latestTasks.filter { it.isFailed } }
+    derivedStateOf { latestTasks.filter { !it.internalHidden && it.isFailed } }
   }
 
   var selectionMode by remember { mutableStateOf(false) }
@@ -290,6 +319,74 @@ fun DownloadsScreen(
             )
           },
         )
+      }
+    }
+
+    // Non-intrusive battery optimization reminder shown ONLY while a download is actively
+    // running AND Android still restricts background activity for the app.
+    AnimatedVisibility(
+      visible = hasActiveDownload && continueDownloadsScreenOff && !isBatteryExempt && !batteryBannerDismissed,
+    ) {
+      Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        tonalElevation = 1.dp,
+        modifier =
+          Modifier.fillMaxWidth()
+            .padding(horizontal = spacing.screenHorizontal, vertical = 6.dp)
+            .testTag("downloads_battery_opt_banner"),
+        shape = MaterialTheme.shapes.medium,
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.BatteryAlert,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = stringResource(R.string.banner_battery_opt_title),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+              Text(
+                text = stringResource(R.string.banner_battery_opt_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
+            IconButton(
+              onClick = { batteryBannerDismissed = true },
+              modifier = Modifier.testTag("downloads_battery_banner_dismiss"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = stringResource(R.string.action_close),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+          FilledTonalButton(
+            onClick = {
+              BatteryOptimizationHelper.launchRequestIgnoreBatteryOptimizations(context)
+            },
+            modifier =
+              Modifier.fillMaxWidth()
+                .testTag("downloads_allow_unrestricted_bg_button"),
+          ) {
+            Text(text = stringResource(R.string.action_allow_unrestricted_bg))
+          }
+        }
       }
     }
 

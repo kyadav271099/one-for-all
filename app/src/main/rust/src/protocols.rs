@@ -785,6 +785,10 @@ pub fn build_ed2k_task(uri: &Ed2kUri, download_dir: &str, max_connections: u8) -
         }],
         segments: Vec::new(),
         error_message: None,
+        internal_hidden: false,
+        parent_task_id: None,
+        child_task_id: None,
+        storage_path: None,
     }
 }
 

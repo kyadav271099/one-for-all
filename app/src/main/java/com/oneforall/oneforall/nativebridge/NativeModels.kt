@@ -95,6 +95,10 @@ data class DownloadTaskDto(
   val files: List<TaskFileEntryDto> = emptyList(),
   val segments: List<SegmentProgressDto> = emptyList(),
   @SerialName("error_message") val errorMessage: String? = null,
+  @SerialName("internal_hidden") val internalHidden: Boolean = false,
+  @SerialName("parent_task_id") val parentTaskId: String? = null,
+  @SerialName("child_task_id") val childTaskId: String? = null,
+  @SerialName("storage_path") val storagePath: String? = null,
 ) {
   val progressFraction: Float
     get() =
@@ -104,8 +108,11 @@ data class DownloadTaskDto(
         0f
       }
 
+  val isMuxing: Boolean
+    get() = status == "muxing" || pendingMux?.status == "pending"
+
   val isActive: Boolean
-    get() = status == "downloading" || status == "verifying"
+    get() = status == "downloading" || status == "verifying" || status == "muxing"
 
   val isPaused: Boolean
     get() = status == "paused"
@@ -276,6 +283,7 @@ data class AppSettingsDto(
   val torrentTrackerSubscriptions: List<TrackerSubscriptionDto> = emptyList(),
   @SerialName("custom_trackers") val customTrackers: List<String> = emptyList(),
   val favorites: List<BrowserFavoriteDto> = emptyList(),
+  @SerialName("continue_downloads_screen_off") val continueDownloadsScreenOff: Boolean = true,
 )
 
 @Keep

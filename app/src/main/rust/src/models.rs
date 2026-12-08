@@ -613,6 +613,25 @@ pub struct DownloadTask {
     pub segments: Vec<SegmentProgress>,
     #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub internal_hidden: bool,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub child_task_id: Option<String>,
+    #[serde(default)]
+    pub storage_path: Option<String>,
+}
+
+impl DownloadTask {
+    /// Returns the active disk path written by workers (`.video.part` for unmuxed adaptive
+    /// parent tasks while `final_path` holds the clean user-facing `.mp4` path).
+    pub fn active_disk_path(&self) -> &str {
+        self.storage_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.final_path)
+    }
 }
 
 fn default_checksum_algo_none() -> ChecksumAlgorithm {
@@ -703,6 +722,8 @@ pub struct AppSettings {
     pub post_checksum_max_repair_attempts: u32,
     #[serde(default = "default_true")]
     pub post_checksum_always_compute_blake3: bool,
+    #[serde(default = "default_true")]
+    pub continue_downloads_screen_off: bool,
     pub aria2_enabled: bool,
     pub yt_dlp_enabled: bool,
     pub ed2k_enabled: bool,
@@ -749,6 +770,7 @@ impl Default for AppSettings {
             post_checksum_auto_repair: true,
             post_checksum_max_repair_attempts: 2,
             post_checksum_always_compute_blake3: true,
+            continue_downloads_screen_off: true,
             aria2_enabled: true,
             yt_dlp_enabled: true,
             ed2k_enabled: true,

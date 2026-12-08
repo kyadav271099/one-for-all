@@ -80,14 +80,13 @@
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 
 # ------------------------------------------------------------------------------
-# 5. Strip Verbose / Debug / Info Logs & Kotlin Null-Check Strings in Release DEX
-#    (Preserves Log.w and Log.e for production crash & enqueue diagnostics)
+# 5. Strip Verbose / Debug Logs & Kotlin Null-Check Strings in Release DEX
+#    (Preserves Log.i, Log.w, and Log.e for production diagnostics)
 # ------------------------------------------------------------------------------
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
     public static int v(...);
     public static int d(...);
-    public static int i(...);
 }
 
 -assumenosideeffects class kotlin.jvm.internal.Intrinsics {

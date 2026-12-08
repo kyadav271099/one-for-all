@@ -296,7 +296,8 @@ fun BrowserScreen(
       coroutineScope.launch {
         try {
           val fetched = viewModel.fetchMediaFormats(url, sniffed)
-          if (tabManager.state.value.activeTab?.url == url) {
+          val activeUrl = tabManager.state.value.activeTab?.url.orEmpty()
+          if (BrowserTabManager.isSameLogicalPage(activeUrl, url)) {
             mediaResult = fetched
             lastCompletedFetchKey = fetchKey
           }
@@ -573,6 +574,7 @@ fun BrowserScreen(
               container.attachWebView(activeWebView)
             },
             onRelease = { container ->
+              container.onPullDownAtTopRefresh = null
               container.detachWebView()
             },
             modifier = Modifier.fillMaxSize().testTag("browser_webview_host"),
@@ -585,6 +587,7 @@ fun BrowserScreen(
         FloatingActionButton(
           onClick = {
             showMediaSheet = true
+            tabManager.rescanActiveYouTubeStreams()
             // Always forward newly sniffed googlevideo.com + pot= URLs, cookies, and WebView UA
             // to Rust if playback captured fresher entries since the initial page probe.
             val tabId = currentTabId

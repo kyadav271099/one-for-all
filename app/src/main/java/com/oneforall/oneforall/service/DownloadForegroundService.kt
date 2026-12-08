@@ -6,14 +6,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,6 +32,7 @@ import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,29 +44,38 @@ import kotlinx.coroutines.launch
 
 /**
  * Thin Android [Service] (`foregroundServiceType="dataSync"`) keeping the Rust native
- * downloader alive with unrestricted background network sockets, [PowerManager.PARTIAL_WAKE_LOCK],
- * and low-latency [WifiManager.WifiLock] protection while active downloads are running.
+ * downloader alive across screen-off / Doze transitions with:
+ * - Non-ref-counted [PowerManager.PARTIAL_WAKE_LOCK] (`OneForAll:ScreenOffDownloadWakeLock`)
+ *   with a rolling 12-minute cap renewed every 10 minutes while downloads remain active.
+ * - Low-latency [WifiManager.WifiLock] (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+).
+ * - Lock-screen visible (`VISIBILITY_PUBLIC`) ongoing notification showing active count,
+ *   live aggregate speed, progress bar, and ETA.
+ * - [ConnectivityManager.NetworkCallback] waking Rust sockets via
+ *   [NativeRustBridge.safeOnNetworkAvailable] whenever connectivity returns or changes.
+ * - [Intent.ACTION_SCREEN_OFF] [BroadcastReceiver] honoring Rust's persisted
+ *   `continue_downloads_screen_off` setting.
  *
- * Lifecycle & resource-safety invariants:
- * - Uses an in-process [AtomicBoolean] guard (`isServiceRunning`) — NEVER calls deprecated
- *   `ActivityManager.getRunningServices`.
- * - Immediately promotes to `FOREGROUND_SERVICE_TYPE_DATA_SYNC` in [onStartCommand].
- * - Acquires both `PARTIAL_WAKE_LOCK` (`OneForAll:DownloadWakeLock`) and `WifiLock`
- *   (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` fallback) while active
- *   downloads (`Downloading` / `Verifying`) > 0.
- * - Releases BOTH locks deterministically inside [releaseLocks] when active downloads drop to 0
- *   and inside [onDestroy] (`try/finally` with `if (lock.isHeld) lock.release()`).
+ * Resource-safety invariant:
+ * Every lock, network callback, and broadcast receiver is deterministically released/unregistered
+ * inside `try/finally` when active downloads drop to 0 (locks) and in [stopSelfCleanly] /
+ * [onDestroy] (locks + callbacks + receivers).
  */
 class DownloadForegroundService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val isInForeground = AtomicBoolean(false)
   private val idleTicksCounter = AtomicInteger(0)
+  private val lastNetworkWakeNotifyMs = AtomicLong(0L)
   private val lockGuard = Any()
+  private val resourceGuard = Any()
 
   private var monitorJob: Job? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private var lastWakeAcquireMs: Long = 0L
+
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var screenOffReceiver: BroadcastReceiver? = null
 
   private val contentPendingIntent: PendingIntent by lazy {
     val openIntent =
@@ -87,6 +103,8 @@ class DownloadForegroundService : Service() {
     isServiceRunning.set(true)
     activeInstance = this
     ensureNotificationChannelOnce()
+    registerNetworkCallbackIfNeeded()
+    registerScreenOffReceiverIfNeeded()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -100,13 +118,15 @@ class DownloadForegroundService : Service() {
 
     // Always satisfy startForegroundService() immediately with dataSync foreground priority.
     ensureForegroundPromoted(EngineSnapshotDto())
+    registerNetworkCallbackIfNeeded()
+    registerScreenOffReceiverIfNeeded()
 
     when (action) {
       ACTION_PAUSE_ALL -> {
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
           val snap = NativeRustBridge.safeGetSnapshot()
-          snap.tasks.filter { it.isActive }.forEach { NativeRustBridge.safePauseResume(it.id) }
+          pauseActiveTasks(snap)
           val updated = NativeRustBridge.safeGetSnapshot()
           if (countActiveDownloads(updated) == 0) {
             releaseLocks("user paused all")
@@ -116,17 +136,29 @@ class DownloadForegroundService : Service() {
       }
       ACTION_RESUME_ALL -> {
         idleTicksCounter.set(0)
-        acquireLocksIfNeeded("resume all")
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
+          val settings = NativeRustBridge.safeGetSettings()
+          if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
+            acquireLocksIfNeeded("resume all")
+          }
           val snap = NativeRustBridge.safeGetSnapshot()
-          snap.tasks.filter { it.isPaused }.forEach { NativeRustBridge.safePauseResume(it.id) }
+          snap.tasks
+            .filter { it.isPaused && !it.internalHidden }
+            .ifEmpty { snap.tasks.filter { it.isPaused } }
+            .forEach { NativeRustBridge.safePauseResume(it.id) }
           updateNotification(NativeRustBridge.safeGetSnapshot())
         }
       }
       else -> {
         idleTicksCounter.set(0)
-        acquireLocksIfNeeded("download active")
+        serviceScope.launch {
+          (application as? OneForAllApp)?.awaitNativeCoreReady()
+          val settings = NativeRustBridge.safeGetSettings()
+          if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
+            acquireLocksIfNeeded("download active")
+          }
+        }
       }
     }
 
@@ -145,7 +177,15 @@ class DownloadForegroundService : Service() {
       monitorJob = null
       serviceScope.cancel()
     } finally {
-      releaseLocks("onDestroy")
+      try {
+        unregisterScreenOffReceiver()
+      } finally {
+        try {
+          unregisterNetworkCallback()
+        } finally {
+          releaseLocks("onDestroy")
+        }
+      }
     }
     super.onDestroy()
   }
@@ -153,13 +193,36 @@ class DownloadForegroundService : Service() {
   internal fun onSyncRequested() {
     idleTicksCounter.set(0)
     ensureForegroundPromoted(EngineSnapshotDto())
-    acquireLocksIfNeeded("sync requested")
+    registerNetworkCallbackIfNeeded()
+    registerScreenOffReceiverIfNeeded()
+    serviceScope.launch {
+      (application as? OneForAllApp)?.awaitNativeCoreReady()
+      val settings = NativeRustBridge.safeGetSettings()
+      if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
+        acquireLocksIfNeeded("sync requested")
+      }
+    }
     startProgressMonitor()
   }
 
+  private fun isScreenInteractive(): Boolean =
+    runCatching {
+      applicationContext.getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    }.getOrDefault(true)
+
   private fun countActiveDownloads(snapshot: EngineSnapshotDto): Int {
-    val taskActiveCount = snapshot.tasks.count { it.isActive }
-    return maxOf(snapshot.activeDownloads, taskActiveCount)
+    val visibleActive = snapshot.tasks.count { !it.internalHidden && (it.isActive || it.isMuxing) }
+    val anyActive = snapshot.tasks.count { it.isActive || it.isMuxing }
+    val taskActive = if (visibleActive > 0) visibleActive else anyActive
+    return maxOf(snapshot.activeDownloads, taskActive)
+  }
+
+  private fun pauseActiveTasks(snapshot: EngineSnapshotDto) {
+    val targets =
+      snapshot.tasks
+        .filter { !it.internalHidden && it.isActive }
+        .ifEmpty { snapshot.tasks.filter { it.isActive } }
+    targets.forEach { NativeRustBridge.safePauseResume(it.id) }
   }
 
   private fun startProgressMonitor() {
@@ -172,6 +235,7 @@ class DownloadForegroundService : Service() {
         var lastNotifiedVersion = Long.MIN_VALUE
         var lastActiveCount = 1
         var lastHasPaused = false
+        var lastContinueScreenOff = NativeRustBridge.safeGetSettings().continueDownloadsScreenOff
 
         while (isActive) {
           val version = NativeRustBridge.safeGetStateVersion()
@@ -182,12 +246,19 @@ class DownloadForegroundService : Service() {
             }
             val activeCount = countActiveDownloads(snapshot)
             val hasPaused = snapshot.tasks.any { it.isPaused }
+            val continueScreenOff = snapshot.settings.continueDownloadsScreenOff
             lastActiveCount = activeCount
             lastHasPaused = hasPaused
+            lastContinueScreenOff = continueScreenOff
 
             if (activeCount > 0) {
               idleTicksCounter.set(0)
-              acquireLocksIfNeeded("active=$activeCount")
+              if (continueScreenOff || isScreenInteractive()) {
+                acquireLocksIfNeeded("active=$activeCount")
+                refreshWakeLockIfNeeded()
+              } else {
+                releaseLocks("screen off and setting disabled")
+              }
               updateNotification(snapshot)
             } else {
               // Release WakeLock + WifiLock immediately whenever active downloads drop to 0
@@ -202,7 +273,11 @@ class DownloadForegroundService : Service() {
             }
           } else if (lastActiveCount > 0) {
             idleTicksCounter.set(0)
-            refreshWakeLockIfNeeded()
+            if (lastContinueScreenOff || isScreenInteractive()) {
+              refreshWakeLockIfNeeded()
+            } else {
+              releaseLocks("screen off and setting disabled")
+            }
           } else if (lastHasPaused) {
             idleTicksCounter.set(0)
           } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
@@ -212,6 +287,130 @@ class DownloadForegroundService : Service() {
           delay(1000L)
         }
       }
+  }
+
+  private fun registerNetworkCallbackIfNeeded() {
+    synchronized(resourceGuard) {
+      if (networkCallback != null) return
+      val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
+      val callback =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) {
+            notifyRustNetworkAvailable("onAvailable")
+          }
+
+          override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities,
+          ) {
+            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+              notifyRustNetworkAvailable("onCapabilitiesChanged")
+            }
+          }
+        }
+      runCatching {
+        cm.registerDefaultNetworkCallback(callback)
+        connectivityManager = cm
+        networkCallback = callback
+      }.onFailure { err ->
+        Log.w(TAG, "registerDefaultNetworkCallback failed: ${err.message}")
+      }
+    }
+  }
+
+  private fun notifyRustNetworkAvailable(trigger: String) {
+    val nowMs = SystemClock.elapsedRealtime()
+    val prevMs = lastNetworkWakeNotifyMs.get()
+    if (nowMs - prevMs < NETWORK_NOTIFY_DEBOUNCE_MS) return
+    if (!lastNetworkWakeNotifyMs.compareAndSet(prevMs, nowMs)) return
+
+    serviceScope.launch {
+      val ready = (application as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+      if (!ready) return@launch
+      val rc = NativeRustBridge.safeOnNetworkAvailable()
+      Log.i(TAG, "Notified Rust network available ($trigger, rc=$rc)")
+    }
+  }
+
+  private fun unregisterNetworkCallback() {
+    synchronized(resourceGuard) {
+      val cb = networkCallback
+      val cm = connectivityManager
+      networkCallback = null
+      connectivityManager = null
+      if (cb != null && cm != null) {
+        runCatching { cm.unregisterNetworkCallback(cb) }
+          .onFailure { err -> Log.w(TAG, "unregisterNetworkCallback warning: ${err.message}") }
+      }
+    }
+  }
+
+  private fun registerScreenOffReceiverIfNeeded() {
+    synchronized(resourceGuard) {
+      if (screenOffReceiver != null) return
+      val receiver =
+        object : BroadcastReceiver() {
+          override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            handleScreenOffEvent()
+          }
+        }
+      runCatching {
+        ContextCompat.registerReceiver(
+          this,
+          receiver,
+          IntentFilter(Intent.ACTION_SCREEN_OFF),
+          ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        screenOffReceiver = receiver
+      }.onFailure { err ->
+        Log.w(TAG, "registerReceiver(ACTION_SCREEN_OFF) failed: ${err.message}")
+      }
+    }
+  }
+
+  private fun handleScreenOffEvent() {
+    serviceScope.launch {
+      val ready = (application as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+      if (!ready) return@launch
+      val settings = NativeRustBridge.safeGetSettings()
+      val snapshot = NativeRustBridge.safeGetSnapshot()
+      val activeCount = countActiveDownloads(snapshot)
+      if (activeCount <= 0) {
+        releaseLocks("screen_off no active downloads")
+        return@launch
+      }
+
+      if (settings.continueDownloadsScreenOff) {
+        acquireLocksIfNeeded("screen_off")
+        refreshWakeLockIfNeeded(forceRenew = true)
+        updateNotification(snapshot)
+        Log.i(
+          TAG,
+          "DownloadFgService: Screen OFF — maintaining active background downloads (count=$activeCount)",
+        )
+      } else {
+        pauseActiveTasks(snapshot)
+        releaseLocks("screen_off paused by setting")
+        val updated = NativeRustBridge.safeGetSnapshot()
+        updateNotification(updated)
+        Log.i(
+          TAG,
+          "DownloadFgService: Screen OFF — paused active downloads (count=$activeCount, setting=false)",
+        )
+      }
+    }
+  }
+
+  private fun unregisterScreenOffReceiver() {
+    synchronized(resourceGuard) {
+      val receiver = screenOffReceiver
+      screenOffReceiver = null
+      if (receiver != null) {
+        runCatching { unregisterReceiver(receiver) }
+          .onFailure { err -> Log.w(TAG, "unregisterReceiver warning: ${err.message}") }
+      }
+    }
   }
 
   private fun ensureForegroundPromoted(snapshot: EngineSnapshotDto) {
@@ -235,7 +434,7 @@ class DownloadForegroundService : Service() {
   private fun acquireLocksIfNeeded(reason: String) {
     synchronized(lockGuard) {
       var newlyAcquired = false
-      val nowMs = android.os.SystemClock.elapsedRealtime()
+      val nowMs = SystemClock.elapsedRealtime()
 
       val currentWake = wakeLock
       if (currentWake == null || !currentWake.isHeld) {
@@ -292,14 +491,16 @@ class DownloadForegroundService : Service() {
     }
   }
 
-  private fun refreshWakeLockIfNeeded() {
+  private fun refreshWakeLockIfNeeded(forceRenew: Boolean = false) {
     synchronized(lockGuard) {
       val wl = wakeLock ?: return
-      val nowMs = android.os.SystemClock.elapsedRealtime()
-      if (!wl.isHeld || (nowMs - lastWakeAcquireMs) >= WAKE_LOCK_REFRESH_INTERVAL_MS) {
+      val nowMs = SystemClock.elapsedRealtime()
+      if (forceRenew || !wl.isHeld || (nowMs - lastWakeAcquireMs) >= WAKE_LOCK_REFRESH_INTERVAL_MS) {
         runCatching {
           wl.acquire(WAKE_LOCK_TIMEOUT_MS)
           lastWakeAcquireMs = nowMs
+        }.onFailure { err ->
+          Log.w(TAG, "WakeLock renewal warning: ${err.message}")
         }
       }
     }
@@ -369,28 +570,43 @@ class DownloadForegroundService : Service() {
     monitorJob?.cancel()
     monitorJob = null
     try {
-      releaseLocks("stopping foreground service")
+      unregisterScreenOffReceiver()
     } finally {
-      if (isInForeground.compareAndSet(true, false)) {
-        runCatching {
-          ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-          Log.i(TAG, "Exited foreground dataSync mode")
+      try {
+        unregisterNetworkCallback()
+      } finally {
+        try {
+          releaseLocks("stopping foreground service")
+        } finally {
+          if (isInForeground.compareAndSet(true, false)) {
+            runCatching {
+              ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+              Log.i(TAG, "Exited foreground dataSync mode")
+            }
+          }
+          runCatching { stopSelf() }
         }
       }
-      runCatching { stopSelf() }
     }
   }
 
   private fun buildNotification(snapshot: EngineSnapshotDto): Notification {
-    val activeTasks = snapshot.tasks.filter { it.isActive }
-    val pausedTasks = snapshot.tasks.filter { it.isPaused }
-    val isDownloading = activeTasks.isNotEmpty()
+    val activeTasks =
+      snapshot.tasks
+        .filter { !it.internalHidden && (it.isActive || it.isMuxing) }
+        .ifEmpty { snapshot.tasks.filter { it.isActive || it.isMuxing } }
+    val pausedTasks =
+      snapshot.tasks
+        .filter { !it.internalHidden && it.isPaused }
+        .ifEmpty { snapshot.tasks.filter { it.isPaused } }
+    val isDownloading = activeTasks.isNotEmpty() || snapshot.activeDownloads > 0
+    val activeCount = maxOf(activeTasks.size, snapshot.activeDownloads)
 
     val title =
       if (isDownloading) {
         getString(
           R.string.notif_downloading_title,
-          activeTasks.size,
+          activeCount,
           Formatters.formatSpeed(snapshot.totalSpeedBps),
         )
       } else {
@@ -399,13 +615,31 @@ class DownloadForegroundService : Service() {
 
     val totalBytes = activeTasks.sumOf { it.totalBytes.coerceAtLeast(0L) }
     val downloadedBytes = activeTasks.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
-    val subtitle =
+    val etaSeconds =
+      if (isDownloading && totalBytes > downloadedBytes && snapshot.totalSpeedBps > 0L) {
+        ((totalBytes - downloadedBytes) / snapshot.totalSpeedBps).coerceAtLeast(1L)
+      } else {
+        -1L
+      }
+
+    val baseSubtitle =
       when {
         activeTasks.size == 1 -> activeTasks.first().name
         activeTasks.size > 1 ->
           "${Formatters.formatBytes(downloadedBytes)} / ${Formatters.formatBytes(totalBytes)}"
         pausedTasks.isNotEmpty() -> "${pausedTasks.size} paused"
         else -> getString(R.string.app_name)
+      }
+
+    val subtitle =
+      if (etaSeconds > 0L) {
+        getString(
+          R.string.notif_downloading_subtitle_eta,
+          baseSubtitle,
+          Formatters.formatDuration(etaSeconds),
+        )
+      } else {
+        baseSubtitle
       }
 
     val builder =
@@ -416,6 +650,7 @@ class DownloadForegroundService : Service() {
         .setContentIntent(contentPendingIntent)
         .setOnlyAlertOnce(true)
         .setOngoing(isDownloading)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setCategory(NotificationCompat.CATEGORY_PROGRESS)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -464,6 +699,7 @@ class DownloadForegroundService : Service() {
           NotificationManager.IMPORTANCE_LOW,
         ).apply {
           description = getString(R.string.notif_channel_downloads_desc)
+          lockscreenVisibility = Notification.VISIBILITY_PUBLIC
           setShowBadge(false)
         }
       nm.createNotificationChannel(channel)
@@ -477,10 +713,12 @@ class DownloadForegroundService : Service() {
     private const val TAG = "DownloadFgService"
     const val CHANNEL_ID = "oneforall_downloads"
     private const val NOTIFICATION_ID = 4101
-    private const val WAKE_LOCK_TAG = "OneForAll:DownloadWakeLock"
-    private const val WIFI_LOCK_TAG = "OneForAll:DownloadWifiLock"
-    private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L // 4h safety cap, auto-refreshed
-    private const val WAKE_LOCK_REFRESH_INTERVAL_MS = 2L * 60L * 60L * 1000L
+    private const val WAKE_LOCK_TAG = "OneForAll:ScreenOffDownloadWakeLock"
+    private const val WIFI_LOCK_TAG = "OneForAll:ScreenOffDownloadWifiLock"
+    // Rolling 12-minute cap renewed every 10 minutes while active downloads run
+    private const val WAKE_LOCK_TIMEOUT_MS = 12L * 60L * 1000L
+    private const val WAKE_LOCK_REFRESH_INTERVAL_MS = 10L * 60L * 1000L
+    private const val NETWORK_NOTIFY_DEBOUNCE_MS = 1500L
     private const val IDLE_SHUTDOWN_TICKS = 3
 
     private const val ACTION_SYNC = "com.oneforall.oneforall.action.SYNC"

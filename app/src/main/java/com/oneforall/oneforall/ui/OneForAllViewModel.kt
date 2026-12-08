@@ -434,6 +434,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  fun setContinueDownloadsScreenOff(enabled: Boolean) {
+    saveSettings(_snapshot.value.settings.copy(continueDownloadsScreenOff = enabled))
+  }
+
   fun saveSettings(updated: AppSettingsDto) {
     publishSnapshot(
       _snapshot.value.copy(
@@ -445,7 +449,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     )
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeSaveSettings(updated)
-      fetchAndPublishSnapshot()
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 

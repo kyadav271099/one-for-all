@@ -115,6 +115,10 @@ pub struct CreateTaskRequest {
     pub piece_manifest: Option<PieceHashManifest>,
     pub integrity_hints: IntegrityHints,
     pub source_video_id: Option<String>,
+    pub internal_hidden: bool,
+    pub parent_task_id: Option<String>,
+    pub child_task_id: Option<String>,
+    pub storage_path: Option<String>,
 }
 
 /// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
@@ -390,6 +394,11 @@ impl SegmentEngine {
         *self.concurrency_limit.write() = Arc::new(Semaphore::new(clamped));
     }
 
+    pub fn next_generated_task_id(&self) -> String {
+        let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
+        format!("dl_{}_{}", now_epoch_secs(), seq)
+    }
+
     pub fn create_and_start_task(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
@@ -508,6 +517,10 @@ impl SegmentEngine {
             }],
             segments: Vec::new(),
             error_message: None,
+            internal_hidden: req.internal_hidden,
+            parent_task_id: req.parent_task_id,
+            child_task_id: req.child_task_id,
+            storage_path: req.storage_path,
         };
 
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
@@ -520,11 +533,13 @@ impl SegmentEngine {
     }
 
     pub fn pause_task(&self, task_id: &str) -> Result<(), EngineError> {
-        let entry = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
-        let state = Arc::clone(entry.value());
+        let state = {
+            let entry = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+            Arc::clone(entry.value())
+        };
 
         if let Some(tx) = state.cancel_tx.lock().as_ref() {
             let _ = tx.send(true);
@@ -554,6 +569,11 @@ impl SegmentEngine {
         };
 
         self.storage.upsert_task(&snap)?;
+        if let Some(ref child_id) = snap.child_task_id {
+            if child_id != task_id {
+                let _ = self.pause_task(child_id);
+            }
+        }
         crate::bump_state_version();
         Ok(())
     }
@@ -563,28 +583,38 @@ impl SegmentEngine {
         rt: &tokio::runtime::Handle,
         task_id: &str,
     ) -> Result<(), EngineError> {
-        let entry = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
-        let state = Arc::clone(entry.value());
+        let state = {
+            let entry = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+            Arc::clone(entry.value())
+        };
 
-        if state.is_running.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        {
+        let (should_start_self, child_to_resume) = {
             let mut task = state.task.write();
-            if task.status == DownloadStatus::Completed {
-                return Ok(());
+            let child_id = task.child_task_id.clone();
+            if state.is_running.load(Ordering::Acquire) || task.status == DownloadStatus::Completed
+            {
+                (false, child_id)
+            } else {
+                task.status = DownloadStatus::Downloading;
+                task.error_message = None;
+                let _ = self.storage.upsert_task(&task);
+                (true, child_id)
             }
-            task.status = DownloadStatus::Downloading;
-            task.error_message = None;
-            let _ = self.storage.upsert_task(&task);
+        };
+
+        if should_start_self {
+            crate::bump_state_version();
+            self.spawn_task_runner(rt, state);
         }
 
-        crate::bump_state_version();
-        self.spawn_task_runner(rt, state);
+        if let Some(child_id) = child_to_resume {
+            if child_id != task_id {
+                let _ = self.resume_task(rt, &child_id);
+            }
+        }
         Ok(())
     }
 
@@ -653,13 +683,25 @@ impl SegmentEngine {
 
     pub fn delete_task(&self, task_id: &str, remove_file: bool) -> Result<(), EngineError> {
         let _ = self.pause_task(task_id);
+        let mut child_to_delete: Option<String> = None;
         if let Some((_, state)) = self.tasks.remove(task_id) {
+            let t = state.task.read();
+            child_to_delete = t.child_task_id.clone();
             if remove_file {
-                let path = state.task.read().final_path.clone();
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&t.final_path);
+                if let Some(ref sp) = t.storage_path {
+                    if sp != &t.final_path {
+                        let _ = std::fs::remove_file(sp);
+                    }
+                }
             }
         }
         self.storage.delete_task(task_id)?;
+        if let Some(child_id) = child_to_delete {
+            if child_id != task_id {
+                let _ = self.delete_task(&child_id, remove_file);
+            }
+        }
         crate::bump_state_version();
         Ok(())
     }
@@ -668,10 +710,9 @@ impl SegmentEngine {
     /// `Completed` or `Failed`) so an adaptive sibling track never keeps downloading orphaned
     /// `.video.part` / `.audio.part` bytes after its paired track fails.
     pub fn cancel_and_fail_task(&self, task_id: &str, reason: &str) -> Result<(), EngineError> {
-        let Some(entry) = self.tasks.get(task_id) else {
+        let Some(state) = self.tasks.get(task_id).map(|e| Arc::clone(e.value())) else {
             return Ok(());
         };
-        let state = Arc::clone(entry.value());
 
         if let Some(tx) = state.cancel_tx.lock().as_ref() {
             let _ = tx.send(true);
@@ -703,24 +744,180 @@ impl SegmentEngine {
         Ok(())
     }
 
+    /// Atomically fails a visible adaptive parent task with the real root error, removes BOTH
+    /// `.video.part` and `.audio.part` partial files, and deletes the hidden companion audio
+    /// child so the UI always shows **exactly 1 failed entry** (never 2).
+    pub fn fail_adaptive_parent_and_cleanup_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        reason: &str,
+    ) {
+        if let Some(parent_state) = self.tasks.get(parent_id).map(|e| Arc::clone(e.value())) {
+            if let Some(tx) = parent_state.cancel_tx.lock().as_ref() {
+                let _ = tx.send(true);
+            }
+            let (video_part_opt, snap) = {
+                let mut task = parent_state.task.write();
+                task.status = DownloadStatus::Failed;
+                if task.error_message.is_none() {
+                    task.error_message = Some(reason.to_string());
+                }
+                task.child_task_id = None;
+                parent_state.aggregate_speed_bps.store(0, Ordering::Release);
+                let dur = parent_state.current_duration_secs();
+                parent_state.base_duration_secs.store(dur, Ordering::Release);
+                *parent_state.started_at.write() = None;
+                task.duration_secs = dur;
+                task.speed_bps = 0;
+                task.downloaded_bytes = parent_state.total_downloaded.load(Ordering::Acquire);
+                let slots = parent_state.slots.read();
+                if !slots.is_empty() {
+                    task.segments = slots.iter().map(|s| s.snapshot()).collect();
+                }
+                (task.storage_path.clone(), task.clone())
+            };
+            if let Some(vp) = video_part_opt {
+                let _ = std::fs::remove_file(vp);
+            }
+            let _ = self.storage.update_existing_task(&snap);
+        }
+        let _ = self.delete_task(child_id, true);
+        crate::bump_state_version();
+    }
+
+    /// Clears `child_task_id` linkage on a parent task (e.g. when a YouTube adaptive video
+    /// self-heals to a single combined HLS stream and the hidden audio task is removed).
+    pub fn clear_child_linkage(&self, parent_id: &str) {
+        if let Some(state) = self.tasks.get(parent_id).map(|e| Arc::clone(e.value())) {
+            let mut task = state.task.write();
+            task.child_task_id = None;
+            let _ = self.storage.update_existing_task(&task);
+            crate::bump_state_version();
+        }
+    }
+
+    fn merge_child_into_parent(mut parent: DownloadTask, child: &DownloadTask) -> DownloadTask {
+        parent.downloaded_bytes = parent
+            .downloaded_bytes
+            .saturating_add(child.downloaded_bytes);
+        parent.total_bytes = parent.total_bytes.saturating_add(child.total_bytes);
+        parent.speed_bps = parent.speed_bps.saturating_add(child.speed_bps);
+        if let Some(first_file) = parent.files.first_mut() {
+            first_file.size_bytes = parent.total_bytes;
+            first_file.downloaded_bytes = parent.downloaded_bytes;
+        }
+
+        if child.status == DownloadStatus::Failed && parent.status != DownloadStatus::Failed {
+            parent.status = DownloadStatus::Failed;
+            if parent.error_message.is_none() {
+                parent.error_message = child
+                    .error_message
+                    .clone()
+                    .or_else(|| Some("Paired audio track failed".to_string()));
+            }
+        } else if parent.status == DownloadStatus::Completed
+            && matches!(
+                child.status,
+                DownloadStatus::Downloading | DownloadStatus::Verifying
+            )
+        {
+            parent.status = DownloadStatus::Downloading;
+            parent.completed_at_epoch = None;
+        } else if parent.status == DownloadStatus::Completed && child.status == DownloadStatus::Paused
+        {
+            parent.status = DownloadStatus::Paused;
+            parent.completed_at_epoch = None;
+        }
+
+        parent
+    }
+
+    /// Returns all user-visible tasks (excluding hidden internal companion audio tasks), with
+    /// live parent+child byte progress, totals, speed, and status seamlessly aggregated.
+    /// Collects raw snapshots first so no nested `DashMap` shard lock is ever held.
     pub fn snapshot_tasks(&self) -> Vec<DownloadTask> {
-        let mut list: Vec<DownloadTask> = self.tasks.iter().map(|e| e.value().snapshot()).collect();
+        let all_raw: Vec<DownloadTask> = self
+            .tasks
+            .iter()
+            .map(|e| e.value().snapshot())
+            .collect();
+
+        let by_id: HashMap<&str, &DownloadTask> = all_raw
+            .iter()
+            .map(|t| (t.id.as_str(), t))
+            .collect();
+
+        let mut list: Vec<DownloadTask> = all_raw
+            .iter()
+            .filter(|t| !t.internal_hidden)
+            .map(|parent| {
+                let mut cloned = parent.clone();
+                if let Some(ref cid) = cloned.child_task_id {
+                    if let Some(child) = by_id.get(cid.as_str()) {
+                        cloned = Self::merge_child_into_parent(cloned, child);
+                    }
+                }
+                cloned
+            })
+            .collect();
         list.sort_by(|a, b| b.created_at_epoch.cmp(&a.created_at_epoch));
         list
     }
 
+    /// Returns the aggregated user-facing snapshot for `task_id` (used by JNI details & toggle).
     pub fn snapshot_task(&self, task_id: &str) -> Option<DownloadTask> {
+        let raw = self.tasks.get(task_id).map(|e| e.value().snapshot())?;
+        if let Some(ref cid) = raw.child_task_id {
+            if let Some(child) = self.tasks.get(cid).map(|e| e.value().snapshot()) {
+                return Some(Self::merge_child_into_parent(raw, &child));
+            }
+        }
+        Some(raw)
+    }
+
+    /// Returns the raw un-aggregated snapshot for `task_id` (used by internal adaptive pair
+    /// orchestration watchers that monitor video and audio tracks independently).
+    pub fn snapshot_task_raw(&self, task_id: &str) -> Option<DownloadTask> {
         self.tasks.get(task_id).map(|e| e.value().snapshot())
     }
 
     pub fn active_summary(&self) -> (u32, u64) {
-        let mut active = 0u32;
+        let states: Vec<Arc<TaskState>> = self
+            .tasks
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+
         let mut total_speed = 0u64;
-        for entry in self.tasks.iter() {
-            let s = entry.value();
-            if s.is_running.load(Ordering::Acquire) {
+        let mut running_by_id: HashMap<String, bool> = HashMap::with_capacity(states.len());
+        let mut visible_entries: Vec<(bool, Option<String>)> = Vec::with_capacity(states.len());
+
+        for s in &states {
+            let self_running = s.is_running.load(Ordering::Acquire);
+            if self_running {
+                total_speed =
+                    total_speed.saturating_add(s.aggregate_speed_bps.load(Ordering::Acquire));
+            }
+            let (id, is_hidden, child_id) = {
+                let t = s.task.read();
+                (t.id.clone(), t.internal_hidden, t.child_task_id.clone())
+            };
+            running_by_id.insert(id, self_running);
+            if !is_hidden {
+                visible_entries.push((self_running, child_id));
+            }
+        }
+
+        let mut active = 0u32;
+        for (self_running, child_id) in visible_entries {
+            let child_running = child_id
+                .as_deref()
+                .and_then(|cid| running_by_id.get(cid))
+                .copied()
+                .unwrap_or(false);
+            if self_running || child_running {
                 active += 1;
-                total_speed = total_speed.saturating_add(s.aggregate_speed_bps.load(Ordering::Acquire));
             }
         }
         (active, total_speed)
@@ -755,7 +952,7 @@ impl SegmentEngine {
             task.expected_checksum_algo = parsed.algo.to_model();
             let ready = !state.is_running.load(Ordering::Acquire)
                 && matches!(task.status, DownloadStatus::Completed | DownloadStatus::Failed)
-                && Path::new(&task.final_path).exists();
+                && Path::new(task.active_disk_path()).exists();
             if ready {
                 task.status = DownloadStatus::Verifying;
                 task.error_message = None;
@@ -800,7 +997,7 @@ impl SegmentEngine {
 
         {
             let mut task = state.task.write();
-            if !Path::new(&task.final_path).exists() {
+            if !Path::new(task.active_disk_path()).exists() {
                 return Err(EngineError::InvalidState(
                     "Target file does not exist on disk".into(),
                 ));
@@ -838,7 +1035,8 @@ impl SegmentEngine {
         Ok(())
     }
 
-    /// Updates task metadata after Kotlin's `MediaMuxer` (or `ffmpeg`) completes muxing.
+    /// Updates task metadata after Kotlin's `MediaMuxer` (or `ffmpeg`) completes muxing and
+    /// automatically deletes the hidden companion audio task so only the clean single file remains.
     pub fn mark_mux_finished(
         &self,
         task_id: &str,
@@ -846,52 +1044,69 @@ impl SegmentEngine {
         ok: bool,
         err_msg: Option<String>,
     ) -> Result<(), EngineError> {
-        let entry = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
-        let state = Arc::clone(entry.value());
-        let mut task = state.task.write();
+        let state = {
+            let entry = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+            Arc::clone(entry.value())
+        };
 
-        if let Some(ref mut mux) = task.pending_mux {
-            mux.status = if ok {
-                PendingMuxStatus::Completed
-            } else {
-                PendingMuxStatus::Failed
-            };
-            mux.error_message = err_msg.clone();
-        }
-        if ok {
-            if let Some(out_path) = final_output_path.filter(|s| !s.trim().is_empty()) {
-                task.final_path = out_path.to_string();
-                if let Some(file_name) = Path::new(out_path).file_name().and_then(|n| n.to_str()) {
-                    task.name = file_name.to_string();
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.relative_path = file_name.to_string();
-                    }
-                }
-                if let Ok(meta) = std::fs::metadata(out_path) {
-                    let sz = meta.len();
-                    task.total_bytes = sz;
-                    task.downloaded_bytes = sz;
-                    state.estimated_total_bytes.store(sz, Ordering::Relaxed);
-                    state.total_downloaded.store(sz, Ordering::Release);
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.size_bytes = sz;
-                        first_file.downloaded_bytes = sz;
-                    }
-                }
+        let child_to_cleanup = {
+            let mut task = state.task.write();
+            if let Some(ref mut mux) = task.pending_mux {
+                mux.status = if ok {
+                    PendingMuxStatus::Completed
+                } else {
+                    PendingMuxStatus::Failed
+                };
+                mux.error_message = err_msg.clone();
             }
-            task.status = DownloadStatus::Completed;
-            task.error_message = None;
-            info!("Muxing finalized for task {}: '{}'", task.id, task.final_path);
-        } else {
-            let reason = err_msg.unwrap_or_else(|| "Adaptive stream muxing failed".to_string());
-            warn!("Muxing failed for task {}: {}", task.id, reason);
-            task.error_message = Some(reason);
-        }
+            let child_opt = if ok {
+                if let Some(out_path) = final_output_path.filter(|s| !s.trim().is_empty()) {
+                    task.final_path = out_path.to_string();
+                    if let Some(file_name) =
+                        Path::new(out_path).file_name().and_then(|n| n.to_str())
+                    {
+                        task.name = file_name.to_string();
+                        if let Some(first_file) = task.files.first_mut() {
+                            first_file.relative_path = file_name.to_string();
+                        }
+                    }
+                    if let Ok(meta) = std::fs::metadata(out_path) {
+                        let sz = meta.len();
+                        task.total_bytes = sz;
+                        task.downloaded_bytes = sz;
+                        state.estimated_total_bytes.store(sz, Ordering::Relaxed);
+                        state.total_downloaded.store(sz, Ordering::Release);
+                        if let Some(first_file) = task.files.first_mut() {
+                            first_file.size_bytes = sz;
+                            first_file.downloaded_bytes = sz;
+                        }
+                    }
+                }
+                task.storage_path = None;
+                let cid = task.child_task_id.take();
+                task.status = DownloadStatus::Completed;
+                task.completed_at_epoch = Some(now_epoch_secs());
+                task.error_message = None;
+                info!("Muxing finalized for task {}: '{}'", task.id, task.final_path);
+                cid
+            } else {
+                let reason =
+                    err_msg.unwrap_or_else(|| "Adaptive stream muxing failed".to_string());
+                warn!("Muxing failed for task {}: {}", task.id, reason);
+                task.error_message = Some(reason);
+                None
+            };
 
-        self.storage.upsert_task(&task)?;
+            self.storage.upsert_task(&task)?;
+            child_opt
+        };
+
+        if let Some(cid) = child_to_cleanup {
+            let _ = self.delete_task(&cid, true);
+        }
         crate::bump_state_version();
         Ok(())
     }
@@ -962,7 +1177,8 @@ impl SegmentEngine {
         if existing_computed.crc32c.is_none() {
             existing_computed.crc32c = verified_crc32c_hex;
         }
-        let disk_len = std::fs::metadata(&task.final_path)
+        let disk_path = task.active_disk_path().to_string();
+        let disk_len = std::fs::metadata(&disk_path)
             .map(|m| m.len())
             .unwrap_or(0);
         let total_bytes = if task.total_bytes > 0 {
@@ -974,7 +1190,7 @@ impl SegmentEngine {
         PostChecksumContext {
             task_id: task.id,
             primary_url: task.url,
-            final_path: PathBuf::from(&task.final_path),
+            final_path: PathBuf::from(&disk_path),
             total_bytes,
             supports_range: task.supports_range,
             custom_headers: task.custom_headers,
@@ -1096,12 +1312,12 @@ impl SegmentEngine {
             && initial_task.supports_range
             && !state.slots.read().is_empty();
 
-        let (total_bytes, supports_range, final_path, target_connections) = if is_resuming {
+        let (total_bytes, supports_range, target_disk_path, target_connections) = if is_resuming {
             let slot_count = state.slots.read().len().clamp(1, MAX_CONNECTIONS as usize) as u8;
             (
                 initial_task.total_bytes,
                 true,
-                initial_task.final_path.clone(),
+                initial_task.active_disk_path().to_string(),
                 slot_count,
             )
         } else {
@@ -1276,13 +1492,21 @@ impl SegmentEngine {
             probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
             *state.probe_headers.write() = Some(probe_integrity.clone());
 
-            let mut updated_path = initial_task.final_path.clone();
+            let mut updated_final_path = initial_task.final_path.clone();
             let mut updated_name = initial_task.name.clone();
+            let mut updated_disk_path = initial_task.active_disk_path().to_string();
 
-            if let Some(disp_name) = probe.suggested_filename {
-                if let Some(parent) = Path::new(&updated_path).parent() {
-                    updated_name = disp_name.clone();
-                    updated_path = join_download_path(&parent.to_string_lossy(), &disp_name);
+            let allow_disp_rename = initial_task.storage_path.is_none()
+                && initial_task.child_task_id.is_none()
+                && !initial_task.internal_hidden;
+            if allow_disp_rename {
+                if let Some(disp_name) = probe.suggested_filename {
+                    if let Some(parent) = Path::new(&updated_final_path).parent() {
+                        updated_name = disp_name.clone();
+                        updated_final_path =
+                            join_download_path(&parent.to_string_lossy(), &disp_name);
+                        updated_disk_path = updated_final_path.clone();
+                    }
                 }
             }
 
@@ -1303,7 +1527,7 @@ impl SegmentEngine {
             {
                 let mut task = state.task.write();
                 task.name = updated_name.clone();
-                task.final_path = updated_path.clone();
+                task.final_path = updated_final_path;
                 task.total_bytes = probe.total_bytes;
                 task.supports_range = probe.supports_range;
                 task.max_connections = effective_conns;
@@ -1327,7 +1551,7 @@ impl SegmentEngine {
             (
                 probe.total_bytes,
                 probe.supports_range,
-                updated_path,
+                updated_disk_path,
                 effective_conns,
             )
         };
@@ -1375,10 +1599,11 @@ impl SegmentEngine {
             task.integrity = integrity_engine.telemetry_snapshot();
         }
 
-        // Permanent in-place pre-allocation via C++20 fallocate/ftruncate (with EACCES fallback)
+        // Permanent in-place pre-allocation via C++20 fallocate/ftruncate with public-directory
+        // EACCES filename deduplication (`(1)`..`(99)`) BEFORE private fallback
         let file_handle = Arc::new(self.open_output_file_with_fallback(
             &state,
-            &final_path,
+            &target_disk_path,
             total_bytes,
         )?);
 
@@ -1676,11 +1901,46 @@ impl SegmentEngine {
         preferred_path: &str,
         total_bytes: u64,
     ) -> Result<NativeFileHandle, EngineError> {
-        match NativeFileHandle::open_and_preallocate(preferred_path, total_bytes) {
-            Ok(h) => Ok(h),
+        let apply_resolved_disk_path = |resolved_path: &str| {
+            let mut task = state.task.write();
+            if task.storage_path.is_some() {
+                task.storage_path = Some(resolved_path.to_string());
+                // If an adaptive parent's `.video.part` got deduplicated (e.g. `Title (1).mp4.video.part`)
+                // or moved, keep `final_path` and `name` aligned to the clean target `.mp4` path.
+                if let Some(clean_target) = resolved_path.strip_suffix(".video.part") {
+                    task.final_path = clean_target.to_string();
+                    if let Some(fname) = Path::new(clean_target).file_name().and_then(|n| n.to_str()) {
+                        task.name = fname.to_string();
+                        if let Some(first_file) = task.files.first_mut() {
+                            first_file.relative_path = fname.to_string();
+                        }
+                    }
+                }
+            } else {
+                task.final_path = resolved_path.to_string();
+                if let Some(fname) = Path::new(resolved_path).file_name().and_then(|n| n.to_str()) {
+                    task.name = fname.to_string();
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.relative_path = fname.to_string();
+                    }
+                }
+            }
+            let _ = self.storage.update_existing_task(&task);
+            crate::bump_state_version();
+        };
+
+        // 1. Try public destination with automatic Scoped Storage EACCES deduplication `(1)`..`(99)`
+        match NativeFileHandle::open_and_preallocate_with_public_dedup(preferred_path, total_bytes) {
+            Ok((handle, resolved_path)) => {
+                if resolved_path != preferred_path {
+                    apply_resolved_disk_path(&resolved_path);
+                }
+                Ok(handle)
+            }
             Err(primary_err) => {
+                // 2. Last resort ONLY if public directory itself is unwritable even after `(1)`..`(99)`
                 warn!(
-                    "Opening '{}' failed ({}); retrying in fallback download dir '{}'",
+                    "Opening '{}' failed even after public dedup ({}); falling back to private dir '{}'",
                     preferred_path,
                     primary_err,
                     self.fallback_download_dir.display()
@@ -1695,13 +1955,13 @@ impl SegmentEngine {
                     &self.fallback_download_dir.to_string_lossy(),
                     file_name,
                 );
-                let handle = NativeFileHandle::open_and_preallocate(&fallback_path, total_bytes)?;
-                {
-                    let mut task = state.task.write();
-                    task.final_path = fallback_path.clone();
-                    let _ = self.storage.update_existing_task(&task);
-                }
-                info!("Opened output file in fallback storage: '{fallback_path}'");
+                let (handle, resolved_fallback) =
+                    NativeFileHandle::open_and_preallocate_with_public_dedup(
+                        &fallback_path,
+                        total_bytes,
+                    )?;
+                apply_resolved_disk_path(&resolved_fallback);
+                info!("Opened output file in fallback storage: '{resolved_fallback}'");
                 Ok(handle)
             }
         }
@@ -1828,8 +2088,10 @@ impl SegmentEngine {
         hls_url: String,
         hls_headers: HashMap<String, String>,
     ) {
-        {
+        let old_part_path = {
             let mut task = state.task.write();
+            let old_sp = task.storage_path.take();
+            task.child_task_id = None;
             task.protocol = DownloadProtocol::Hls;
             task.url = hls_url;
             task.custom_headers = hls_headers;
@@ -1848,6 +2110,10 @@ impl SegmentEngine {
                 first_file.relative_path = norm_name;
             }
             let _ = self.storage.update_existing_task(&task);
+            old_sp
+        };
+        if let Some(part) = old_part_path {
+            let _ = std::fs::remove_file(part);
         }
         crate::bump_state_version();
     }
@@ -1863,18 +2129,25 @@ impl SegmentEngine {
         let mut candidates: Vec<YouTubeFallbackStream> = Vec::new();
         let mut seen_urls: Vec<String> = Vec::new();
 
-        // 3a. Live WebView-sniffed googlevideo.com stream (zero network round-trip)
+        // 3a. Live WebView-sniffed googlevideo.com stream (verified via 16 KiB payload check)
         if let Some(wv) = self.media_fetcher.get_webview_fallback_stream(
             known_video_id,
             is_audio,
             Some(active_url),
         ) {
-            seen_urls.push(wv.url.clone());
-            candidates.push(wv);
+            if self
+                .media_fetcher
+                .verify_stream_16kb(&wv.url, &wv.headers, settings)
+                .await
+            {
+                seen_urls.push(wv.url.clone());
+                candidates.push(wv);
+            }
         }
 
-        // 3b. Attach live WebView `pot=` token directly onto current stream URL if missing
-        if !active_url.contains("pot=") {
+        // 3b. Attach live WebView `pot=` token ONLY onto non-mobile (`c=WEB`/`c=MWEB`) URLs
+        //     (attaching a WEB `pot=` onto mobile `c=IOS`/`c=ANDROID_VR` causes client-mismatch 403)
+        if !active_url.contains("pot=") && !is_mobile_googlevideo_url(active_url) {
             if let Some((pot, session_hdrs)) = self
                 .media_fetcher
                 .get_webview_session_pot(known_video_id, Some(active_url))
@@ -1883,25 +2156,32 @@ impl SegmentEngine {
                 let pot_url = append_pot_if_missing(&base_clean, Some(&pot));
                 if !seen_urls.iter().any(|u| u == &pot_url) {
                     let mut merged_hdrs = active_headers.clone();
-                    if !is_mobile_googlevideo_url(&pot_url) {
-                        for (k, v) in session_hdrs {
-                            merged_hdrs.entry(k).or_insert(v);
-                        }
+                    for (k, v) in session_hdrs {
+                        merged_hdrs.entry(k).or_insert(v);
                     }
                     let clean_hdrs = sanitize_youtube_stream_headers(&pot_url, &merged_hdrs);
-                    seen_urls.push(pot_url.clone());
-                    candidates.push(YouTubeFallbackStream {
-                        url: pot_url,
-                        protocol: DownloadProtocol::YouTube,
-                        headers: clean_hdrs,
-                        is_hls: false,
-                        description: "Live WebView pot= token attached to stream".to_string(),
-                    });
+                    if self
+                        .media_fetcher
+                        .verify_stream_16kb(&pot_url, &clean_hdrs, settings)
+                        .await
+                    {
+                        seen_urls.push(pot_url.clone());
+                        candidates.push(YouTubeFallbackStream {
+                            url: pot_url,
+                            protocol: DownloadProtocol::YouTube,
+                            headers: clean_hdrs,
+                            is_hls: false,
+                            description: "Verified Live WebView pot= token attached to stream"
+                                .to_string(),
+                        });
+                    }
                 }
             }
         }
 
-        // 3c. Cached/fresh InnerTube HLS manifest or alternate client stream fallback
+        // 3c. Fresh InnerTube fallback explicitly EXCLUDING the failing `c=` client
+        //     (e.g. if c=IOS failed -> tries ANDROID_VR 1.60.19 with fresh visitorData, then
+        //     IOS hlsManifestUrl-only, then TVHTML5/MWEB — every candidate 16 KiB byte-verified!)
         if let Some(fb) = self
             .media_fetcher
             .resolve_youtube_403_fallback(active_url, known_video_id, settings)
@@ -2188,6 +2468,7 @@ impl SegmentEngine {
         let base_url = strip_gvs_transient_params(active_url);
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
         let mut local_cancel = cancel_rx.clone();
+        let mut net_rx = self.network.subscribe_network_changes();
 
         while let Some((span_start, span_end)) = remaining_spans.pop_front() {
             let mut cur = span_start;
@@ -2282,6 +2563,7 @@ impl SegmentEngine {
                                                 restore_uncompleted_spans(cur, span_end, &remaining_spans);
                                                 return Ok(GvsAttemptOutcome::Cancelled);
                                             }
+                                            _ = net_rx.changed() => {}
                                             _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                                         }
                                         break;
@@ -2305,6 +2587,7 @@ impl SegmentEngine {
                                         restore_uncompleted_spans(cur, span_end, &remaining_spans);
                                         return Ok(GvsAttemptOutcome::Cancelled);
                                     }
+                                    _ = net_rx.changed() => {}
                                     _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                                 }
                             } else {
@@ -2324,6 +2607,7 @@ impl SegmentEngine {
                                     restore_uncompleted_spans(cur, span_end, &remaining_spans);
                                     return Ok(GvsAttemptOutcome::Cancelled);
                                 }
+                                _ = net_rx.changed() => {}
                                 _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                             }
                         }

@@ -102,9 +102,15 @@ object NativeRustBridge {
 
   @JvmStatic external fun nativeOnNetworkChanged(networkType: Int): Int
 
+  @JvmStatic external fun nativeOnNetworkAvailable(): Int
+
+  @JvmStatic external fun nativeGetDownloadsJson(): ByteArray?
+
   @JvmStatic external fun nativeGetSettingsJson(): ByteArray?
 
   @JvmStatic external fun nativeSaveSettingsJson(settingsJson: String): Int
+
+  @JvmStatic external fun nativeUpdateSettingsJson(settingsJson: String): Int
 
   @JvmStatic
   external fun nativeAdblockShouldBlock(
@@ -243,6 +249,19 @@ object NativeRustBridge {
     return runCatching { nativeOnNetworkChanged(networkType) }.getOrDefault(-101)
   }
 
+  fun safeOnNetworkAvailable(): Int {
+    if (!isLoaded) return -100
+    return runCatching { nativeOnNetworkAvailable() }.getOrDefault(-101)
+  }
+
+  fun safeGetDownloads(): List<DownloadTaskDto> {
+    if (!isLoaded) return emptyList()
+    return runCatching {
+      val bytes = nativeGetDownloadsJson() ?: return emptyList()
+      json.decodeFromString<List<DownloadTaskDto>>(bytes.decodeToString())
+    }.getOrDefault(emptyList())
+  }
+
   fun safeGetSettings(): AppSettingsDto {
     if (!isLoaded) return AppSettingsDto()
     return runCatching {
@@ -255,6 +274,13 @@ object NativeRustBridge {
     if (!isLoaded) return -100
     return runCatching {
       nativeSaveSettingsJson(json.encodeToString(settings))
+    }.getOrDefault(-101)
+  }
+
+  fun safeUpdateSettings(settings: AppSettingsDto): Int {
+    if (!isLoaded) return -100
+    return runCatching {
+      nativeUpdateSettingsJson(json.encodeToString(settings))
     }.getOrDefault(-101)
   }
 

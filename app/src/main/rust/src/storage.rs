@@ -443,6 +443,41 @@ impl NativeFileHandle {
         })
     }
 
+    /// Opens and pre-allocates `path`, automatically recovering from Android 11–17 Scoped Storage
+    /// `EACCES` (`PermissionDenied`, os error 13) caused by an existing file created by an earlier
+    /// uninstalled app UID by probing `<stem> (1)<ext>` .. `<stem> (99)<ext>` in the SAME public
+    /// directory BEFORE ever falling back to private app storage.
+    pub fn open_and_preallocate_with_public_dedup(
+        path: &str,
+        total_size: u64,
+    ) -> Result<(Self, String), StorageError> {
+        match Self::open_and_preallocate(path, total_size) {
+            Ok(handle) => Ok((handle, path.to_string())),
+            Err(first_err) if is_eacces_error(&first_err) => {
+                warn!(
+                    "Opening '{}' hit EACCES (os error 13); probing deduplicated filenames (1)..(99) in same public directory",
+                    path
+                );
+                for idx in 1..=99u32 {
+                    let candidate = deduplicate_filename_variant(path, idx);
+                    match Self::open_and_preallocate(&candidate, total_size) {
+                        Ok(handle) => {
+                            info!(
+                                "Resolved public-storage EACCES collision: '{}' -> '{}'",
+                                path, candidate
+                            );
+                            return Ok((handle, candidate));
+                        }
+                        Err(err) if is_eacces_error(&err) => continue,
+                        Err(other_err) => return Err(other_err),
+                    }
+                }
+                Err(first_err)
+            }
+            Err(other_err) => Err(other_err),
+        }
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -750,6 +785,117 @@ pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Returns `true` when `err` represents POSIX `EACCES`/`EPERM` (`PermissionDenied`, os error 13),
+/// which occurs on Android 11–17 Scoped Storage when a file with the same name in public
+/// `Download/One for all` is owned by an earlier uninstalled UID.
+pub fn is_eacces_error(err: &StorageError) -> bool {
+    match err {
+        StorageError::Io(io_err) => {
+            io_err.kind() == io::ErrorKind::PermissionDenied
+                || io_err.raw_os_error() == Some(libc::EACCES)
+                || io_err.raw_os_error() == Some(libc::EPERM)
+        }
+        StorageError::NativeErrno(rc) => {
+            *rc == -(libc::EACCES as i64) || *rc == -(libc::EPERM as i64)
+        }
+        _ => false,
+    }
+}
+
+/// Builds a non-colliding filename variant `<stem> ({index})<ext>` inside the exact same parent
+/// directory, preserving compound suffixes such as `.mp4.video.part`, `.mp4.audio.part`,
+/// `.video.part`, `.audio.part`, `.tar.gz`, `.tar.xz`, and `.tar.bz2`.
+pub fn deduplicate_filename_variant(path: &str, index: u32) -> String {
+    let p = Path::new(path);
+    let parent = p.parent();
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+
+    let (inner_name, part_suffix) = split_part_suffix(file_name);
+    let (stem, ext) = split_file_stem_ext(inner_name);
+    let candidate_name = format!("{stem} ({index}){ext}{part_suffix}");
+
+    match parent {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            format!("{}/{}", dir.to_string_lossy().trim_end_matches('/'), candidate_name)
+        }
+        _ => candidate_name,
+    }
+}
+
+/// Checks whether a target public output path collides with an unwritable file (e.g. owned by an
+/// earlier app install UID) and returns the first writable `<stem> (N)<ext>` variant in the same
+/// directory when needed.
+pub fn resolve_non_colliding_public_path(path: &str) -> String {
+    let check_writable = |candidate: &str| -> bool {
+        let cp = Path::new(candidate);
+        if !cp.exists() {
+            return true;
+        }
+        match OpenOptions::new().write(true).open(cp) {
+            Ok(_) => true,
+            Err(err) => {
+                !(err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(libc::EACCES)
+                    || err.raw_os_error() == Some(libc::EPERM))
+            }
+        }
+    };
+
+    if check_writable(path) {
+        return path.to_string();
+    }
+    for idx in 1..=99u32 {
+        let candidate = deduplicate_filename_variant(path, idx);
+        if check_writable(&candidate) {
+            info!(
+                "Resolved non-colliding public output path: '{}' -> '{}'",
+                path, candidate
+            );
+            return candidate;
+        }
+    }
+    path.to_string()
+}
+
+fn split_part_suffix(name: &str) -> (&str, &str) {
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".video.part", ".audio.part", ".part"] {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            let idx = name.len() - suffix.len();
+            if name.is_char_boundary(idx) {
+                return (&name[..idx], &name[idx..]);
+            }
+        }
+    }
+    (name, "")
+}
+
+fn split_file_stem_ext(name: &str) -> (&str, &str) {
+    let lower = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let idx = name.len() - compound.len();
+            if name.is_char_boundary(idx) {
+                return (&name[..idx], &name[idx..]);
+            }
+        }
+    }
+    if let Some(dot_idx) = name.rfind('.') {
+        let ext = &name[dot_idx + 1..];
+        if dot_idx > 0
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return (&name[..dot_idx], &name[dot_idx..]);
+        }
+    }
+    (name, "")
+}
+
 // ============================================================================
 // SQLite WAL Persistence Layer (Strict Foreign-Key-Safe UPSERTs)
 // ============================================================================
@@ -759,12 +905,14 @@ const SQL_UPSERT_DOWNLOAD_TASK: &str = "INSERT INTO download_tasks (
     speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
     supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
     computed_checksums_json, piece_manifest_json, files_json, error_message,
-    integrity_json, post_checksum_report_json, pending_mux_json
+    integrity_json, post_checksum_report_json, pending_mux_json,
+    internal_hidden, parent_task_id, child_task_id, storage_path
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12, ?13,
     ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+    ?25, ?26, ?27, ?28
 )
 ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
@@ -788,7 +936,11 @@ ON CONFLICT(id) DO UPDATE SET
     error_message = excluded.error_message,
     integrity_json = excluded.integrity_json,
     post_checksum_report_json = excluded.post_checksum_report_json,
-    pending_mux_json = excluded.pending_mux_json";
+    pending_mux_json = excluded.pending_mux_json,
+    internal_hidden = excluded.internal_hidden,
+    parent_task_id = excluded.parent_task_id,
+    child_task_id = excluded.child_task_id,
+    storage_path = excluded.storage_path";
 
 const SQL_UPSERT_SEGMENT: &str = "INSERT INTO download_segments (
     task_id, connection_index, start_byte, end_byte, downloaded_bytes,
@@ -912,7 +1064,8 @@ impl StorageDb {
              );",
         )?;
 
-        // Additive non-destructive schema migrations for integrity telemetry, post-checksum & muxing
+        // Additive non-destructive schema migrations for integrity telemetry, post-checksum,
+        // muxing, and single-logical-task adaptive parent/child linkage
         let _ = conn.execute(
             "ALTER TABLE download_tasks ADD COLUMN integrity_json TEXT NOT NULL DEFAULT '{}'",
             [],
@@ -923,6 +1076,22 @@ impl StorageDb {
         );
         let _ = conn.execute(
             "ALTER TABLE download_tasks ADD COLUMN pending_mux_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN internal_hidden INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN parent_task_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN child_task_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN storage_path TEXT",
             [],
         );
 
@@ -1162,6 +1331,10 @@ impl StorageDb {
                 integrity_json,
                 post_report_json,
                 pending_mux_json,
+                if task.internal_hidden { 1 } else { 0 },
+                task.parent_task_id,
+                task.child_task_id,
+                task.storage_path,
             ])?;
         }
 
@@ -1335,7 +1508,8 @@ impl StorageDb {
                 speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
                 supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
                 computed_checksums_json, piece_manifest_json, files_json, error_message,
-                integrity_json, post_checksum_report_json, pending_mux_json
+                integrity_json, post_checksum_report_json, pending_mux_json,
+                internal_hidden, parent_task_id, child_task_id, storage_path
              FROM download_tasks
              ORDER BY created_at_epoch DESC",
         )?;
@@ -1351,6 +1525,10 @@ impl StorageDb {
             let integrity_str: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
             let post_report_opt: Option<String> = r.get(22)?;
             let pending_mux_opt: Option<String> = r.get(23)?;
+            let internal_hidden = r.get::<_, Option<i64>>(24)?.unwrap_or(0) != 0;
+            let parent_task_id: Option<String> = r.get(25)?;
+            let child_task_id: Option<String> = r.get(26)?;
+            let storage_path: Option<String> = r.get(27)?;
 
             Ok(DownloadTask {
                 id: r.get(0)?,
@@ -1389,6 +1567,10 @@ impl StorageDb {
                 files: serde_json::from_str::<Vec<TaskFileEntry>>(&files_str).unwrap_or_default(),
                 segments: Vec::new(),
                 error_message: r.get(20)?,
+                internal_hidden,
+                parent_task_id,
+                child_task_id,
+                storage_path,
             })
         })?;
 

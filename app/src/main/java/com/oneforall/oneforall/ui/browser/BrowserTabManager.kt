@@ -115,6 +115,8 @@ class BrowserTabManager {
   private val webViews = LinkedHashMap<String, WebView>()
   private val sniffedEntriesByTab =
     LinkedHashMap<String, ConcurrentHashMap<String, SniffedMediaInputDto>>()
+  private val loggedItagsByTab =
+    LinkedHashMap<String, MutableSet<String>>()
   private val visitorDataByTab = ConcurrentHashMap<String, String>()
   private val lastPageUrlByTab = LinkedHashMap<String, String>()
   private val lastCookieFlushMs = AtomicLong(0L)
@@ -188,6 +190,7 @@ class BrowserTabManager {
     val webView = createConfiguredWebView(appContext, tabId)
     webViews[tabId] = webView
     sniffedEntriesByTab[tabId] = ConcurrentHashMap()
+    loggedItagsByTab[tabId] = ConcurrentHashMap.newKeySet()
     lastPageUrlByTab[tabId] = initialUrl.orEmpty()
 
     val isHome = initialUrl.isNullOrBlank()
@@ -239,6 +242,7 @@ class BrowserTabManager {
 
     webViews.remove(tabId)?.let { destroyWebViewSafely(it) }
     sniffedEntriesByTab.remove(tabId)
+    loggedItagsByTab.remove(tabId)
     visitorDataByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
 
@@ -273,10 +277,12 @@ class BrowserTabManager {
       return
     }
     val wv = webViews[tabId] ?: return
-    sniffedEntriesByTab[tabId]?.clear()
-    visitorDataByTab.remove(tabId)
+    if (!isSameLogicalPage(lastPageUrlByTab[tabId].orEmpty(), url)) {
+      clearSniffedStateForTab(tabId)
+    }
     lastPageUrlByTab[tabId] = url
     wv.settings.userAgentString = resolveCleanChromeUserAgent(url, currentSettings)
+    val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
     updateTab(tabId) {
       it.copy(
         url = url,
@@ -284,8 +290,8 @@ class BrowserTabManager {
         isLoading = true,
         progress = 10,
         blockedCount = 0,
-        sniffedMediaCount = 0,
-        sniffedRevision = 0,
+        sniffedMediaCount = retainedCount,
+        sniffedRevision = if (retainedCount == 0) 0 else it.sniffedRevision,
       )
     }
     wv.loadUrl(url)
@@ -295,8 +301,7 @@ class BrowserTabManager {
     val activeId = _state.value.activeTab?.id ?: return
     val wv = webViews[activeId]
     wv?.stopLoading()
-    sniffedEntriesByTab[activeId]?.clear()
-    visitorDataByTab.remove(activeId)
+    clearSniffedStateForTab(activeId)
     lastPageUrlByTab[activeId] = ""
     updateTab(activeId) {
       it.copy(
@@ -433,6 +438,7 @@ class BrowserTabManager {
       webViews.values.forEach { destroyWebViewSafely(it) }
       webViews.clear()
       sniffedEntriesByTab.clear()
+      loggedItagsByTab.clear()
       visitorDataByTab.clear()
       lastPageUrlByTab.clear()
       _state.value = BrowserTabsUiState()
@@ -447,6 +453,20 @@ class BrowserTabManager {
         lastAppliedHttpPort = 0
       }
     }
+  }
+
+  fun rescanActiveYouTubeStreams() {
+    val activeId = _state.value.activeTab?.id ?: return
+    val wv = webViews[activeId] ?: return
+    mainHandler.post {
+      runCatching { wv.evaluateJavascript(RESCAN_YOUTUBE_STREAMS_JS, null) }
+    }
+  }
+
+  private fun clearSniffedStateForTab(tabId: String) {
+    sniffedEntriesByTab[tabId]?.clear()
+    loggedItagsByTab[tabId]?.clear()
+    visitorDataByTab.remove(tabId)
   }
 
   private fun cancelPendingTimerPause() {
@@ -640,11 +660,12 @@ class BrowserTabManager {
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
           // Never retain Chromium-owned favicon Bitmaps across navigations
           val safeUrl = url.orEmpty()
-          if (safeUrl.isNotEmpty() && safeUrl != lastPageUrlByTab[tabId]) {
-            sniffedEntriesByTab[tabId]?.clear()
-            visitorDataByTab.remove(tabId)
+          val prevUrl = lastPageUrlByTab[tabId].orEmpty()
+          if (safeUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, safeUrl)) {
+            clearSniffedStateForTab(tabId)
           }
           lastPageUrlByTab[tabId] = safeUrl
+          val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
           updateTab(tabId) {
             it.copy(
               url = safeUrl,
@@ -653,9 +674,8 @@ class BrowserTabManager {
               progress = 15,
               canGoBack = view.canGoBack(),
               canGoForward = view.canGoForward(),
-              sniffedMediaCount = sniffedEntriesByTab[tabId]?.size ?: 0,
-              sniffedRevision =
-                if (sniffedEntriesByTab[tabId].isNullOrEmpty()) 0 else it.sniffedRevision,
+              sniffedMediaCount = retainedCount,
+              sniffedRevision = if (retainedCount == 0) 0 else it.sniffedRevision,
             )
           }
         }
@@ -807,6 +827,12 @@ class BrowserTabManager {
           transport.webView = childWebView
           resultMsg.sendToTarget()
           return true
+        }
+
+        override fun onCloseWindow(window: WebView?) {
+          val target = window ?: return
+          val targetTabId = webViews.entries.firstOrNull { it.value === target }?.key ?: return
+          closeTab(context = target.context, tabId = targetTabId)
         }
       }
 
@@ -1018,6 +1044,17 @@ class BrowserTabManager {
         true
       }
     if (updated) {
+      if (isGoogleVideo) {
+        val itagLabel = parsedUri?.getQueryParameter("itag")?.trim().orEmpty().ifEmpty { "unknown" }
+        val hasPot = !entry.pot.isNullOrBlank() || entry.url.contains("pot=", ignoreCase = true)
+        val loggedSet = loggedItagsByTab[tabId]
+        if (loggedSet == null || loggedSet.add(itagLabel)) {
+          Log.i(
+            SNIFFER_TAG,
+            "Captured googlevideo stream (itag=$itagLabel, hasPot=$hasPot)",
+          )
+        }
+      }
       val count = bag.size
       mainHandler.post {
         updateTab(tabId) {
@@ -1034,10 +1071,16 @@ class BrowserTabManager {
     @JavascriptInterface
     fun onUrlChanged(newUrl: String?) {
       val trimmed = newUrl?.trim().orEmpty()
+      if (trimmed.isEmpty() || trimmed.length > MAX_URL_CHARS) return
       if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return
-      if (trimmed == lastPageUrlByTab[tabId]) return
+      val prevUrl = lastPageUrlByTab[tabId].orEmpty()
+      if (trimmed == prevUrl) return
+      val sameLogicalVideo = isSameLogicalPage(prevUrl, trimmed)
       lastPageUrlByTab[tabId] = trimmed
-      sniffedEntriesByTab[tabId]?.clear()
+      if (!sameLogicalVideo) {
+        clearSniffedStateForTab(tabId)
+      }
+      val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
       mainHandler.post {
         val wv = webViews[tabId]
         updateTab(tabId) {
@@ -1046,11 +1089,19 @@ class BrowserTabManager {
             isHomePage = false,
             canGoBack = wv?.canGoBack() ?: it.canGoBack,
             canGoForward = wv?.canGoForward() ?: it.canGoForward,
-            sniffedMediaCount = 0,
-            sniffedRevision = 0,
+            sniffedMediaCount = retainedCount,
+            sniffedRevision = if (retainedCount == 0) 0 else it.sniffedRevision,
           )
         }
       }
+    }
+
+    @JavascriptInterface
+    fun onVisitorData(visitorData: String?) {
+      val clean = visitorData?.trim().orEmpty()
+      if (clean.length !in 4..256) return
+      if (clean.any { it.isISOControl() || it.isWhitespace() }) return
+      visitorDataByTab[tabId] = clean
     }
 
     @JavascriptInterface
@@ -1127,7 +1178,6 @@ class BrowserTabManager {
       runCatching { webView.setDownloadListener(null) }
       runCatching { webView.setOnScrollChangeListener(null) }
       runCatching { webView.removeJavascriptInterface(JS_BRIDGE_NAME) }
-      runCatching { webView.loadUrl("about:blank") }
       runCatching { webView.clearHistory() }
       runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
       runCatching { webView.removeAllViews() }
@@ -1138,14 +1188,19 @@ class BrowserTabManager {
 
   companion object {
     private const val TAG = "BrowserTabManager"
+    private const val SNIFFER_TAG = "BrowserSniffer"
     private const val JS_BRIDGE_NAME = "OneForAllBridge"
+    private const val MAX_URL_CHARS = 4096
     private const val MAX_BLOB_BASE64_CHARS = 80 * 1024 * 1024 // ~60 MB decoded safeguard
-    private const val MAX_SNIFFED_ENTRIES_PER_TAB = 48
+    private const val MAX_SNIFFED_ENTRIES_PER_TAB = 64
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
     private const val COOKIE_FLUSH_DEBOUNCE_MS = 1000L
 
     private const val PAUSE_MEDIA_JS =
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();"
+
+    private const val RESCAN_YOUTUBE_STREAMS_JS =
+      "(function(){try{if(window.__ofaScanYouTube){window.__ofaScanYouTube();}}catch(_){}})();"
 
     private val BLOCKED_RESPONSE_HEADERS = mapOf("Cache-Control" to "no-store")
 
@@ -1242,6 +1297,44 @@ class BrowserTabManager {
         host.endsWith("reddit.com")
     }
 
+    fun extractYouTubeVideoId(url: String): String? {
+      if (url.isBlank()) return null
+      return runCatching {
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
+        when {
+          host == "youtu.be" -> uri.pathSegments.firstOrNull()?.takeIf { it.length in 6..20 }
+          host == "youtube.com" || host.endsWith(".youtube.com") -> {
+            uri.getQueryParameter("v")?.trim()?.takeIf { it.length in 6..20 }
+              ?: uri.pathSegments.let { segs ->
+                if (segs.size >= 2 && (segs[0] == "shorts" || segs[0] == "embed" || segs[0] == "live")) {
+                  segs[1].takeIf { it.length in 6..20 }
+                } else {
+                  null
+                }
+              }
+          }
+          else -> null
+        }
+      }.getOrNull()
+    }
+
+    /**
+     * Returns true when [urlA] and [urlB] represent the same page or the same YouTube video ID
+     * (preventing YouTube SPA `history.replaceState` query tweaks like `&t=1s` or `&pp=...` from
+     * wiping captured `googlevideo.com/videoplayback` streams).
+     */
+    fun isSameLogicalPage(urlA: String, urlB: String): Boolean {
+      if (urlA.isBlank() || urlB.isBlank()) return false
+      if (urlA == urlB) return true
+      val ytA = extractYouTubeVideoId(urlA)
+      val ytB = extractYouTubeVideoId(urlB)
+      if (ytA != null && ytB != null) {
+        return ytA == ytB
+      }
+      return urlA.substringBefore('#') == urlB.substringBefore('#')
+    }
+
     private val EMPTY_BYTES = ByteArray(0)
 
     private fun isGoogleVideoPlaybackUrl(url: String): Boolean {
@@ -1317,16 +1410,51 @@ class BrowserTabManager {
      * Lightweight injected JavaScript bridging:
      * 1) SPA History API (`pushState`, `replaceState`, `popstate`, `hashchange`) -> real-time URL bar updates.
      * 2) `<a download href="blob:...">` click interception for encrypted client-side Blob downloads (Proton Drive).
-     * 3) `window.fetch` and `XMLHttpRequest.prototype.open` interception for live YouTube
+     * 3) `window.fetch` and `XMLHttpRequest.prototype.open` interception (both GET & POST) for live YouTube
      *    `googlevideo.com/videoplayback` URLs carrying `pot=` proof-of-origin tokens and HLS/DASH manifests.
+     * 4) Direct YouTube player streamingData harvesting (`window.ytInitialPlayerResponse?.streamingData`,
+     *    `#movie_player.getPlayerResponse()?.streamingData`, and `ytcfg.get('VISITOR_DATA')`).
      */
     private val SPA_AND_BLOB_HOOK_JS =
       """
       (function(){
-        if (window.__ofaHooksInstalled) return;
+        function reportVisitorData(){
+          try {
+            if (!window.$JS_BRIDGE_NAME || !window.$JS_BRIDGE_NAME.onVisitorData) return;
+            var vd = (window.ytcfg && typeof window.ytcfg.get === 'function') ? window.ytcfg.get('VISITOR_DATA') : '';
+            if (!vd && window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.responseContext && window.ytInitialPlayerResponse.responseContext.visitorData) {
+              vd = window.ytInitialPlayerResponse.responseContext.visitorData;
+            }
+            if (vd && typeof vd === 'string') {
+              window.$JS_BRIDGE_NAME.onVisitorData(vd);
+            }
+          } catch (_v) {}
+        }
+        if (window.__ofaHooksInstalled) {
+          try { if (window.__ofaScanYouTube) window.__ofaScanYouTube(); } catch (_s) {}
+          return;
+        }
         window.__ofaHooksInstalled = true;
         var seenMedia = Object.create(null);
         var seenMediaCount = 0;
+        var lastVideoId = '';
+        function getYtVid(href){
+          try {
+            var u = new URL(href || window.location.href);
+            var v = u.searchParams.get('v');
+            if (v) return v;
+            var m = u.pathname.match(/^\/(shorts|embed|live)\/([^\/?#]+)/);
+            return m ? m[2] : '';
+          } catch (_e) { return ''; }
+        }
+        function resetIfDifferentVideo(){
+          var curVid = getYtVid(window.location.href);
+          if (curVid && curVid === lastVideoId) return;
+          lastVideoId = curVid;
+          seenMedia = Object.create(null);
+          seenMediaCount = 0;
+        }
+        lastVideoId = getYtVid(window.location.href);
         function notifyUrl(){
           try {
             if (window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onUrlChanged) {
@@ -1351,7 +1479,7 @@ class BrowserTabManager {
                 var itag = parsed.searchParams.get('itag') || '';
                 var pot = parsed.searchParams.get('pot') || '';
                 var mime = parsed.searchParams.get('mime') || mimeHint || '';
-                dedupKey = 'gv:' + itag + ':' + mime + ':' + pot;
+                dedupKey = 'gv:' + itag + ':' + mime + ':' + (pot ? '1' : '0');
                 if (!mimeHint && mime) mimeHint = mime;
               } catch (_p) {}
             }
@@ -1367,27 +1495,81 @@ class BrowserTabManager {
             }
           } catch (_e) {}
         }
+        function harvestStreamingData(sd){
+          try {
+            if (!sd || typeof sd !== 'object') return;
+            if (typeof sd.hlsManifestUrl === 'string' && sd.hlsManifestUrl) {
+              reportMediaUrl(sd.hlsManifestUrl, 'application/vnd.apple.mpegurl');
+            }
+            if (typeof sd.dashManifestUrl === 'string' && sd.dashManifestUrl) {
+              reportMediaUrl(sd.dashManifestUrl, 'application/dash+xml');
+            }
+            var lists = [sd.formats, sd.adaptiveFormats];
+            for (var i = 0; i < lists.length; i++) {
+              var arr = lists[i];
+              if (!Array.isArray(arr)) continue;
+              for (var j = 0; j < arr.length; j++) {
+                var f = arr[j];
+                if (f && typeof f.url === 'string' && f.url) {
+                  reportMediaUrl(f.url, (typeof f.mimeType === 'string') ? f.mimeType : '');
+                }
+              }
+            }
+          } catch (_h) {}
+        }
+        function scanYouTubePlayerResponse(){
+          try {
+            var host = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
+            if (host.indexOf('youtube.com') === -1 && host.indexOf('youtu.be') === -1) return;
+            reportVisitorData();
+            if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.streamingData) {
+              harvestStreamingData(window.ytInitialPlayerResponse.streamingData);
+            }
+            if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args) {
+              var rawResp = window.ytplayer.config.args.raw_player_response;
+              if (rawResp && rawResp.streamingData) {
+                harvestStreamingData(rawResp.streamingData);
+              }
+            }
+            var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+            if (mp && typeof mp.getPlayerResponse === 'function') {
+              var pr = mp.getPlayerResponse();
+              if (pr && pr.streamingData) {
+                harvestStreamingData(pr.streamingData);
+              }
+            }
+          } catch (_y) {}
+        }
+        window.__ofaScanYouTube = scanYouTubePlayerResponse;
         try {
           var origPush = history.pushState;
           history.pushState = function(){
             var ret = origPush.apply(this, arguments);
-            seenMedia = Object.create(null);
-            seenMediaCount = 0;
+            resetIfDifferentVideo();
             notifyUrl();
+            setTimeout(scanYouTubePlayerResponse, 600);
             return ret;
           };
           var origReplace = history.replaceState;
           history.replaceState = function(){
             var ret = origReplace.apply(this, arguments);
+            resetIfDifferentVideo();
             notifyUrl();
             return ret;
           };
           window.addEventListener('popstate', function(){
-            seenMedia = Object.create(null);
-            seenMediaCount = 0;
+            resetIfDifferentVideo();
             notifyUrl();
+            setTimeout(scanYouTubePlayerResponse, 600);
           }, true);
           window.addEventListener('hashchange', notifyUrl, true);
+          window.addEventListener('yt-navigate-finish', function(){
+            resetIfDifferentVideo();
+            notifyUrl();
+            scanYouTubePlayerResponse();
+            setTimeout(scanYouTubePlayerResponse, 900);
+          }, true);
+          window.addEventListener('yt-player-updated', scanYouTubePlayerResponse, true);
         } catch (_e) {}
         try {
           if (typeof window.fetch === 'function') {
@@ -1432,6 +1614,9 @@ class BrowserTabManager {
             }
           }, true);
         } catch (_e) {}
+        scanYouTubePlayerResponse();
+        setTimeout(scanYouTubePlayerResponse, 800);
+        setTimeout(scanYouTubePlayerResponse, 2500);
       })();
       """.trimIndent()
   }

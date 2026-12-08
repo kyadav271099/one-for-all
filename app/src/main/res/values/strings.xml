@@ -181,6 +181,13 @@
     <string name="setting_always_blake3_desc">Generates a multi-core NEON BLAKE3 hash even when no expected hash is supplied</string>
     <string name="action_decrease_attempts">Decrease max repair attempts</string>
     <string name="action_increase_attempts">Increase max repair attempts</string>
+    <string name="setting_screen_off_title">Continue Downloads With Screen Off</string>
+    <string name="setting_screen_off_desc">Maintains foreground dataSync, WakeLock, and low-latency Wi-Fi so downloads keep running when the screen turns off.</string>
+    <string name="battery_opt_unrestricted">Unrestricted background enabled</string>
+    <string name="battery_opt_restricted">Battery optimization may throttle screen-off downloads</string>
+    <string name="action_allow_unrestricted_bg">Allow Unrestricted Background</string>
+    <string name="banner_battery_opt_title">Battery optimization is restricting background downloads</string>
+    <string name="banner_battery_opt_desc">Allow unrestricted background activity so active downloads finish smoothly when the screen turns off.</string>
 
     <!-- Network & User-Agent Settings -->
     <string name="setting_quic_title">HTTP/3 QUIC transport</string>
@@ -229,6 +236,7 @@
     <string name="notif_channel_downloads">Active Downloads</string>
     <string name="notif_channel_downloads_desc">Progress, speed, and pause/resume controls for native downloads</string>
     <string name="notif_downloading_title">%1$d active • %2$s</string>
+    <string name="notif_downloading_subtitle_eta">%1$s • ETA %2$s</string>
     <string name="notif_paused_title">Downloads paused</string>
     <string name="notif_pause_all">Pause</string>
     <string name="notif_resume_all">Resume</string>
