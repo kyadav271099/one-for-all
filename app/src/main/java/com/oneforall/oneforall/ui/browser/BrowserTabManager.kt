@@ -26,12 +26,14 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,28 +81,38 @@ interface BrowserHostCallbacks {
 /**
  * Lazy-initialized multi-tab Blink + V8 WebView manager.
  *
- * Cold-start invariant:
+ * Cold-start & main-thread invariants:
  * - ZERO `WebView`, `CookieManager`, or `ProxyController` calls happen during object construction.
  * - All browser internals initialize strictly on the first call to [ensureInitialized] when the
  *   user taps the top-right Browser icon.
+ * - [applyOrbotProxy] uses synchronized state tracking (`lastAppliedOrbotEnabled`,
+ *   `lastAppliedHost`, `lastAppliedPort`) and skips `clearProxyOverride` when no override was
+ *   ever applied, eliminating duplicate `Cleared Orbot proxy override` IPC calls and logs.
+ * - [flushCookiesAsync] runs strictly on [Dispatchers.IO] and only after initialization.
  * - Calling [pauseAll] immediately runs `webView.onPause()` and `webView.pauseTimers()` so the
  *   browser consumes zero CPU/battery while the user is on the Downloads or Settings screens.
  */
 class BrowserTabManager {
   private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-  private val proxyExecutor by lazy { Executors.newSingleThreadExecutor() }
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  private val proxyLock = Any()
+  private var proxyExecutor: ExecutorService? = null
+  private var lastAppliedOrbotEnabled: Boolean? = null
+  private var lastAppliedHost: String = ""
+  private var lastAppliedPort: Int = 0
+  private var lastAppliedHttpPort: Int = 0
 
   private val _state = MutableStateFlow(BrowserTabsUiState())
   val state: StateFlow<BrowserTabsUiState> = _state.asStateFlow()
 
   private val webViews = LinkedHashMap<String, WebView>()
-  private val sniffedUrlsByTab = LinkedHashMap<String, CopyOnWriteArraySet<String>>()
+  private val sniffedEntriesByTab =
+    LinkedHashMap<String, ConcurrentHashMap<String, SniffedMediaInputDto>>()
   private val lastPageUrlByTab = LinkedHashMap<String, String>()
 
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
   @Volatile private var hostCallbacks: BrowserHostCallbacks? = null
-  @Volatile private var lastProxyKey: String? = null
   @Volatile private var isPausedState: Boolean = true
 
   fun attachCallbacks(callbacks: BrowserHostCallbacks?) {
@@ -112,7 +124,12 @@ class BrowserTabManager {
    */
   fun ensureInitialized(context: Context, settings: AppSettingsDto) {
     currentSettings = settings
-    applyOrbotProxyIfNeeded(settings)
+    applyOrbotProxy(
+      enabled = settings.orbotEnabled,
+      host = settings.orbotSocksHost,
+      socksPort = settings.orbotSocksPort,
+      httpPort = settings.orbotHttpPort,
+    )
     if (!_state.value.initialized) {
       createNewTab(context = context, initialUrl = null, select = true)
       _state.value = _state.value.copy(initialized = true)
@@ -125,7 +142,12 @@ class BrowserTabManager {
     currentSettings = settings
     if (!_state.value.initialized) return
 
-    applyOrbotProxyIfNeeded(settings)
+    applyOrbotProxy(
+      enabled = settings.orbotEnabled,
+      host = settings.orbotSocksHost,
+      socksPort = settings.orbotSocksPort,
+      httpPort = settings.orbotHttpPort,
+    )
 
     val uaChanged =
       prev.activeHttpUa != settings.activeHttpUa ||
@@ -144,8 +166,8 @@ class BrowserTabManager {
     return webViews[activeId]
   }
 
-  fun getSniffedUrls(tabId: String): List<String> =
-    sniffedUrlsByTab[tabId]?.toList().orEmpty()
+  fun getSniffedEntries(tabId: String): List<SniffedMediaInputDto> =
+    sniffedEntriesByTab[tabId]?.values?.toList().orEmpty()
 
   fun createNewTab(
     context: Context,
@@ -156,7 +178,7 @@ class BrowserTabManager {
     val appContext = context.applicationContext
     val webView = createConfiguredWebView(appContext, tabId)
     webViews[tabId] = webView
-    sniffedUrlsByTab[tabId] = CopyOnWriteArraySet()
+    sniffedEntriesByTab[tabId] = ConcurrentHashMap()
     lastPageUrlByTab[tabId] = initialUrl.orEmpty()
 
     val isHome = initialUrl.isNullOrBlank()
@@ -206,7 +228,7 @@ class BrowserTabManager {
     if (idx < 0) return
 
     webViews.remove(tabId)?.let { destroyWebViewSafely(it) }
-    sniffedUrlsByTab.remove(tabId)
+    sniffedEntriesByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
@@ -240,7 +262,7 @@ class BrowserTabManager {
       return
     }
     val wv = webViews[tabId] ?: return
-    sniffedUrlsByTab[tabId]?.clear()
+    sniffedEntriesByTab[tabId]?.clear()
     lastPageUrlByTab[tabId] = url
     wv.settings.userAgentString = resolveCleanChromeUserAgent(url, currentSettings)
     updateTab(tabId) {
@@ -260,7 +282,7 @@ class BrowserTabManager {
     val activeId = _state.value.activeTab?.id ?: return
     val wv = webViews[activeId]
     wv?.stopLoading()
-    sniffedUrlsByTab[activeId]?.clear()
+    sniffedEntriesByTab[activeId]?.clear()
     lastPageUrlByTab[activeId] = ""
     updateTab(activeId) {
       it.copy(
@@ -317,6 +339,7 @@ class BrowserTabManager {
 
   /**
    * Immediately pauses all WebViews and WebView JS timers when leaving the browser screen.
+   * Performs zero synchronous disk or CookieManager flushes on the main thread.
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
@@ -326,6 +349,18 @@ class BrowserTabManager {
         wv.onPause()
         wv.pauseTimers()
       }
+    }
+  }
+
+  /**
+   * Flushes WebView cookies strictly off the main thread on [Dispatchers.IO].
+   * Completely skipped if the browser engine has never been initialized.
+   */
+  fun flushCookiesAsync() {
+    if (!_state.value.initialized) return
+    ioScope.launch {
+      runCatching { CookieManager.getInstance().flush() }
+        .onFailure { Log.w(TAG, "Async CookieManager.flush skipped: ${it.message}") }
     }
   }
 
@@ -345,50 +380,91 @@ class BrowserTabManager {
     isPausedState = true
     webViews.values.forEach { destroyWebViewSafely(it) }
     webViews.clear()
-    sniffedUrlsByTab.clear()
+    sniffedEntriesByTab.clear()
     lastPageUrlByTab.clear()
     _state.value = BrowserTabsUiState()
     ioScope.cancel()
-    proxyExecutor.shutdown()
+    synchronized(proxyLock) {
+      proxyExecutor?.shutdown()
+      proxyExecutor = null
+      lastAppliedOrbotEnabled = null
+      lastAppliedHost = ""
+      lastAppliedPort = 0
+      lastAppliedHttpPort = 0
+    }
   }
 
-  private fun applyOrbotProxyIfNeeded(settings: AppSettingsDto) {
-    val key =
-      if (settings.orbotEnabled) {
-        "orbot:${settings.orbotSocksHost}:${settings.orbotSocksPort}:${settings.orbotHttpPort}"
-      } else {
-        "direct"
+  /**
+   * Applies or clears the WebView [ProxyController] override using synchronized state tracking
+   * so back-to-back calls never emit duplicate IPCs or duplicate `Cleared Orbot proxy override`
+   * logs, and `clearProxyOverride` is skipped when no override was ever applied.
+   */
+  fun applyOrbotProxy(
+    enabled: Boolean,
+    host: String,
+    socksPort: Int,
+    httpPort: Int,
+  ) {
+    val cleanHost = host.trim().ifEmpty { "127.0.0.1" }
+    val cleanSocksPort = socksPort.coerceIn(1, 65535)
+    val cleanHttpPort = httpPort.coerceIn(1, 65535)
+
+    val executor: ExecutorService =
+      synchronized(proxyLock) {
+        // Never call clearProxyOverride if no override was ever applied
+        if (lastAppliedOrbotEnabled == null && !enabled) {
+          lastAppliedOrbotEnabled = false
+          return
+        }
+        val unchanged =
+          lastAppliedOrbotEnabled == enabled &&
+            (!enabled ||
+              (lastAppliedHost == cleanHost &&
+                lastAppliedPort == cleanSocksPort &&
+                lastAppliedHttpPort == cleanHttpPort))
+        if (unchanged) return
+
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+          Log.w(TAG, "PROXY_OVERRIDE unsupported by system WebView")
+          return
+        }
+
+        lastAppliedOrbotEnabled = enabled
+        lastAppliedHost = if (enabled) cleanHost else ""
+        lastAppliedPort = if (enabled) cleanSocksPort else 0
+        lastAppliedHttpPort = if (enabled) cleanHttpPort else 0
+
+        proxyExecutor ?: Executors.newSingleThreadExecutor().also { proxyExecutor = it }
       }
-    if (key == lastProxyKey) return
-    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-      Log.w(TAG, "PROXY_OVERRIDE unsupported by system WebView")
-      return
-    }
 
     val controller = ProxyController.getInstance()
-    if (settings.orbotEnabled) {
-      val host = settings.orbotSocksHost.trim().ifEmpty { "127.0.0.1" }
-      val socksPort = settings.orbotSocksPort.coerceIn(1, 65535)
-      val httpPort = settings.orbotHttpPort.coerceIn(1, 65535)
+    if (enabled) {
       // Route all browser traffic (including .onion) exclusively through Orbot without clearnet fallback
       val config =
         ProxyConfig.Builder()
-          .addProxyRule("socks5://$host:$socksPort")
-          .addProxyRule("http://$host:$httpPort")
+          .addProxyRule("socks5://$cleanHost:$cleanSocksPort")
+          .addProxyRule("http://$cleanHost:$cleanHttpPort")
           .build()
       runCatching {
-        controller.setProxyOverride(config, proxyExecutor) {
-          lastProxyKey = key
-          Log.i(TAG, "Applied Orbot proxy override (socks5://$host:$socksPort, http://$host:$httpPort)")
+        controller.setProxyOverride(config, executor) {
+          Log.i(
+            TAG,
+            "Applied Orbot proxy override (socks5://$cleanHost:$cleanSocksPort, http://$cleanHost:$cleanHttpPort)",
+          )
         }
-      }.onFailure { Log.w(TAG, "setProxyOverride failed: ${it.message}") }
+      }.onFailure { err ->
+        synchronized(proxyLock) { lastAppliedOrbotEnabled = null }
+        Log.w(TAG, "setProxyOverride failed: ${err.message}")
+      }
     } else {
       runCatching {
-        controller.clearProxyOverride(proxyExecutor) {
-          lastProxyKey = key
+        controller.clearProxyOverride(executor) {
           Log.i(TAG, "Cleared Orbot proxy override")
         }
-      }.onFailure { Log.w(TAG, "clearProxyOverride failed: ${it.message}") }
+      }.onFailure { err ->
+        synchronized(proxyLock) { lastAppliedOrbotEnabled = null }
+        Log.w(TAG, "clearProxyOverride failed: ${err.message}")
+      }
     }
   }
 
@@ -437,13 +513,17 @@ class BrowserTabManager {
         triggerJsBlobCapture(webView, url, suggested, mimetype.orEmpty())
       } else {
         val suggested = URLUtil.guessFileName(url, contentDisposition, mimetype)
-        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        val headers = buildMap {
-          if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-          if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-          lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+        val referer = lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
+        // Read cookies off the main thread before enqueuing in Rust
+        ioScope.launch {
+          val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+          val headers = buildMap {
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+            if (referer != null) put("Referer", referer)
+          }
+          hostCallbacks?.onDownloadRequested(url, suggested, headers)
         }
-        hostCallbacks?.onDownloadRequested(url, suggested, headers)
       }
     }
 
@@ -495,7 +575,7 @@ class BrowserTabManager {
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
           val safeUrl = url.orEmpty()
           if (safeUrl.isNotEmpty() && safeUrl != lastPageUrlByTab[tabId]) {
-            sniffedUrlsByTab[tabId]?.clear()
+            sniffedEntriesByTab[tabId]?.clear()
           }
           lastPageUrlByTab[tabId] = safeUrl
           updateTab(tabId) {
@@ -506,7 +586,7 @@ class BrowserTabManager {
               progress = 15,
               canGoBack = view.canGoBack(),
               canGoForward = view.canGoForward(),
-              sniffedMediaCount = sniffedUrlsByTab[tabId]?.size ?: 0,
+              sniffedMediaCount = sniffedEntriesByTab[tabId]?.size ?: 0,
             )
           }
         }
@@ -567,12 +647,43 @@ class BrowserTabManager {
             return emptyBlockedResponse()
           }
 
-          // Sniff downloadable media streams for the instant circular Video/Audio Fetcher FAB
+          // Sniff downloadable media streams + request headers (Referer/Origin/UA) on Chromium IO thread
           if (isSniffableMediaUrl(reqUrl)) {
-            val bag = sniffedUrlsByTab[tabId]
-            if (bag != null && bag.size < 48 && bag.add(reqUrl)) {
-              mainHandler.post {
-                updateTab(tabId) { it.copy(sniffedMediaCount = bag.size) }
+            val bag = sniffedEntriesByTab[tabId]
+            if (bag != null && bag.size < 48 && !bag.containsKey(reqUrl)) {
+              val reqHeaders = request.requestHeaders
+              val referer =
+                reqHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                  ?: pageUrl.takeIf { it.isNotBlank() }
+              val origin =
+                reqHeaders.entries.firstOrNull { it.key.equals("Origin", true) }?.value
+                  ?: extractOrigin(referer)
+              val userAgent =
+                reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                  ?: resolveCleanChromeUserAgent(reqUrl, currentSettings)
+              val accept = reqHeaders.entries.firstOrNull { it.key.equals("Accept", true) }?.value
+              val mimeHint =
+                when {
+                  reqUrl.lowercase(Locale.US).contains(".m3u8") -> "application/vnd.apple.mpegurl"
+                  accept?.contains("mpegurl", ignoreCase = true) == true ->
+                    "application/vnd.apple.mpegurl"
+                  else -> null
+                }
+              val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
+              val entry =
+                SniffedMediaInputDto(
+                  url = reqUrl,
+                  mimeType = mimeHint,
+                  referer = referer,
+                  origin = origin,
+                  cookie = cookie?.takeIf { it.isNotBlank() },
+                  userAgent = userAgent,
+                )
+              if (bag.putIfAbsent(reqUrl, entry) == null) {
+                val count = bag.size
+                mainHandler.post {
+                  updateTab(tabId) { it.copy(sniffedMediaCount = count) }
+                }
               }
             }
           }
@@ -738,7 +849,7 @@ class BrowserTabManager {
       if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return
       if (trimmed == lastPageUrlByTab[tabId]) return
       lastPageUrlByTab[tabId] = trimmed
-      sniffedUrlsByTab[tabId]?.clear()
+      sniffedEntriesByTab[tabId]?.clear()
       mainHandler.post {
         val wv = webViews[tabId]
         updateTab(tabId) {
@@ -879,6 +990,17 @@ class BrowserTabManager {
       runCatching {
         Uri.parse(url).host?.lowercase(Locale.US)?.removePrefix("www.").orEmpty()
       }.getOrDefault("")
+
+    fun extractOrigin(url: String?): String? {
+      val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+      return runCatching {
+        val uri = Uri.parse(raw)
+        val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val portPart = if (uri.port > 0) ":${uri.port}" else ""
+        "$scheme://$host$portPart"
+      }.getOrNull()
+    }
 
     fun isOnionHost(url: String): Boolean = extractHostDomain(url).endsWith(".onion")
 

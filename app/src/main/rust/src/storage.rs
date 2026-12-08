@@ -12,7 +12,7 @@ use crc32fast::Hasher as Crc32Hasher;
 use log::{debug, info, warn};
 use md5::{Digest as Md5Digest, Md5};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use thiserror::Error;
@@ -781,6 +781,9 @@ impl StorageDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 33554432;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
 
@@ -1164,8 +1167,8 @@ impl StorageDb {
         Ok(())
     }
 
-    /// High-frequency 1-second checkpoint persisting exact segment byte offsets for instant
-    /// resume and crash recovery.
+    /// Batched 1.5-second transactional checkpoint persisting exact segment byte offsets in a
+    /// single SQLite IMMEDIATE transaction with cached prepared statements for instant resume.
     pub fn save_segments_checkpoint(
         &self,
         task_id: &str,
@@ -1175,23 +1178,24 @@ impl StorageDb {
         segments: &[SegmentProgress],
     ) -> Result<(), StorageError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        tx.execute(
-            "UPDATE download_tasks
-             SET downloaded_bytes = ?1, speed_bps = ?2, duration_secs = ?3
-             WHERE id = ?4",
-            params![
+        {
+            let mut task_stmt = tx.prepare_cached(
+                "UPDATE download_tasks
+                 SET downloaded_bytes = ?1, speed_bps = ?2, duration_secs = ?3
+                 WHERE id = ?4",
+            )?;
+            task_stmt.execute(params![
                 downloaded_bytes as i64,
                 speed_bps as i64,
                 duration_secs as i64,
                 task_id
-            ],
-        )?;
+            ])?;
+        }
 
-        for seg in segments {
-            let seg_status = serde_json::to_string(&seg.status)?;
-            tx.execute(
+        if !segments.is_empty() {
+            let mut seg_stmt = tx.prepare_cached(
                 "INSERT INTO download_segments (
                     task_id, connection_index, start_byte, end_byte, downloaded_bytes,
                     speed_bps, status, retry_count, last_error
@@ -1204,7 +1208,11 @@ impl StorageDb {
                     status = excluded.status,
                     retry_count = excluded.retry_count,
                     last_error = excluded.last_error",
-                params![
+            )?;
+
+            for seg in segments {
+                let seg_status = serde_json::to_string(&seg.status)?;
+                seg_stmt.execute(params![
                     task_id,
                     seg.connection_index as i64,
                     seg.start_byte as i64,
@@ -1214,8 +1222,8 @@ impl StorageDb {
                     seg_status,
                     seg.retry_count as i64,
                     seg.last_error,
-                ],
-            )?;
+                ])?;
+            }
         }
 
         tx.commit()?;

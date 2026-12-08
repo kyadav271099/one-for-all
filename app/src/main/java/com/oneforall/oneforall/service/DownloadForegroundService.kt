@@ -61,7 +61,7 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
       }
       else -> {
-        promoteToForeground(NativeRustBridge.safeGetSnapshot())
+        promoteToForeground(EngineSnapshotDto())
       }
     }
 

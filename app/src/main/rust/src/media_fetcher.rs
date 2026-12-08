@@ -16,7 +16,7 @@ use url::Url;
 use crate::hls_downloader::{
     is_hls_mime, is_hls_url, looks_like_m3u8_body, probe_hls_playlist, HlsError,
 };
-use crate::models::AppSettings;
+use crate::models::{AppSettings, DownloadProtocol};
 use crate::network::NetworkManager;
 use crate::protocols::{run_supervised_tool, ProtocolError};
 
@@ -87,6 +87,8 @@ pub struct MediaStreamFormat {
     pub needs_ffmpeg_mux: bool,
     #[serde(default)]
     pub is_hls: bool,
+    #[serde(default)]
+    pub protocol: DownloadProtocol,
     pub codec: Option<String>,
     #[serde(default)]
     pub required_headers: HashMap<String, String>,
@@ -117,6 +119,11 @@ impl MediaFetchResult {
 
 struct CachedMediaEntry {
     result: MediaFetchResult,
+    cached_at: Instant,
+}
+
+struct CachedHlsEntry {
+    outcome: SingleProbeOutcome,
     cached_at: Instant,
 }
 
@@ -219,6 +226,7 @@ pub struct MediaFetcher {
     network: Arc<NetworkManager>,
     tools_dir: PathBuf,
     cache: DashMap<String, CachedMediaEntry>,
+    hls_probe_cache: DashMap<String, CachedHlsEntry>,
     inflight: DashMap<String, watch::Receiver<bool>>,
 }
 
@@ -228,6 +236,7 @@ impl MediaFetcher {
             network,
             tools_dir: tools_dir.to_path_buf(),
             cache: DashMap::new(),
+            hls_probe_cache: DashMap::new(),
             inflight: DashMap::new(),
         })
     }
@@ -560,6 +569,7 @@ impl MediaFetcher {
                                 has_audio: true,
                                 needs_ffmpeg_mux: false,
                                 is_hls: true,
+                                protocol: DownloadProtocol::Hls,
                                 codec: v.codecs,
                                 required_headers: stream_headers.clone(),
                             });
@@ -701,7 +711,7 @@ impl MediaFetcher {
         sniffed_entries: &[SniffedMediaEntry],
         settings: &AppSettings,
     ) -> MediaFetchResult {
-        let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut candidates: Vec<SniffedMediaInput> = Vec::new();
 
         for entry in sniffed_entries {
@@ -710,60 +720,138 @@ impl MediaFetcher {
             if !(input.url.starts_with("http://") || input.url.starts_with("https://")) {
                 continue;
             }
-            // Accept ALL explicitly sniffed URLs that have a media/HLS MIME type OR media extension
-            // OR playlist/stream indicators (including extensionless HLS endpoints like vabiou.com).
             let mime_hint = input.mime_type.as_deref().unwrap_or("");
             let is_media_hint = is_hls_mime(mime_hint)
                 || mime_hint.to_ascii_lowercase().starts_with("video/")
                 || mime_hint.to_ascii_lowercase().starts_with("audio/")
                 || mime_hint.to_ascii_lowercase().contains("dash+xml");
-            if is_media_hint || is_candidate_media_url(&input.url) || looks_like_stream_endpoint(&input.url)
+            if is_media_hint
+                || is_candidate_media_url(&input.url)
+                || looks_like_stream_endpoint(&input.url)
             {
-                if seen_urls.insert(input.url.clone()) {
+                let norm_key = canonical_hls_probe_key(&input.url);
+                if seen_keys.insert(norm_key) {
                     candidates.push(input);
                 }
             }
         }
 
-        if (is_candidate_media_url(page_url) || is_hls_url(page_url))
-            && seen_urls.insert(page_url.to_string())
-        {
-            candidates.push(SniffedMediaInput {
-                url: page_url.to_string(),
-                ..SniffedMediaInput::default()
-            });
+        if is_candidate_media_url(page_url) || is_hls_url(page_url) {
+            let page_key = canonical_hls_probe_key(page_url);
+            if seen_keys.insert(page_key) {
+                candidates.push(SniffedMediaInput {
+                    url: page_url.to_string(),
+                    ..SniffedMediaInput::default()
+                });
+            }
         }
 
-        let probe_futs = candidates.into_iter().take(24).map(|input| {
-            let page_owned = page_url.to_string();
-            let settings_clone = settings.clone();
-            async move {
-                self.probe_single_sniffed_item(&input, &page_owned, &settings_clone)
-                    .await
+        // Partition into master-like HLS playlists first so any child playlists
+        // (e.g. `index_1280x720.m3u8`) already expanded from `master.m3u8` are skipped.
+        let mut master_hls_candidates: Vec<SniffedMediaInput> = Vec::new();
+        let mut secondary_candidates: Vec<SniffedMediaInput> = Vec::new();
+
+        for input in candidates.into_iter().take(24) {
+            let mime_hint = input.mime_type.as_deref().unwrap_or("");
+            let obvious_hls = is_hls_url(&input.url) || is_hls_mime(mime_hint);
+            if obvious_hls && looks_like_master_hls_playlist(&input.url) {
+                master_hls_candidates.push(input);
+            } else {
+                secondary_candidates.push(input);
             }
-        });
+        }
 
         let mut progressive = Vec::new();
         let mut audio = Vec::new();
         let mut max_duration: u64 = 0;
         let mut drm_error: Option<String> = None;
         let mut found_hls = false;
+        let mut covered_exact: HashSet<String> = HashSet::new();
+        let mut covered_paths: HashSet<String> = HashSet::new();
 
-        for outcome in join_all(probe_futs).await {
-            if let Some(err) = outcome.drm_error {
-                drm_error = Some(err);
+        if !master_hls_candidates.is_empty() {
+            let master_futs = master_hls_candidates.into_iter().map(|input| {
+                let page_owned = page_url.to_string();
+                let settings_clone = settings.clone();
+                async move {
+                    let outcome = self
+                        .probe_single_sniffed_item(&input, &page_owned, &settings_clone)
+                        .await;
+                    (input.url, outcome)
+                }
+            });
+
+            for (master_url, outcome) in join_all(master_futs).await {
+                if let Some(err) = outcome.drm_error {
+                    drm_error = Some(err);
+                }
+                if outcome.duration_secs > max_duration {
+                    max_duration = outcome.duration_secs;
+                }
+                if outcome.was_hls {
+                    found_hls = true;
+                    covered_exact.insert(canonical_hls_probe_key(&master_url));
+                    covered_paths.insert(canonical_url_path_key(&master_url));
+                }
+                for fmt in outcome.streams {
+                    if fmt.is_hls {
+                        covered_exact.insert(canonical_hls_probe_key(&fmt.url));
+                        covered_paths.insert(canonical_url_path_key(&fmt.url));
+                    }
+                    if fmt.has_video {
+                        progressive.push(fmt);
+                    } else {
+                        audio.push(fmt);
+                    }
+                }
             }
-            if outcome.duration_secs > max_duration {
-                max_duration = outcome.duration_secs;
-            }
-            if outcome.was_hls {
-                found_hls = true;
-            }
-            for fmt in outcome.streams {
-                if fmt.has_video {
-                    progressive.push(fmt);
+        }
+
+        let filtered_secondary: Vec<SniffedMediaInput> = secondary_candidates
+            .into_iter()
+            .filter(|input| {
+                let exact_k = canonical_hls_probe_key(&input.url);
+                let path_k = canonical_url_path_key(&input.url);
+                let mime_hint = input.mime_type.as_deref().unwrap_or("");
+                let is_hls = is_hls_url(&input.url) || is_hls_mime(mime_hint);
+                if covered_exact.contains(&exact_k) || (is_hls && covered_paths.contains(&path_k)) {
+                    info!(
+                        "Skipping redundant child HLS playlist already covered by master: {}",
+                        input.url
+                    );
+                    false
                 } else {
-                    audio.push(fmt);
+                    true
+                }
+            })
+            .collect();
+
+        if !filtered_secondary.is_empty() {
+            let probe_futs = filtered_secondary.into_iter().map(|input| {
+                let page_owned = page_url.to_string();
+                let settings_clone = settings.clone();
+                async move {
+                    self.probe_single_sniffed_item(&input, &page_owned, &settings_clone)
+                        .await
+                }
+            });
+
+            for outcome in join_all(probe_futs).await {
+                if let Some(err) = outcome.drm_error {
+                    drm_error = Some(err);
+                }
+                if outcome.duration_secs > max_duration {
+                    max_duration = outcome.duration_secs;
+                }
+                if outcome.was_hls {
+                    found_hls = true;
+                }
+                for fmt in outcome.streams {
+                    if fmt.has_video {
+                        progressive.push(fmt);
+                    } else {
+                        audio.push(fmt);
+                    }
                 }
             }
         }
@@ -952,6 +1040,7 @@ impl MediaFetcher {
                 has_audio: true,
                 needs_ffmpeg_mux: false,
                 is_hls: false,
+                protocol: DownloadProtocol::Http,
                 codec: None,
                 required_headers: req_headers,
             }],
@@ -992,7 +1081,22 @@ impl MediaFetcher {
         req_headers: &HashMap<String, String>,
         settings: &AppSettings,
     ) -> SingleProbeOutcome {
-        match probe_hls_playlist(&self.network, url, req_headers, settings).await {
+        let cache_key = canonical_hls_probe_key(url);
+        if let Some(entry) = self.hls_probe_cache.get(&cache_key) {
+            if entry.cached_at.elapsed() < MEDIA_CACHE_TTL {
+                let mut cached = entry.outcome.clone();
+                if !req_headers.is_empty() {
+                    for s in &mut cached.streams {
+                        s.required_headers = req_headers.clone();
+                    }
+                }
+                info!("Native Rust HLS probe cache hit for {url}");
+                return cached;
+            }
+        }
+        self.hls_probe_cache.remove(&cache_key);
+
+        let outcome = match probe_hls_playlist(&self.network, url, req_headers, settings).await {
             Ok(probe) => {
                 info!(
                     "Native Rust HLS probe expanded {} variant(s) for {} (duration={:.1}s, fmp4={})",
@@ -1031,6 +1135,7 @@ impl MediaFetcher {
                             has_audio: true,
                             needs_ffmpeg_mux: false,
                             is_hls: true,
+                            protocol: DownloadProtocol::Hls,
                             codec: v.codecs,
                             required_headers: req_headers.clone(),
                         }
@@ -1054,7 +1159,30 @@ impl MediaFetcher {
                 warn!("Native Rust HLS probe failed for {url}: {err}");
                 SingleProbeOutcome::empty()
             }
+        };
+
+        if !outcome.streams.is_empty() || outcome.drm_error.is_some() {
+            if self.hls_probe_cache.len() >= MAX_MEDIA_CACHE_ENTRIES * 4 {
+                let expired: Vec<String> = self
+                    .hls_probe_cache
+                    .iter()
+                    .filter(|e| e.value().cached_at.elapsed() >= MEDIA_CACHE_TTL)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in expired {
+                    self.hls_probe_cache.remove(&k);
+                }
+            }
+            self.hls_probe_cache.insert(
+                cache_key,
+                CachedHlsEntry {
+                    outcome: outcome.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
         }
+
+        outcome
     }
 
     async fn fetch_via_yt_dlp(
@@ -1178,6 +1306,13 @@ impl MediaFetcher {
 
                 let protocol_str = f.get("protocol").and_then(Value::as_str).unwrap_or("");
                 let is_hls = protocol_str.contains("m3u8") || is_hls_url(url);
+                let resolved_protocol = if is_hls {
+                    DownloadProtocol::Hls
+                } else if extract_youtube_video_id(page_url).is_some() {
+                    DownloadProtocol::YouTube
+                } else {
+                    DownloadProtocol::Http
+                };
 
                 let stream = MediaStreamFormat {
                     itag: f
@@ -1207,6 +1342,7 @@ impl MediaFetcher {
                     has_audio,
                     needs_ffmpeg_mux: has_video && !has_audio,
                     is_hls,
+                    protocol: resolved_protocol,
                     codec: Some(if has_video {
                         vcodec.to_string()
                     } else {
@@ -1278,6 +1414,7 @@ impl MediaFetcher {
     }
 }
 
+#[derive(Clone)]
 struct SingleProbeOutcome {
     streams: Vec<MediaStreamFormat>,
     duration_secs: u64,
@@ -1539,6 +1676,7 @@ fn parse_innertube_format(
         has_audio,
         needs_ffmpeg_mux: has_video && !has_audio,
         is_hls: false,
+        protocol: DownloadProtocol::YouTube,
         codec,
         required_headers: stream_headers.clone(),
     })
@@ -1623,9 +1761,105 @@ fn infer_container(mime: &str, url: &str) -> String {
     "mp4".to_string()
 }
 
+fn canonical_hls_probe_key(url_str: &str) -> String {
+    let trimmed = url_str.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let port_part = parsed
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        let path = parsed.path();
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.sort();
+        if pairs.is_empty() {
+            format!("{scheme}://{host}{port_part}{path}")
+        } else {
+            let qs: String = pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("{scheme}://{host}{port_part}{path}?{qs}")
+        }
+    } else {
+        trimmed.split('#').next().unwrap_or(trimmed).to_string()
+    }
+}
+
+fn canonical_url_path_key(url_str: &str) -> String {
+    let trimmed = url_str.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let port_part = parsed
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        format!("{scheme}://{host}{port_part}{}", parsed.path())
+    } else {
+        trimmed
+            .split('?')
+            .next()
+            .unwrap_or(trimmed)
+            .split('#')
+            .next()
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+}
+
+fn looks_like_master_hls_playlist(url_str: &str) -> bool {
+    let lower_path = url_str
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or(url_str)
+        .to_ascii_lowercase();
+    let filename = lower_path.rsplit('/').next().unwrap_or(&lower_path);
+    if filename.contains("master")
+        || filename.contains("manifest")
+        || filename.contains("playlist")
+    {
+        return true;
+    }
+    // Common child/rendition playlist filenames should run after master playlists
+    !(filename.starts_with("index_")
+        || filename.starts_with("chunklist")
+        || filename.starts_with("level_")
+        || filename.starts_with("prog_index")
+        || filename.starts_with("media_"))
+}
+
+fn stream_richness_score(s: &MediaStreamFormat) -> (u8, u32, u64) {
+    let has_res = u8::from(s.height.is_some());
+    (has_res, s.height.unwrap_or(0), s.bitrate_bps.max(s.content_length_bytes))
+}
+
 fn merge_unique_streams(target: &mut Vec<MediaStreamFormat>, incoming: Vec<MediaStreamFormat>) {
     for item in incoming {
-        if !target.iter().any(|existing| existing.url == item.url) {
+        let item_path_key = if item.is_hls {
+            Some(canonical_url_path_key(&item.url))
+        } else {
+            None
+        };
+
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            existing.url == item.url
+                || (existing.is_hls
+                    && item_path_key
+                        .as_deref()
+                        .map(|pk| canonical_url_path_key(&existing.url) == pk)
+                        .unwrap_or(false))
+        }) {
+            if stream_richness_score(&item) > stream_richness_score(existing) {
+                *existing = item;
+            }
+        } else {
             target.push(item);
         }
     }

@@ -74,7 +74,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -84,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
@@ -153,7 +153,9 @@ fun BrowserScreen(
   }
 
   LaunchedEffect(snapshot.settings) {
-    tabManager.syncSettings(snapshot.settings)
+    if (tabsState.initialized) {
+      tabManager.syncSettings(snapshot.settings)
+    }
   }
 
   DisposableEffect(tabManager, lifecycleOwner) {
@@ -171,7 +173,6 @@ fun BrowserScreen(
             maxConnections = snapshot.settings.defaultConnections,
             customHeaders = headers,
           )
-          viewModel.showToast("Download started: ${fileName ?: url.take(48)}")
         }
 
         override fun onBlobSaved(fileName: String, fullPath: String) {
@@ -199,6 +200,7 @@ fun BrowserScreen(
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
         Lifecycle.Event.ON_PAUSE -> tabManager.pauseAll()
+        Lifecycle.Event.ON_STOP -> tabManager.flushCookiesAsync()
         Lifecycle.Event.ON_RESUME -> tabManager.resumeActive()
         else -> Unit
       }
@@ -209,6 +211,7 @@ fun BrowserScreen(
       lifecycleOwner.lifecycle.removeObserver(observer)
       tabManager.attachCallbacks(null)
       tabManager.pauseAll()
+      tabManager.flushCookiesAsync()
       pendingFileCallback?.onReceiveValue(null)
       pendingFileCallback = null
     }
@@ -231,7 +234,7 @@ fun BrowserScreen(
     }
   }
 
-  // Auto background media format pre-fetcher watching URL changes & sniffed media URLs
+  // Auto background media format pre-fetcher watching URL changes & sniffed media entries
   val currentTabId = activeTab?.id
   val currentUrl = activeTab?.url.orEmpty()
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
@@ -243,7 +246,7 @@ fun BrowserScreen(
       mediaResult = null
       return
     }
-    val sniffed = tabManager.getSniffedUrls(tabId)
+    val sniffed = tabManager.getSniffedEntries(tabId)
     if (!force && !BrowserTabManager.isMediaCandidatePage(url) && sniffed.isEmpty()) {
       mediaResult = null
       return
@@ -251,7 +254,7 @@ fun BrowserScreen(
     coroutineScope.launch {
       isFetchingMedia = true
       val res = viewModel.fetchMediaFormats(url, sniffed)
-      if (activeTab?.url == url) {
+      if (tabManager.state.value.activeTab?.url == url) {
         mediaResult = res
       }
       isFetchingMedia = false
@@ -265,11 +268,11 @@ fun BrowserScreen(
       return@LaunchedEffect
     }
     val tabId = currentTabId ?: return@LaunchedEffect
-    val sniffed = tabManager.getSniffedUrls(tabId)
+    val sniffed = tabManager.getSniffedEntries(tabId)
     if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty()) {
       delay(250L)
       isFetchingMedia = true
-      val fetched = viewModel.fetchMediaFormats(currentUrl, tabManager.getSniffedUrls(tabId))
+      val fetched = viewModel.fetchMediaFormats(currentUrl, tabManager.getSniffedEntries(tabId))
       if (tabManager.state.value.activeTab?.url == currentUrl) {
         mediaResult = fetched
       }
@@ -281,6 +284,7 @@ fun BrowserScreen(
 
   val exitBrowser: () -> Unit = {
     tabManager.pauseAll()
+    tabManager.flushCookiesAsync()
     onClose()
   }
 
@@ -707,18 +711,13 @@ fun BrowserScreen(
       isLoading = isFetchingMedia,
       onDismiss = { showMediaSheet = false },
       onRefresh = { triggerMediaFetch(force = true) },
-      onDownloadFormat = { title, fmt: MediaStreamFormatDto ->
+      onDownloadFormat = { suggestedFilename, fmt: MediaStreamFormatDto ->
         onRequestNotificationPermission()
-        val ext = fmt.container.ifBlank { if (fmt.hasVideo) "mp4" else "m4a" }
-        val safeBase = title.replace(Regex("""[^A-Za-z0-9._\- ()]"""), "_").take(80).trim()
-        val fileName = "${safeBase.ifBlank { "media" }}_${fmt.qualityLabel}.$ext"
         viewModel.enqueueMediaDownload(
-          url = fmt.url,
-          audioUrl = fmt.audioUrl,
-          fileName = fileName,
+          format = fmt,
+          suggestedFilename = suggestedFilename,
           maxConnections = snapshot.settings.defaultConnections,
         )
-        viewModel.showToast("Downloading $fileName")
       },
     )
   }

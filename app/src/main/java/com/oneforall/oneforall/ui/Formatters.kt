@@ -1,7 +1,8 @@
 package com.oneforall.oneforall.ui
 
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -11,6 +12,9 @@ object Formatters {
   private const val KB = 1024.0
   private const val MB = 1024.0 * 1024.0
   private const val GB = 1024.0 * 1024.0 * 1024.0
+
+  private val TIMESTAMP_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
 
   fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -56,8 +60,9 @@ object Formatters {
 
   fun formatEpochTimestamp(epochSecs: Long?): String {
     if (epochSecs == null || epochSecs <= 0L) return "—"
-    val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-    return formatter.format(Date(epochSecs * 1000L))
+    return TIMESTAMP_FORMATTER.format(
+      Instant.ofEpochSecond(epochSecs).atZone(ZoneId.systemDefault())
+    )
   }
 
   fun formatProtocolLabel(protocol: String): String =

@@ -13,10 +13,11 @@ pub mod torrent_trackers;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{error, info, warn, LevelFilter};
 use parking_lot::RwLock;
@@ -24,7 +25,6 @@ use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::adblock_engine::AdblockManager;
-use crate::hls_downloader::is_hls_url;
 use crate::integrity_engine::IntegrityHints;
 use crate::media_fetcher::{MediaFetcher, SniffedMediaEntry};
 use crate::models::{
@@ -37,7 +37,7 @@ use crate::protocols::{
     build_ed2k_task, cancel_all_native_tools, fetch_and_cache_favicon, parse_ed2k_uri,
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
 };
-use crate::segment_engine::{CreateTaskRequest, SegmentEngine};
+use crate::segment_engine::{normalize_download_protocol, CreateTaskRequest, SegmentEngine};
 use crate::storage::StorageDb;
 use crate::torrent_trackers::TrackerManager;
 
@@ -56,6 +56,19 @@ pub struct AppEngine {
 }
 
 static ENGINE: OnceLock<AppEngine> = OnceLock::new();
+static STATE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonically increments the lock-free snapshot version counter whenever downloads,
+/// progress, settings, trackers, favorites, or AdBlock rules change.
+#[inline]
+pub fn bump_state_version() -> u64 {
+    STATE_VERSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+#[inline]
+pub fn current_state_version() -> u64 {
+    STATE_VERSION.load(Ordering::Relaxed)
+}
 
 fn read_jstring(env: &mut JNIEnv, input: &JString) -> Option<String> {
     if input.is_null() {
@@ -90,8 +103,10 @@ struct EnqueueDownloadPayload {
     pub paired_audio_url: Option<String>,
     pub file_name: Option<String>,
     pub dest_dir: Option<String>,
-    #[serde(default = "default_protocol_http")]
+    #[serde(default, deserialize_with = "deserialize_protocol_or_default")]
     pub protocol: DownloadProtocol,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: Option<String>,
     pub max_connections: Option<u8>,
     #[serde(default)]
     pub custom_headers: HashMap<String, String>,
@@ -112,8 +127,32 @@ struct EnqueueDownloadPayload {
     pub mirrors: Vec<String>,
 }
 
-fn default_protocol_http() -> DownloadProtocol {
-    DownloadProtocol::Http
+fn deserialize_protocol_or_default<'de, D>(
+    deserializer: D,
+) -> Result<DownloadProtocol, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(DownloadProtocol::Http);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DownloadProtocol::Http);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "http" | "https" => Ok(DownloadProtocol::Http),
+        "hls" | "m3u8" => Ok(DownloadProtocol::Hls),
+        "youtube" | "you_tube" | "yt" => Ok(DownloadProtocol::YouTube),
+        "torrent" | "bittorrent" | "magnet" => Ok(DownloadProtocol::Torrent),
+        "aria2" | "aria2c" => Ok(DownloadProtocol::Aria2),
+        "ed2k" => Ok(DownloadProtocol::Ed2k),
+        _ => {
+            let value = serde_json::Value::String(trimmed.to_string());
+            serde_json::from_value::<DownloadProtocol>(value).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 fn default_algo_none() -> ChecksumAlgorithm {
@@ -156,7 +195,15 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let tools_pb = PathBuf::from(&tools_str);
         let _ = std::fs::create_dir_all(&cache_pb);
 
+        // Mobile-tuned Tokio runtime: cap worker threads to 2..=6 and blocking threads to 8
+        // to eliminate context-switching thrashing on Android big.LITTLE CPUs.
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
         let runtime = match RuntimeBuilder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .max_blocking_threads(8)
             .enable_all()
             .thread_name("oneforall-rust")
             .build()
@@ -240,11 +287,27 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         };
 
         let _ = ENGINE.set(app_engine);
-        info!("One for all unified Rust AppEngine initialized");
+        bump_state_version();
+        info!(
+            "One for all unified Rust AppEngine initialized (tokio_workers={worker_threads}, max_blocking=8)"
+        );
         0
     }));
 
     result.unwrap_or(-99)
+}
+
+/// Zero-allocation version probe enabling Kotlin UI polling to skip JSON serialization
+/// and JNI byte-array copies completely whenever native engine state has not changed.
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetStateVersion(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jlong {
+        current_state_version() as jlong
+    }));
+    result.unwrap_or(0)
 }
 
 #[no_mangle]
@@ -335,6 +398,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             );
         }
 
+        let normalized_protocol = normalize_download_protocol(
+            payload.protocol,
+            url_trimmed,
+            payload.mime_type.as_deref(),
+        );
+
         let mut merged_headers = payload.required_headers;
         for (k, v) in payload.custom_headers {
             merged_headers.insert(k, v);
@@ -348,16 +417,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .unwrap_or_else(|| settings_snap.default_download_dir.clone());
 
         info!(
-            "nativeEnqueueDownload received (protocol={:?}, headers={}, has_audio={}, url='{}')",
+            "nativeEnqueueDownload received (requested_protocol={:?}, resolved_protocol={:?}, headers={}, has_audio={}, mime={:?}, url='{}')",
             payload.protocol,
+            normalized_protocol,
             merged_headers.len(),
             payload.audio_url.is_some() || payload.paired_audio_url.is_some(),
+            payload.mime_type.as_deref(),
             url_trimmed
         );
 
         // 1. eD2k protocol URI handling
         if url_trimmed.to_ascii_lowercase().starts_with("ed2k://")
-            || payload.protocol == DownloadProtocol::Ed2k
+            || normalized_protocol == DownloadProtocol::Ed2k
         {
             if !settings_snap.ed2k_enabled {
                 error!("nativeEnqueueDownload rejected: eD2k protocol disabled in settings");
@@ -394,7 +465,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     .unwrap_or(settings_snap.default_connections),
             );
             let task_id = task.id.clone();
+            let ed2k_final_path = task.final_path.clone();
             let _ = app.storage.upsert_task(&task);
+            bump_state_version();
             if let Some(first_mirror) = parsed_ed2k.http_mirrors.first() {
                 let ed2k_hints = IntegrityHints {
                     aich_root_hash: parsed_ed2k.aich_root_hash.clone(),
@@ -410,6 +483,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     file_name: Some(parsed_ed2k.file_name),
                     dest_dir: Some(resolved_dir),
                     protocol: DownloadProtocol::Ed2k,
+                    mime_type: payload.mime_type.clone(),
                     max_connections: payload.max_connections,
                     custom_headers: merged_headers,
                     expected_checksum: task.expected_checksum,
@@ -422,6 +496,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     .create_and_start_task(app.runtime.handle(), req)
                 {
                     Ok(created) => {
+                        info!(
+                            "nativeEnqueueDownload started eD2k mirror task_id={} protocol={:?} final_path='{}' url='{}'",
+                            created.id, created.protocol, created.final_path, created.url
+                        );
                         encode_enqueue_response(&env, EnqueueResponse::success(created.id))
                     }
                     Err(err) => {
@@ -430,13 +508,20 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     }
                 };
             }
+            info!(
+                "nativeEnqueueDownload stored eD2k task_id={} protocol={:?} final_path='{}' url='{}'",
+                task_id,
+                DownloadProtocol::Ed2k,
+                ed2k_final_path,
+                url_trimmed
+            );
             return encode_enqueue_response(&env, EnqueueResponse::success(task_id));
         }
 
         // 2. BitTorrent / Magnet / Aria2 protocol dispatch with automatic tracker injection
         if url_trimmed.to_ascii_lowercase().starts_with("magnet:?")
-            || payload.protocol == DownloadProtocol::Torrent
-            || payload.protocol == DownloadProtocol::Aria2
+            || normalized_protocol == DownloadProtocol::Torrent
+            || normalized_protocol == DownloadProtocol::Aria2
             || payload.torrent_base64.is_some()
         {
             let resolved_dir = match app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
@@ -467,6 +552,15 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .max_connections
                 .unwrap_or(settings_snap.default_connections);
             let torrent_b64 = payload.torrent_base64.clone();
+            let bt_protocol = if normalized_protocol == DownloadProtocol::Aria2 {
+                DownloadProtocol::Aria2
+            } else {
+                DownloadProtocol::Torrent
+            };
+            info!(
+                "nativeEnqueueDownload dispatched task_id={} protocol={:?} final_path='{}' url='{}'",
+                task_id_ret, bt_protocol, resolved_dir, url_trimmed
+            );
 
             app.runtime.spawn(async move {
                 let res = if let Some(b64) = torrent_b64 {
@@ -482,15 +576,25 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     warn!("aria2 dispatch warning for {task_id}: {err}");
                 }
             });
+            bump_state_version();
             return encode_enqueue_response(&env, EnqueueResponse::success(task_id_ret));
         }
 
         // 3. Adaptive YouTube/Video + Audio pair -> download both streams in parallel & mux
-        //    (uses C++20 ffmpeg if installed, otherwise persists PendingMux for Android MediaMuxer)
-        let resolved_audio_url = payload
-            .audio_url
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| payload.paired_audio_url.filter(|s| !s.trim().is_empty()));
+        //    (uses C++20 ffmpeg if installed, otherwise persists PendingMux for Android MediaMuxer).
+        //    Never intercept HLS playlists here; `.m3u8` URLs always go to `hls_downloader.rs`.
+        let resolved_audio_url = if normalized_protocol == DownloadProtocol::Hls {
+            None
+        } else {
+            payload
+                .audio_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| payload.paired_audio_url.filter(|s| !s.trim().is_empty()))
+                .filter(|a| {
+                    normalize_download_protocol(DownloadProtocol::Http, a.trim(), None)
+                        != DownloadProtocol::Hls
+                })
+        };
 
         if let Some(audio_url) = resolved_audio_url {
             let (resolved_dir, used_fallback) =
@@ -519,7 +623,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 url: url_trimmed.to_string(),
                 file_name: Some(video_tmp),
                 dest_dir: Some(resolved_dir.clone()),
-                protocol: payload.protocol,
+                protocol: normalized_protocol,
+                mime_type: payload.mime_type.clone(),
                 max_connections: payload.max_connections,
                 custom_headers: merged_headers.clone(),
                 expected_checksum: None,
@@ -532,7 +637,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 url: audio_url.trim().to_string(),
                 file_name: Some(audio_tmp),
                 dest_dir: Some(resolved_dir),
-                protocol: payload.protocol,
+                protocol: normalized_protocol,
+                mime_type: None,
                 max_connections: Some(4),
                 custom_headers: merged_headers,
                 expected_checksum: None,
@@ -564,8 +670,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             };
 
             info!(
-                "Enqueued adaptive pair: video_task={} audio_task={} out='{}' (fallback_dir={})",
-                v_task.id, a_task.id, final_out, used_fallback
+                "nativeEnqueueDownload enqueued adaptive pair: task_id={} audio_task_id={} protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
+                v_task.id, a_task.id, v_task.protocol, final_out, url_trimmed, used_fallback
             );
 
             let engine_ref = Arc::clone(&app.segment_engine);
@@ -666,14 +772,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         }
 
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
-        let effective_protocol = if payload.protocol == DownloadProtocol::Hls
-            || is_hls_url(url_trimmed)
-        {
-            DownloadProtocol::Hls
-        } else {
-            payload.protocol
-        };
-
         let hints = IntegrityHints {
             blake3_root_hex: payload.blake3_root_hex,
             bao_outboard_base64: payload.bao_outboard_base64,
@@ -690,7 +788,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             url: url_trimmed.to_string(),
             file_name: payload.file_name,
             dest_dir: Some(preferred_dest_dir),
-            protocol: effective_protocol,
+            protocol: normalized_protocol,
+            mime_type: payload.mime_type,
             max_connections: payload.max_connections,
             custom_headers: merged_headers,
             expected_checksum: payload.expected_checksum,
@@ -705,8 +804,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         {
             Ok(task) => {
                 info!(
-                    "nativeEnqueueDownload started task {} (protocol={:?}, path='{}')",
-                    task.id, task.protocol, task.final_path
+                    "nativeEnqueueDownload started task_id={} protocol={:?} final_path='{}' url='{}'",
+                    task.id, task.protocol, task.final_path, task.url
                 );
                 encode_enqueue_response(&env, EnqueueResponse::success(task.id))
             }
@@ -870,6 +969,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         if app.network.apply_settings(&updated).is_err() {
             return -3;
         }
+        bump_state_version();
         info!("Orbot SOCKS5h routing set to enabled={flag}");
         0
     }));
@@ -889,6 +989,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         };
         let net_type = NetworkType::from_code(network_type);
         let gen = app.network.notify_network_changed(net_type);
+        bump_state_version();
         info!("QUIC connection migration notified (type={net_type:?}, gen={gen})");
         0
     }));
@@ -944,6 +1045,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         app.adblock
             .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
         *app.settings.write() = parsed;
+        bump_state_version();
         0
     }));
 
@@ -1028,6 +1130,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         {
             Ok(updated_disabled) => {
                 app.settings.write().adblock_disabled_domains = updated_disabled;
+                bump_state_version();
                 0
             }
             Err(_) => -3,
@@ -1051,7 +1154,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .runtime
             .block_on(async { app.adblock.refresh_filter_lists(&app.network, &settings_snap).await })
         {
-            Ok(count) => count as i32,
+            Ok(count) => {
+                bump_state_version();
+                count as i32
+            }
             Err(_) => -2,
         }
     }));
@@ -1109,6 +1215,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 
         match summary_res {
             Ok(summary) => {
+                bump_state_version();
                 // Push updated tracker list into running aria2c daemon if active
                 let csv = app.trackers.merged_bt_tracker_csv();
                 let aria2 = Arc::clone(&app.aria2);
@@ -1141,6 +1248,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             return -2;
         };
         if app.trackers.add_subscription(&sub_url).is_ok() {
+            bump_state_version();
             0
         } else {
             -3
@@ -1164,6 +1272,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             return -2;
         };
         if app.trackers.remove_subscription(&sub_url).is_ok() {
+            bump_state_version();
             0
         } else {
             -3
@@ -1192,6 +1301,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .toggle_subscription(&sub_url, enabled == JNI_TRUE)
             .is_ok()
         {
+            bump_state_version();
             0
         } else {
             -3
@@ -1213,6 +1323,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         };
         let raw = read_jstring(&mut env, &trackers_text).unwrap_or_default();
         if app.trackers.save_custom_trackers(&raw).is_ok() {
+            bump_state_version();
             0
         } else {
             -2
@@ -1262,6 +1373,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             let _ = app.storage.save_settings(&s);
             s.clone()
         };
+        bump_state_version();
 
         // Asynchronously fetch and cache site favicon via NetworkManager (honors Orbot)
         let cache_dir = app.cache_dir.clone();
@@ -1276,6 +1388,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 if let Some(fav) = s.favorites.iter_mut().find(|f| f.id == fav_id) {
                     fav.favicon_path = Some(icon_path);
                     let _ = storage.save_settings(&s);
+                    bump_state_version();
                 }
             }
         });
@@ -1303,6 +1416,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         s.favorites
             .retain(|f| !f.url.eq_ignore_ascii_case(trimmed) && f.id != trimmed);
         if app.storage.save_settings(&s).is_ok() {
+            bump_state_version();
             0
         } else {
             -3

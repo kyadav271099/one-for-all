@@ -22,23 +22,25 @@ target_include_directories(oneforall_cpp PRIVATE
 )
 
 target_compile_options(oneforall_cpp PRIVATE
+    -std=c++20
     -O3
     -fvisibility=hidden
     -fvisibility-inlines-hidden
-    -flto
-    -fexceptions
-    -fno-rtti
     -ffunction-sections
     -fdata-sections
+    -flto=thin
+    -fexceptions
+    -fno-rtti
     -Wall
     -Wextra
 )
 
 target_link_options(oneforall_cpp PRIVATE
-    -flto
+    -flto=thin
     -Wl,--gc-sections
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
+    -Wl,--exclude-libs,ALL
 )
 
 find_library(LOG_LIB log REQUIRED)

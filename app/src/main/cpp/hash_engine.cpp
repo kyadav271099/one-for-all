@@ -51,6 +51,22 @@ inline bool CpuHasArmv8Sha256() noexcept {
 
 #if !defined(__ARM_FEATURE_CRC32)
 __attribute__((target("crc")))
+uint32_t Crc32BufferArmv8Hw(const uint8_t* data, size_t length, uint32_t crc) noexcept {
+  size_t i = 0;
+  while (i + 8 <= length) {
+    uint64_t chunk = 0;
+    std::memcpy(&chunk, data + i, sizeof(chunk));
+    crc = __crc32d(crc, chunk);
+    i += 8;
+  }
+  while (i < length) {
+    crc = __crc32b(crc, data[i]);
+    ++i;
+  }
+  return crc;
+}
+
+__attribute__((target("crc")))
 uint32_t Crc32cBufferArmv8Hw(const uint8_t* data, size_t length, uint32_t crc) noexcept {
   size_t i = 0;
   while (i + 8 <= length) {
@@ -161,6 +177,14 @@ class Crc32Hasher {
     while (i < len) {
       crc = __crc32b(crc, data[i]);
       ++i;
+    }
+#elif defined(__aarch64__)
+    if (CpuHasArmv8Crc32()) {
+      crc = Crc32BufferArmv8Hw(data, len, crc);
+    } else {
+      for (; i < len; ++i) {
+        crc = kCrc32Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+      }
     }
 #else
     for (; i < len; ++i) {
@@ -1382,6 +1406,10 @@ HashResult HashEngine::HashFileRange(const std::string& path, int64_t offset, in
   }
 
   UniqueFd fd(raw_fd);
+#if defined(POSIX_FADV_SEQUENTIAL)
+  (void)::posix_fadvise64(fd.get(), static_cast<off64_t>(offset),
+                          length > 0 ? static_cast<off64_t>(length) : 0, POSIX_FADV_SEQUENTIAL);
+#endif
   return RunStreamingHash(offset, length, algorithm,
                           [&](int64_t pos, uint8_t* dst, size_t count) noexcept -> int64_t {
                             while (true) {
@@ -1413,6 +1441,10 @@ HashResult HashEngine::MmapStreamHashFile(const std::string& path, int64_t offse
       return HashResult{-errno, {}};
     }
     UniqueFd fd(raw_fd);
+#if defined(POSIX_FADV_SEQUENTIAL)
+    (void)::posix_fadvise64(fd.get(), static_cast<off64_t>(offset),
+                            length > 0 ? static_cast<off64_t>(length) : 0, POSIX_FADV_SEQUENTIAL);
+#endif
 
     struct stat64 st{};
     if (::fstat64(fd.get(), &st) != 0) {

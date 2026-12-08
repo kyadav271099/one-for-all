@@ -1,33 +1,56 @@
 package com.oneforall.oneforall.ui
 
 import android.app.Application
+import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.oneforall.oneforall.OneForAllApp
+import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.nativebridge.EnqueueDownloadRequestDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
+import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
+ * Immutable root UI state snapshot exposed to Compose and `ReportDrawnWhen`.
+ */
+@Immutable
+data class UiState(
+  val isInitialized: Boolean = false,
+  val snapshot: EngineSnapshotDto = EngineSnapshotDto(),
+  val isRefreshingTrackers: Boolean = false,
+  val isRefreshingFilters: Boolean = false,
+  val toastMessage: String? = null,
+)
+
+/**
  * Thin Compose state holder polling immutable coarse-grained snapshots from Rust (`liboneforall_rust.so`)
- * and dispatching user intents across JNI on [Dispatchers.IO].
+ * via zero-allocation `nativeGetStateVersion()` gating strictly on [Dispatchers.IO].
  *
  * Strictly zero download, networking, adblock, extraction, tracker, or storage logic lives here.
  */
 class OneForAllViewModel(application: Application) : AndroidViewModel(application) {
+  private val _uiState = MutableStateFlow(UiState())
+  val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
   private val _snapshot = MutableStateFlow(EngineSnapshotDto())
   val snapshot: StateFlow<EngineSnapshotDto> = _snapshot.asStateFlow()
 
@@ -40,7 +63,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _toastMessage = MutableStateFlow<String?>(null)
   val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
-  private var foregroundServiceRunning = false
+  @Volatile private var foregroundServiceRunning = false
+
+  @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
+
+  // Deduplicates background Android MediaMuxer jobs for Rust pending_mux tasks
+  private val activeMuxTaskIds = ConcurrentHashMap.newKeySet<String>()
 
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
   private var browserTabManager: BrowserTabManager? = null
@@ -54,19 +82,126 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     return browserTabManager ?: BrowserTabManager().also { browserTabManager = it }
   }
 
+  /**
+   * Non-blocking lifecycle hook called when [MainActivity] pauses.
+   * Performs zero synchronous JNI or disk/cookie flushes on the main thread.
+   */
+  fun onActivityPaused() {
+    val manager = browserTabManager ?: return
+    if (manager.state.value.initialized) {
+      manager.flushCookiesAsync()
+    }
+  }
+
+  /**
+   * Non-blocking lifecycle hook called when [MainActivity] moves to background.
+   * Zero synchronous JNI or disk/cookie flushes run on the main thread.
+   */
+  fun onActivityBackgrounded() {
+    val manager = browserTabManager ?: return
+    if (manager.state.value.initialized) {
+      manager.pauseAll()
+      manager.flushCookiesAsync()
+    }
+  }
+
   override fun onCleared() {
     browserTabManager?.destroyAll()
     browserTabManager = null
     super.onCleared()
   }
 
+  private fun publishSnapshot(next: EngineSnapshotDto, markInitialized: Boolean = true) {
+    _snapshot.value = next
+    _uiState.update { prev ->
+      prev.copy(
+        isInitialized = prev.isInitialized || markInitialized || next.initialized,
+        snapshot = next,
+      )
+    }
+  }
+
+  private fun publishToast(message: String?) {
+    _toastMessage.value = message
+    _uiState.update { it.copy(toastMessage = message) }
+  }
+
+  private fun fetchAndPublishSnapshot(syncService: Boolean = false, checkMux: Boolean = false): EngineSnapshotDto {
+    val version = NativeRustBridge.safeGetStateVersion()
+    val next = NativeRustBridge.safeGetSnapshot()
+    if (version > 0L) {
+      lastRenderedVersion = version
+    }
+    publishSnapshot(next, markInitialized = true)
+    if (syncService) {
+      syncForegroundService(next.activeDownloads > 0)
+    }
+    if (checkMux) {
+      triggerPendingMuxTasksIfAny(next.tasks)
+    }
+    return next
+  }
+
   private fun startSnapshotLoop() {
     viewModelScope.launch(Dispatchers.IO) {
+      // Wait off the main thread for OneForAllApp lazy .so load + nativeInit()
+      val nativeReady = (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+      if (!nativeReady) {
+        // Still mark UI initialized so ReportDrawnWhen records first frame cleanly
+        publishSnapshot(_snapshot.value, markInitialized = true)
+      }
+
       while (isActive) {
-        val next = NativeRustBridge.safeGetSnapshot()
-        _snapshot.value = next
-        syncForegroundService(next.activeDownloads > 0)
-        delay(if (next.activeDownloads > 0) 500L else 2000L)
+        val currentVersion = NativeRustBridge.safeGetStateVersion()
+        val snap =
+          if (currentVersion > 0L && currentVersion == lastRenderedVersion && _uiState.value.isInitialized) {
+            _snapshot.value
+          } else if (currentVersion > 0L || !_uiState.value.isInitialized) {
+            val next = NativeRustBridge.safeGetSnapshot()
+            if (currentVersion > 0L) {
+              lastRenderedVersion = currentVersion
+            }
+            publishSnapshot(next, markInitialized = true)
+            syncForegroundService(next.activeDownloads > 0)
+            triggerPendingMuxTasksIfAny(next.tasks)
+            next
+          } else {
+            _snapshot.value
+          }
+
+        val hasActiveWork = snap.activeDownloads > 0 || activeMuxTaskIds.isNotEmpty()
+        delay(if (hasActiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
+      }
+    }
+  }
+
+  private fun triggerPendingMuxTasksIfAny(tasks: List<DownloadTaskDto>) {
+    for (task in tasks) {
+      val pending = task.pendingMux ?: continue
+      if (pending.status != "pending") continue
+      if (!activeMuxTaskIds.add(task.id)) continue
+
+      viewModelScope.launch(Dispatchers.IO) {
+        try {
+          Log.i(TAG, "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}")
+          val outcome = AndroidMediaMuxerBridge.muxPendingTask(pending)
+          NativeRustBridge.safeCompleteMux(
+            taskId = task.id,
+            outputPath = outcome.outputPath,
+            ok = outcome.ok,
+            errorMsg = outcome.errorMessage.orEmpty(),
+          )
+          if (outcome.ok) {
+            publishToast("Merged video & audio: ${task.name}")
+          } else {
+            val errMsg = outcome.errorMessage ?: "Failed to merge adaptive video and audio"
+            Log.e(TAG, "Mux failed for task ${task.id}: $errMsg")
+            publishToast(errMsg)
+          }
+          fetchAndPublishSnapshot()
+        } finally {
+          activeMuxTaskIds.remove(task.id)
+        }
       }
     }
   }
@@ -83,18 +218,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun refreshNow() {
     viewModelScope.launch(Dispatchers.IO) {
-      val next = NativeRustBridge.safeGetSnapshot()
-      _snapshot.value = next
-      syncForegroundService(next.activeDownloads > 0)
+      fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
   }
 
   fun showToast(message: String) {
-    _toastMessage.value = message
+    publishToast(message)
   }
 
   fun clearToastMessage() {
-    _toastMessage.value = null
+    publishToast(null)
   }
 
   fun enqueueDownload(
@@ -106,71 +239,88 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   ) {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return
-    val lower = trimmed.lowercase()
+    val lower = trimmed.lowercase(Locale.US)
     val protocol =
       when {
         lower.startsWith("ed2k://") -> "ed2k"
         lower.startsWith("magnet:?") || lower.endsWith(".torrent") -> "torrent"
-        lower.contains("youtube.com/") || lower.contains("youtu.be/") -> "youtube"
+        lower.contains(".m3u8") -> "hls"
         else -> "http"
       }
+    val cleanName = fileName?.trim()?.takeIf { it.isNotEmpty() }
     val cleanChecksum = expectedChecksum?.trim()?.takeIf { it.isNotEmpty() }
     val request =
       EnqueueDownloadRequestDto(
         url = trimmed,
-        fileName = fileName?.trim()?.takeIf { it.isNotEmpty() },
+        fileName = cleanName,
         protocol = protocol,
         maxConnections = maxConnections,
         customHeaders = customHeaders,
         expectedChecksum = cleanChecksum,
         expectedChecksumAlgo = if (cleanChecksum != null) "auto" else "none",
       )
-    dispatchEnqueue(request)
+    dispatchEnqueue(request, displayName = cleanName ?: trimmed.take(48))
   }
 
+  /**
+   * Enqueues a media stream selected from [MediaFetcherBottomSheet], forwarding the exact
+   * `format.protocol` (`"hls"`, `"youtube"`, or `"http"`), `pairedAudioUrl`, `mimeType`,
+   * `suggestedFilename`, and `requiredHeaders` produced by Rust verbatim.
+   */
   fun enqueueMediaDownload(
-    url: String,
-    audioUrl: String? = null,
-    fileName: String? = null,
+    format: MediaStreamFormatDto,
+    suggestedFilename: String,
     maxConnections: Int? = null,
   ) {
-    val trimmed = url.trim()
-    if (trimmed.isEmpty()) return
+    val trimmedUrl = format.url.trim()
+    if (trimmedUrl.isEmpty()) return
+
+    val resolvedProtocol =
+      format.protocol.trim().ifEmpty {
+        if (format.isHls) "hls" else "http"
+      }
+    val pairedAudio =
+      format.pairedAudioUrl?.trim()?.takeIf { it.isNotEmpty() }
+        ?: format.audioUrl?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanFileName = suggestedFilename.trim().takeIf { it.isNotEmpty() }
+
     val request =
       EnqueueDownloadRequestDto(
-        url = trimmed,
-        audioUrl = audioUrl?.trim()?.takeIf { it.isNotEmpty() },
-        fileName = fileName?.trim()?.takeIf { it.isNotEmpty() },
-        protocol = "youtube",
+        url = trimmedUrl,
+        audioUrl = pairedAudio,
+        pairedAudioUrl = pairedAudio,
+        fileName = cleanFileName,
+        protocol = resolvedProtocol,
+        mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         maxConnections = maxConnections,
+        requiredHeaders = format.requiredHeaders,
       )
-    dispatchEnqueue(request)
+    dispatchEnqueue(request, displayName = cleanFileName ?: trimmedUrl.take(48))
   }
 
-  private fun dispatchEnqueue(request: EnqueueDownloadRequestDto) {
+  private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {
     viewModelScope.launch(Dispatchers.IO) {
-      val rc = NativeRustBridge.safeEnqueueDownload(request)
-      if (rc == 0) {
+      val response = NativeRustBridge.safeEnqueueDownload(request)
+      if (response.ok) {
         DownloadForegroundService.startOrSync(getApplication())
         foregroundServiceRunning = true
+        publishToast("Download started: $displayName")
       } else {
-        _toastMessage.value =
-          if (!NativeRustBridge.isLoaded) {
-            "Native Rust core not yet compiled into APK"
-          } else {
-            "Unable to start download (code $rc)"
-          }
+        val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
+        Log.e(
+          TAG,
+          "nativeEnqueueDownload rejected (protocol=${request.protocol}, url=${request.url}): $errMsg",
+        )
+        publishToast(errMsg)
       }
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot(checkMux = true)
     }
   }
 
   fun pauseOrResume(taskId: String) {
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safePauseResume(taskId)
-      val next = NativeRustBridge.safeGetSnapshot()
-      _snapshot.value = next
-      syncForegroundService(next.activeDownloads > 0)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
@@ -178,9 +328,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (taskIds.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       taskIds.forEach { id -> NativeRustBridge.safePauseResume(id) }
-      val next = NativeRustBridge.safeGetSnapshot()
-      _snapshot.value = next
-      syncForegroundService(next.activeDownloads > 0)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
@@ -188,9 +336,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (taskIds.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeDeleteTasks(taskIds.toList(), deleteFiles)
-      val next = NativeRustBridge.safeGetSnapshot()
-      _snapshot.value = next
-      syncForegroundService(next.activeDownloads > 0)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
@@ -207,9 +353,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         DownloadForegroundService.startOrSync(getApplication())
         foregroundServiceRunning = true
       } else {
-        _toastMessage.value = "Failed to update URL (code $rc)"
+        publishToast("Failed to update URL (code $rc)")
       }
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
@@ -218,62 +364,68 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (cleanHex.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       val accepted = NativeRustBridge.safeSetExpectedChecksum(taskId, algo, cleanHex)
-      _toastMessage.value =
+      publishToast(
         if (accepted) {
           "Expected checksum saved — verifying in native engine"
         } else {
           "Invalid checksum format or task unavailable"
         }
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      )
+      fetchAndPublishSnapshot()
     }
   }
 
   fun triggerChecksumVerifyAndRepair(taskId: String) {
     viewModelScope.launch(Dispatchers.IO) {
       val started = NativeRustBridge.safeTriggerChecksumVerifyAndRepair(taskId)
-      _toastMessage.value =
+      publishToast(
         if (started) {
           "Post-download checksum verification & auto-repair started"
         } else {
           "Unable to start verification (task active or file missing)"
         }
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      )
+      fetchAndPublishSnapshot()
     }
   }
 
   fun setOrbotEnabled(enabled: Boolean) {
     // Optimistically reflect in UI snapshot while Rust persists & rebuilds socks5h client
     val current = _snapshot.value
-    _snapshot.value =
+    publishSnapshot(
       current.copy(
         torSocks5hEnabled = enabled,
         settings = current.settings.copy(orbotEnabled = enabled),
-      )
+      ),
+      markInitialized = false,
+    )
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeSetOrbotEnabled(enabled)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
   fun saveSettings(updated: AppSettingsDto) {
-    _snapshot.value =
+    publishSnapshot(
       _snapshot.value.copy(
         quicEnabled = updated.quicEnabled,
         torSocks5hEnabled = updated.orbotEnabled,
         settings = updated,
-      )
+      ),
+      markInitialized = false,
+    )
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeSaveSettings(updated)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
   fun setSiteAdblock(domain: String, enabled: Boolean) {
-    val clean = domain.trim().lowercase()
+    val clean = domain.trim().lowercase(Locale.US)
     if (clean.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeSetSiteAdblock(clean, enabled)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
@@ -281,11 +433,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (_isRefreshingFilters.value) return
     viewModelScope.launch(Dispatchers.IO) {
       _isRefreshingFilters.value = true
+      _uiState.update { it.copy(isRefreshingFilters = true) }
       val count = NativeRustBridge.safeRefreshAdblockFilters()
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
       _isRefreshingFilters.value = false
+      _uiState.update { it.copy(isRefreshingFilters = false) }
       if (count >= 0) {
-        _toastMessage.value = "AdBlock filters updated ($count rules)"
+        publishToast("AdBlock filters updated ($count rules)")
       }
     }
   }
@@ -294,11 +448,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (_isRefreshingTrackers.value) return
     viewModelScope.launch(Dispatchers.IO) {
       _isRefreshingTrackers.value = true
+      _uiState.update { it.copy(isRefreshingTrackers = true) }
       val summary = NativeRustBridge.safeRefreshTrackers()
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
       _isRefreshingTrackers.value = false
+      _uiState.update { it.copy(isRefreshingTrackers = false) }
       if (summary != null) {
-        _toastMessage.value = "Updated ${summary.totalUniqueTrackers} unique trackers"
+        publishToast("Updated ${summary.totalUniqueTrackers} unique trackers")
       }
     }
   }
@@ -308,29 +464,29 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (clean.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeAddTrackerSub(clean)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
   fun removeTrackerSub(urlOrId: String) {
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeRemoveTrackerSub(urlOrId)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
   fun toggleTrackerSub(urlOrId: String, enabled: Boolean) {
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeToggleTrackerSub(urlOrId, enabled)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
   fun saveCustomTrackers(rawText: String) {
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeSaveCustomTrackers(rawText)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
-      _toastMessage.value = "Custom trackers saved"
+      fetchAndPublishSnapshot()
+      publishToast("Custom trackers saved")
     }
   }
 
@@ -342,10 +498,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   suspend fun fetchMediaFormats(
     pageUrl: String,
-    sniffedUrls: List<String>,
+    sniffedEntries: List<SniffedMediaInputDto>,
   ): MediaFetchResultDto? =
     withContext(Dispatchers.IO) {
-      NativeRustBridge.safeFetchMediaFormats(pageUrl, sniffedUrls)
+      NativeRustBridge.safeFetchMediaFormats(pageUrl, sniffedEntries)
     }
 
   fun addFavorite(title: String, url: String) {
@@ -353,7 +509,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (cleanUrl.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeAddFavorite(title.trim().ifEmpty { cleanUrl }, cleanUrl)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
@@ -362,7 +518,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (cleanUrl.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeRemoveFavorite(cleanUrl)
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
   }
 
@@ -370,7 +526,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeRemoveFavorite(oldUrl.trim())
       NativeRustBridge.safeAddFavorite(newTitle.trim().ifEmpty { newUrl.trim() }, newUrl.trim())
-      _snapshot.value = NativeRustBridge.safeGetSnapshot()
+      fetchAndPublishSnapshot()
     }
+  }
+
+  companion object {
+    private const val TAG = "OneForAllViewModel"
+    private const val ACTIVE_POLL_INTERVAL_MS = 250L
+    private const val IDLE_POLL_INTERVAL_MS = 1500L
   }
 }

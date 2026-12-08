@@ -1,0 +1,87 @@
+# ==============================================================================
+# Android ART Baseline Profile for One for all (com.oneforall.oneforall)
+#
+# Compiled by AGP into assets/dexopt/baseline.prof (+ R8-rewritten for release)
+# and installed at app install time by androidx.profileinstaller for near-instant
+# cold launch and 120 FPS live download rendering on Android 17 (API 37).
+#
+# Intentionally excludes lazy WebView/Browser classes from startup (S) rules.
+# ==============================================================================
+
+# --- Startup & Post-Startup Core Application / Activity Classes ---
+Lcom/oneforall/oneforall/OneForAllApp;
+Lcom/oneforall/oneforall/ui/MainActivity;
+Lcom/oneforall/oneforall/ui/AppScaffoldKt;
+Lcom/oneforall/oneforall/ui/OneForAllViewModel;
+Lcom/oneforall/oneforall/ui/UiState;
+Lcom/oneforall/oneforall/ui/Formatters;
+Lcom/oneforall/oneforall/ui/downloads/DownloadsScreenKt;
+Lcom/oneforall/oneforall/ui/downloads/TaskDetailsScreenKt;
+Lcom/oneforall/oneforall/nativebridge/NativeRustBridge;
+Lcom/oneforall/oneforall/nativebridge/NativeCppBridge;
+Lcom/oneforall/oneforall/nativebridge/EngineSnapshotDto;
+Lcom/oneforall/oneforall/nativebridge/DownloadTaskDto;
+Lcom/oneforall/oneforall/nativebridge/SegmentProgressDto;
+Lcom/oneforall/oneforall/nativebridge/IntegrityTelemetryDto;
+Lcom/oneforall/oneforall/nativebridge/PostChecksumReportDto;
+Lcom/oneforall/oneforall/nativebridge/ComputedChecksumsDto;
+Lcom/oneforall/oneforall/nativebridge/TaskFileEntryDto;
+Lcom/oneforall/oneforall/nativebridge/AppSettingsDto;
+Lcom/oneforall/oneforall/nativebridge/PendingMuxDto;
+
+# --- Hot + Startup + Post-Startup Cold-Start & Root Compose Path ---
+HSPLcom/oneforall/oneforall/OneForAllApp**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/MainActivity**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/AppScaffoldKt**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/RootDestination;->**(**)**
+HSPLcom/oneforall/oneforall/ui/OneForAllViewModel**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/UiState;->**(**)**
+HSPLcom/oneforall/oneforall/ui/Formatters;->**(**)**
+HSPLcom/oneforall/oneforall/ui/theme/**;->**(**)**
+
+# --- Hot + Startup + Post-Startup Downloads List & Live Progress Cards ---
+HSPLcom/oneforall/oneforall/ui/downloads/DownloadsScreenKt**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/downloads/DownloadsTab;->**(**)**
+HPLcom/oneforall/oneforall/ui/downloads/TaskDetailsScreenKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/downloads/DetailsTab;->**(**)**
+
+# --- Hot + Startup + Post-Startup Thin JNI Bridges & Immutable Snapshot DTOs ---
+HSPLcom/oneforall/oneforall/nativebridge/NativeRustBridge**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/NativeCppBridge**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/EngineSnapshotDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/DownloadTaskDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/SegmentProgressDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/IntegrityTelemetryDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/PostChecksumReportDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/ComputedChecksumsDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/TaskFileEntryDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/AppSettingsDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/PendingMuxDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/CustomUserAgentDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/TrackerSubscriptionDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/BrowserFavoriteDto**;->**(**)**
+HPLcom/oneforall/oneforall/nativebridge/EnqueueDownloadRequestDto**;->**(**)**
+HPLcom/oneforall/oneforall/nativebridge/EnqueueResponseDto**;->**(**)**
+HPLcom/oneforall/oneforall/nativebridge/MediaStreamFormatDto**;->**(**)**
+HPLcom/oneforall/oneforall/nativebridge/MediaFetchResultDto**;->**(**)**
+
+# --- Hot + Post-Startup Foreground Service ---
+HPLcom/oneforall/oneforall/service/DownloadForegroundService**;->**(**)**
+
+# --- Hot + Startup + Post-Startup Kotlinx Serialization JSON Snapshot Decoders ---
+HSPLkotlinx/serialization/json/Json;->decodeFromString(**)**
+HSPLkotlinx/serialization/json/Json;->encodeToString(**)**
+HSPLkotlinx/serialization/json/JsonImpl;->**(**)**
+HSPLkotlinx/serialization/json/internal/StringJsonLexer;->**(**)**
+HSPLkotlinx/serialization/json/internal/AbstractJsonLexer;->**(**)**
+HSPLkotlinx/serialization/json/internal/StreamingJsonDecoder;->**(**)**
+HSPLkotlinx/serialization/json/internal/StreamingJsonEncoder;->**(**)**
+HSPLkotlinx/serialization/internal/GeneratedSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;->**(**)**
+HSPLkotlinx/serialization/internal/ArrayListSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/LinkedHashMapSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/StringSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/LongSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/IntSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/BooleanSerializer;->**(**)**
+HSPLkotlinx/serialization/internal/DoubleSerializer;->**(**)**

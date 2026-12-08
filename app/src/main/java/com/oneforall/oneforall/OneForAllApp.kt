@@ -8,6 +8,7 @@ import android.util.Log
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,37 +17,63 @@ import kotlinx.coroutines.launch
 /**
  * Minimal Android [Application] glue for One for all.
  *
- * Cold-start invariant: WebView is NEVER touched or initialized here. Rust SQLite + Tokio +
- * QUIC initialization is dispatched asynchronously on [Dispatchers.IO] so Activity launch is
- * instantaneous.
+ * Cold-start invariants:
+ * - ZERO synchronous JNI calls, ZERO `System.loadLibrary`, ZERO disk I/O, ZERO `WebView`
+ *   initialization, and ZERO `CookieManager` access execute on the main thread in [onCreate].
+ * - Native `.so` loading, Rust SQLite WAL + Tokio + QUIC initialization, and network migration
+ *   callback registration all run off the main thread on [Dispatchers.IO].
  */
 class OneForAllApp : Application() {
   val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val rustInitStarted = AtomicBoolean(false)
-  private var connectivityManager: ConnectivityManager? = null
-  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private val nativeReadyDeferred = CompletableDeferred<Boolean>()
+
+  @Volatile private var connectivityManager: ConnectivityManager? = null
+  @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
   override fun onCreate() {
     super.onCreate()
     ensureNativeCoreInitialized()
-    registerQuicNetworkMigrationCallback()
   }
 
   fun ensureNativeCoreInitialized() {
     if (!rustInitStarted.compareAndSet(false, true)) return
     appScope.launch {
-      val dbFile = File(filesDir, "oneforall_state.sqlite")
-      val cacheRoot = File(cacheDir, "oneforall_rust").apply { mkdirs() }
-      val toolsRoot = File(applicationInfo.nativeLibraryDir)
-      val rc =
-        NativeRustBridge.safeInit(
-          dbPath = dbFile.absolutePath,
-          cacheDir = cacheRoot.absolutePath,
-          toolsDir = toolsRoot.absolutePath,
-        )
-      Log.i(TAG, "Rust core background init finished (rc=$rc)")
+      var loaded = false
+      try {
+        loaded = NativeRustBridge.ensureLoaded()
+        if (loaded) {
+          val dbFile = File(filesDir, "oneforall_state.sqlite")
+          val cacheRoot = File(cacheDir, "oneforall_rust").apply { mkdirs() }
+          val toolsRoot = File(applicationInfo.nativeLibraryDir)
+          val rc =
+            NativeRustBridge.safeInit(
+              dbPath = dbFile.absolutePath,
+              cacheDir = cacheRoot.absolutePath,
+              toolsDir = toolsRoot.absolutePath,
+            )
+          Log.i(TAG, "Rust core background init finished (rc=$rc)")
+          registerQuicNetworkMigrationCallback()
+        } else {
+          Log.w(TAG, "Native Rust core not bundled; running in thin UI fallback mode")
+        }
+      } catch (t: Throwable) {
+        Log.e(TAG, "Background native init error: ${t.message}", t)
+      } finally {
+        if (!nativeReadyDeferred.isCompleted) {
+          nativeReadyDeferred.complete(loaded)
+        }
+      }
     }
+  }
+
+  /**
+   * Suspends on [Dispatchers.IO] until background native `.so` loading and `nativeInit()` finish.
+   */
+  suspend fun awaitNativeCoreReady(): Boolean {
+    ensureNativeCoreInitialized()
+    return nativeReadyDeferred.await()
   }
 
   private fun registerQuicNetworkMigrationCallback() {
@@ -96,7 +123,9 @@ class OneForAllApp : Application() {
     networkCallback?.let { cb ->
       runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
-    NativeRustBridge.safeShutdown()
+    if (NativeRustBridge.isLoaded) {
+      appScope.launch { NativeRustBridge.safeShutdown() }
+    }
     super.onTerminate()
   }
 

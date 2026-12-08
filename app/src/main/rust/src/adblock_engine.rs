@@ -216,6 +216,7 @@ impl AdblockManager {
                     if count > manager.rules_count() {
                         *manager.engine.write() = compiled;
                         manager.rules_count.store(count, Ordering::Release);
+                        crate::bump_state_version();
                         info!(
                             "Brave AdBlock loaded cached filter lists in background ({count} rules)"
                         );
@@ -231,6 +232,7 @@ impl AdblockManager {
                 );
                 match manager.refresh_filter_lists(&network, &settings_snap).await {
                     Ok(count) => {
+                        crate::bump_state_version();
                         info!("Brave AdBlock background bootstrap active with {count} rules");
                     }
                     Err(err) => {

@@ -27,9 +27,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -45,10 +46,34 @@ import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.ui.Formatters
 import java.util.Locale
 
+private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
+
+/**
+ * Builds a clean suggested filename from the extracted page title and stream format while
+ * leaving all protocol, URL, and header routing strictly to Rust's [MediaStreamFormatDto].
+ */
+fun buildSuggestedMediaFilename(title: String, format: MediaStreamFormatDto): String {
+  val rawExt =
+    format.container.trim().lowercase(Locale.US).ifBlank {
+      if (format.hasVideo) "mp4" else "m4a"
+    }
+  val ext = if (rawExt == "m3u8" || rawExt == "m3u") "mp4" else rawExt
+  val safeBase =
+    title.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
+  val safeQuality =
+    format.qualityLabel.replace(INVALID_FILENAME_CHARS, "_").trim().take(24)
+  return if (safeQuality.isNotEmpty()) {
+    "${safeBase}_${safeQuality}.$ext"
+  } else {
+    "$safeBase.$ext"
+  }
+}
+
 /**
  * Material 3 Expressive bottom sheet displaying resolved Video qualities (2160p..360p)
  * and Audio qualities (Opus/M4A bitrates) with exact file sizes in MB, launching
- * one-tap 16-connection Rust downloads (with automatic C++20 ffmpeg muxing when needed).
+ * one-tap 16-connection Rust downloads with the exact `format.protocol` (`"hls"`, `"youtube"`,
+ * or `"http"`), `pairedAudioUrl`, `suggestedFilename`, and `requiredHeaders` returned by Rust.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -57,16 +82,16 @@ fun MediaFetcherBottomSheet(
   isLoading: Boolean,
   onDismiss: () -> Unit,
   onRefresh: () -> Unit,
-  onDownloadFormat: (title: String, format: MediaStreamFormatDto) -> Unit,
+  onDownloadFormat: (suggestedFilename: String, format: MediaStreamFormatDto) -> Unit,
 ) {
-  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
   val videoFormats =
     remember(mediaResult) {
       if (mediaResult == null) emptyList()
       else {
         (mediaResult.adaptiveVideoStreams + mediaResult.progressiveStreams)
-          .distinctBy { "${it.url}_${it.qualityLabel}_${it.container}" }
+          .distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}" }
           .sortedWith(
             compareByDescending<MediaStreamFormatDto> { it.height ?: 0 }
               .thenByDescending { it.fps ?: 0 }
@@ -78,7 +103,7 @@ fun MediaFetcherBottomSheet(
   val audioFormats =
     remember(mediaResult) {
       mediaResult?.adaptiveAudioStreams
-        ?.distinctBy { "${it.url}_${it.qualityLabel}_${it.container}" }
+        ?.distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}" }
         ?.sortedByDescending { it.bitrateBps }
         .orEmpty()
     }
@@ -144,8 +169,9 @@ fun MediaFetcherBottomSheet(
 
       if (!isLoading && videoFormats.isEmpty() && audioFormats.isEmpty()) {
         Text(
-          text = mediaResult?.error?.takeIf { it.isNotBlank() }
-            ?: stringResource(R.string.media_fetcher_empty),
+          text =
+            mediaResult?.error?.takeIf { it.isNotBlank() }
+              ?: stringResource(R.string.media_fetcher_empty),
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(vertical = 20.dp),
@@ -178,12 +204,16 @@ fun MediaFetcherBottomSheet(
               }
             }
 
-            items(items = videoFormats, key = { "v_${it.itag}_${it.qualityLabel}_${it.url.hashCode()}" }) { fmt ->
+            items(
+              items = videoFormats,
+              key = { "v_${it.itag}_${it.protocol}_${it.qualityLabel}_${it.url.hashCode()}" },
+            ) { fmt ->
               MediaFormatRow(
                 format = fmt,
                 isAudio = false,
                 onClick = {
-                  onDownloadFormat(mediaTitle, fmt)
+                  val suggestedFilename = buildSuggestedMediaFilename(mediaTitle, fmt)
+                  onDownloadFormat(suggestedFilename, fmt)
                   onDismiss()
                 },
               )
@@ -211,12 +241,16 @@ fun MediaFetcherBottomSheet(
               }
             }
 
-            items(items = audioFormats, key = { "a_${it.itag}_${it.qualityLabel}_${it.url.hashCode()}" }) { fmt ->
+            items(
+              items = audioFormats,
+              key = { "a_${it.itag}_${it.protocol}_${it.qualityLabel}_${it.url.hashCode()}" },
+            ) { fmt ->
               MediaFormatRow(
                 format = fmt,
                 isAudio = true,
                 onClick = {
-                  onDownloadFormat(mediaTitle, fmt)
+                  val suggestedFilename = buildSuggestedMediaFilename(mediaTitle, fmt)
+                  onDownloadFormat(suggestedFilename, fmt)
                   onDismiss()
                 },
               )
@@ -234,9 +268,15 @@ private fun MediaFormatRow(
   isAudio: Boolean,
   onClick: () -> Unit,
 ) {
+  val totalBytes =
+    if (!isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L) {
+      format.contentLengthBytes + format.pairedAudioBytes
+    } else {
+      format.contentLengthBytes
+    }
   val sizeText =
     when {
-      format.contentLengthBytes > 0L -> Formatters.formatMegabytesOrGigabytes(format.contentLengthBytes)
+      totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
       format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
       else -> "Stream"
     }
@@ -247,6 +287,8 @@ private fun MediaFormatRow(
     if (format.fps != null && format.fps > 30 && !isAudio) add("${format.fps}fps")
     if (format.bitrateBps > 0L && isAudio) add("${format.bitrateBps / 1000L} kbps")
   }
+
+  val isHlsFormat = format.isHls || format.protocol.equals("hls", ignoreCase = true)
 
   Card(
     shape = MaterialTheme.shapes.small,
@@ -270,7 +312,19 @@ private fun MediaFormatRow(
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold,
           )
-          if (format.needsFfmpegMux) {
+          if (isHlsFormat) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+              Text(
+                text = "HLS",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+              )
+            }
+          } else if (format.needsFfmpegMux || !format.pairedAudioUrl.isNullOrBlank()) {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
               color = MaterialTheme.colorScheme.tertiaryContainer,

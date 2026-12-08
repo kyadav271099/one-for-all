@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <thread>
 
@@ -147,6 +148,18 @@ int32_t StorageAllocator::PreallocateFd(int fd, int64_t total_size,
   return -errno;
 }
 
+void StorageAllocator::ApplySequentialFadvise(int fd, int64_t total_size) noexcept {
+#if defined(POSIX_FADV_SEQUENTIAL)
+  if (fd >= 0) {
+    const off64_t advise_len = total_size > 0 ? static_cast<off64_t>(total_size) : 0;
+    (void)::posix_fadvise64(fd, 0, advise_len, POSIX_FADV_SEQUENTIAL);
+  }
+#else
+  (void)fd;
+  (void)total_size;
+#endif
+}
+
 StorageOpenResult StorageAllocator::RegisterFdAndPreallocate(UniqueFd fd,
                                                              int64_t total_size) noexcept {
   StorageOpenResult result{};
@@ -154,6 +167,9 @@ StorageOpenResult StorageAllocator::RegisterFdAndPreallocate(UniqueFd fd,
     result.err_code = -EINVAL;
     return result;
   }
+
+  // Hint sequential access pattern to the kernel page cache for optimal readahead/writeback.
+  ApplySequentialFadvise(fd.get(), total_size);
 
   // Permanent in-place pre-allocation: always runs before returning a handle.
   PreallocateMode mode = PreallocateMode::kNone;
@@ -166,9 +182,9 @@ StorageOpenResult StorageAllocator::RegisterFdAndPreallocate(UniqueFd fd,
     return result;
   }
 
+  std::unique_lock<std::shared_mutex> write_lock(table_mutex_);
   for (size_t i = 0; i < kMaxOpenFiles; ++i) {
-    uint32_t expected = 0;
-    if (slots_[i].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    if (slots_[i].state.load(std::memory_order_relaxed) == 0) {
       uint32_t gen = slots_[i].generation.load(std::memory_order_relaxed);
       if (gen == 0) {
         gen = 1;
@@ -248,8 +264,12 @@ StorageAllocator::ScopedSlotPin StorageAllocator::AcquireHandle(int64_t handle_i
     return ScopedSlotPin(nullptr, -1);
   }
 
+  // Concurrent shared read lock allows up to 32 segment workers to resolve handles in parallel,
+  // releasing the lock before executing pwrite64/pread64 syscalls.
+  std::shared_lock<std::shared_mutex> read_lock(table_mutex_);
   Slot& slot = slots_[slot_idx];
-  if (slot.state.load(std::memory_order_acquire) != 2) {
+  if (slot.state.load(std::memory_order_acquire) != 2 ||
+      slot.generation.load(std::memory_order_acquire) != gen) {
     return ScopedSlotPin(nullptr, -1);
   }
 
@@ -262,13 +282,6 @@ StorageAllocator::ScopedSlotPin StorageAllocator::AcquireHandle(int64_t handle_i
                                               std::memory_order_acquire)) {
       break;
     }
-  }
-
-  // Re-verify generation and active state after pinning to prevent ABA reuse races.
-  if (slot.state.load(std::memory_order_acquire) != 2 ||
-      slot.generation.load(std::memory_order_acquire) != gen) {
-    slot.active_ops.fetch_sub(1, std::memory_order_release);
-    return ScopedSlotPin(nullptr, -1);
   }
 
   const int fd = slot.fd.load(std::memory_order_acquire);
@@ -386,28 +399,27 @@ int32_t StorageAllocator::CloseHandle(int64_t handle_id) noexcept {
   }
 
   Slot& slot = slots_[slot_idx];
-  if (slot.state.load(std::memory_order_acquire) != 2 ||
-      slot.generation.load(std::memory_order_acquire) != gen) {
-    return -EBADF;
-  }
-
-  // Mark slot closing atomically; only one thread wins close ownership.
-  uint32_t ops = slot.active_ops.load(std::memory_order_acquire);
-  while (true) {
-    if ((ops & kClosingBit) != 0) {
+  {
+    std::unique_lock<std::shared_mutex> write_lock(table_mutex_);
+    if (slot.state.load(std::memory_order_acquire) != 2 ||
+        slot.generation.load(std::memory_order_acquire) != gen) {
       return -EBADF;
     }
-    if (slot.generation.load(std::memory_order_acquire) != gen ||
-        slot.state.load(std::memory_order_acquire) != 2) {
-      return -EBADF;
-    }
-    if (slot.active_ops.compare_exchange_weak(ops, ops | kClosingBit, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
-      break;
+
+    // Mark slot closing atomically under unique_lock; only one thread wins close ownership.
+    uint32_t ops = slot.active_ops.load(std::memory_order_acquire);
+    while (true) {
+      if ((ops & kClosingBit) != 0) {
+        return -EBADF;
+      }
+      if (slot.active_ops.compare_exchange_weak(ops, ops | kClosingBit, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+        break;
+      }
     }
   }
 
-  // Wait for all in-flight lock-free pwrite64/pread64 operations to complete.
+  // Wait outside table_mutex_ for all in-flight lock-free pwrite64/pread64 operations to complete.
   while ((slot.active_ops.load(std::memory_order_acquire) & kActiveMask) != 0) {
     std::this_thread::yield();
   }
@@ -419,22 +431,32 @@ int32_t StorageAllocator::CloseHandle(int64_t handle_id) noexcept {
     owned_fd.Reset();
   }
 
-  uint32_t next_gen = gen + 1;
-  if (next_gen == 0) {
-    next_gen = 1;
+  {
+    std::unique_lock<std::shared_mutex> write_lock(table_mutex_);
+    uint32_t next_gen = gen + 1;
+    if (next_gen == 0) {
+      next_gen = 1;
+    }
+    slot.total_size.store(0, std::memory_order_relaxed);
+    slot.generation.store(next_gen, std::memory_order_release);
+    slot.active_ops.store(0, std::memory_order_release);
+    slot.state.store(0, std::memory_order_release);
   }
-  slot.total_size.store(0, std::memory_order_relaxed);
-  slot.generation.store(next_gen, std::memory_order_release);
-  slot.active_ops.store(0, std::memory_order_release);
-  slot.state.store(0, std::memory_order_release);
   return sync_rc;
 }
 
 void StorageAllocator::CloseAll() noexcept {
   for (size_t i = 0; i < kMaxOpenFiles; ++i) {
-    if (slots_[i].state.load(std::memory_order_acquire) == 2) {
-      const uint32_t gen = slots_[i].generation.load(std::memory_order_acquire);
-      CloseHandle(EncodeHandle(gen, i));
+    int64_t handle = -1;
+    {
+      std::shared_lock<std::shared_mutex> read_lock(table_mutex_);
+      if (slots_[i].state.load(std::memory_order_acquire) == 2) {
+        const uint32_t gen = slots_[i].generation.load(std::memory_order_acquire);
+        handle = EncodeHandle(gen, i);
+      }
+    }
+    if (handle > 0) {
+      CloseHandle(handle);
     }
   }
 }

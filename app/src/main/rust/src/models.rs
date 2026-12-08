@@ -20,14 +20,51 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadProtocol {
+    #[default]
+    #[serde(
+        rename = "http",
+        alias = "Http",
+        alias = "HTTP",
+        alias = "https",
+        alias = "HTTPS",
+        alias = ""
+    )]
     Http,
+    #[serde(
+        rename = "hls",
+        alias = "Hls",
+        alias = "HLS",
+        alias = "m3u8",
+        alias = "M3U8"
+    )]
     Hls,
+    #[serde(
+        rename = "youtube",
+        alias = "you_tube",
+        alias = "YouTube",
+        alias = "YOUTUBE",
+        alias = "yt"
+    )]
     YouTube,
+    #[serde(
+        rename = "torrent",
+        alias = "Torrent",
+        alias = "TORRENT",
+        alias = "bittorrent",
+        alias = "magnet"
+    )]
     Torrent,
+    #[serde(
+        rename = "aria2",
+        alias = "Aria2",
+        alias = "ARIA2",
+        alias = "aria2c"
+    )]
     Aria2,
+    #[serde(rename = "ed2k", alias = "Ed2k", alias = "ED2K")]
     Ed2k,
 }
 

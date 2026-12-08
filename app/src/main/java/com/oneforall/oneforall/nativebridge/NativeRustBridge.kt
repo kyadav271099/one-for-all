@@ -8,7 +8,9 @@ import kotlinx.serialization.json.Json
 /**
  * Thin JNI bridge for `liboneforall_rust.so`.
  *
- * Loads native shared libraries in exact dependency order:
+ * Cold-start invariant: zero `System.loadLibrary` or heavy initialization runs inside static
+ * `<clinit>` on the main thread. Native shared libraries are loaded lazily on `Dispatchers.IO`
+ * via [ensureLoaded] from `OneForAllApp` in exact dependency order:
  * `c++_shared` -> `oneforall_cpp` -> `oneforall_rust`.
  *
  * All core download, QUIC, Orbot SOCKS5h, Brave AdBlock, InnerTube extraction,
@@ -24,38 +26,51 @@ object NativeRustBridge {
   const val NETWORK_ETHERNET: Int = 3
   const val NETWORK_VPN: Int = 4
 
+  // Single shared pre-configured Json instance (zero per-poll allocations)
   val json: Json = Json {
     ignoreUnknownKeys = true
+    isLenient = true
+    coerceInputValues = true
     encodeDefaults = true
     explicitNulls = false
   }
+
+  private val loadLock = Any()
+
+  @Volatile
+  private var loadAttempted: Boolean = false
 
   @Volatile
   var isLoaded: Boolean = false
     private set
 
-  init {
-    // Enforce exact shared library load order: c++_shared -> oneforall_cpp -> oneforall_rust
-    runCatching { System.loadLibrary("c++_shared") }
-      .onFailure { runCatching { Log.w(TAG, "c++_shared load skipped: ${it.message}") } }
-    val cppReady = NativeCppBridge.isLoaded
-    if (!cppReady) {
-      runCatching { System.loadLibrary("oneforall_cpp") }
-        .onFailure { runCatching { Log.w(TAG, "oneforall_cpp preload skipped: ${it.message}") } }
+  /**
+   * Idempotently loads `c++_shared` -> `oneforall_cpp` -> `oneforall_rust` in exact dependency
+   * order. Triggered lazily on `Dispatchers.IO` from `OneForAllApp` so `<clinit>` stays instant.
+   */
+  fun ensureLoaded(): Boolean {
+    if (loadAttempted) return isLoaded
+    synchronized(loadLock) {
+      if (loadAttempted) return isLoaded
+      NativeCppBridge.ensureLoaded()
+      isLoaded =
+        runCatching {
+          System.loadLibrary("oneforall_rust")
+          true
+        }.onFailure { runCatching { Log.w(TAG, "liboneforall_rust unavailable: ${it.message}") } }
+          .getOrDefault(false)
+      loadAttempted = true
+      return isLoaded
     }
-    isLoaded =
-      runCatching {
-        System.loadLibrary("oneforall_rust")
-        true
-      }.onFailure { runCatching { Log.w(TAG, "liboneforall_rust unavailable: ${it.message}") } }
-        .getOrDefault(false)
   }
 
   @JvmStatic external fun nativeInit(dbPath: String, cacheDir: String, toolsDir: String): Int
 
+  @JvmStatic external fun nativeGetStateVersion(): Long
+
   @JvmStatic external fun nativeGetSnapshotJson(): ByteArray?
 
-  @JvmStatic external fun nativeEnqueueDownload(requestJson: String): Int
+  @JvmStatic external fun nativeEnqueueDownload(requestJson: String): ByteArray?
 
   @JvmStatic external fun nativePauseResume(taskId: String): Int
 
@@ -74,6 +89,14 @@ object NativeRustBridge {
   ): Boolean
 
   @JvmStatic external fun nativeTriggerChecksumVerifyAndRepair(taskId: String): Boolean
+
+  @JvmStatic
+  external fun nativeCompleteMux(
+    taskId: String,
+    outputPath: String,
+    success: Boolean,
+    errorMsg: String,
+  ): Int
 
   @JvmStatic external fun nativeSetOrbotEnabled(enabled: Boolean): Int
 
@@ -118,8 +141,13 @@ object NativeRustBridge {
   // --- Thin JSON Decoding / Encoding Glue (Zero Business Logic) ---
 
   fun safeInit(dbPath: String, cacheDir: String, toolsDir: String): Int {
-    if (!isLoaded) return -100
+    if (!ensureLoaded()) return -100
     return runCatching { nativeInit(dbPath, cacheDir, toolsDir) }.getOrDefault(-101)
+  }
+
+  fun safeGetStateVersion(): Long {
+    if (!isLoaded) return -1L
+    return runCatching { nativeGetStateVersion() }.getOrDefault(-1L)
   }
 
   fun safeGetSnapshot(): EngineSnapshotDto {
@@ -138,11 +166,25 @@ object NativeRustBridge {
     }.getOrNull()
   }
 
-  fun safeEnqueueDownload(request: EnqueueDownloadRequestDto): Int {
-    if (!isLoaded) return -100
+  fun safeEnqueueDownload(request: EnqueueDownloadRequestDto): EnqueueResponseDto {
+    if (!isLoaded) {
+      return EnqueueResponseDto(
+        ok = false,
+        error = "Native Rust core not yet compiled into APK",
+      )
+    }
     return runCatching {
-      nativeEnqueueDownload(json.encodeToString(request))
-    }.getOrDefault(-101)
+      val payloadJson = json.encodeToString(request)
+      val bytes = nativeEnqueueDownload(payloadJson)
+      if (bytes == null || bytes.isEmpty()) {
+        EnqueueResponseDto(ok = false, error = "Empty response from native download engine")
+      } else {
+        json.decodeFromString<EnqueueResponseDto>(bytes.decodeToString())
+      }
+    }.getOrElse { err ->
+      Log.e(TAG, "nativeEnqueueDownload bridge exception: ${err.message}", err)
+      EnqueueResponseDto(ok = false, error = err.message ?: "Native download enqueue failed")
+    }
   }
 
   fun safePauseResume(taskId: String): Int {
@@ -177,6 +219,18 @@ object NativeRustBridge {
   fun safeTriggerChecksumVerifyAndRepair(taskId: String): Boolean {
     if (!isLoaded) return false
     return runCatching { nativeTriggerChecksumVerifyAndRepair(taskId) }.getOrDefault(false)
+  }
+
+  fun safeCompleteMux(
+    taskId: String,
+    outputPath: String,
+    ok: Boolean,
+    errorMsg: String = "",
+  ): Int {
+    if (!isLoaded) return -100
+    return runCatching {
+      nativeCompleteMux(taskId, outputPath, ok, errorMsg)
+    }.getOrDefault(-101)
   }
 
   fun safeSetOrbotEnabled(enabled: Boolean): Int {
@@ -257,10 +311,13 @@ object NativeRustBridge {
     }.getOrDefault(CosmeticPayloadDto())
   }
 
-  fun safeFetchMediaFormats(pageUrl: String, sniffedUrls: List<String>): MediaFetchResultDto? {
+  fun safeFetchMediaFormats(
+    pageUrl: String,
+    sniffedEntries: List<SniffedMediaInputDto>,
+  ): MediaFetchResultDto? {
     if (!isLoaded) return null
     return runCatching {
-      val sniffedJson = json.encodeToString(sniffedUrls)
+      val sniffedJson = json.encodeToString(sniffedEntries)
       val bytes = nativeFetchMediaFormats(pageUrl, sniffedJson) ?: return null
       json.decodeFromString<MediaFetchResultDto>(bytes.decodeToString())
     }.getOrNull()

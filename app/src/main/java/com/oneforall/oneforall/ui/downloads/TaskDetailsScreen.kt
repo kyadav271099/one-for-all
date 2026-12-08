@@ -65,10 +65,12 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +97,18 @@ private enum class DetailsTab(val titleRes: Int) {
   FILES(R.string.tab_files),
   STATISTICS(R.string.tab_statistics),
 }
+
+private const val CT_DETAILS_OVERVIEW = "details_overview_card"
+private const val CT_DETAILS_LINK = "details_link_card"
+private const val CT_DETAILS_POST_CHECKSUM = "details_post_checksum_card"
+private const val CT_DETAILS_DIGESTS = "details_digests_card"
+private const val CT_FILE_ROW = "task_file_row"
+private const val CT_STATS_CONNECTION = "stats_connection_card"
+private const val CT_STATS_INTEGRITY = "stats_integrity_card"
+private const val CT_STATS_HEADER = "stats_segments_header"
+private const val CT_STATS_EMPTY = "stats_segments_empty"
+private const val CT_SEGMENT_ACTIVE = "active_segment_row"
+private const val CT_SEGMENT_STATIC = "static_segment_row"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -213,13 +227,30 @@ private fun TaskDetailsTabContent(
   val spacing = LocalOneForAllSpacing.current
   var showExpectedHashDialog by remember { mutableStateOf(false) }
 
+  val statusText = remember(task.status) { Formatters.formatStatusLabel(task.status) }
+  val protocolText = remember(task.protocol) { Formatters.formatProtocolLabel(task.protocol) }
+  val sizeText =
+    remember(task.downloadedBytes, task.totalBytes) {
+      if (task.totalBytes > 0L) {
+        "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
+      } else {
+        Formatters.formatBytes(task.downloadedBytes)
+      }
+    }
+  val speedText = remember(task.speedBps) { Formatters.formatSpeed(task.speedBps) }
+  val durationText = remember(task.durationSecs) { Formatters.formatDuration(task.durationSecs) }
+  val createdText =
+    remember(task.createdAtEpoch) { Formatters.formatEpochTimestamp(task.createdAtEpoch) }
+  val completedAtText =
+    remember(task.completedAtEpoch) { Formatters.formatEpochTimestamp(task.completedAtEpoch) }
+
   Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
       modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
       contentPadding = PaddingValues(spacing.screenHorizontal),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      item {
+      item(key = "overview_card", contentType = CT_DETAILS_OVERVIEW) {
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -236,36 +267,31 @@ private fun TaskDetailsTabContent(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             DetailKeyValueRow(
               label = stringResource(R.string.detail_status),
-              value = Formatters.formatStatusLabel(task.status),
+              value = statusText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_protocol),
-              value = Formatters.formatProtocolLabel(task.protocol),
+              value = protocolText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_size),
-              value =
-                if (task.totalBytes > 0L) {
-                  "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
-                } else {
-                  Formatters.formatBytes(task.downloadedBytes)
-                },
+              value = sizeText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_speed),
-              value = Formatters.formatSpeed(task.speedBps),
+              value = speedText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_duration),
-              value = Formatters.formatDuration(task.durationSecs),
+              value = durationText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_created),
-              value = Formatters.formatEpochTimestamp(task.createdAtEpoch),
+              value = createdText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_completed_at),
-              value = Formatters.formatEpochTimestamp(task.completedAtEpoch),
+              value = completedAtText,
             )
             DetailKeyValueRow(
               label = stringResource(R.string.detail_save_path),
@@ -278,7 +304,7 @@ private fun TaskDetailsTabContent(
       }
 
       // Download Link card with copy action
-      item {
+      item(key = "download_link_card", contentType = CT_DETAILS_LINK) {
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -317,7 +343,7 @@ private fun TaskDetailsTabContent(
       }
 
       // Post-Download Checksum & Auto-Repair Card (pure presentation over Rust PostChecksumReport)
-      item {
+      item(key = "post_checksum_card", contentType = CT_DETAILS_POST_CHECKSUM) {
         PostDownloadChecksumRepairCard(
           task = task,
           context = context,
@@ -327,7 +353,7 @@ private fun TaskDetailsTabContent(
       }
 
       // All Computed Digests (BLAKE3, CRC32C, CRC32, MD5, SHA-1, SHA-256, SHA-512)
-      item {
+      item(key = "computed_digests_card", contentType = CT_DETAILS_DIGESTS) {
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -381,24 +407,34 @@ private fun PostDownloadChecksumRepairCard(
   val report = task.postChecksumReport
 
   val primaryComputedHash =
-    report?.computedHash?.takeIf { it.isNotBlank() }
-      ?: task.computedChecksums.blake3
-      ?: task.computedChecksums.sha256
-      ?: task.computedChecksums.crc32c
-      ?: task.computedChecksums.sha512
-      ?: task.computedChecksums.sha1
-      ?: task.computedChecksums.md5
-      ?: task.computedChecksums.crc32
+    remember(report?.computedHash, task.computedChecksums) {
+      report?.computedHash?.takeIf { it.isNotBlank() }
+        ?: task.computedChecksums.blake3
+        ?: task.computedChecksums.sha256
+        ?: task.computedChecksums.crc32c
+        ?: task.computedChecksums.sha512
+        ?: task.computedChecksums.sha1
+        ?: task.computedChecksums.md5
+        ?: task.computedChecksums.crc32
+    }
 
   val primaryAlgoLabel =
-    if (report != null) {
-      Formatters.formatChecksumAlgorithmLabel(report.algorithmUsed, report.zeroReread)
-    } else if (task.integrity.zeroRereadCrc32cVerified) {
-      Formatters.formatChecksumAlgorithmLabel("crc32c", zeroReread = true)
-    } else if (!task.computedChecksums.blake3.isNullOrBlank()) {
-      Formatters.formatChecksumAlgorithmLabel("blake3", zeroReread = false)
-    } else {
-      Formatters.formatChecksumAlgorithmLabel(task.expectedChecksumAlgo, zeroReread = false)
+    remember(
+      report?.algorithmUsed,
+      report?.zeroReread,
+      task.integrity.zeroRereadCrc32cVerified,
+      task.computedChecksums.blake3,
+      task.expectedChecksumAlgo,
+    ) {
+      if (report != null) {
+        Formatters.formatChecksumAlgorithmLabel(report.algorithmUsed, report.zeroReread)
+      } else if (task.integrity.zeroRereadCrc32cVerified) {
+        Formatters.formatChecksumAlgorithmLabel("crc32c", zeroReread = true)
+      } else if (!task.computedChecksums.blake3.isNullOrBlank()) {
+        Formatters.formatChecksumAlgorithmLabel("blake3", zeroReread = false)
+      } else {
+        Formatters.formatChecksumAlgorithmLabel(task.expectedChecksumAlgo, zeroReread = false)
+      }
     }
 
   val expectedHash =
@@ -451,14 +487,17 @@ private fun PostDownloadChecksumRepairCard(
       )
 
       if (report != null && (report.verificationTimeMs > 0L || report.zeroReread || report.throughputMbps > 0.0)) {
-        DetailKeyValueRow(
-          label = stringResource(R.string.post_checksum_speed_label),
-          value =
+        val speedSummary =
+          remember(report.verificationTimeMs, report.throughputMbps, report.zeroReread) {
             Formatters.formatVerificationSpeedSummary(
               timeMs = report.verificationTimeMs,
               throughputMbps = report.throughputMbps,
               zeroReread = report.zeroReread,
-            ),
+            )
+          }
+        DetailKeyValueRow(
+          label = stringResource(R.string.post_checksum_speed_label),
+          value = speedSummary,
         )
       }
 
@@ -574,15 +613,17 @@ private fun PostDownloadChecksumRepairCard(
             else -> MaterialTheme.colorScheme.onSecondaryContainer
           }
         val repairHeadline =
-          when {
-            isRepaired -> {
-              val repairedStr = Formatters.formatBytes(report.repairedBytes)
-              val stageStr = Formatters.formatRepairStageLabel(report.repairStageUsed)
-              "Auto-Repaired $repairedStr ($stageStr) · Verified ✓"
+          remember(report.status, report.repairedBytes, report.repairAttempts, report.repairStageUsed, report.detailMessage) {
+            when {
+              isRepaired -> {
+                val repairedStr = Formatters.formatBytes(report.repairedBytes)
+                val stageStr = Formatters.formatRepairStageLabel(report.repairStageUsed)
+                "Auto-Repaired $repairedStr ($stageStr) · Verified ✓"
+              }
+              report.repairAttempts > 0 && isError ->
+                "Auto-Repair attempted (${report.repairAttempts}×) · ${Formatters.formatRepairStageLabel(report.repairStageUsed)}"
+              else -> report.detailMessage.orEmpty()
             }
-            report.repairAttempts > 0 && isError ->
-              "Auto-Repair attempted (${report.repairAttempts}×) · ${Formatters.formatRepairStageLabel(report.repairStageUsed)}"
-            else -> report.detailMessage.orEmpty()
           }
 
         if (repairHeadline.isNotBlank()) {
@@ -717,7 +758,9 @@ private fun SetExpectedChecksumDialog(
 private fun TaskDetailsIntegrityRows(task: DownloadTaskDto) {
   val integrity = task.integrity
   val protocolBadge =
-    Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
+    remember(integrity.tierId, integrity.activeProtocolName) {
+      Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
+    }
 
   Row(
     modifier = Modifier.fillMaxWidth().testTag("details_integrity_protocol_row"),
@@ -970,7 +1013,7 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
   val spacing = LocalOneForAllSpacing.current
 
   val displayFiles =
-    remember(task) {
+    remember(task.files, task.finalPath, task.name, task.totalBytes, task.downloadedBytes) {
       if (task.files.isNotEmpty()) {
         task.files
       } else if (task.finalPath.isNotBlank()) {
@@ -1005,7 +1048,15 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
       contentPadding = PaddingValues(spacing.screenHorizontal),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      items(items = displayFiles, key = { "${it.index}_${it.relativePath}" }) { entry ->
+      items(
+        items = displayFiles,
+        key = { "${it.index}_${it.relativePath}" },
+        contentType = { CT_FILE_ROW },
+      ) { entry ->
+        val fileSizeText =
+          remember(entry.downloadedBytes, entry.sizeBytes) {
+            "${Formatters.formatBytes(entry.downloadedBytes)} / ${Formatters.formatBytes(entry.sizeBytes)}"
+          }
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -1032,8 +1083,7 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
                   overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                  text =
-                    "${Formatters.formatBytes(entry.downloadedBytes)} / ${Formatters.formatBytes(entry.sizeBytes)}",
+                  text = fileSizeText,
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1064,9 +1114,25 @@ private fun TaskStatisticsTabContent(
   snapshot: EngineSnapshotDto,
 ) {
   val spacing = LocalOneForAllSpacing.current
-  val activeSegmentCount =
-    remember(task.segments) {
-      task.segments.count { it.status == "active" || it.status == "connecting" }
+  val latestSegments by rememberUpdatedState(task.segments)
+  val activeSegmentCount by remember {
+    derivedStateOf {
+      latestSegments.count { it.status == "active" || it.status == "connecting" }
+    }
+  }
+  val speedText = remember(task.speedBps) { Formatters.formatSpeed(task.speedBps) }
+  val integrity = task.integrity
+  val protocolBadge =
+    remember(integrity.tierId, integrity.activeProtocolName) {
+      Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
+    }
+  val blockSizeLabel =
+    remember(integrity.repairUnitBytes) {
+      Formatters.formatBinaryBlockSize(integrity.repairUnitBytes)
+    }
+  val savedLabel =
+    remember(integrity.bytesSavedByPinpointRepair) {
+      Formatters.formatBytes(integrity.bytesSavedByPinpointRepair)
     }
 
   Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -1076,7 +1142,7 @@ private fun TaskStatisticsTabContent(
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
       // Real-time Connection Status header (HTTP/3 QUIC / Tor Orbot badges + Active count)
-      item {
+      item(key = "connection_status_card", contentType = CT_STATS_CONNECTION) {
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -1097,7 +1163,7 @@ private fun TaskStatisticsTabContent(
                 fontWeight = FontWeight.SemiBold,
               )
               Text(
-                text = Formatters.formatSpeed(task.speedBps),
+                text = speedText,
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
               )
@@ -1148,13 +1214,7 @@ private fun TaskStatisticsTabContent(
       }
 
       // Compact Integrity & Auto-Repair Telemetry card
-      item {
-        val integrity = task.integrity
-        val protocolBadge =
-          Formatters.formatNegotiatedProtocolBadge(integrity.tierId, integrity.activeProtocolName)
-        val blockSizeLabel = Formatters.formatBinaryBlockSize(integrity.repairUnitBytes)
-        val savedLabel = Formatters.formatBytes(integrity.bytesSavedByPinpointRepair)
-
+      item(key = "integrity_telemetry_card", contentType = CT_STATS_INTEGRITY) {
         Card(
           shape = MaterialTheme.shapes.medium,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -1250,7 +1310,7 @@ private fun TaskStatisticsTabContent(
         }
       }
 
-      item {
+      item(key = "segments_header", contentType = CT_STATS_HEADER) {
         Text(
           text = stringResource(R.string.stats_segments_title, task.segments.size),
           style = MaterialTheme.typography.titleSmall,
@@ -1260,7 +1320,7 @@ private fun TaskStatisticsTabContent(
       }
 
       if (task.segments.isEmpty()) {
-        item {
+        item(key = "empty_segments", contentType = CT_STATS_EMPTY) {
           Text(
             text = stringResource(R.string.stats_no_segments),
             style = MaterialTheme.typography.bodyMedium,
@@ -1270,7 +1330,13 @@ private fun TaskStatisticsTabContent(
       } else {
         // Live list of ALL connections (e.g., all 16 segments) with individual progress bars
         // and exact downloaded amount formatted cleanly in MB / GB
-        items(items = task.segments, key = { it.connectionIndex }) { segment ->
+        items(
+          items = task.segments,
+          key = { it.connectionIndex },
+          contentType = {
+            if (it.status == "active") CT_SEGMENT_ACTIVE else CT_SEGMENT_STATIC
+          },
+        ) { segment ->
           SegmentProgressRow(segment = segment)
         }
       }
@@ -1314,6 +1380,19 @@ private fun TransportBadge(
 private fun SegmentProgressRow(segment: SegmentProgressDto) {
   val spacing = LocalOneForAllSpacing.current
   val isRunning = segment.status == "active"
+  val statusLabel = remember(segment.status) { Formatters.formatStatusLabel(segment.status) }
+  val metricsLabel =
+    remember(segment.downloadedBytes, segment.totalBytes, segment.speedBps, isRunning) {
+      val downloadedStr = Formatters.formatMegabytesOrGigabytes(segment.downloadedBytes)
+      val totalStr = Formatters.formatMegabytesOrGigabytes(segment.totalBytes)
+      val amountText =
+        if (segment.totalBytes > 0L) "$downloadedStr / $totalStr" else downloadedStr
+      if (isRunning && segment.speedBps > 0L) {
+        "$amountText • ${Formatters.formatSpeed(segment.speedBps)}"
+      } else {
+        amountText
+      }
+    }
 
   Card(
     shape = MaterialTheme.shapes.small,
@@ -1349,7 +1428,7 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
               },
           ) {
             Text(
-              text = Formatters.formatStatusLabel(segment.status),
+              text = statusLabel,
               style = MaterialTheme.typography.labelSmall,
               color =
                 when (segment.status) {
@@ -1364,17 +1443,8 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
         }
 
         // Exact downloaded amount in MB / GB + segment speed
-        val downloadedStr = Formatters.formatMegabytesOrGigabytes(segment.downloadedBytes)
-        val totalStr = Formatters.formatMegabytesOrGigabytes(segment.totalBytes)
-        val amountText =
-          if (segment.totalBytes > 0L) "$downloadedStr / $totalStr" else downloadedStr
         Text(
-          text =
-            if (isRunning && segment.speedBps > 0L) {
-              "$amountText • ${Formatters.formatSpeed(segment.speedBps)}"
-            } else {
-              amountText
-            },
+          text = metricsLabel,
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

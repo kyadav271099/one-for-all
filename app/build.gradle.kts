@@ -36,10 +36,17 @@ android {
           "-std=c++20",
           "-O3",
           "-fvisibility=hidden",
-          "-flto",
+          "-ffunction-sections",
+          "-fdata-sections",
+          "-flto=thin",
         )
       }
     }
+  }
+
+  androidResources {
+    // Strip unused third-party locale string tables to minimize APK/resource footprint
+    localeFilters += setOf("en")
   }
 
   externalNativeBuild {
@@ -97,8 +104,13 @@ android {
     resources {
       excludes += setOf(
         "/META-INF/{AL2.0,LGPL2.1}",
+        "/META-INF/LICENSE*",
+        "/META-INF/NOTICE*",
         "/META-INF/DEPENDENCIES",
+        "/META-INF/CHANGES",
         "/META-INF/*.kotlin_module",
+        "DebugProbesKt.bin",
+        "kotlin-tooling-metadata.json",
       )
     }
   }
@@ -123,6 +135,13 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+}
+
+composeCompiler {
+  // Strong skipping, intrinsic remember, and optimized non-skipping groups are enabled by default
+  // in Kotlin 2.4.x; omit source information and trace markers to shrink Compose DEX bytecode.
+  includeSourceInformation = false
+  includeTraceMarkers = false
 }
 
 fun resolveCargoExecutable(): File? {
@@ -200,7 +219,7 @@ dependencies {
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
 
-  // Thin Android framework glue (Activity, Core, SplashScreen, ProfileInstaller, WebKit)
+  // Thin Android framework glue (Activity, Core, SplashScreen, Baseline ProfileInstaller, WebKit)
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.core.splashscreen)

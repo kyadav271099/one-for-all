@@ -1,53 +1,62 @@
 # ==============================================================================
-# R8 Full-Mode ProGuard Rules for One for all (com.oneforall.oneforall)
+# Surgical R8 Full Mode Rules for One for all (com.oneforall.oneforall)
+#
+# Invariants:
+# - NO -dontoptimize, NO -dontobfuscate, NO broad -keep class com.oneforall.** { *; }
+# - Preserves exact JNI symbols, WebView @JavascriptInterface bridges, Kotlinx
+#   Serialization DTO serializers, Coroutines dispatchers, and retraceable stack traces.
 # ==============================================================================
 
-# Preserve stack trace line numbers with scrubbed source file names
--keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
+# Retraceable release stack traces with minimal DEX string overhead
+-keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
-# Aggressive R8 optimization & repackaging for minimal Kotlin/Compose overhead
+# Required metadata attributes for Kotlinx Serialization & @JavascriptInterface annotations
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault,Signature,InnerClasses,EnclosingMethod
+
+# Aggressive R8 Full Mode class merging & package flattening
 -repackageclasses 'o'
 -allowaccessmodification
--optimizationpasses 5
 
 # ------------------------------------------------------------------------------
-# 1. JNI Bridge Classes, Native Entry Points & Native-to-JVM Callbacks
+# 1. Surgical JNI Safety (Exact Native Bridge Classes & Native Methods Only)
 # ------------------------------------------------------------------------------
--keep class com.oneforall.oneforall.nativebridge.** { *; }
--keepclassmembers class com.oneforall.oneforall.nativebridge.** {
+-keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
-    public <methods>;
-    public <fields>;
 }
-
-# Preserve every class holding JNI native methods across the app package
--keepclasseswithmembernames,includedescriptorclasses class com.oneforall.oneforall.** {
+-keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
 }
 
-# Preserve classes and members annotated with @androidx.annotation.Keep (native callbacks)
--keep @androidx.annotation.Keep class * { *; }
+# ------------------------------------------------------------------------------
+# 2. Surgical WebView @JavascriptInterface Safety
+#    Preserves SPA URL bar hooks, hls.js sniffing, and Proton Drive Blob bridge
+# ------------------------------------------------------------------------------
 -keepclassmembers class * {
-    @androidx.annotation.Keep <fields>;
-    @androidx.annotation.Keep <methods>;
-}
-
-# Preserve WebView JavaScript interfaces (lazy-initialized browser host)
--keepclassmembers class com.oneforall.oneforall.** {
     @android.webkit.JavascriptInterface <methods>;
 }
-
-# Preserve Android entry points referenced from AndroidManifest.xml
--keep class com.oneforall.oneforall.OneForAllApp { *; }
--keep class com.oneforall.oneforall.ui.MainActivity { *; }
--keep class com.oneforall.oneforall.service.DownloadForegroundService { *; }
+-keep class android.webkit.JavascriptInterface
 
 # ------------------------------------------------------------------------------
-# 2. Kotlinx Serialization (Coarse-Grained JNI Snapshot Payloads)
+# 3. Surgical Kotlinx Serialization Safety (R8 Full Mode)
+#    Keeps ONLY Companion, serializer(), and $$serializer on @Serializable DTOs
 # ------------------------------------------------------------------------------
--keepattributes RuntimeVisibleAnnotations,AnnotationDefault
 -dontnote kotlinx.serialization.AnnotationsKt
+
+-if @kotlinx.serialization.Serializable class **
+-keepclassmembers class <1> {
+    static <1>$Companion Companion;
+}
+
+-if @kotlinx.serialization.Serializable class **
+-keepclasseswithmembers class <1>$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+-if @kotlinx.serialization.Serializable class **
+-keep,includedescriptorclasses class <1>$$serializer {
+    *;
+}
 
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -55,16 +64,24 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.oneforall.oneforall.**$$serializer { *; }
--keepclassmembers class com.oneforall.oneforall.** {
-    *** Companion;
-}
--keepclasseswithmembers class com.oneforall.oneforall.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
 
 # ------------------------------------------------------------------------------
-# 3. Strip Verbose Logging & Kotlin Intrinsics Null-Check Strings in Release
+# 4. Minimal Kotlinx Coroutines Volatile & MainDispatcherFactory Safety
+# ------------------------------------------------------------------------------
+-keepclassmembers class kotlinx.coroutines.** {
+    volatile <fields>;
+}
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-keepclassmembers class kotlinx.coroutines.android.AndroidDispatcherFactory {
+    public <init>();
+}
+-dontwarn kotlinx.coroutines.debug.**
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+
+# ------------------------------------------------------------------------------
+# 5. Strip Verbose / Debug / Info Logs & Kotlin Null-Check Strings in Release DEX
+#    (Preserves Log.w and Log.e for production crash & enqueue diagnostics)
 # ------------------------------------------------------------------------------
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
@@ -83,7 +100,3 @@
     public static void checkReturnedValueIsNotNull(java.lang.Object, java.lang.String);
     public static void checkFieldIsNotNull(java.lang.Object, java.lang.String);
 }
-
-# Suppress benign warnings from optional AndroidX/Coroutines reflection checks
--dontwarn kotlinx.coroutines.debug.**
--dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement

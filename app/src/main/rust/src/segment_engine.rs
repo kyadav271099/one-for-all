@@ -41,6 +41,11 @@ use crate::storage::{
 
 /// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
 const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KB
+/// Per-worker reusable write-coalescing buffer reducing pwrite64 syscalls on 4–16 KB TLS frames.
+const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB
+/// Lock-free atomic speed/progress tick interval (ms); SQLite commits batch every 3 ticks (1.5s).
+const TELEMETRY_TICK_MS: u64 = 500;
+const SQLITE_CHECKPOINT_TICKS: u32 = 3;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
@@ -68,12 +73,35 @@ pub struct CreateTaskRequest {
     pub file_name: Option<String>,
     pub dest_dir: Option<String>,
     pub protocol: DownloadProtocol,
+    pub mime_type: Option<String>,
     pub max_connections: Option<u8>,
     pub custom_headers: HashMap<String, String>,
     pub expected_checksum: Option<String>,
     pub expected_checksum_algo: ChecksumAlgorithm,
     pub piece_manifest: Option<PieceHashManifest>,
     pub integrity_hints: IntegrityHints,
+}
+
+/// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
+/// MIME type ALWAYS routes to `DownloadProtocol::Hls` regardless of what protocol the
+/// caller requested (e.g. `"youtube"` or `"http"`).
+pub fn normalize_download_protocol(
+    requested: DownloadProtocol,
+    url: &str,
+    mime_type: Option<&str>,
+) -> DownloadProtocol {
+    let lower_url = url.trim().to_ascii_lowercase();
+    let mime_is_hls = mime_type
+        .map(|m| {
+            let lm = m.trim().to_ascii_lowercase();
+            is_hls_mime(&lm) || lm.contains("hls")
+        })
+        .unwrap_or(false);
+    if lower_url.contains(".m3u8") || is_hls_url(url) || mime_is_hls {
+        DownloadProtocol::Hls
+    } else {
+        requested
+    }
 }
 
 struct WorkerSlot {
@@ -189,6 +217,7 @@ struct TaskState {
     probe_headers: RwLock<Option<ProbeIntegrityHeaders>>,
     integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
     total_downloaded: AtomicU64,
+    estimated_total_bytes: AtomicU64,
     aggregate_speed_bps: AtomicU64,
     base_duration_secs: AtomicU64,
     started_at: RwLock<Option<Instant>>,
@@ -199,6 +228,7 @@ struct TaskState {
 impl TaskState {
     fn new(task: DownloadTask, hints: IntegrityHints) -> Arc<Self> {
         let downloaded = task.downloaded_bytes;
+        let total = task.total_bytes;
         let duration = task.duration_secs;
         let saved_slots: Vec<Arc<WorkerSlot>> = task
             .segments
@@ -213,6 +243,7 @@ impl TaskState {
             probe_headers: RwLock::new(None),
             integrity_engine: RwLock::new(None),
             total_downloaded: AtomicU64::new(downloaded),
+            estimated_total_bytes: AtomicU64::new(total),
             aggregate_speed_bps: AtomicU64::new(0),
             base_duration_secs: AtomicU64::new(duration),
             started_at: RwLock::new(None),
@@ -240,8 +271,12 @@ impl TaskState {
         if let Some(ref integrity) = *self.integrity_engine.read() {
             t.integrity = integrity.telemetry_snapshot();
         }
-        t.downloaded_bytes = self.total_downloaded.load(Ordering::Acquire);
-        t.speed_bps = self.aggregate_speed_bps.load(Ordering::Acquire);
+        let est_total = self.estimated_total_bytes.load(Ordering::Relaxed);
+        if est_total > 0 {
+            t.total_bytes = est_total;
+        }
+        t.downloaded_bytes = self.total_downloaded.load(Ordering::Relaxed);
+        t.speed_bps = self.aggregate_speed_bps.load(Ordering::Relaxed);
         t.duration_secs = self.current_duration_secs();
         t
     }
@@ -323,13 +358,11 @@ impl SegmentEngine {
             format!("dl_{}_{}", now_epoch_secs(), seq)
         });
 
-        let effective_protocol = if req.protocol == DownloadProtocol::Hls
-            || is_hls_url(req.url.trim())
-        {
-            DownloadProtocol::Hls
-        } else {
-            req.protocol
-        };
+        let effective_protocol = normalize_download_protocol(
+            req.protocol,
+            req.url.trim(),
+            req.mime_type.as_deref(),
+        );
 
         let mut file_name = req
             .file_name
@@ -370,7 +403,7 @@ impl SegmentEngine {
         }
 
         info!(
-            "Enqueuing download task {} (protocol={:?}, conns={}, fallback_dir={}, path='{}', url='{}')",
+            "Enqueuing download task_id={} protocol={:?} conns={} fallback_dir={} final_path='{}' url='{}'",
             id,
             effective_protocol,
             max_conns,
@@ -416,6 +449,7 @@ impl SegmentEngine {
         self.storage.upsert_task(&task)?;
         let state = TaskState::new(task.clone(), hints);
         self.tasks.insert(id.clone(), Arc::clone(&state));
+        crate::bump_state_version();
         self.spawn_task_runner(rt, state);
         Ok(task)
     }
@@ -455,6 +489,7 @@ impl SegmentEngine {
         };
 
         self.storage.upsert_task(&snap)?;
+        crate::bump_state_version();
         Ok(())
     }
 
@@ -483,6 +518,7 @@ impl SegmentEngine {
             let _ = self.storage.upsert_task(&task);
         }
 
+        crate::bump_state_version();
         self.spawn_task_runner(rt, state);
         Ok(())
     }
@@ -534,6 +570,7 @@ impl SegmentEngine {
 
         self.storage
             .update_task_url(task_id, trimmed, new_headers.as_ref())?;
+        crate::bump_state_version();
 
         if auto_resume {
             self.resume_task(rt, task_id)?;
@@ -550,6 +587,7 @@ impl SegmentEngine {
             }
         }
         self.storage.delete_task(task_id)?;
+        crate::bump_state_version();
         Ok(())
     }
 
@@ -620,6 +658,7 @@ impl SegmentEngine {
             hints.expected_checksum_algo = Some(parsed.algo.to_model());
         }
 
+        crate::bump_state_version();
         if should_verify_now {
             let engine = Arc::clone(self);
             rt.spawn(async move {
@@ -658,6 +697,7 @@ impl SegmentEngine {
             task.error_message = None;
             self.storage.upsert_task(&task)?;
         }
+        crate::bump_state_version();
 
         let engine = Arc::clone(self);
         rt.spawn(async move {
@@ -682,6 +722,7 @@ impl SegmentEngine {
         let mut task = state.task.write();
         task.pending_mux = Some(pending_mux);
         self.storage.upsert_task(&task)?;
+        crate::bump_state_version();
         Ok(())
     }
 
@@ -721,6 +762,7 @@ impl SegmentEngine {
                     let sz = meta.len();
                     task.total_bytes = sz;
                     task.downloaded_bytes = sz;
+                    state.estimated_total_bytes.store(sz, Ordering::Relaxed);
                     state.total_downloaded.store(sz, Ordering::Release);
                     if let Some(first_file) = task.files.first_mut() {
                         first_file.size_bytes = sz;
@@ -738,6 +780,7 @@ impl SegmentEngine {
         }
 
         self.storage.upsert_task(&task)?;
+        crate::bump_state_version();
         Ok(())
     }
 
@@ -785,6 +828,7 @@ impl SegmentEngine {
         }
 
         state.is_running.store(false, Ordering::Release);
+        crate::bump_state_version();
     }
 
     fn build_post_checksum_context(
@@ -892,6 +936,7 @@ impl SegmentEngine {
                     error!("Download task {} failed: {err}", task.id);
                 }
             }
+            crate::bump_state_version();
         });
     }
 
@@ -903,7 +948,10 @@ impl SegmentEngine {
         let initial_task = state.task.read().clone();
 
         // Dispatch HLS playlists directly to the native Rust parallel HLS downloader
-        if initial_task.protocol == DownloadProtocol::Hls || is_hls_url(&initial_task.url) {
+        if initial_task.protocol == DownloadProtocol::Hls
+            || initial_task.url.to_ascii_lowercase().contains(".m3u8")
+            || is_hls_url(&initial_task.url)
+        {
             return self.run_hls_task(state, cancel_rx).await;
         }
 
@@ -1026,6 +1074,10 @@ impl SegmentEngine {
                     first_file.size_bytes = probe.total_bytes;
                 }
             }
+            state
+                .estimated_total_bytes
+                .store(probe.total_bytes, Ordering::Relaxed);
+            crate::bump_state_version();
 
             initial_response_for_seg0 = Some(resp);
             (
@@ -1100,18 +1152,25 @@ impl SegmentEngine {
             built
         };
 
-        // Spawn 1-second checkpoint + per-connection telemetry loop
+        // Spawn 500ms lock-free atomic telemetry loop with 1.5s batched SQLite checkpointing
         let (checkpoint_stop_tx, mut checkpoint_stop_rx) = watch::channel(false);
         let cp_engine = Arc::clone(&self);
         let cp_state = Arc::clone(&state);
         let cp_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval(Duration::from_millis(TELEMETRY_TICK_MS));
             ticker.tick().await;
+            let mut last_tick = Instant::now();
+            let mut tick_count: u32 = 0;
             loop {
                 tokio::select! {
                     _ = checkpoint_stop_rx.changed() => break,
                     _ = ticker.tick() => {
-                        cp_engine.record_checkpoint_tick(&cp_state);
+                        let now = Instant::now();
+                        let elapsed_ms = now.duration_since(last_tick).as_millis() as u64;
+                        last_tick = now;
+                        tick_count = tick_count.wrapping_add(1);
+                        let persist = (tick_count % SQLITE_CHECKPOINT_TICKS) == 0;
+                        cp_engine.record_telemetry_tick(&cp_state, elapsed_ms, persist);
                     }
                 }
             }
@@ -1166,7 +1225,7 @@ impl SegmentEngine {
         let _ = cp_handle.await;
 
         let _ = file_handle.fsync();
-        self.record_checkpoint_tick(&state);
+        self.record_telemetry_tick(&state, 1000, true);
 
         if *cancel_rx.borrow() {
             let _ = file_handle.close();
@@ -1184,11 +1243,14 @@ impl SegmentEngine {
             task.status = DownloadStatus::Verifying;
             task.speed_bps = 0;
             if task.total_bytes == 0 {
-                task.total_bytes = state.total_downloaded.load(Ordering::Acquire);
+                let dl = state.total_downloaded.load(Ordering::Acquire);
+                task.total_bytes = dl;
+                state.estimated_total_bytes.store(dl, Ordering::Relaxed);
             }
             task.integrity = integrity_engine.telemetry_snapshot();
             let _ = self.storage.upsert_task(&task);
         }
+        crate::bump_state_version();
 
         // 4-Tier Adaptive Completion Verification (with Tier 4 high-risk pinpoint auto-repair pass)
         let mut final_outcome = integrity_engine.verify_on_completion(&file_handle, supports_range);
@@ -1277,6 +1339,7 @@ impl SegmentEngine {
             task.status = DownloadStatus::Failed;
             task.error_message = Some(reason);
             let _ = self.storage.upsert_task(&task);
+            crate::bump_state_version();
             return Ok(());
         }
 
@@ -1285,11 +1348,15 @@ impl SegmentEngine {
         task.error_message = None;
         let final_total_bytes = task.total_bytes;
         let final_downloaded_bytes = task.downloaded_bytes;
+        state
+            .estimated_total_bytes
+            .store(final_total_bytes, Ordering::Relaxed);
         if let Some(first_file) = task.files.first_mut() {
             first_file.size_bytes = final_total_bytes;
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
         self.storage.upsert_task(&task)?;
+        crate::bump_state_version();
         info!(
             "Download task {} completed ({} bytes, tier={}, zero_reread={}, post_status={:?})",
             task.id,
@@ -1364,13 +1431,20 @@ impl SegmentEngine {
         let cp_engine = Arc::clone(&self);
         let cp_state = Arc::clone(&state);
         let cp_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval(Duration::from_millis(TELEMETRY_TICK_MS));
             ticker.tick().await;
+            let mut last_tick = Instant::now();
+            let mut tick_count: u32 = 0;
             loop {
                 tokio::select! {
                     _ = checkpoint_stop_rx.changed() => break,
                     _ = ticker.tick() => {
-                        cp_engine.record_checkpoint_tick(&cp_state);
+                        let now = Instant::now();
+                        let elapsed_ms = now.duration_since(last_tick).as_millis() as u64;
+                        last_tick = now;
+                        tick_count = tick_count.wrapping_add(1);
+                        let persist = (tick_count % SQLITE_CHECKPOINT_TICKS) == 0;
+                        cp_engine.record_telemetry_tick(&cp_state, elapsed_ms, persist);
                     }
                 }
             }
@@ -1391,7 +1465,7 @@ impl SegmentEngine {
         let _ = checkpoint_stop_tx.send(true);
         let _ = cp_handle.await;
         let _ = file_handle.fsync();
-        self.record_checkpoint_tick(&state);
+        self.record_telemetry_tick(&state, 1000, true);
         let _ = file_handle.close();
 
         if *cancel_rx.borrow() {
@@ -1419,6 +1493,9 @@ impl SegmentEngine {
         task.total_bytes = summary.total_bytes_written;
         task.downloaded_bytes = summary.total_bytes_written;
         state
+            .estimated_total_bytes
+            .store(summary.total_bytes_written, Ordering::Relaxed);
+        state
             .total_downloaded
             .store(summary.total_bytes_written, Ordering::Release);
         task.duration_secs = state.current_duration_secs();
@@ -1435,6 +1512,7 @@ impl SegmentEngine {
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
         self.storage.upsert_task(&task)?;
+        crate::bump_state_version();
         info!(
             "HLS task {} completed ({} segments, {} bytes, path='{}')",
             task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
@@ -1481,6 +1559,8 @@ impl SegmentEngine {
         supports_range: bool,
     ) -> Result<(), EngineError> {
         let mut net_rx = self.network.subscribe_network_changes();
+        // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
         loop {
             if *cancel_rx.borrow() {
@@ -1631,6 +1711,7 @@ impl SegmentEngine {
                                 &integrity,
                                 &active_url,
                                 resp,
+                                &mut write_buf,
                                 &mut cancel_rx,
                             )
                             .await;
@@ -1746,36 +1827,36 @@ impl SegmentEngine {
         integrity: &IntegrityEngine,
         active_url: &str,
         response: Response,
+        write_buf: &mut Vec<u8>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
         let mut stream = response.bytes_stream();
-        let span_start = slot.cursor_byte.load(Ordering::Acquire);
-        let mut span_len: u64 = 0;
-        let mut span_crc32c: u32 = 0;
-
-        let commit_span = |len: u64, crc: u32| {
-            if len > 0 {
-                integrity.record_segment_crc32c(span_start, len, crc);
-                if span_start == slot.start_byte.load(Ordering::Acquire)
-                    && slot.crc32c_valid.load(Ordering::Acquire)
-                {
-                    slot.in_flight_crc32c.store(crc, Ordering::Release);
-                    slot.crc32c_bytes.store(len, Ordering::Release);
-                }
-            }
-        };
+        let mut writer = CoalescedSegmentWriter::new(
+            state,
+            file,
+            slot,
+            integrity,
+            active_url,
+            write_buf,
+        );
 
         loop {
             let next_item = tokio::select! {
                 _ = cancel_rx.changed() => {
-                    commit_span(span_len, span_crc32c);
+                    let end = slot.end_byte.load(Ordering::Acquire);
+                    writer.truncate_to_end(end);
+                    let _ = writer.flush();
+                    writer.commit_span();
                     return Ok(());
                 }
                 timed = tokio::time::timeout(Duration::from_secs(45), stream.next()) => {
                     match timed {
                         Ok(item) => item,
                         Err(_) => {
-                            commit_span(span_len, span_crc32c);
+                            let end = slot.end_byte.load(Ordering::Acquire);
+                            writer.truncate_to_end(end);
+                            let _ = writer.flush();
+                            writer.commit_span();
                             slot.risk_profile.record_stalled_read();
                             return Err(EngineError::InvalidState(format!(
                                 "Stalled read timeout on segment {}",
@@ -1787,9 +1868,14 @@ impl SegmentEngine {
             };
 
             let Some(chunk_res) = next_item else {
-                commit_span(span_len, span_crc32c);
-                let cur = slot.cursor_byte.load(Ordering::Acquire);
                 let end = slot.end_byte.load(Ordering::Acquire);
+                writer.truncate_to_end(end);
+                if let Err(err) = writer.flush() {
+                    writer.commit_span();
+                    return Err(err);
+                }
+                writer.commit_span();
+                let cur = slot.cursor_byte.load(Ordering::Acquire);
                 if end != u64::MAX && cur <= end {
                     return Err(EngineError::InvalidState(format!(
                         "Stream ended early at offset {cur} (expected through {end})"
@@ -1801,7 +1887,10 @@ impl SegmentEngine {
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(e) => {
-                    commit_span(span_len, span_crc32c);
+                    let end = slot.end_byte.load(Ordering::Acquire);
+                    writer.truncate_to_end(end);
+                    let _ = writer.flush();
+                    writer.commit_span();
                     return Err(EngineError::Http(e));
                 }
             };
@@ -1809,52 +1898,39 @@ impl SegmentEngine {
                 continue;
             }
 
-            let cur = slot.cursor_byte.load(Ordering::Acquire);
             let end = slot.end_byte.load(Ordering::Acquire);
+            let logical_cur = writer.logical_cursor();
 
             let write_slice: &[u8] = if end == u64::MAX {
                 &chunk
             } else {
-                if cur > end {
-                    commit_span(span_len, span_crc32c);
+                if logical_cur > end {
+                    writer.truncate_to_end(end);
+                    if let Err(err) = writer.flush() {
+                        writer.commit_span();
+                        return Err(err);
+                    }
+                    writer.commit_span();
                     return Ok(());
                 }
-                let max_needed = (end - cur + 1).min(chunk.len() as u64) as usize;
+                let max_needed = (end - logical_cur + 1).min(chunk.len() as u64) as usize;
                 &chunk[..max_needed]
             };
 
             if !write_slice.is_empty() {
-                if let Err(err) = file.pwrite_all(cur, write_slice) {
-                    commit_span(span_len, span_crc32c);
-                    return Err(EngineError::Storage(err));
-                }
-
-                // Zero-re-read hardware-accelerated CRC32C on the exact written bytes
-                span_crc32c = crc32c_buffer_fast(write_slice, span_crc32c);
-                let written_len = write_slice.len() as u64;
-                span_len = span_len.saturating_add(written_len);
-
-                slot.cursor_byte.fetch_add(written_len, Ordering::AcqRel);
-                slot.downloaded_bytes
-                    .fetch_add(written_len, Ordering::AcqRel);
-                slot.cumulative_written_bytes
-                    .fetch_add(written_len, Ordering::AcqRel);
-                state
-                    .total_downloaded
-                    .fetch_add(written_len, Ordering::AcqRel);
-
-                // Out-of-order block verification & pinpoint repair dispatcher
-                let repair_orders = integrity.on_bytes_written(file, cur, written_len, active_url);
-                if !repair_orders.is_empty() {
-                    let mut q = state.repair_queue.lock();
-                    for order in repair_orders {
-                        q.push_back(order);
-                    }
+                if let Err(err) = writer.push(write_slice) {
+                    writer.commit_span();
+                    return Err(err);
                 }
             }
 
-            if end != u64::MAX && slot.cursor_byte.load(Ordering::Acquire) > end {
-                commit_span(span_len, span_crc32c);
+            if end != u64::MAX && writer.logical_cursor() > end {
+                writer.truncate_to_end(end);
+                if let Err(err) = writer.flush() {
+                    writer.commit_span();
+                    return Err(err);
+                }
+                writer.commit_span();
                 return Ok(());
             }
         }
@@ -1933,35 +2009,226 @@ impl SegmentEngine {
         }
     }
 
-    fn record_checkpoint_tick(&self, state: &TaskState) {
+    fn record_telemetry_tick(&self, state: &TaskState, elapsed_ms: u64, persist_to_sqlite: bool) {
+        let clamped_ms = elapsed_ms.max(1);
         let slots = state.slots.read();
         let mut total_speed = 0u64;
-        let mut snapshots = Vec::with_capacity(slots.len());
+        let mut any_delta = false;
+        let mut snapshots = if persist_to_sqlite {
+            Vec::with_capacity(slots.len())
+        } else {
+            Vec::new()
+        };
 
         for slot in slots.iter() {
-            let now_written = slot.cumulative_written_bytes.load(Ordering::Acquire);
-            let prev = slot.last_sample_bytes.swap(now_written, Ordering::AcqRel);
+            let now_written = slot.cumulative_written_bytes.load(Ordering::Relaxed);
+            let prev = slot.last_sample_bytes.swap(now_written, Ordering::Relaxed);
             let delta = now_written.saturating_sub(prev);
-            slot.speed_bps.store(delta, Ordering::Release);
-            total_speed = total_speed.saturating_add(delta);
-            snapshots.push(slot.snapshot());
+            if delta > 0 {
+                any_delta = true;
+            }
+            let seg_bps = delta.saturating_mul(1000) / clamped_ms;
+            slot.speed_bps.store(seg_bps, Ordering::Relaxed);
+            total_speed = total_speed.saturating_add(seg_bps);
+            if persist_to_sqlite {
+                snapshots.push(slot.snapshot());
+            }
+        }
+        drop(slots);
+
+        let prev_agg = state
+            .aggregate_speed_bps
+            .swap(total_speed, Ordering::Relaxed);
+        if any_delta || total_speed != prev_agg {
+            crate::bump_state_version();
         }
 
-        state
-            .aggregate_speed_bps
-            .store(total_speed, Ordering::Release);
-        let downloaded = state.total_downloaded.load(Ordering::Acquire);
-        let duration = state.current_duration_secs();
-        let task_id = state.task.read().id.clone();
+        if persist_to_sqlite {
+            let downloaded = state.total_downloaded.load(Ordering::Relaxed);
+            let duration = state.current_duration_secs();
+            let task_id = state.task.read().id.clone();
 
-        if let Err(err) = self.storage.save_segments_checkpoint(
-            &task_id,
-            downloaded,
-            total_speed,
-            duration,
-            &snapshots,
-        ) {
-            warn!("SQLite segment checkpoint warning for {task_id}: {err}");
+            if let Err(err) = self.storage.save_segments_checkpoint(
+                &task_id,
+                downloaded,
+                total_speed,
+                duration,
+                &snapshots,
+            ) {
+                warn!("SQLite segment checkpoint warning for {task_id}: {err}");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_and_account_slice(
+    state: &TaskState,
+    file: &NativeFileHandle,
+    slot: &WorkerSlot,
+    integrity: &IntegrityEngine,
+    active_url: &str,
+    offset: u64,
+    data: &[u8],
+    span_len: &mut u64,
+    span_crc32c: &mut u32,
+) -> Result<(), EngineError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    file.pwrite_all(offset, data)?;
+
+    // Hardware-accelerated CRC32C on the exact written bytes in RAM (zero disk re-read)
+    *span_crc32c = crc32c_buffer_fast(data, *span_crc32c);
+    let written_len = data.len() as u64;
+    *span_len = span_len.saturating_add(written_len);
+
+    // cursor_byte uses AcqRel for atomic work-stealing; telemetry counters use Relaxed atomics
+    slot.cursor_byte.fetch_add(written_len, Ordering::AcqRel);
+    slot.downloaded_bytes
+        .fetch_add(written_len, Ordering::Relaxed);
+    slot.cumulative_written_bytes
+        .fetch_add(written_len, Ordering::Relaxed);
+    state
+        .total_downloaded
+        .fetch_add(written_len, Ordering::Relaxed);
+    crate::bump_state_version();
+
+    // Out-of-order block verification & pinpoint repair dispatcher
+    let repair_orders = integrity.on_bytes_written(file, offset, written_len, active_url);
+    if !repair_orders.is_empty() {
+        let mut q = state.repair_queue.lock();
+        for order in repair_orders {
+            q.push_back(order);
+        }
+    }
+    Ok(())
+}
+
+struct CoalescedSegmentWriter<'a> {
+    state: &'a TaskState,
+    file: &'a NativeFileHandle,
+    slot: &'a WorkerSlot,
+    integrity: &'a IntegrityEngine,
+    active_url: &'a str,
+    buf: &'a mut Vec<u8>,
+    buf_start_offset: u64,
+    span_start: u64,
+    span_len: u64,
+    span_crc32c: u32,
+}
+
+impl<'a> CoalescedSegmentWriter<'a> {
+    fn new(
+        state: &'a TaskState,
+        file: &'a NativeFileHandle,
+        slot: &'a WorkerSlot,
+        integrity: &'a IntegrityEngine,
+        active_url: &'a str,
+        buf: &'a mut Vec<u8>,
+    ) -> Self {
+        buf.clear();
+        let start = slot.cursor_byte.load(Ordering::Acquire);
+        Self {
+            state,
+            file,
+            slot,
+            integrity,
+            active_url,
+            buf,
+            buf_start_offset: start,
+            span_start: start,
+            span_len: 0,
+            span_crc32c: 0,
+        }
+    }
+
+    #[inline]
+    fn logical_cursor(&self) -> u64 {
+        self.buf_start_offset.saturating_add(self.buf.len() as u64)
+    }
+
+    fn truncate_to_end(&mut self, end_inclusive: u64) {
+        if end_inclusive == u64::MAX {
+            return;
+        }
+        if self.buf_start_offset > end_inclusive {
+            self.buf.clear();
+            return;
+        }
+        let max_allowed = end_inclusive - self.buf_start_offset + 1;
+        if (self.buf.len() as u64) > max_allowed {
+            self.buf.truncate(max_allowed as usize);
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), EngineError> {
+        self.truncate_to_end(self.slot.end_byte.load(Ordering::Acquire));
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let offset = self.buf_start_offset;
+        let res = write_and_account_slice(
+            self.state,
+            self.file,
+            self.slot,
+            self.integrity,
+            self.active_url,
+            offset,
+            self.buf,
+            &mut self.span_len,
+            &mut self.span_crc32c,
+        );
+        if res.is_ok() {
+            self.buf_start_offset = offset.saturating_add(self.buf.len() as u64);
+            self.buf.clear();
+        }
+        res
+    }
+
+    fn push(&mut self, mut data: &[u8]) -> Result<(), EngineError> {
+        while !data.is_empty() {
+            if self.buf.is_empty() && data.len() >= WRITE_COALESCE_BYTES {
+                let offset = self.buf_start_offset;
+                write_and_account_slice(
+                    self.state,
+                    self.file,
+                    self.slot,
+                    self.integrity,
+                    self.active_url,
+                    offset,
+                    data,
+                    &mut self.span_len,
+                    &mut self.span_crc32c,
+                )?;
+                self.buf_start_offset = offset.saturating_add(data.len() as u64);
+                return Ok(());
+            }
+            let space = WRITE_COALESCE_BYTES.saturating_sub(self.buf.len());
+            let take = data.len().min(space);
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() >= WRITE_COALESCE_BYTES {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_span(&self) {
+        if self.span_len > 0 {
+            self.integrity
+                .record_segment_crc32c(self.span_start, self.span_len, self.span_crc32c);
+            if self.span_start == self.slot.start_byte.load(Ordering::Acquire)
+                && self.slot.crc32c_valid.load(Ordering::Acquire)
+            {
+                self.slot
+                    .in_flight_crc32c
+                    .store(self.span_crc32c, Ordering::Release);
+                self.slot
+                    .crc32c_bytes
+                    .store(self.span_len, Ordering::Release);
+            }
         }
     }
 }
@@ -2156,12 +2423,16 @@ impl HlsProgressSink for SegmentHlsSink {
         task.supports_range = false;
         if estimated_bytes > 0 {
             task.total_bytes = estimated_bytes;
+            self.state
+                .estimated_total_bytes
+                .store(estimated_bytes, Ordering::Relaxed);
             if let Some(first_file) = task.files.first_mut() {
                 first_file.size_bytes = estimated_bytes;
             }
         }
         task.segments = built.iter().map(|s| s.snapshot()).collect();
         let _ = self.storage.upsert_task(&task);
+        crate::bump_state_version();
     }
 
     fn on_worker_status(&self, worker_idx: u8, status: SegmentStatus, last_error: Option<String>) {
@@ -2169,7 +2440,7 @@ impl HlsProgressSink for SegmentHlsSink {
         if let Some(slot) = slots.get(worker_idx as usize) {
             slot.set_status(status);
             if status == SegmentStatus::Completed || status == SegmentStatus::Idle {
-                slot.speed_bps.store(0, Ordering::Release);
+                slot.speed_bps.store(0, Ordering::Relaxed);
             }
             if last_error.is_some() {
                 *slot.last_error.write() = last_error;
@@ -2183,26 +2454,30 @@ impl HlsProgressSink for SegmentHlsSink {
         if delta_bytes == 0 {
             return;
         }
+        // Strictly lock-free Relaxed atomic updates on the hot HLS packet path (zero task.write() lock)
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
             slot.cumulative_written_bytes
-                .fetch_add(delta_bytes, Ordering::AcqRel);
+                .fetch_add(delta_bytes, Ordering::Relaxed);
         }
+        drop(slots);
         let new_total = self
             .state
             .total_downloaded
-            .fetch_add(delta_bytes, Ordering::AcqRel)
+            .fetch_add(delta_bytes, Ordering::Relaxed)
             .saturating_add(delta_bytes);
-        let current_est = self.state.task.read().total_bytes;
+        let current_est = self.state.estimated_total_bytes.load(Ordering::Relaxed);
         if current_est > 0 && new_total > current_est {
-            self.state.task.write().total_bytes = new_total;
+            self.state
+                .estimated_total_bytes
+                .fetch_max(new_total, Ordering::Relaxed);
         }
     }
 
     fn on_worker_retry(&self, worker_idx: u8, err: &str) {
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
-            slot.retry_count.fetch_add(1, Ordering::AcqRel);
+            slot.retry_count.fetch_add(1, Ordering::Relaxed);
             slot.set_status(SegmentStatus::Retrying);
             *slot.last_error.write() = Some(err.to_string());
         }
@@ -2219,22 +2494,26 @@ impl HlsProgressSink for SegmentHlsSink {
         if let Some(slot) = slots.get(worker_idx as usize) {
             let max_span = slot
                 .end_byte
-                .load(Ordering::Acquire)
-                .saturating_sub(slot.start_byte.load(Ordering::Acquire))
+                .load(Ordering::Relaxed)
+                .saturating_sub(slot.start_byte.load(Ordering::Relaxed))
                 .saturating_add(1);
-            let prev = slot.downloaded_bytes.load(Ordering::Acquire);
+            let prev = slot.downloaded_bytes.load(Ordering::Relaxed);
             let next = prev.saturating_add(1).min(max_span);
-            slot.downloaded_bytes.store(next, Ordering::Release);
+            slot.downloaded_bytes.store(next, Ordering::Relaxed);
             slot.cursor_byte.store(
-                slot.start_byte.load(Ordering::Acquire).saturating_add(next),
-                Ordering::Release,
+                slot.start_byte.load(Ordering::Relaxed).saturating_add(next),
+                Ordering::Relaxed,
             );
         }
+        drop(slots);
         if total_segments > 0 && committed_segments > 0 {
             let avg_seg_bytes = total_written_bytes / (committed_segments as u64);
             let projected_total = avg_seg_bytes
                 .saturating_mul(total_segments as u64)
                 .max(total_written_bytes);
+            self.state
+                .estimated_total_bytes
+                .store(projected_total, Ordering::Relaxed);
             let mut task = self.state.task.write();
             task.total_bytes = projected_total;
             if let Some(first_file) = task.files.first_mut() {
@@ -2242,6 +2521,7 @@ impl HlsProgressSink for SegmentHlsSink {
                 first_file.downloaded_bytes = total_written_bytes;
             }
         }
+        crate::bump_state_version();
     }
 }
 

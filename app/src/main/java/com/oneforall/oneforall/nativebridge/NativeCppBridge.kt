@@ -6,10 +6,12 @@ import androidx.annotation.Keep
 /**
  * Thin JNI declaration surface for `liboneforall_cpp.so` (C++20 NDK layer:
  * POSIX `fallocate`/`ftruncate` pre-allocation, lock-free `pwrite64`/`pread64`,
- * hardware-accelerated CRC32/MD5/SHA-1/SHA-256 hashing, and `aria2c`/`ffmpeg`/`yt-dlp`
+ * hardware-accelerated CRC32/CRC32C/MD5/SHA-1/SHA-256 hashing, and `aria2c`/`ffmpeg`/`yt-dlp`
  * subprocess supervision).
  *
- * Library load order is strictly `c++_shared` -> `oneforall_cpp`.
+ * Cold-start invariant: zero `System.loadLibrary` calls run in static `<clinit>`.
+ * Libraries are loaded lazily on `Dispatchers.IO` via [ensureLoaded] in exact dependency order:
+ * `c++_shared` -> `oneforall_cpp`.
  */
 @Keep
 object NativeCppBridge {
@@ -23,19 +25,34 @@ object NativeCppBridge {
   const val HASH_BLAKE3: Int = 5
   const val HASH_SHA512: Int = 6
 
+  private val loadLock = Any()
+
+  @Volatile
+  private var loadAttempted: Boolean = false
+
   @Volatile
   var isLoaded: Boolean = false
     private set
 
-  init {
-    runCatching { System.loadLibrary("c++_shared") }
-      .onFailure { runCatching { Log.w(TAG, "c++_shared load skipped: ${it.message}") } }
-    isLoaded =
-      runCatching {
-        System.loadLibrary("oneforall_cpp")
-        true
-      }.onFailure { runCatching { Log.w(TAG, "liboneforall_cpp unavailable: ${it.message}") } }
-        .getOrDefault(false)
+  /**
+   * Idempotently loads `libc++_shared.so` and `liboneforall_cpp.so`.
+   * Must be invoked from a background (`Dispatchers.IO`) thread.
+   */
+  fun ensureLoaded(): Boolean {
+    if (loadAttempted) return isLoaded
+    synchronized(loadLock) {
+      if (loadAttempted) return isLoaded
+      runCatching { System.loadLibrary("c++_shared") }
+        .onFailure { runCatching { Log.w(TAG, "c++_shared load skipped: ${it.message}") } }
+      isLoaded =
+        runCatching {
+          System.loadLibrary("oneforall_cpp")
+          true
+        }.onFailure { runCatching { Log.w(TAG, "liboneforall_cpp unavailable: ${it.message}") } }
+          .getOrDefault(false)
+      loadAttempted = true
+      return isLoaded
+    }
   }
 
   @JvmStatic external fun nativePreallocateFile(path: String, totalBytes: Long): Long

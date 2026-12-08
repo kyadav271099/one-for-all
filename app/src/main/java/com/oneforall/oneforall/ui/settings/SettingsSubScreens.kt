@@ -51,13 +51,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -142,6 +142,7 @@ private val DEFAULT_NGOSANG_SUBSCRIPTIONS =
 // 1. Download Engine Sub-Screen
 // ============================================================================
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadEngineSettingsSubScreen(
   settings: AppSettingsDto,
@@ -151,12 +152,22 @@ fun DownloadEngineSettingsSubScreen(
   val spacing = LocalOneForAllSpacing.current
 
   var dirInput by remember(settings.defaultDownloadDir) { mutableStateOf(settings.defaultDownloadDir) }
-  var connectionsVal by remember(settings.defaultConnections) {
-    mutableFloatStateOf(settings.defaultConnections.coerceIn(1, 32).toFloat())
-  }
-  var maxConcurrentVal by remember(settings.maxConcurrentDownloads) {
-    mutableFloatStateOf(settings.maxConcurrentDownloads.coerceIn(1, 16).toFloat())
-  }
+  val connectionsSliderState =
+    remember(settings.defaultConnections) {
+      SliderState(
+        settings.defaultConnections.coerceIn(1, 32).toFloat(),
+        30,
+        1f..32f,
+      )
+    }
+  val maxConcurrentSliderState =
+    remember(settings.maxConcurrentDownloads) {
+      SliderState(
+        settings.maxConcurrentDownloads.coerceIn(1, 16).toFloat(),
+        14,
+        1f..16f,
+      )
+    }
 
   val hasAllFilesAccess =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -275,34 +286,42 @@ fun DownloadEngineSettingsSubScreen(
       item {
         SettingsCard {
           Text(
-            text = stringResource(R.string.setting_connections_per_file, connectionsVal.roundToInt()),
+            text =
+              stringResource(
+                R.string.setting_connections_per_file,
+                connectionsSliderState.value.roundToInt(),
+              ),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
           )
           Slider(
-            value = connectionsVal,
-            onValueChange = { connectionsVal = it },
+            state = connectionsSliderState,
+            onValueChange = { connectionsSliderState.value = it },
             onValueChangeFinished = {
-              onSaveSettings(settings.copy(defaultConnections = connectionsVal.roundToInt()))
+              onSaveSettings(
+                settings.copy(defaultConnections = connectionsSliderState.value.roundToInt())
+              )
             },
-            valueRange = 1f..32f,
-            steps = 30,
             modifier = Modifier.testTag("setting_connections_slider"),
           )
           Spacer(modifier = Modifier.height(8.dp))
           Text(
-            text = stringResource(R.string.setting_max_concurrent, maxConcurrentVal.roundToInt()),
+            text =
+              stringResource(
+                R.string.setting_max_concurrent,
+                maxConcurrentSliderState.value.roundToInt(),
+              ),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
           )
           Slider(
-            value = maxConcurrentVal,
-            onValueChange = { maxConcurrentVal = it },
+            state = maxConcurrentSliderState,
+            onValueChange = { maxConcurrentSliderState.value = it },
             onValueChangeFinished = {
-              onSaveSettings(settings.copy(maxConcurrentDownloads = maxConcurrentVal.roundToInt()))
+              onSaveSettings(
+                settings.copy(maxConcurrentDownloads = maxConcurrentSliderState.value.roundToInt())
+              )
             },
-            valueRange = 1f..16f,
-            steps = 14,
             modifier = Modifier.testTag("setting_concurrent_slider"),
           )
         }

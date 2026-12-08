@@ -62,16 +62,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,14 +87,17 @@ import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
-import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 private enum class DownloadsTab(val titleRes: Int) {
   DOWNLOADING(R.string.tab_downloading),
   COMPLETED(R.string.tab_completed),
   FAILED(R.string.tab_failed),
 }
+
+private const val CONTENT_TYPE_ACTIVE_TASK = "active_download_task"
+private const val CONTENT_TYPE_STATIC_TASK = "static_download_task"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,9 +115,16 @@ fun DownloadsScreen(
   val pagerState = rememberPagerState(pageCount = { tabs.size })
   val coroutineScope = rememberCoroutineScope()
 
-  val downloadingTasks = remember(tasks) { tasks.filter { it.isActive || it.isPaused } }
-  val completedTasks = remember(tasks) { tasks.filter { it.isCompleted } }
-  val failedTasks = remember(tasks) { tasks.filter { it.isFailed } }
+  val latestTasks by rememberUpdatedState(tasks)
+  val downloadingTasks by remember {
+    derivedStateOf { latestTasks.filter { it.isActive || it.isPaused } }
+  }
+  val completedTasks by remember {
+    derivedStateOf { latestTasks.filter { it.isCompleted } }
+  }
+  val failedTasks by remember {
+    derivedStateOf { latestTasks.filter { it.isFailed } }
+  }
 
   var selectionMode by remember { mutableStateOf(false) }
   var selectedIds by remember { mutableStateOf(emptySet<String>()) }
@@ -120,12 +132,31 @@ fun DownloadsScreen(
   var pendingDeleteIds by remember { mutableStateOf<List<String>?>(null) }
   var pendingUpdateUrlTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
 
-  val currentTabTasks =
-    when (tabs[pagerState.currentPage]) {
-      DownloadsTab.DOWNLOADING -> downloadingTasks
-      DownloadsTab.COMPLETED -> completedTasks
-      DownloadsTab.FAILED -> failedTasks
+  val currentTabTasks by remember {
+    derivedStateOf {
+      when (tabs[pagerState.currentPage]) {
+        DownloadsTab.DOWNLOADING -> downloadingTasks
+        DownloadsTab.COMPLETED -> completedTasks
+        DownloadsTab.FAILED -> failedTasks
+      }
     }
+  }
+
+  val selectedCount by remember { derivedStateOf { selectedIds.size } }
+  val selectedTaskObjects by remember {
+    derivedStateOf {
+      if (selectedIds.isEmpty()) emptyList() else latestTasks.filter { it.id in selectedIds }
+    }
+  }
+  val anySelectedActive by remember {
+    derivedStateOf { selectedTaskObjects.any { it.isActive } }
+  }
+  val anySelectedNonCompleted by remember {
+    derivedStateOf { selectedTaskObjects.any { !it.isCompleted } }
+  }
+  val singleSelected by remember {
+    derivedStateOf { selectedTaskObjects.singleOrNull() }
+  }
 
   BackHandler(enabled = selectionMode) {
     selectionMode = false
@@ -135,11 +166,6 @@ fun DownloadsScreen(
   Column(modifier = modifier.fillMaxSize()) {
     // Multi-select contextual toolbar with all 6 actions
     AnimatedVisibility(visible = selectionMode) {
-      val selectedTaskObjects =
-        remember(tasks, selectedIds) { tasks.filter { it.id in selectedIds } }
-      val anySelectedActive = selectedTaskObjects.any { it.isActive }
-      val singleSelected = selectedTaskObjects.singleOrNull()
-
       Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         tonalElevation = 2.dp,
@@ -162,13 +188,13 @@ fun DownloadsScreen(
             )
           }
           Text(
-            text = stringResource(R.string.selected_count, selectedIds.size),
+            text = stringResource(R.string.selected_count, selectedCount),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
             modifier = Modifier.weight(1f),
           )
           IconButton(
-            onClick = { selectedIds = currentTabTasks.map { it.id }.toSet() },
+            onClick = { selectedIds = currentTabTasks.mapTo(LinkedHashSet(currentTabTasks.size)) { it.id } },
             modifier = Modifier.testTag("multi_select_all_button"),
           ) {
             Icon(
@@ -176,7 +202,7 @@ fun DownloadsScreen(
               contentDescription = stringResource(R.string.action_select_all),
             )
           }
-          if (selectedTaskObjects.isNotEmpty() && selectedTaskObjects.any { !it.isCompleted }) {
+          if (selectedCount > 0 && anySelectedNonCompleted) {
             IconButton(
               onClick = {
                 onPauseResumeTasks(selectedIds)
@@ -194,9 +220,10 @@ fun DownloadsScreen(
               )
             }
           }
-          if (singleSelected != null) {
+          val single = singleSelected
+          if (single != null) {
             IconButton(
-              onClick = { pendingUpdateUrlTask = singleSelected },
+              onClick = { pendingUpdateUrlTask = single },
               modifier = Modifier.testTag("multi_select_update_url_button"),
             ) {
               Icon(
@@ -206,7 +233,7 @@ fun DownloadsScreen(
             }
             IconButton(
               onClick = {
-                val id = singleSelected.id
+                val id = single.id
                 selectionMode = false
                 selectedIds = emptySet()
                 onOpenTaskDetails(id)
@@ -294,34 +321,59 @@ fun DownloadsScreen(
               ),
             verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
           ) {
-            items(items = listForPage, key = { it.id }) { task ->
+            items(
+              items = listForPage,
+              key = { it.id },
+              contentType = {
+                if (it.isActive) CONTENT_TYPE_ACTIVE_TASK else CONTENT_TYPE_STATIC_TASK
+              },
+            ) { task ->
               val isSelected = task.id in selectedIds
+              val onCardClick =
+                remember(task.id, selectionMode, isSelected, onOpenTaskDetails) {
+                  {
+                    if (selectionMode) {
+                      val updated =
+                        if (isSelected) selectedIds - task.id else selectedIds + task.id
+                      selectedIds = updated
+                      if (updated.isEmpty()) selectionMode = false
+                    } else {
+                      onOpenTaskDetails(task.id)
+                    }
+                  }
+                }
+              val onSelectAll =
+                remember(pageTab) {
+                  {
+                    selectionMode = true
+                    val activeList = currentTabTasks
+                    selectedIds = activeList.mapTo(LinkedHashSet(activeList.size)) { it.id }
+                  }
+                }
+              val onSelectSingle =
+                remember(task.id) {
+                  {
+                    selectionMode = true
+                    selectedIds = selectedIds + task.id
+                  }
+                }
+              val onDelete = remember(task.id) { { pendingDeleteIds = listOf(task.id) } }
+              val onUpdateUrl = remember(task) { { pendingUpdateUrlTask = task } }
+              val onDetails = remember(task.id, onOpenTaskDetails) { { onOpenTaskDetails(task.id) } }
+              val onPauseResume =
+                remember(task.id, onPauseResumeTask) { { onPauseResumeTask(task.id) } }
+
               DownloadTaskCard(
                 task = task,
                 selectionMode = selectionMode,
                 isSelected = isSelected,
-                onClick = {
-                  if (selectionMode) {
-                    val updated =
-                      if (isSelected) selectedIds - task.id else selectedIds + task.id
-                    selectedIds = updated
-                    if (updated.isEmpty()) selectionMode = false
-                  } else {
-                    onOpenTaskDetails(task.id)
-                  }
-                },
-                onSelectAll = {
-                  selectionMode = true
-                  selectedIds = listForPage.map { it.id }.toSet()
-                },
-                onSelectSingle = {
-                  selectionMode = true
-                  selectedIds = selectedIds + task.id
-                },
-                onDelete = { pendingDeleteIds = listOf(task.id) },
-                onUpdateUrl = { pendingUpdateUrlTask = task },
-                onDetails = { onOpenTaskDetails(task.id) },
-                onPauseResume = { onPauseResumeTask(task.id) },
+                onClick = onCardClick,
+                onSelectAll = onSelectAll,
+                onSelectSingle = onSelectSingle,
+                onDelete = onDelete,
+                onUpdateUrl = onUpdateUrl,
+                onDetails = onDetails,
+                onPauseResume = onPauseResume,
               )
             }
           }
@@ -378,6 +430,44 @@ private fun DownloadTaskCard(
   val spacing = LocalOneForAllSpacing.current
   var showContextMenu by remember { mutableStateOf(false) }
 
+  val protocolLabel = remember(task.protocol) { Formatters.formatProtocolLabel(task.protocol) }
+  val statusLabel = remember(task.status) { Formatters.formatStatusLabel(task.status) }
+  val activeSegmentCount =
+    remember(task.isActive, task.segments) {
+      if (task.isActive && task.segments.isNotEmpty()) {
+        task.segments.count { it.status == "active" || it.status == "connecting" }
+      } else {
+        -1
+      }
+    }
+  val sizeText =
+    remember(task.downloadedBytes, task.totalBytes) {
+      if (task.totalBytes > 0L) {
+        "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
+      } else {
+        Formatters.formatBytes(task.downloadedBytes)
+      }
+    }
+  val rightLabel =
+    remember(
+      task.status,
+      task.speedBps,
+      task.downloadedBytes,
+      task.totalBytes,
+      task.durationSecs,
+      task.errorMessage,
+    ) {
+      when {
+        task.isActive -> {
+          val pct = (task.progressFraction * 100f).roundToInt()
+          "${Formatters.formatSpeed(task.speedBps)} • $pct%"
+        }
+        task.isCompleted -> Formatters.formatDuration(task.durationSecs)
+        task.isFailed -> task.errorMessage?.take(36) ?: statusLabel
+        else -> "${(task.progressFraction * 100f).roundToInt()}%"
+      }
+    }
+
   val cardContainerColor =
     if (isSelected) {
       MaterialTheme.colorScheme.secondaryContainer
@@ -430,14 +520,14 @@ private fun DownloadTaskCard(
               color = MaterialTheme.colorScheme.primaryContainer,
             ) {
               Text(
-                text = Formatters.formatProtocolLabel(task.protocol),
+                text = protocolLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
               )
             }
             Text(
-              text = Formatters.formatStatusLabel(task.status),
+              text = statusLabel,
               style = MaterialTheme.typography.labelMedium,
               color =
                 when {
@@ -446,11 +536,9 @@ private fun DownloadTaskCard(
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
-            if (task.isActive && task.segments.isNotEmpty()) {
-              val activeCount =
-                task.segments.count { it.status == "active" || it.status == "connecting" }
+            if (activeSegmentCount >= 0) {
               Text(
-                text = "• $activeCount/${task.maxConnections} conn",
+                text = "• $activeSegmentCount/${task.maxConnections} conn",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -617,28 +705,12 @@ private fun DownloadTaskCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        val sizeText =
-          if (task.totalBytes > 0L) {
-            "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
-          } else {
-            Formatters.formatBytes(task.downloadedBytes)
-          }
         Text(
           text = sizeText,
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        val rightLabel =
-          when {
-            task.isActive -> {
-              val pct = (task.progressFraction * 100f).roundToInt()
-              "${Formatters.formatSpeed(task.speedBps)} • $pct%"
-            }
-            task.isCompleted -> Formatters.formatDuration(task.durationSecs)
-            task.isFailed -> task.errorMessage?.take(36) ?: Formatters.formatStatusLabel(task.status)
-            else -> "${(task.progressFraction * 100f).roundToInt()}%"
-          }
         Text(
           text = rightLabel,
           style = MaterialTheme.typography.labelMedium,
@@ -664,27 +736,33 @@ private fun PostChecksumStatusPill(task: DownloadTaskDto) {
   val report = task.postChecksumReport
   val pillData =
     when {
-      task.status == "verifying" && (report?.repairedBytes ?: 0L) > 0L ->
+      task.status == "verifying" && (report?.repairedBytes ?: 0L) > 0L -> {
+        val repairedFormatted = remember(report?.repairedBytes) {
+          Formatters.formatBytes(report?.repairedBytes ?: 0L)
+        }
         Triple(
-          stringResource(R.string.card_pill_auto_repairing, Formatters.formatBytes(report!!.repairedBytes)),
+          stringResource(R.string.card_pill_auto_repairing, repairedFormatted),
           MaterialTheme.colorScheme.secondaryContainer,
           MaterialTheme.colorScheme.onSecondaryContainer,
         )
+      }
       task.status == "verifying" -> {
-        val rawAlgo =
-          report?.algorithmUsed?.takeIf { it != "auto" && it != "none" }
-            ?: task.expectedChecksumAlgo.takeIf { it != "auto" && it != "none" }
-            ?: "blake3"
         val shortAlgo =
-          when (rawAlgo.lowercase()) {
-            "blake3" -> "BLAKE3"
-            "crc32c" -> "CRC32C"
-            "sha256" -> "SHA-256"
-            "sha512" -> "SHA-512"
-            "sha1" -> "SHA-1"
-            "md5" -> "MD5"
-            "crc32" -> "CRC32"
-            else -> rawAlgo.uppercase()
+          remember(report?.algorithmUsed, task.expectedChecksumAlgo) {
+            val rawAlgo =
+              report?.algorithmUsed?.takeIf { it != "auto" && it != "none" }
+                ?: task.expectedChecksumAlgo.takeIf { it != "auto" && it != "none" }
+                ?: "blake3"
+            when (rawAlgo.lowercase()) {
+              "blake3" -> "BLAKE3"
+              "crc32c" -> "CRC32C"
+              "sha256" -> "SHA-256"
+              "sha512" -> "SHA-512"
+              "sha1" -> "SHA-1"
+              "md5" -> "MD5"
+              "crc32" -> "CRC32"
+              else -> rawAlgo.uppercase()
+            }
           }
         Triple(
           stringResource(R.string.card_pill_verifying_algo, shortAlgo),
@@ -798,6 +876,7 @@ private fun EmptyDownloadsState(tab: DownloadsTab) {
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddDownloadDialog(
   defaultConnections: Int,
@@ -808,7 +887,14 @@ fun AddDownloadDialog(
   var fileName by remember { mutableStateOf("") }
   var checksum by remember { mutableStateOf("") }
   var checksumExpanded by remember { mutableStateOf(false) }
-  var connectionsSlider by remember { mutableFloatStateOf(defaultConnections.coerceIn(1, 32).toFloat()) }
+  val connectionsSliderState =
+    remember(defaultConnections) {
+      SliderState(
+        defaultConnections.coerceIn(1, 32).toFloat(),
+        30,
+        1f..32f,
+      )
+    }
   val detectedHint = remember(checksum) { Formatters.hintChecksumFormatLabel(checksum) }
 
   AlertDialog(
@@ -912,14 +998,16 @@ fun AddDownloadDialog(
 
         Column {
           Text(
-            text = stringResource(R.string.field_connections_label, connectionsSlider.roundToInt()),
+            text =
+              stringResource(
+                R.string.field_connections_label,
+                connectionsSliderState.value.roundToInt(),
+              ),
             style = MaterialTheme.typography.labelLarge,
           )
           Slider(
-            value = connectionsSlider,
-            onValueChange = { connectionsSlider = it },
-            valueRange = 1f..32f,
-            steps = 30,
+            state = connectionsSliderState,
+            onValueChange = { connectionsSliderState.value = it },
             modifier = Modifier.testTag("add_download_connections_slider"),
           )
         }
@@ -928,7 +1016,12 @@ fun AddDownloadDialog(
     confirmButton = {
       Button(
         onClick = {
-          onConfirm(url, fileName.ifBlank { null }, connectionsSlider.roundToInt(), checksum.ifBlank { null })
+          onConfirm(
+            url,
+            fileName.ifBlank { null },
+            connectionsSliderState.value.roundToInt(),
+            checksum.ifBlank { null },
+          )
         },
         enabled = url.isNotBlank(),
         modifier = Modifier.testTag("add_download_confirm_button"),

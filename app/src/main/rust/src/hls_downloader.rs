@@ -13,12 +13,14 @@ use url::Url;
 
 use crate::models::{AppSettings, SegmentStatus};
 use crate::network::{NetworkError, NetworkManager};
-use crate::storage::{NativeFileHandle, StorageError};
+use crate::storage::{crc32c_buffer_fast, NativeFileHandle, StorageError};
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEGMENT_RETRIES: u32 = 6;
 const PLAYLIST_TIMEOUT_SECS: u64 = 20;
 const SEGMENT_TIMEOUT_SECS: u64 = 30;
+const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB write-coalescing buffer
+const MAX_RECYCLED_BUF_CAP: usize = 2 * 1024 * 1024; // Cap recycled segment Vec at 2 MiB
 
 #[derive(Debug, Error)]
 pub enum HlsError {
@@ -853,9 +855,12 @@ pub async fn run_hls_download(
     let total_written_bytes = Arc::new(AtomicU64::new(0));
 
     let (tx, mut rx) = mpsc::channel::<(usize, u8, Vec<u8>)>(window_size + 4);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>(window_size + 4);
+    let recycle_rx = Arc::new(tokio::sync::Mutex::new(recycle_rx));
     let (abort_tx, abort_rx) = watch::channel(false);
 
-    // Ordered sequential disk writer task
+    // Ordered sequential disk writer task with reusable 128 KiB write-coalescing buffer
+    // and in-flight hardware CRC32C tracking to minimize pwrite64 syscalls.
     let writer_file = Arc::clone(&file_handle);
     let writer_total_bytes = Arc::clone(&total_written_bytes);
     let writer_progress = Arc::clone(&progress);
@@ -863,43 +868,94 @@ pub async fn run_hls_download(
 
     let writer_handle = tokio::spawn(async move {
         let mut pending: BTreeMap<usize, (u8, Vec<u8>)> = BTreeMap::new();
-        let mut write_offset: u64 = 0;
+        let mut coalesce_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+        let mut disk_offset: u64 = 0;
+        let mut logical_written: u64 = 0;
+        let mut in_flight_crc32c: u32 = 0;
         let mut expected_seq: usize = 0;
+
+        let flush_coalesced = |buf: &mut Vec<u8>, off: &mut u64| -> Result<(), HlsError> {
+            if !buf.is_empty() {
+                writer_file.pwrite_all(*off, buf)?;
+                *off = off.saturating_add(buf.len() as u64);
+                buf.clear();
+            }
+            Ok(())
+        };
+
+        let commit_ready = |pending_map: &mut BTreeMap<usize, (u8, Vec<u8>)>,
+                            coalesce: &mut Vec<u8>,
+                            d_off: &mut u64,
+                            l_written: &mut u64,
+                            crc: &mut u32,
+                            exp_seq: &mut usize|
+         -> Result<(), HlsError> {
+            while let Some((w_idx, mut seg_buf)) = pending_map.remove(exp_seq) {
+                if !seg_buf.is_empty() {
+                    *crc = crc32c_buffer_fast(&seg_buf, *crc);
+                    let seg_len = seg_buf.len();
+                    if coalesce.is_empty() && seg_len >= WRITE_COALESCE_BYTES {
+                        writer_file.pwrite_all(*d_off, &seg_buf)?;
+                        *d_off = d_off.saturating_add(seg_len as u64);
+                    } else if coalesce.len().saturating_add(seg_len) >= WRITE_COALESCE_BYTES {
+                        flush_coalesced(coalesce, d_off)?;
+                        if seg_len >= WRITE_COALESCE_BYTES {
+                            writer_file.pwrite_all(*d_off, &seg_buf)?;
+                            *d_off = d_off.saturating_add(seg_len as u64);
+                        } else {
+                            coalesce.extend_from_slice(&seg_buf);
+                        }
+                    } else {
+                        coalesce.extend_from_slice(&seg_buf);
+                    }
+                    *l_written = l_written.saturating_add(seg_len as u64);
+                    writer_total_bytes.store(*l_written, Ordering::Relaxed);
+                }
+                if seg_buf.capacity() <= MAX_RECYCLED_BUF_CAP {
+                    seg_buf.clear();
+                    let _ = recycle_tx.try_send(seg_buf);
+                }
+                *exp_seq += 1;
+                let _ = next_write_tx.send(*exp_seq);
+                writer_progress.on_segment_committed(w_idx, *exp_seq, total_jobs, *l_written);
+            }
+            Ok(())
+        };
 
         while let Some((seq, worker_idx, data)) = rx.recv().await {
             pending.insert(seq, (worker_idx, data));
-            while let Some((w_idx, buf)) = pending.remove(&expected_seq) {
-                if !buf.is_empty() {
-                    if let Err(err) = writer_file.pwrite_all(write_offset, &buf) {
-                        let _ = writer_abort_tx.send(true);
-                        return Err(HlsError::Storage(err));
-                    }
-                    write_offset = write_offset.saturating_add(buf.len() as u64);
-                    writer_total_bytes.store(write_offset, Ordering::Release);
-                }
-                expected_seq += 1;
-                let _ = next_write_tx.send(expected_seq);
-                writer_progress.on_segment_committed(w_idx, expected_seq, total_jobs, write_offset);
+            if let Err(err) = commit_ready(
+                &mut pending,
+                &mut coalesce_buf,
+                &mut disk_offset,
+                &mut logical_written,
+                &mut in_flight_crc32c,
+                &mut expected_seq,
+            ) {
+                let _ = writer_abort_tx.send(true);
+                return Err(err);
             }
         }
 
         if expected_seq < total_jobs {
-            while let Some((w_idx, buf)) = pending.remove(&expected_seq) {
-                if !buf.is_empty() {
-                    writer_file.pwrite_all(write_offset, &buf)?;
-                    write_offset = write_offset.saturating_add(buf.len() as u64);
-                    writer_total_bytes.store(write_offset, Ordering::Release);
-                }
-                expected_seq += 1;
-                let _ = next_write_tx.send(expected_seq);
-                writer_progress.on_segment_committed(w_idx, expected_seq, total_jobs, write_offset);
-            }
+            commit_ready(
+                &mut pending,
+                &mut coalesce_buf,
+                &mut disk_offset,
+                &mut logical_written,
+                &mut in_flight_crc32c,
+                &mut expected_seq,
+            )?;
         }
 
-        Ok::<u64, HlsError>(write_offset)
+        flush_coalesced(&mut coalesce_buf, &mut disk_offset)?;
+        writer_total_bytes.store(disk_offset, Ordering::Release);
+        let _ = in_flight_crc32c;
+
+        Ok::<u64, HlsError>(disk_offset)
     });
 
-    // Spawn parallel segment workers
+    // Spawn parallel segment workers with recycled buffers to avoid per-segment heap churn
     let shared_error: Arc<Mutex<Option<HlsError>>> = Arc::new(Mutex::new(None));
     let mut worker_handles = Vec::with_capacity(worker_count as usize);
 
@@ -911,6 +967,7 @@ pub async fn run_hls_download(
         let w_next_job = Arc::clone(&next_job_idx);
         let mut w_write_rx = next_write_rx.clone();
         let w_tx = tx.clone();
+        let w_recycle_rx = Arc::clone(&recycle_rx);
         let w_progress = Arc::clone(&progress);
         let mut w_cancel = cancel_rx.clone();
         let mut w_abort = abort_rx.clone();
@@ -944,12 +1001,18 @@ pub async fn run_hls_download(
                 let job = &w_jobs[seq];
                 w_progress.on_worker_status(worker_idx, SegmentStatus::Connecting, None);
 
+                let recycled_buf = {
+                    let mut guard = w_recycle_rx.lock().await;
+                    guard.try_recv().ok()
+                };
+
                 let fetch_res = fetch_hls_segment_with_retries(
                     &w_network,
                     &w_settings,
                     &w_headers,
                     job,
                     worker_idx,
+                    recycled_buf,
                     &w_progress,
                     &mut w_cancel,
                     &mut w_abort,
@@ -1037,6 +1100,7 @@ async fn fetch_hls_segment_with_retries(
     custom_headers: &HashMap<String, String>,
     job: &HlsFetchJob,
     worker_idx: u8,
+    recycled_buf: Option<Vec<u8>>,
     progress: &Arc<dyn HlsProgressSink>,
     cancel_rx: &mut watch::Receiver<bool>,
     abort_rx: &mut watch::Receiver<bool>,
@@ -1046,6 +1110,7 @@ async fn fetch_hls_segment_with_retries(
         format!("bytes={}-{end}", br.offset)
     });
 
+    let mut scratch_buf = recycled_buf.unwrap_or_else(|| Vec::with_capacity(256 * 1024));
     let mut attempt: u32 = 0;
     loop {
         if *cancel_rx.borrow() || *abort_rx.borrow() {
@@ -1067,7 +1132,7 @@ async fn fetch_hls_segment_with_retries(
             r = tokio::time::timeout(Duration::from_secs(SEGMENT_TIMEOUT_SECS), send_fut) => r,
         };
 
-        let attempt_res: Result<Vec<u8>, HlsError> = match resp_res {
+        let attempt_res: Result<(), HlsError> = match resp_res {
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 if !status.is_success() {
@@ -1080,11 +1145,13 @@ async fn fetch_hls_segment_with_retries(
                     Err(HlsError::HttpStatus(status.as_u16()))
                 } else {
                     progress.on_worker_status(worker_idx, SegmentStatus::Active, None);
-                    let mut buf = Vec::with_capacity(
-                        resp.content_length()
-                            .unwrap_or(256 * 1024)
-                            .min(16 * 1024 * 1024) as usize,
-                    );
+                    scratch_buf.clear();
+                    if let Some(cl) = resp.content_length() {
+                        let target_cap = cl.min(16 * 1024 * 1024) as usize;
+                        if scratch_buf.capacity() < target_cap {
+                            scratch_buf.reserve(target_cap - scratch_buf.len());
+                        }
+                    }
                     let mut stream = resp.bytes_stream();
                     let mut stream_err: Option<HlsError> = None;
 
@@ -1103,7 +1170,7 @@ async fn fetch_hls_segment_with_retries(
                         match next_chunk {
                             Ok(Some(Ok(chunk))) => {
                                 let n = chunk.len() as u64;
-                                buf.extend_from_slice(&chunk);
+                                scratch_buf.extend_from_slice(&chunk);
                                 progress.on_worker_bytes(worker_idx, n);
                             }
                             Ok(Some(Err(err))) => {
@@ -1122,7 +1189,7 @@ async fn fetch_hls_segment_with_retries(
 
                     match stream_err {
                         Some(err) => Err(err),
-                        None => Ok(buf),
+                        None => Ok(()),
                     }
                 }
             }
@@ -1133,7 +1200,7 @@ async fn fetch_hls_segment_with_retries(
         };
 
         match attempt_res {
-            Ok(bytes) => return Ok(bytes),
+            Ok(()) => return Ok(scratch_buf),
             Err(HlsError::Cancelled) => return Err(HlsError::Cancelled),
             Err(err) => {
                 attempt += 1;

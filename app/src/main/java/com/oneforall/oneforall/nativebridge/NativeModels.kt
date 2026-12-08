@@ -1,15 +1,21 @@
 package com.oneforall.oneforall.nativebridge
 
 import androidx.annotation.Keep
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * Immutable Kotlin DTOs mirroring the Rust `models.rs`, `torrent_trackers.rs`,
+ * `@Immutable` Kotlin DTOs mirroring the Rust `models.rs`, `torrent_trackers.rs`,
  * `adblock_engine.rs`, and `media_fetcher.rs` structs transferred across JNI as
  * compact JSON byte buffers.
+ *
+ * Annotating every snapshot DTO with [Immutable] guarantees Compose Strong Skipping treats
+ * `List<...>` and `Map<...>` fields as stable and skips unchanged task cards, segment bars,
+ * and media format rows during 250 ms live updates.
  */
 @Keep
+@Immutable
 @Serializable
 data class EngineSnapshotDto(
   @SerialName("engine_version") val engineVersion: String = "0.0.0",
@@ -26,6 +32,41 @@ data class EngineSnapshotDto(
 )
 
 @Keep
+@Immutable
+@Serializable
+data class PendingMuxDto(
+  @SerialName("video_path") val videoPath: String = "",
+  @SerialName("audio_path") val audioPath: String = "",
+  @SerialName("output_path") val outputPath: String = "",
+  @SerialName("video_task_id") val videoTaskId: String = "",
+  @SerialName("audio_task_id") val audioTaskId: String = "",
+  val status: String = "pending",
+  @SerialName("error_message") val errorMessage: String? = null,
+)
+
+@Keep
+@Immutable
+@Serializable
+data class EnqueueResponseDto(
+  val ok: Boolean = false,
+  @SerialName("task_id") val taskId: String? = null,
+  val error: String? = null,
+)
+
+@Keep
+@Immutable
+@Serializable
+data class SniffedMediaInputDto(
+  val url: String = "",
+  @SerialName("mime_type") val mimeType: String? = null,
+  val referer: String? = null,
+  val origin: String? = null,
+  val cookie: String? = null,
+  @SerialName("user_agent") val userAgent: String? = null,
+)
+
+@Keep
+@Immutable
 @Serializable
 data class DownloadTaskDto(
   val id: String = "",
@@ -48,6 +89,7 @@ data class DownloadTaskDto(
   @SerialName("computed_checksums") val computedChecksums: ComputedChecksumsDto = ComputedChecksumsDto(),
   val integrity: IntegrityTelemetryDto = IntegrityTelemetryDto(),
   @SerialName("post_checksum_report") val postChecksumReport: PostChecksumReportDto? = null,
+  @SerialName("pending_mux") val pendingMux: PendingMuxDto? = null,
   val files: List<TaskFileEntryDto> = emptyList(),
   val segments: List<SegmentProgressDto> = emptyList(),
   @SerialName("error_message") val errorMessage: String? = null,
@@ -74,6 +116,7 @@ data class DownloadTaskDto(
 }
 
 @Keep
+@Immutable
 @Serializable
 data class ComputedChecksumsDto(
   val crc32: String? = null,
@@ -86,6 +129,7 @@ data class ComputedChecksumsDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class IntegrityTelemetryDto(
   @SerialName("tier_id") val tierId: String = "tier4_http_composable",
@@ -102,6 +146,7 @@ data class IntegrityTelemetryDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class PostChecksumReportDto(
   @SerialName("algorithm_used") val algorithmUsed: String = "auto",
@@ -118,6 +163,7 @@ data class PostChecksumReportDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class TaskFileEntryDto(
   val index: Int = 0,
@@ -136,6 +182,7 @@ data class TaskFileEntryDto(
 }
 
 @Keep
+@Immutable
 @Serializable
 data class SegmentProgressDto(
   @SerialName("connection_index") val connectionIndex: Int = 0,
@@ -160,6 +207,7 @@ data class SegmentProgressDto(
 }
 
 @Keep
+@Immutable
 @Serializable
 data class CustomUserAgentDto(
   val id: String = "",
@@ -168,6 +216,7 @@ data class CustomUserAgentDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class TrackerSubscriptionDto(
   val id: String = "",
@@ -179,6 +228,7 @@ data class TrackerSubscriptionDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class BrowserFavoriteDto(
   val id: String = "",
@@ -189,6 +239,7 @@ data class BrowserFavoriteDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class AppSettingsDto(
   @SerialName("default_download_dir")
@@ -226,15 +277,19 @@ data class AppSettingsDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class EnqueueDownloadRequestDto(
   val url: String,
   @SerialName("audio_url") val audioUrl: String? = null,
+  @SerialName("paired_audio_url") val pairedAudioUrl: String? = null,
   @SerialName("file_name") val fileName: String? = null,
   @SerialName("dest_dir") val destDir: String? = null,
   val protocol: String = "http",
+  @SerialName("mime_type") val mimeType: String? = null,
   @SerialName("max_connections") val maxConnections: Int? = null,
   @SerialName("custom_headers") val customHeaders: Map<String, String> = emptyMap(),
+  @SerialName("required_headers") val requiredHeaders: Map<String, String> = emptyMap(),
   @SerialName("expected_checksum") val expectedChecksum: String? = null,
   @SerialName("expected_checksum_algo") val expectedChecksumAlgo: String = "none",
   @SerialName("torrent_base64") val torrentBase64: String? = null,
@@ -247,6 +302,7 @@ data class EnqueueDownloadRequestDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class TrackerRefreshSummaryDto(
   val subscriptions: List<TrackerSubscriptionDto> = emptyList(),
@@ -256,6 +312,7 @@ data class TrackerRefreshSummaryDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class CosmeticPayloadDto(
   val enabled: Boolean = false,
@@ -266,11 +323,15 @@ data class CosmeticPayloadDto(
 )
 
 @Keep
+@Immutable
 @Serializable
 data class MediaStreamFormatDto(
   val itag: Int? = null,
   val url: String = "",
   @SerialName("audio_url") val audioUrl: String? = null,
+  @SerialName("paired_audio_url") val pairedAudioUrl: String? = null,
+  @SerialName("paired_audio_mime") val pairedAudioMime: String? = null,
+  @SerialName("paired_audio_bytes") val pairedAudioBytes: Long = 0L,
   @SerialName("mime_type") val mimeType: String = "",
   val container: String = "",
   @SerialName("quality_label") val qualityLabel: String = "",
@@ -284,10 +345,14 @@ data class MediaStreamFormatDto(
   @SerialName("has_video") val hasVideo: Boolean = false,
   @SerialName("has_audio") val hasAudio: Boolean = false,
   @SerialName("needs_ffmpeg_mux") val needsFfmpegMux: Boolean = false,
+  @SerialName("is_hls") val isHls: Boolean = false,
+  val protocol: String = "http",
   val codec: String? = null,
+  @SerialName("required_headers") val requiredHeaders: Map<String, String> = emptyMap(),
 )
 
 @Keep
+@Immutable
 @Serializable
 data class MediaFetchResultDto(
   @SerialName("source_url") val sourceUrl: String = "",
@@ -305,9 +370,14 @@ data class MediaFetchResultDto(
   val error: String? = null,
 )
 
+typealias DownloadTaskUi = DownloadTaskDto
+typealias SegmentUi = SegmentProgressDto
+typealias MediaFormatUi = MediaStreamFormatDto
+
 /**
  * Built-in User-Agent keys matching Rust `network.rs::BUILTIN_USER_AGENTS`.
  */
+@Immutable
 data class BuiltinUserAgentOption(
   val id: String,
   val label: String,
