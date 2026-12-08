@@ -133,6 +133,8 @@ fn bind_quic_udp_socket() -> std::io::Result<UdpSocket> {
     Ok(sock)
 }
 
+/// Pooled HTTP/2 + HTTP/3 ALPN client for metadata probes, trackers, favicons, YouTube GVS,
+/// and automatic fallback if an origin strictly refuses HTTP/1.1.
 fn build_direct_http_client() -> Result<Client, NetworkError> {
     let client = Client::builder()
         .use_rustls_tls()
@@ -147,6 +149,74 @@ fn build_direct_http_client() -> Result<Client, NetworkError> {
         .redirect(reqwest::redirect::Policy::limited(12))
         .build()?;
     Ok(client)
+}
+
+/// True Multi-Socket Accelerator Client for ALL parallel multi-connection downloads
+/// (`segment_engine.rs` and `hls_downloader.rs`):
+/// - Forces `.http1_only()` so EVERY concurrent worker (1..=32) opens its own independent
+///   TCP socket and congestion window (eliminating single-socket HTTP/2 head-of-line &
+///   per-socket CDN throttling).
+/// - Uses dual-stack OS DNS naturally (never forces IPv4-only) so IPv6-bound CDN tokens
+///   obtained by WebView always match the active IP family.
+/// - Disables transparent gzip/brotli decompression (zero wasted CPU on binary/media payloads).
+/// - Routes through Orbot `socks5h://` whenever `orbot_proxy` is `Some`.
+pub fn build_multisocket_http1_client(
+    orbot_proxy: Option<(&str, u16)>,
+) -> Result<Client, NetworkError> {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(45))
+        .no_gzip()
+        .no_brotli()
+        .redirect(reqwest::redirect::Policy::limited(12));
+
+    if let Some((socks_host, socks_port)) = orbot_proxy {
+        // socks5h:// guarantees remote DNS resolution via Tor (zero DNS leaks + .onion support).
+        let proxy_uri = format!("socks5h://{socks_host}:{socks_port}");
+        let proxy = Proxy::all(&proxy_uri)
+            .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
+        builder = builder
+            .proxy(proxy)
+            .connect_timeout(Duration::from_secs(40));
+    } else {
+        builder = builder.connect_timeout(Duration::from_secs(12));
+    }
+
+    Ok(builder.build()?)
+}
+
+/// Zero-pooling single-socket HTTP/1.1 client used when retrying stalled, timed-out, or
+/// tarpitted segments so the retry is guaranteed to dial a brand-new TCP connection.
+pub fn build_fresh_single_socket_client(
+    orbot_proxy: Option<(&str, u16)>,
+) -> Result<Client, NetworkError> {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .pool_max_idle_per_host(0)
+        .pool_idle_timeout(None::<Duration>)
+        .no_gzip()
+        .no_brotli()
+        .redirect(reqwest::redirect::Policy::limited(12));
+
+    if let Some((socks_host, socks_port)) = orbot_proxy {
+        let proxy_uri = format!("socks5h://{socks_host}:{socks_port}");
+        let proxy = Proxy::all(&proxy_uri)
+            .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
+        builder = builder
+            .proxy(proxy)
+            .connect_timeout(Duration::from_secs(40));
+    } else {
+        builder = builder.connect_timeout(Duration::from_secs(12));
+    }
+
+    Ok(builder.build()?)
 }
 
 fn build_orbot_socks5h_client(socks_host: &str, socks_port: u16) -> Result<Client, NetworkError> {
@@ -174,12 +244,17 @@ struct OrbotConfigState {
     host: String,
     port: u16,
     client: Client,
+    multisocket_client: Client,
 }
 
-/// Centralized async networking hub managing HTTP/3 QUIC connection migration,
-/// pooled HTTP/2 + HTTP/1.1 ALPN clients, and deep Orbot `socks5h://` routing.
+/// Centralized async networking hub managing:
+/// - Dedicated multi-socket HTTP/1.1 accelerator clients (1..=32 independent TCP sockets)
+/// - Zero-pool fresh-socket retry clients for instant stall recovery
+/// - HTTP/3 QUIC connection migration + pooled HTTP/2 ALPN clients for metadata/probes/fallback
+/// - Deep Orbot `socks5h://` routing across ALL clients with strict `.onion` DNS-leak protection
 pub struct NetworkManager {
     direct_client: RwLock<Client>,
+    multisocket_direct_client: RwLock<Client>,
     orbot_state: RwLock<OrbotConfigState>,
     orbot_enabled: AtomicBool,
     quic_enabled: AtomicBool,
@@ -192,8 +267,13 @@ pub struct NetworkManager {
 impl NetworkManager {
     pub fn new(settings: &AppSettings) -> Result<Arc<Self>, NetworkError> {
         let direct_client = build_direct_http_client()?;
+        let multisocket_direct_client = build_multisocket_http1_client(None)?;
         let orbot_client =
             build_orbot_socks5h_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
+        let orbot_multisocket_client = build_multisocket_http1_client(Some((
+            &settings.orbot_socks_host,
+            settings.orbot_socks_port,
+        )))?;
         let (migration_tx, _rx) = watch::channel(1u64);
 
         let quic_endpoint = if settings.quic_enabled {
@@ -204,10 +284,12 @@ impl NetworkManager {
 
         Ok(Arc::new(Self {
             direct_client: RwLock::new(direct_client),
+            multisocket_direct_client: RwLock::new(multisocket_direct_client),
             orbot_state: RwLock::new(OrbotConfigState {
                 host: settings.orbot_socks_host.clone(),
                 port: settings.orbot_socks_port,
                 client: orbot_client,
+                multisocket_client: orbot_multisocket_client,
             }),
             orbot_enabled: AtomicBool::new(settings.orbot_enabled),
             quic_enabled: AtomicBool::new(settings.quic_enabled),
@@ -248,10 +330,15 @@ impl NetworkManager {
         if needs_rebuild {
             let rebuilt =
                 build_orbot_socks5h_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
+            let rebuilt_multi = build_multisocket_http1_client(Some((
+                &settings.orbot_socks_host,
+                settings.orbot_socks_port,
+            )))?;
             let mut state = self.orbot_state.write();
             state.host = settings.orbot_socks_host.clone();
             state.port = settings.orbot_socks_port;
             state.client = rebuilt;
+            state.multisocket_client = rebuilt_multi;
             info!(
                 "Reconfigured Orbot SOCKS5h proxy to socks5h://{}:{}",
                 settings.orbot_socks_host, settings.orbot_socks_port
@@ -262,7 +349,8 @@ impl NetworkManager {
 
     /// Invoked from Android's `ConnectivityManager.NetworkCallback` on Wi-Fi <-> Cellular
     /// handoffs. Rebinds the QUIC UDP socket for seamless HTTP/3 connection migration without
-    /// terminating in-flight transfers, and signals workers via watch channel.
+    /// terminating in-flight transfers, refreshes idle TCP pools onto the new interface, and
+    /// signals workers via watch channel.
     pub fn notify_network_changed(&self, network_type: NetworkType) -> u64 {
         *self.network_type.write() = network_type;
         let gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -281,13 +369,18 @@ impl NetworkManager {
                 }
                 Err(err) => warn!("Failed to bind fresh UDP socket for QUIC migration: {err}"),
             }
-        } else if let Some(new_ep) = Self::create_quic_endpoint() {
-            *self.quic_endpoint.write() = Some(new_ep);
+        } else if self.quic_enabled.load(Ordering::Acquire) {
+            if let Some(new_ep) = Self::create_quic_endpoint() {
+                *self.quic_endpoint.write() = Some(new_ep);
+            }
         }
 
-        // Refresh idle direct client pool so newly opened TCP sockets bind to the new interface
+        // Refresh idle direct client pools so newly opened TCP sockets bind to the new interface
         if let Ok(fresh_direct) = build_direct_http_client() {
             *self.direct_client.write() = fresh_direct;
+        }
+        if let Ok(fresh_multi) = build_multisocket_http1_client(None) {
+            *self.multisocket_direct_client.write() = fresh_multi;
         }
 
         let _ = self.migration_tx.send(gen);
@@ -314,8 +407,8 @@ impl NetworkManager {
         self.quic_enabled.load(Ordering::Acquire) && self.quic_endpoint.read().is_some()
     }
 
-    /// Returns the appropriate HTTP client for `url_str`.
-    /// When Orbot is enabled, ALL requests (HTTP/HTTPS/media/trackers) route via `socks5h://`.
+    /// Returns the pooled HTTP/2 + HTTP/3 ALPN client for metadata probes, trackers, favicons,
+    /// YouTube GVS, and fallback when a server explicitly requires HTTP/2 or HTTP/3.
     /// `.onion` destinations ALWAYS require Orbot SOCKS5h so DNS never leaks.
     pub fn client_for_url(&self, url_str: &str) -> Result<Client, NetworkError> {
         let onion = is_onion_url(url_str);
@@ -326,6 +419,37 @@ impl NetworkManager {
             return Err(NetworkError::OnionRequiresOrbot);
         }
         Ok(self.direct_client.read().clone())
+    }
+
+    /// Returns the dedicated True Multi-Socket HTTP/1.1 Accelerator Client so every concurrent
+    /// download worker (1..=32) opens its own independent TCP socket & congestion window.
+    /// Routes through Orbot `socks5h://` whenever Tor/Orbot is enabled.
+    pub fn multisocket_http1_client(&self, url_str: &str) -> Result<Client, NetworkError> {
+        let onion = is_onion_url(url_str);
+        if self.orbot_enabled.load(Ordering::Acquire) {
+            return Ok(self.orbot_state.read().multisocket_client.clone());
+        }
+        if onion {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        Ok(self.multisocket_direct_client.read().clone())
+    }
+
+    /// Builds a zero-pooling single-socket HTTP/1.1 client for retrying stalled or tarpitted
+    /// segments on a brand-new TCP connection (still honoring Orbot `socks5h://` when enabled).
+    pub fn fresh_single_socket_client(&self, url_str: &str) -> Result<Client, NetworkError> {
+        let onion = is_onion_url(url_str);
+        if self.orbot_enabled.load(Ordering::Acquire) {
+            let (host, port) = {
+                let state = self.orbot_state.read();
+                (state.host.clone(), state.port)
+            };
+            return build_fresh_single_socket_client(Some((&host, port)));
+        }
+        if onion {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        build_fresh_single_socket_client(None)
     }
 
     pub fn build_request_headers(

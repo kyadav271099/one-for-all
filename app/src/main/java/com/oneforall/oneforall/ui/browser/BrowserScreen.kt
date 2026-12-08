@@ -200,7 +200,7 @@ fun BrowserScreen(
 
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_PAUSE -> tabManager.pauseAll()
+        Lifecycle.Event.ON_PAUSE -> tabManager.pauseForBackground()
         Lifecycle.Event.ON_STOP -> tabManager.flushCookiesAsync()
         Lifecycle.Event.ON_RESUME -> tabManager.resumeActive()
         else -> Unit
@@ -245,6 +245,21 @@ fun BrowserScreen(
   var inFlightFetchKey by remember { mutableStateOf<String?>(null) }
   var lastCompletedFetchKey by remember { mutableStateOf<String?>(null) }
 
+  fun computeFetchKey(
+    tabId: String,
+    url: String,
+    sniffed: List<com.oneforall.oneforall.nativebridge.SniffedMediaInputDto>,
+  ): String {
+    val sniffedSignature =
+      sniffed
+        .map {
+          "${it.url}|${it.pot.orEmpty()}|${it.visitorData.orEmpty()}|${it.cookie?.hashCode() ?: 0}"
+        }
+        .sorted()
+        .joinToString(";")
+    return "$tabId|$url|$sniffedSignature"
+  }
+
   fun requestMediaFetch(force: Boolean = false) {
     val tabId = currentTabId ?: return
     val url = currentUrl
@@ -263,12 +278,7 @@ fun BrowserScreen(
       return
     }
 
-    val sniffedSignature =
-      sniffed
-        .map { "${it.url}|${it.pot.orEmpty()}|${it.visitorData.orEmpty()}" }
-        .sorted()
-        .joinToString(";")
-    val fetchKey = "$tabId|$url|$sniffedSignature"
+    val fetchKey = computeFetchKey(tabId, url, sniffed)
 
     // Never fire a redundant concurrent probe for the exact same pageUrl + sniffed URL set
     if (inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
@@ -575,8 +585,18 @@ fun BrowserScreen(
         FloatingActionButton(
           onClick = {
             showMediaSheet = true
-            // Opening the sheet reuses any in-flight or freshly completed probe without duplicate calls
-            if (mediaResult == null && !isFetchingMedia) {
+            // Always forward newly sniffed googlevideo.com + pot= URLs, cookies, and WebView UA
+            // to Rust if playback captured fresher entries since the initial page probe.
+            val tabId = currentTabId
+            val latestKey =
+              if (tabId != null && currentUrl.isNotBlank()) {
+                computeFetchKey(tabId, currentUrl, tabManager.getSniffedEntries(tabId))
+              } else {
+                null
+              }
+            val hasFresherSniffedEntries =
+              latestKey != null && latestKey != lastCompletedFetchKey && latestKey != inFlightFetchKey
+            if (mediaResult == null || hasFresherSniffedEntries) {
               requestMediaFetch(force = false)
             }
           },

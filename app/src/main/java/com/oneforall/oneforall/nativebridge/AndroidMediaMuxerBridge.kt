@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
@@ -17,8 +18,9 @@ import java.util.Locale
  * (and no standalone `ffmpeg` binary is bundled).
  *
  * Resource-safety invariant:
- * - Every [MediaExtractor] and [MediaMuxer] is deterministically released inside `try/finally`
- *   blocks so Android `CloseGuard` never logs `System: A resource failed to call release.`.
+ * - Every [ParcelFileDescriptor], [MediaExtractor], and [MediaMuxer] is deterministically closed /
+ *   released inside `.use {}` and `try/finally` blocks so Android `CloseGuard` never logs
+ *   `W System: A resource failed to call release.`.
  * - Must always be invoked from `Dispatchers.IO`, never on the main thread.
  */
 object AndroidMediaMuxerBridge {
@@ -58,21 +60,25 @@ object AndroidMediaMuxerBridge {
     return try {
       val vExtractor = MediaExtractor()
       videoExtractor = vExtractor
-      vExtractor.setDataSource(videoFile.absolutePath)
+      ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        vExtractor.setDataSource(pfd.fileDescriptor)
+      }
 
       val aExtractor = MediaExtractor()
       audioExtractor = aExtractor
-      aExtractor.setDataSource(audioFile.absolutePath)
+      ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        aExtractor.setDataSource(pfd.fileDescriptor)
+      }
 
       val (videoTrackIdx, videoFormat) =
-        selectFirstTrack(videoExtractor, "video/")
+        selectFirstTrack(vExtractor, "video/")
           ?: return MuxOutcome(
             ok = false,
             outputPath = pending.outputPath,
             errorMessage = "No video track found in adaptive stream",
           )
       val (audioTrackIdx, audioFormat) =
-        selectFirstTrack(audioExtractor, "audio/")
+        selectFirstTrack(aExtractor, "audio/")
           ?: return MuxOutcome(
             ok = false,
             outputPath = pending.outputPath,
@@ -80,20 +86,33 @@ object AndroidMediaMuxerBridge {
           )
 
       val outputFormat = resolveMuxerOutputFormat(outputFile.name, videoFormat, audioFormat)
-      muxer = MediaMuxer(tmpOutput.absolutePath, outputFormat)
+      val activeMuxer =
+        ParcelFileDescriptor.open(
+            tmpOutput,
+            ParcelFileDescriptor.MODE_READ_WRITE or
+              ParcelFileDescriptor.MODE_CREATE or
+              ParcelFileDescriptor.MODE_TRUNCATE,
+          )
+          .use { outPfd -> MediaMuxer(outPfd.fileDescriptor, outputFormat) }
+      muxer = activeMuxer
 
-      val muxVideoTrack = muxer.addTrack(videoFormat)
-      val muxAudioTrack = muxer.addTrack(audioFormat)
-      muxer.start()
+      val muxVideoTrack = activeMuxer.addTrack(videoFormat)
+      val muxAudioTrack = activeMuxer.addTrack(audioFormat)
+      activeMuxer.start()
       muxerStarted = true
 
       val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
-      copyTrackSamples(videoExtractor, videoTrackIdx, muxer, muxVideoTrack, buffer)
-      copyTrackSamples(audioExtractor, audioTrackIdx, muxer, muxAudioTrack, buffer)
+      copyTrackSamples(vExtractor, videoTrackIdx, activeMuxer, muxVideoTrack, buffer)
+      runCatching { vExtractor.release() }
+      videoExtractor = null
 
-      muxer.stop()
+      copyTrackSamples(aExtractor, audioTrackIdx, activeMuxer, muxAudioTrack, buffer)
+      runCatching { aExtractor.release() }
+      audioExtractor = null
+
+      activeMuxer.stop()
       muxerStarted = false
-      muxer.release()
+      activeMuxer.release()
       muxer = null
 
       if (outputFile.exists()) {
@@ -124,17 +143,20 @@ object AndroidMediaMuxerBridge {
         errorMessage = err.message ?: "Android MediaMuxer error",
       )
     } finally {
-      if (muxer != null) {
+      val remainingMuxer = muxer
+      if (remainingMuxer != null) {
         if (muxerStarted) {
-          runCatching { muxer.stop() }
+          runCatching { remainingMuxer.stop() }
         }
-        runCatching { muxer.release() }
+        runCatching { remainingMuxer.release() }
       }
-      if (videoExtractor != null) {
-        runCatching { videoExtractor.release() }
+      val remainingVideo = videoExtractor
+      if (remainingVideo != null) {
+        runCatching { remainingVideo.release() }
       }
-      if (audioExtractor != null) {
-        runCatching { audioExtractor.release() }
+      val remainingAudio = audioExtractor
+      if (remainingAudio != null) {
+        runCatching { remainingAudio.release() }
       }
     }
   }

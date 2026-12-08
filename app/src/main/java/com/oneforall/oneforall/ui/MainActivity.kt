@@ -22,16 +22,19 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.oneforall.oneforall.ui.theme.OneForAllTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Thin Android Activity host for One for all.
  *
  * Cold-start & 120 FPS main-thread invariants:
- * - Edge-to-edge enabled with Android 17 adaptive large-screen WindowSizeClass support
- * - Zero orientation locks; zero cold-start WebView or CookieManager initialization
- * - Zero synchronous JNI, disk, database, or CookieManager.flush() calls on onCreate/onPause/onStop
- * - Reports fully drawn via [ReportDrawnWhen] as soon as `uiState.isInitialized` turns true so
- *   Android 17 ART and startup profilers record the exact first interactive frame.
+ * - Edge-to-edge enabled with Android 17 adaptive large-screen WindowSizeClass support.
+ * - Zero orientation locks; zero cold-start WebView or CookieManager initialization.
+ * - Zero synchronous JNI, disk, database, or CookieManager.flush() calls on onCreate/onPause/onStop.
+ * - Defers native `.so` loading, Rust init, and snapshot polling strictly past frame 0 onto
+ *   [Dispatchers.IO] via `LaunchedEffect(Unit)` so Choreographer renders the initial shell cleanly.
  */
 class MainActivity : ComponentActivity() {
   private var attachedViewModel: OneForAllViewModel? = null
@@ -47,11 +50,15 @@ class MainActivity : ComponentActivity() {
       val viewModel: OneForAllViewModel = viewModel()
       attachedViewModel = viewModel
 
-      // Defer native .so loading, Rust init, and snapshot polling until AFTER the first Compose
-      // frame draws so Choreographer renders frame 0 without CPU/IO contention.
-      LaunchedEffect(viewModel) {
+      // Defer ViewModel polling and native startup hooks strictly past the first drawn Compose
+      // frame onto Dispatchers.IO so ART/RenderThread finish frame 0 with zero CPU contention.
+      LaunchedEffect(Unit) {
         withFrameNanos { }
-        viewModel.startEngineAfterFirstFrame()
+        withFrameNanos { }
+        delay(FIRST_FRAME_SETTLE_MS)
+        withContext(Dispatchers.IO) {
+          viewModel.startEngineAfterFirstFrame()
+        }
       }
 
       // Isolated composable scope so 250ms download ticks never recompose MainActivity/Theme
@@ -85,13 +92,13 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onPause() {
-    // Strictly non-blocking: offloads browser cookie flush & state sync to Dispatchers.IO
+    // Strictly non-blocking: zero JNI, zero pauseTimers(), zero CookieManager.flush() on main thread.
     attachedViewModel?.onActivityPaused()
     super.onPause()
   }
 
   override fun onStop() {
-    // Offloads browser pause + async CookieManager.flush() to Dispatchers.IO (only if browser opened)
+    // Strictly non-blocking: lightweight media pause + debounced Dispatchers.IO cookie flush.
     attachedViewModel?.onActivityBackgrounded()
     super.onStop()
   }
@@ -99,6 +106,10 @@ class MainActivity : ComponentActivity() {
   override fun onDestroy() {
     attachedViewModel = null
     super.onDestroy()
+  }
+
+  companion object {
+    private const val FIRST_FRAME_SETTLE_MS = 80L
   }
 }
 

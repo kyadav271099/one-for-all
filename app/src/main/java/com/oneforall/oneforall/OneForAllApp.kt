@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Process
 import android.util.Log
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import java.io.File
@@ -21,7 +22,8 @@ import kotlinx.coroutines.launch
  * - ZERO synchronous JNI calls, ZERO `System.loadLibrary`, ZERO disk I/O, ZERO `WebView`
  *   initialization, and ZERO `CookieManager` access execute on the main thread in [onCreate].
  * - Native `.so` loading, Rust SQLite WAL + Tokio + QUIC initialization, and network migration
- *   callback registration all run off the main thread on [Dispatchers.IO].
+ *   callback registration all run strictly off the main thread on [Dispatchers.IO] at background
+ *   thread priority so startup RenderThread frames never drop.
  */
 class OneForAllApp : Application() {
   val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,7 +45,12 @@ class OneForAllApp : Application() {
     if (!rustInitStarted.compareAndSet(false, true)) return
     appScope.launch {
       var loaded = false
+      val originalPriority =
+        runCatching { Process.getThreadPriority(Process.myTid()) }
+          .getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
       try {
+        // Yield CPU priority to UI/RenderThread during initial .so dlopen & AdBlock/SQLite init
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
         loaded = NativeRustBridge.ensureLoaded()
         if (loaded) {
           val dbFile = File(filesDir, "oneforall_state.sqlite")
@@ -63,6 +70,7 @@ class OneForAllApp : Application() {
       } catch (t: Throwable) {
         Log.e(TAG, "Background native init error: ${t.message}", t)
       } finally {
+        runCatching { Process.setThreadPriority(originalPriority) }
         if (!nativeReadyDeferred.isCompleted) {
           nativeReadyDeferred.complete(loaded)
         }
@@ -108,7 +116,10 @@ class OneForAllApp : Application() {
       }
     networkCallback = callback
     runCatching { cm.registerDefaultNetworkCallback(callback) }
-      .onFailure { Log.w(TAG, "registerDefaultNetworkCallback failed: ${it.message}") }
+      .onFailure {
+        networkCallbackRegistered.set(false)
+        Log.w(TAG, "registerDefaultNetworkCallback failed: ${it.message}")
+      }
   }
 
   private fun classifyNetwork(caps: NetworkCapabilities?): Int {
@@ -126,6 +137,8 @@ class OneForAllApp : Application() {
     networkCallback?.let { cb ->
       runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
+    networkCallback = null
+    connectivityManager = null
     if (NativeRustBridge.isLoaded) {
       appScope.launch { NativeRustBridge.safeShutdown() }
     }

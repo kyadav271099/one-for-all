@@ -1,40 +1,37 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use parking_lot::{Mutex, RwLock};
-use reqwest::header::{HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE};
-use reqwest::Client;
+use parking_lot::Mutex;
+use reqwest::header::{HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
-use crate::models::{now_epoch_secs, AppSettings, SegmentStatus};
-use crate::network::{is_onion_url, NetworkError, NetworkManager};
+use crate::models::{now_epoch_secs, AppSettings, SegmentStatus, MAX_CONNECTIONS};
+use crate::network::{NetworkError, NetworkManager};
 use crate::storage::{crc32c_buffer_fast, NativeFileHandle, StorageError};
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SINGLE_SEGMENT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SEGMENT_RETRIES: u32 = 6;
 const PLAYLIST_TIMEOUT_SECS: u64 = 15;
-const HLS_CONNECT_TIMEOUT_SECS: u64 = 10;
-const HLS_CHUNK_IDLE_TIMEOUT_SECS: u64 = 8;
-const HLS_INITIAL_CONCURRENCY: usize = 6;
-const HLS_MIN_CONCURRENCY: usize = 2;
-const HLS_MAX_CONCURRENCY: usize = 12;
+const HLS_CONNECT_TIMEOUT_SECS: u64 = 12;
+const HLS_CHUNK_IDLE_TIMEOUT_SECS: u64 = 15;
+const HLS_INITIAL_START_CAP: usize = 16;
+const HLS_MIN_CONCURRENCY_FLOOR: usize = 4;
 const HLS_RAMP_SUCCESS_STREAK: u32 = 4;
 const HLS_RAMP_COOLDOWN_MS: u64 = 1_500;
-const HLS_FAST_SEGMENT_MS: u64 = 6_000;
+const HLS_FAST_SEGMENT_MS: u64 = 10_000;
 const HLS_MAX_RAM_STAGING_BYTES: usize = 8 * 1024 * 1024; // 8 MiB out-of-order RAM cap
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB write-coalescing buffer
 const MAX_RECYCLED_BUF_CAP: usize = 2 * 1024 * 1024; // Cap recycled segment Vec at 2 MiB
 
 static SPOOL_NONCE: AtomicU64 = AtomicU64::new(1);
-static HLS_HTTP_POOL: OnceLock<RwLock<Option<(u64, Client)>>> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum HlsError {
@@ -165,47 +162,6 @@ pub trait HlsProgressSink: Send + Sync + 'static {
         total_segments: usize,
         total_written_bytes: u64,
     );
-}
-
-/// Persistent pooled HTTP/1.1 + HTTP/2 keep-alive client tuned for third-party HLS CDNs:
-/// - `pool_max_idle_per_host(16)` + `pool_idle_timeout(60s)` for zero-handshake segment reuse
-/// - `tcp_nodelay(true)` + `tcp_keepalive(30s)` + `connect_timeout(10s)`
-/// - `gzip(false)` + `brotli(false)` (paired with `Accept-Encoding: identity`) to avoid wasted CPU
-/// - Automatically refreshes when Android's `NetworkCallback` increments `network_generation`
-/// - Strictly delegates to `NetworkManager` whenever Orbot `socks5h://` is enabled or URL is `.onion`
-fn hls_client_for_url(network: &NetworkManager, url_str: &str) -> Result<Client, HlsError> {
-    if network.is_orbot_enabled() || is_onion_url(url_str) {
-        return Ok(network.client_for_url(url_str)?);
-    }
-
-    let gen = network.network_generation();
-    let pool = HLS_HTTP_POOL.get_or_init(|| RwLock::new(None));
-
-    {
-        let guard = pool.read();
-        if let Some((cached_gen, ref client)) = *guard {
-            if cached_gen == gen {
-                return Ok(client.clone());
-            }
-        }
-    }
-
-    let built = Client::builder()
-        .use_rustls_tls()
-        .http2_adaptive_window(true)
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .tcp_keepalive(Duration::from_secs(30))
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(HLS_CONNECT_TIMEOUT_SECS))
-        .gzip(false)
-        .brotli(false)
-        .redirect(reqwest::redirect::Policy::limited(12))
-        .build()?;
-
-    let mut guard = pool.write();
-    *guard = Some((gen, built.clone()));
-    Ok(built)
 }
 
 /// Returns true if a URL strongly looks like an HLS playlist (.m3u8 / .m3u).
@@ -638,9 +594,9 @@ pub fn parse_media_playlist(
     })
 }
 
-/// Fetches an HLS playlist body via the persistent pooled HLS HTTP/1.1+HTTP/2 client
-/// (or Orbot `socks5h://` when enabled), using `Accept-Encoding: identity` so raw `#EXTM3U`
-/// arrives without decompression mismatch.
+/// Fetches an HLS playlist body using the multi-socket HTTP/1.1 client (falling back cleanly to
+/// the HTTP/2+HTTP/3 client if the origin rejects HTTP/1.1), using `Accept-Encoding: identity`
+/// so raw `#EXTM3U` arrives without decompression mismatch.
 async fn fetch_playlist_text(
     network: &NetworkManager,
     url_str: &str,
@@ -651,7 +607,6 @@ async fn fetch_playlist_text(
         Url::parse(url_str.trim()).map_err(|e| HlsError::InvalidUrl(e.to_string()))?;
     ensure_http_url(&parsed_req_url)?;
 
-    let client = hls_client_for_url(network, parsed_req_url.as_str())?;
     let mut headers = network.build_request_headers(
         parsed_req_url.as_str(),
         settings,
@@ -660,12 +615,43 @@ async fn fetch_playlist_text(
     );
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let mut resp = tokio::time::timeout(
-        Duration::from_secs(PLAYLIST_TIMEOUT_SECS),
-        client.get(parsed_req_url.as_str()).headers(headers).send(),
+    let playlist_timeout = Duration::from_secs(if settings.orbot_enabled {
+        40
+    } else {
+        PLAYLIST_TIMEOUT_SECS
+    });
+
+    let primary_client = network.multisocket_http1_client(parsed_req_url.as_str())?;
+    let primary_resp = tokio::time::timeout(
+        playlist_timeout,
+        primary_client
+            .get(parsed_req_url.as_str())
+            .headers(headers.clone())
+            .send(),
     )
-    .await
-    .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into()))??;
+    .await;
+
+    let mut resp = match primary_resp {
+        Ok(Ok(r)) if !matches!(r.status().as_u16(), 426 | 505) => r,
+        Ok(Ok(_)) | Ok(Err(_)) => {
+            // Fallback to HTTP/2 + HTTP/3 client if origin strictly requires HTTP/2+
+            let fallback_client = network.client_for_url(parsed_req_url.as_str())?;
+            tokio::time::timeout(
+                playlist_timeout,
+                fallback_client
+                    .get(parsed_req_url.as_str())
+                    .headers(headers)
+                    .send(),
+            )
+            .await
+            .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into()))??
+        }
+        Err(_) => {
+            return Err(HlsError::InvalidPlaylist(
+                "Timed out fetching HLS playlist".into(),
+            ));
+        }
+    };
 
     let status = resp.status();
     if !status.is_success() {
@@ -680,7 +666,7 @@ async fn fetch_playlist_text(
         .unwrap_or("")
         .to_string();
 
-    // Stream with per-chunk timeout and 4 MiB hard cap
+    // Stream with 15s per-chunk timeout and 4 MiB hard cap
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     while let Some(chunk) = tokio::time::timeout(
         Duration::from_secs(HLS_CHUNK_IDLE_TIMEOUT_SECS),
@@ -831,7 +817,7 @@ struct HlsFetchJob {
 }
 
 // ============================================================================
-// Anti-Tarpit Adaptive Concurrency Controller (AIMD)
+// Rate-Limit-Only Adaptive Concurrency Controller (No Death Spiral on Timeouts)
 // ============================================================================
 
 struct AimdInner {
@@ -919,6 +905,7 @@ impl AdaptiveConcurrency {
         }
     }
 
+    /// Ramps concurrency up by +1 toward `max_limit` after every 4 consecutive fast completions.
     fn on_fast_success(&self, elapsed: Duration) {
         let mut ramped: Option<(usize, usize)> = None;
         {
@@ -939,12 +926,15 @@ impl AdaptiveConcurrency {
             }
         }
         if let Some((now, max)) = ramped {
-            info!("HLS AIMD ramped concurrency to {now}/{max}");
+            info!("HLS concurrency ramped up to {now}/{max}");
             let _ = self.wake_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
     }
 
-    fn on_congestion(&self, reason: &str) {
+    /// Invoked STRICTLY on explicit server rate-limiting (HTTP 429, 503, 509) — NEVER on
+    /// transient read timeouts or socket resets. Backs off by 2 while preserving the floor
+    /// of `min(max_connections, 4)`.
+    fn on_explicit_rate_limit(&self, status_code: u16) {
         let backed_off = {
             let mut inner = self.inner.lock();
             inner.fast_streak = 0;
@@ -958,7 +948,9 @@ impl AdaptiveConcurrency {
             }
         };
         if let Some((now, max)) = backed_off {
-            warn!("HLS AIMD backed off concurrency to {now}/{max} ({reason})");
+            warn!(
+                "HLS backed off concurrency to {now}/{max} on explicit server rate-limit HTTP {status_code}"
+            );
         }
     }
 }
@@ -1019,7 +1011,8 @@ enum SegmentAttemptError {
     },
     Retryable {
         err: HlsError,
-        is_congestion: bool,
+        rate_limit_status: Option<u16>,
+        force_http2_fallback: bool,
         bytes_counted: u64,
     },
     Fatal {
@@ -1030,18 +1023,24 @@ enum SegmentAttemptError {
 
 fn retry_backoff_ms(attempt: u32) -> u64 {
     match attempt {
-        0 => 200,
-        1 => 500,
-        2 => 1_000,
-        _ => 2_000,
+        0 => 150,
+        1 => 400,
+        2 => 800,
+        _ => 1_500,
     }
 }
 
-/// Downloads an unencrypted HLS stream in parallel with:
-/// - Persistent HTTP/1.1 + HTTP/2 keep-alive pooling (`Accept-Encoding: identity`)
-/// - Anti-tarpit AIMD adaptive concurrency (starts at `min(max_conns, 6)`, ramps up to `min(max_conns, 12)`, backs off `-2` on stalls/429/503)
-/// - Fast 8-second per-chunk idle stall detection with non-blocking re-queue & exponential backoff
+/// Downloads an unencrypted HLS stream in parallel across independent TCP sockets:
+/// - True Multi-Socket HTTP/1.1 Accelerator Client (`network.multisocket_http1_client`) so all
+///   workers (1..=32) get separate TCP congestion windows instead of HTTP/2 single-socket multiplexing
+/// - Honors user's full configured connections (starts directly at `min(max_connections, 16)`,
+///   ramps smoothly up to user's configured `max_connections` up to `32`)
+/// - 15-second per-chunk idle timeout; NEVER slashes concurrency on transient read timeouts;
+///   only backs off `-2` (floor `min(max_connections, 4)`) on explicit HTTP 429/503/509
+/// - Retries failed/timed-out segments immediately over a brand-new unpooled TCP socket
+///   (`network.fresh_single_socket_client` + `Connection: close`)
 /// - Zero head-of-line blocking via bounded 8 MiB RAM staging + automatic RAII temp spool files
+///   continuously flushed via 128 KiB write-coalesced `pwrite64` and deleted right after commit
 #[allow(clippy::too_many_arguments)]
 pub async fn run_hls_download(
     network: Arc<NetworkManager>,
@@ -1116,16 +1115,17 @@ pub async fn run_hls_download(
         0
     };
 
-    // Cap HLS parallel workers at 12 (anti-tarpit ceiling) and start smoothly at min(max_workers, 6)
+    // Honor the user's full configured connections (1..=32): start directly at min(max_conns, 16)
+    // and ramp smoothly up to max_conns (up to 32) on fast completions; floor at min(max_conns, 4).
     let max_workers = max_connections
-        .clamp(1, HLS_MAX_CONCURRENCY as u8)
-        .min(total_jobs.min(HLS_MAX_CONCURRENCY) as u8)
+        .clamp(1, MAX_CONNECTIONS)
+        .min(total_jobs.min(MAX_CONNECTIONS as usize) as u8)
         .max(1);
-    let initial_concurrency = (max_workers as usize).min(HLS_INITIAL_CONCURRENCY).max(1);
-    let min_concurrency = (max_workers as usize).min(HLS_MIN_CONCURRENCY).max(1);
+    let initial_concurrency = (max_workers as usize).min(HLS_INITIAL_START_CAP).max(1);
+    let min_concurrency = (max_workers as usize).min(HLS_MIN_CONCURRENCY_FLOOR).max(1);
 
     info!(
-        "HLS playlist ready: {} segments (+init={}), duration={:.1}s, fmp4={}, aimd_workers={initial_concurrency}..={max_workers}",
+        "HLS playlist ready: {} segments (+init={}), duration={:.1}s, fmp4={}, multisocket_workers={initial_concurrency}..={max_workers} (floor={min_concurrency})",
         media_playlist.segments.len(),
         media_playlist.init_segment.is_some(),
         media_playlist.total_duration_secs,
@@ -1134,6 +1134,7 @@ pub async fn run_hls_download(
     progress.on_playlist_ready(total_jobs, estimated_bytes, max_workers);
 
     let aimd = AdaptiveConcurrency::new(initial_concurrency, min_concurrency, max_workers as usize);
+    let use_http2_fallback = Arc::new(AtomicBool::new(false));
     let jobs_arc = Arc::new(jobs);
 
     // Shared work queue enabling non-blocking retry re-queuing (zero worker pinning on slow retries)
@@ -1152,8 +1153,8 @@ pub async fn run_hls_download(
 
     // Writer drains immediately without blocking workers (out-of-order segments spill to temp spool
     // files once RAM staging exceeds 8 MiB -> zero head-of-line blocking!).
-    let (tx, mut rx) = mpsc::channel::<(usize, u8, Vec<u8>)>(32);
-    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut rx) = mpsc::channel::<(usize, u8, Vec<u8>)>(64);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>(64);
     let recycle_rx = Arc::new(tokio::sync::Mutex::new(recycle_rx));
 
     let writer_file = Arc::clone(&file_handle);
@@ -1372,7 +1373,7 @@ pub async fn run_hls_download(
         Ok::<u64, HlsError>(disk_offset)
     });
 
-    // Spawn parallel HLS segment workers governed by AIMD concurrency and shared work queue
+    // Spawn parallel HLS segment workers using independent HTTP/1.1 TCP sockets
     let shared_error: Arc<Mutex<Option<HlsError>>> = Arc::new(Mutex::new(None));
     let mut worker_handles = Vec::with_capacity(max_workers as usize);
 
@@ -1382,6 +1383,7 @@ pub async fn run_hls_download(
         let w_headers = custom_headers.clone();
         let w_jobs = Arc::clone(&jobs_arc);
         let w_aimd = Arc::clone(&aimd);
+        let w_http2_fallback = Arc::clone(&use_http2_fallback);
         let w_queue = Arc::clone(&work_queue);
         let w_remaining = Arc::clone(&remaining_unfinished);
         let w_fetched = Arc::clone(&fetched_segments);
@@ -1404,7 +1406,7 @@ pub async fn run_hls_download(
                     return;
                 }
 
-                // Wait until ready work exists (or all segments finished) BEFORE taking an AIMD permit
+                // Wait until ready work exists (or all segments finished) BEFORE taking a permit
                 loop {
                     let _ = w_queue_wake_rx.borrow_and_update();
                     if *w_cancel.borrow() || *w_abort.borrow() {
@@ -1437,7 +1439,6 @@ pub async fn run_hls_download(
                     }
                 }
 
-                // Wait for AIMD permit before starting network I/O (respects live anti-tarpit cap)
                 let Some(permit) = w_aimd.acquire(&mut w_cancel, &mut w_abort).await else {
                     w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
                     return;
@@ -1467,6 +1468,7 @@ pub async fn run_hls_download(
                     job,
                     attempt,
                     worker_idx,
+                    w_http2_fallback.load(Ordering::Acquire),
                     &mut scratch,
                     &w_progress,
                     &mut w_cancel,
@@ -1475,7 +1477,7 @@ pub async fn run_hls_download(
                 .await;
                 let elapsed = started.elapsed();
 
-                // Drop AIMD permit immediately after network transfer finishes
+                // Drop concurrency permit immediately after network transfer finishes
                 drop(permit);
 
                 match attempt_res {
@@ -1501,9 +1503,13 @@ pub async fn run_hls_download(
                     }
                     Err(SegmentAttemptError::Retryable {
                         err,
-                        is_congestion,
+                        rate_limit_status,
+                        force_http2_fallback,
                         bytes_counted,
                     }) => {
+                        if force_http2_fallback {
+                            w_http2_fallback.store(true, Ordering::Release);
+                        }
                         // Reuse scratch allocation on next iteration
                         if scratch.capacity() <= MAX_RECYCLED_BUF_CAP {
                             scratch.clear();
@@ -1513,8 +1519,9 @@ pub async fn run_hls_download(
                             w_progress.on_worker_bytes_rollback(worker_idx, bytes_counted);
                         }
                         let err_str = err.to_string();
-                        if is_congestion {
-                            w_aimd.on_congestion(&err_str);
+                        // ONLY reduce concurrency on explicit server rate-limiting (HTTP 429/503/509)
+                        if let Some(code) = rate_limit_status {
+                            w_aimd.on_explicit_rate_limit(code);
                         }
                         let next_attempt = attempt + 1;
                         warn!(
@@ -1635,6 +1642,7 @@ async fn fetch_hls_segment_once(
     job: &HlsFetchJob,
     attempt: u32,
     worker_idx: u8,
+    use_http2_fallback: bool,
     scratch_buf: &mut Vec<u8>,
     progress: &Arc<dyn HlsProgressSink>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -1649,10 +1657,21 @@ async fn fetch_hls_segment_once(
         format!("bytes={}-{end}", br.offset)
     });
 
-    let client = hls_client_for_url(network, &job.url).map_err(|err| SegmentAttemptError::Fatal {
-        err,
+    // Primary path: True Multi-Socket HTTP/1.1 client so every worker opens an independent TCP socket.
+    // Retry path (`attempt > 0`): Zero-pool fresh TCP connection (`fresh_single_socket_client` +
+    // `Connection: close`) so a timed-out or tarpitted socket is never reused.
+    let client = if use_http2_fallback {
+        network.client_for_url(&job.url)
+    } else if attempt > 0 {
+        network.fresh_single_socket_client(&job.url)
+    } else {
+        network.multisocket_http1_client(&job.url)
+    }
+    .map_err(|err| SegmentAttemptError::Fatal {
+        err: HlsError::Network(err),
         bytes_counted: 0,
     })?;
+
     let mut headers = network.build_request_headers(
         &job.url,
         settings,
@@ -1660,31 +1679,41 @@ async fn fetch_hls_segment_once(
         range_spec.as_deref(),
     );
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    if attempt > 0 && !use_http2_fallback {
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
 
+    let connect_timeout_secs = if settings.orbot_enabled {
+        40
+    } else {
+        HLS_CONNECT_TIMEOUT_SECS
+    };
     let send_fut = client.get(&job.url).headers(headers).send();
     let resp_res = tokio::select! {
         _ = cancel_rx.changed() => return Err(SegmentAttemptError::Cancelled { bytes_counted: 0 }),
         _ = abort_rx.changed() => return Err(SegmentAttemptError::Cancelled { bytes_counted: 0 }),
-        r = tokio::time::timeout(Duration::from_secs(HLS_CONNECT_TIMEOUT_SECS), send_fut) => r,
+        r = tokio::time::timeout(Duration::from_secs(connect_timeout_secs), send_fut) => r,
     };
 
     let mut resp = match resp_res {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
-            let is_congestion = err.is_timeout();
             return Err(SegmentAttemptError::Retryable {
                 err: HlsError::Http(err),
-                is_congestion,
+                rate_limit_status: None,
+                force_http2_fallback: false,
                 bytes_counted: 0,
             });
         }
         Err(_) => {
+            // Never slash concurrency on transient connect timeout — retry on a fresh TCP socket
             return Err(SegmentAttemptError::Retryable {
                 err: HlsError::InvalidPlaylist(format!(
-                    "Connect timeout ({HLS_CONNECT_TIMEOUT_SECS}s) on segment #{}",
+                    "Connect timeout ({connect_timeout_secs}s) on segment #{}",
                     job.seq
                 )),
-                is_congestion: true,
+                rate_limit_status: None,
+                force_http2_fallback: false,
                 bytes_counted: 0,
             });
         }
@@ -1693,6 +1722,15 @@ async fn fetch_hls_segment_once(
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();
+        // If server explicitly refuses HTTP/1.1, switch seamlessly to HTTP/2 + HTTP/3 client
+        if !use_http2_fallback && matches!(code, 426 | 505) {
+            return Err(SegmentAttemptError::Retryable {
+                err: HlsError::HttpStatus(code),
+                rate_limit_status: None,
+                force_http2_fallback: true,
+                bytes_counted: 0,
+            });
+        }
         // Fail fast on permanent client errors after 1 transient edge retry
         if (code == 403 || code == 404 || code == 410) && attempt >= 1 {
             return Err(SegmentAttemptError::Fatal {
@@ -1700,9 +1738,15 @@ async fn fetch_hls_segment_once(
                 bytes_counted: 0,
             });
         }
+        let rate_limit = if matches!(code, 429 | 503 | 509) {
+            Some(code)
+        } else {
+            None
+        };
         return Err(SegmentAttemptError::Retryable {
             err: HlsError::HttpStatus(code),
-            is_congestion: code == 429 || code == 503,
+            rate_limit_status: rate_limit,
+            force_http2_fallback: false,
             bytes_counted: 0,
         });
     }
@@ -1716,6 +1760,11 @@ async fn fetch_hls_segment_once(
         }
     }
 
+    let idle_timeout_secs = if settings.orbot_enabled {
+        40
+    } else {
+        HLS_CHUNK_IDLE_TIMEOUT_SECS
+    };
     let mut bytes_counted: u64 = 0;
 
     loop {
@@ -1727,7 +1776,7 @@ async fn fetch_hls_segment_once(
                 return Err(SegmentAttemptError::Cancelled { bytes_counted });
             }
             c = tokio::time::timeout(
-                Duration::from_secs(HLS_CHUNK_IDLE_TIMEOUT_SECS),
+                Duration::from_secs(idle_timeout_secs),
                 resp.chunk(),
             ) => c,
         };
@@ -1753,21 +1802,23 @@ async fn fetch_hls_segment_once(
             }
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(err)) => {
-                let is_congestion = err.is_timeout();
                 return Err(SegmentAttemptError::Retryable {
                     err: HlsError::Http(err),
-                    is_congestion,
+                    rate_limit_status: None,
+                    force_http2_fallback: false,
                     bytes_counted,
                 });
             }
             Err(_) => {
-                // Fast 8-second idle stall detection: drop socket immediately & re-queue
+                // 15-second idle timeout (40s on Orbot): drop stalled socket & retry on a fresh
+                // TCP socket WITHOUT slashing concurrency so jitter never triggers a death spiral.
                 return Err(SegmentAttemptError::Retryable {
                     err: HlsError::InvalidPlaylist(format!(
-                        "Idle stall timeout ({HLS_CHUNK_IDLE_TIMEOUT_SECS}s) reading segment #{}",
+                        "Idle stall timeout ({idle_timeout_secs}s) reading segment #{}",
                         job.seq
                     )),
-                    is_congestion: true,
+                    rate_limit_status: None,
+                    force_http2_fallback: false,
                     bytes_counted,
                 });
             }

@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE,
+    HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONNECTION, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
 };
 use reqwest::{Response, StatusCode};
 use thiserror::Error;
@@ -25,7 +25,9 @@ use crate::integrity_engine::{
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::media_fetcher::{
-    is_googlevideo_url, sanitize_youtube_stream_headers, MediaFetcher,
+    append_pot_if_missing, is_googlevideo_url, is_mobile_googlevideo_url,
+    is_youtube_audio_stream_url, sanitize_youtube_stream_headers, set_gvs_range_query,
+    strip_gvs_transient_params, MediaFetcher, YouTubeFallbackStream,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, ChecksumAlgorithm, DownloadProtocol,
@@ -52,11 +54,35 @@ const SQLITE_CHECKPOINT_TICKS: u32 = 3;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
-/// YouTube GVS tuning: 64 KiB GET range probe (never HEAD), 4 MiB max per-request range slice,
-/// and conservative connection cap to prevent anti-bot 403 throttling.
+/// YouTube GVS tuning:
+/// - 64 KiB `&range=0-65535` query probe (NEVER HEAD, NEVER HTTP `Range:` header)
+/// - <= 9 MiB max per-request `&range=start-end` slice (`9_437_184` bytes)
+/// - Conservative concurrency cap (max 4 video / max 2 audio) with work-stealing disabled on GVS
 const GVS_PROBE_RANGE_END: u64 = 65_535;
-const GVS_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-const GVS_MAX_CONNECTIONS: u8 = 4;
+const YT_MAX_CHUNK_BYTES: u64 = 9 * 1024 * 1024; // 9,437,184 bytes (9 MiB)
+const YT_VIDEO_MAX_CONNECTIONS: u8 = 4;
+const YT_AUDIO_MAX_CONNECTIONS: u8 = 2;
+
+/// Returns the conservative concurrency cap for `googlevideo.com` URLs (4 video / 2 audio).
+pub fn gvs_connection_cap(url: &str) -> u8 {
+    if is_youtube_audio_stream_url(url) {
+        YT_AUDIO_MAX_CONNECTIONS
+    } else {
+        YT_VIDEO_MAX_CONNECTIONS
+    }
+}
+
+enum GvsFallbackOutcome {
+    Completed,
+    Cancelled,
+    PromotedToHls,
+}
+
+enum GvsAttemptOutcome {
+    Done,
+    Cancelled,
+    Forbidden403,
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -226,7 +252,6 @@ struct TaskState {
     probe_headers: RwLock<Option<ProbeIntegrityHeaders>>,
     integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
     source_video_id: RwLock<Option<String>>,
-    use_gvs_query_range: AtomicBool,
     total_downloaded: AtomicU64,
     estimated_total_bytes: AtomicU64,
     aggregate_speed_bps: AtomicU64,
@@ -258,7 +283,6 @@ impl TaskState {
             probe_headers: RwLock::new(None),
             integrity_engine: RwLock::new(None),
             source_video_id: RwLock::new(source_video_id),
-            use_gvs_query_range: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             estimated_total_bytes: AtomicU64::new(total),
             aggregate_speed_bps: AtomicU64::new(0),
@@ -387,6 +411,12 @@ impl SegmentEngine {
         );
 
         let url_trimmed = req.url.trim();
+        let is_gvs = is_googlevideo_url(url_trimmed);
+        let clean_url = if is_gvs {
+            strip_gvs_transient_params(url_trimmed)
+        } else {
+            url_trimmed.to_string()
+        };
         let mut file_name = req
             .file_name
             .filter(|n| !n.trim().is_empty())
@@ -406,13 +436,16 @@ impl SegmentEngine {
         let (resolved_dir, used_fallback) = self.resolve_writable_dir(&preferred_dir)?;
         let final_path = join_download_path(&resolved_dir, &file_name);
 
-        let max_conns = req
+        let mut max_conns = req
             .max_connections
             .unwrap_or(settings_snap.default_connections)
             .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+        if is_gvs {
+            max_conns = max_conns.min(gvs_connection_cap(&clean_url)).max(1);
+        }
 
-        let sanitized_headers = if is_googlevideo_url(url_trimmed) {
-            sanitize_youtube_stream_headers(url_trimmed, &req.custom_headers)
+        let sanitized_headers = if is_gvs {
+            sanitize_youtube_stream_headers(&clean_url, &req.custom_headers)
         } else {
             req.custom_headers
         };
@@ -440,13 +473,13 @@ impl SegmentEngine {
             max_conns,
             used_fallback,
             final_path,
-            url_trimmed
+            clean_url
         );
 
         let task = DownloadTask {
             id: id.clone(),
             name: file_name.clone(),
-            url: url_trimmed.to_string(),
+            url: clean_url,
             final_path,
             protocol: effective_protocol,
             status: DownloadStatus::Downloading,
@@ -627,6 +660,45 @@ impl SegmentEngine {
             }
         }
         self.storage.delete_task(task_id)?;
+        crate::bump_state_version();
+        Ok(())
+    }
+
+    /// Immediately cancels active workers on `task_id` and marks it `Failed` (if not already
+    /// `Completed` or `Failed`) so an adaptive sibling track never keeps downloading orphaned
+    /// `.video.part` / `.audio.part` bytes after its paired track fails.
+    pub fn cancel_and_fail_task(&self, task_id: &str, reason: &str) -> Result<(), EngineError> {
+        let Some(entry) = self.tasks.get(task_id) else {
+            return Ok(());
+        };
+        let state = Arc::clone(entry.value());
+
+        if let Some(tx) = state.cancel_tx.lock().as_ref() {
+            let _ = tx.send(true);
+        }
+
+        let snap = {
+            let mut task = state.task.write();
+            if matches!(task.status, DownloadStatus::Completed | DownloadStatus::Failed) {
+                return Ok(());
+            }
+            task.status = DownloadStatus::Failed;
+            task.error_message = Some(reason.to_string());
+            state.aggregate_speed_bps.store(0, Ordering::Release);
+            let dur = state.current_duration_secs();
+            state.base_duration_secs.store(dur, Ordering::Release);
+            *state.started_at.write() = None;
+            task.duration_secs = dur;
+            task.speed_bps = 0;
+            task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
+            let slots = state.slots.read();
+            if !slots.is_empty() {
+                task.segments = slots.iter().map(|s| s.snapshot()).collect();
+            }
+            task.clone()
+        };
+
+        let _ = self.storage.update_existing_task(&snap);
         crate::bump_state_version();
         Ok(())
     }
@@ -996,15 +1068,22 @@ impl SegmentEngine {
         }
 
         let settings = self.settings.read().clone();
-        let mut active_url = initial_task.url.clone();
+        let mut active_url = if is_googlevideo_url(&initial_task.url) {
+            strip_gvs_transient_params(&initial_task.url)
+        } else {
+            initial_task.url.clone()
+        };
         let mut active_headers = if is_googlevideo_url(&active_url) {
             sanitize_youtube_stream_headers(&active_url, &initial_task.custom_headers)
         } else {
             initial_task.custom_headers.clone()
         };
 
-        if is_googlevideo_url(&active_url) && active_headers != initial_task.custom_headers {
+        if is_googlevideo_url(&active_url)
+            && (active_url != initial_task.url || active_headers != initial_task.custom_headers)
+        {
             let mut task = state.task.write();
+            task.url = active_url.clone();
             task.custom_headers = active_headers.clone();
             let _ = self.storage.update_existing_task(&task);
         }
@@ -1026,34 +1105,37 @@ impl SegmentEngine {
                 slot_count,
             )
         } else {
+            let is_yt_task = is_googlevideo_url(&active_url)
+                || initial_task.protocol == DownloadProtocol::YouTube;
+            let mut used_gvs_query_range = is_googlevideo_url(&active_url);
+            let mut gvs_plain_full_get = false;
+
+            // For googlevideo.com: ALWAYS probe with native `&range=0-65535` query parameter
+            // and OMIT the HTTP `Range:` header!
             let mut resp = self
                 .send_initial_probe(&active_url, &settings, &active_headers, false)
                 .await?;
-            let mut used_gvs_query_range = false;
 
-            let is_yt_task = is_googlevideo_url(&active_url)
-                || initial_task.protocol == DownloadProtocol::YouTube;
-
-            // YouTube GVS 403 / Range self-healing ladder:
-            // 1. Clean headers + `&range=0-65535` query range (no HTTP Range header)
-            // 2. Fallback to browser-sniffed PO-token stream or fresh IOS `hlsManifestUrl` / multi-client stream
+            // Initial probe YouTube GVS 403 self-healing ladder:
+            // 1. Plain continuous full-stream GET without `&range=` and without `Range:` header
+            // 2. Live WebView sniffed stream / `pot=` refresh / InnerTube HLS or client refresh
             if is_yt_task && !resp.status().is_success() {
                 let first_status = resp.status().as_u16();
                 warn!(
-                    "Task {} initial YouTube probe HTTP {} for {}; trying clean &range=0-{} fallback",
-                    initial_task.id, first_status, active_url, GVS_PROBE_RANGE_END
+                    "Task {} initial YouTube &range=0-{} probe HTTP {} for {}; trying plain GET without range=",
+                    initial_task.id, GVS_PROBE_RANGE_END, first_status, active_url
                 );
                 if matches!(first_status, 400 | 403 | 416) {
-                    if let Ok(q_resp) = self
+                    if let Ok(plain_resp) = self
                         .send_initial_probe(&active_url, &settings, &active_headers, true)
                         .await
                     {
-                        if q_resp.status().is_success() {
-                            resp = q_resp;
-                            used_gvs_query_range = true;
-                            state.use_gvs_query_range.store(true, Ordering::Release);
+                        if plain_resp.status().is_success() {
+                            resp = plain_resp;
+                            used_gvs_query_range = false;
+                            gvs_plain_full_get = true;
                             info!(
-                                "Task {} YouTube GVS &range= query probe succeeded (HTTP {})",
+                                "Task {} YouTube plain full-stream GET succeeded (HTTP {})",
                                 initial_task.id,
                                 resp.status().as_u16()
                             );
@@ -1063,11 +1145,22 @@ impl SegmentEngine {
 
                 if !resp.status().is_success() {
                     let known_vid = state.source_video_id.read().clone();
-                    if let Some(fallback) = self
-                        .media_fetcher
-                        .resolve_youtube_403_fallback(&active_url, known_vid.as_deref(), &settings)
+                    let is_audio = is_youtube_audio_stream_url(&active_url);
+
+                    // Try live WebView sniffed stream -> live WebView pot= attach -> full InnerTube/HLS fallback
+                    let fallback_opt = self
+                        .resolve_gvs_level3_candidate(
+                            &active_url,
+                            &active_headers,
+                            known_vid.as_deref(),
+                            is_audio,
+                            &settings,
+                        )
                         .await
-                    {
+                        .into_iter()
+                        .next();
+
+                    if let Some(fallback) = fallback_opt {
                         info!(
                             "Task {} YouTube HTTP {} self-healed via {} (hls={})",
                             initial_task.id,
@@ -1076,34 +1169,11 @@ impl SegmentEngine {
                             fallback.is_hls
                         );
                         if fallback.is_hls {
-                            {
-                                let mut task = state.task.write();
-                                task.protocol = DownloadProtocol::Hls;
-                                task.url = fallback.url;
-                                task.custom_headers = fallback.headers;
-                                task.error_message = None;
-                                // Strip adaptive `.video.part` suffix so HLS saves a directly playable file
-                                let cleaned_base = task
-                                    .name
-                                    .strip_suffix(".video.part")
-                                    .unwrap_or(&task.name)
-                                    .to_string();
-                                let norm_name = normalize_hls_filename(&cleaned_base);
-                                if let Some(parent) = Path::new(&task.final_path).parent() {
-                                    task.final_path =
-                                        join_download_path(&parent.to_string_lossy(), &norm_name);
-                                }
-                                task.name = norm_name.clone();
-                                if let Some(first_file) = task.files.first_mut() {
-                                    first_file.relative_path = norm_name;
-                                }
-                                let _ = self.storage.update_existing_task(&task);
-                            }
-                            crate::bump_state_version();
+                            self.promote_task_to_hls(&state, fallback.url, fallback.headers);
                             drop(resp);
                             return self.run_hls_task(state, cancel_rx).await;
                         } else {
-                            active_url = fallback.url;
+                            active_url = strip_gvs_transient_params(&fallback.url);
                             active_headers = if is_googlevideo_url(&active_url) {
                                 sanitize_youtube_stream_headers(&active_url, &fallback.headers)
                             } else {
@@ -1117,15 +1187,16 @@ impl SegmentEngine {
                                 let _ = self.storage.update_existing_task(&task);
                             }
                             crate::bump_state_version();
-                            state.use_gvs_query_range.store(false, Ordering::Release);
-                            used_gvs_query_range = false;
+                            used_gvs_query_range = is_googlevideo_url(&active_url);
+                            gvs_plain_full_get = false;
+
                             resp = self
                                 .send_initial_probe(&active_url, &settings, &active_headers, false)
                                 .await?;
                             if is_googlevideo_url(&active_url)
                                 && matches!(resp.status().as_u16(), 400 | 403 | 416)
                             {
-                                if let Ok(q_resp) = self
+                                if let Ok(plain_resp) = self
                                     .send_initial_probe(
                                         &active_url,
                                         &settings,
@@ -1134,10 +1205,10 @@ impl SegmentEngine {
                                     )
                                     .await
                                 {
-                                    if q_resp.status().is_success() {
-                                        resp = q_resp;
-                                        used_gvs_query_range = true;
-                                        state.use_gvs_query_range.store(true, Ordering::Release);
+                                    if plain_resp.status().is_success() {
+                                        resp = plain_resp;
+                                        used_gvs_query_range = false;
+                                        gvs_plain_full_get = true;
                                     }
                                 }
                             }
@@ -1148,10 +1219,12 @@ impl SegmentEngine {
 
             let status = resp.status();
             info!(
-                "Task {} initial probe HTTP {} for {}",
+                "Task {} initial probe HTTP {} for {} (gvs_query_range={}, plain_get={})",
                 initial_task.id,
                 status.as_u16(),
-                active_url
+                active_url,
+                used_gvs_query_range,
+                gvs_plain_full_get
             );
             if !status.is_success() {
                 error!(
@@ -1177,20 +1250,9 @@ impl SegmentEngine {
                     "Task {} detected HLS Content-Type '{}'; switching to native Rust HLS downloader",
                     initial_task.id, resp_ct
                 );
-                {
-                    let mut task = state.task.write();
-                    task.protocol = DownloadProtocol::Hls;
-                    let norm_name = normalize_hls_filename(&task.name);
-                    if let Some(parent) = Path::new(&task.final_path).parent() {
-                        task.final_path =
-                            join_download_path(&parent.to_string_lossy(), &norm_name);
-                    }
-                    task.name = norm_name.clone();
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.relative_path = norm_name;
-                    }
-                    let _ = self.storage.update_existing_task(&task);
-                }
+                let cur_url = active_url.clone();
+                let cur_hdrs = active_headers.clone();
+                self.promote_task_to_hls(&state, cur_url, cur_hdrs);
                 drop(resp);
                 return self.run_hls_task(state, cancel_rx).await;
             }
@@ -1202,7 +1264,12 @@ impl SegmentEngine {
                     if probe.total_bytes == 0 || (used_gvs_query_range && clen > probe.total_bytes) {
                         probe.total_bytes = clen;
                     }
-                    probe.supports_range = true;
+                    if !gvs_plain_full_get {
+                        probe.supports_range = true;
+                    }
+                }
+                if gvs_plain_full_get {
+                    probe.supports_range = false;
                 }
             }
 
@@ -1226,7 +1293,7 @@ impl SegmentEngine {
                 let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
                 let mut conns = configured.min(max_by_size.min(MAX_CONNECTIONS as u64) as u8);
                 if is_gvs {
-                    conns = conns.min(GVS_MAX_CONNECTIONS).max(1);
+                    conns = conns.min(gvs_connection_cap(&active_url)).max(1);
                 }
                 conns
             } else {
@@ -1250,9 +1317,9 @@ impl SegmentEngine {
                 .store(probe.total_bytes, Ordering::Relaxed);
             crate::bump_state_version();
 
-            if is_gvs && (probe.supports_range || used_gvs_query_range) {
+            if is_gvs && !gvs_plain_full_get && (probe.supports_range || used_gvs_query_range) {
                 // Drain the <=64 KiB GVS probe body so the pooled keep-alive socket is recycled
-                // cleanly, and let Slot 0 start at byte 0 with 4 MiB GVS chunk slicing.
+                // cleanly, and let Slot 0 start at byte 0 with <= 9 MiB GVS `&range=` slicing.
                 let _ = resp.bytes().await;
             } else {
                 initial_response_for_seg0 = Some(resp);
@@ -1353,7 +1420,25 @@ impl SegmentEngine {
             }
         });
 
-        // Spawn concurrent segment workers (1..=32) with work-stealing dynamic splitting
+        // Spawn concurrent segment workers (1..=32 for HTTP; capped 4 video / 2 audio for YouTube GVS)
+        // with a scoped phase cancel channel so any mid-download GVS HTTP 403 immediately pauses
+        // sibling workers and escalates into the non-fatal 3-level fallback ladder.
+        let (phase_cancel_tx, phase_cancel_rx) = watch::channel(*cancel_rx.borrow());
+        let gvs_403_triggered = Arc::new(AtomicBool::new(false));
+        let forward_tx = phase_cancel_tx.clone();
+        let mut user_cancel_fwd = cancel_rx.clone();
+        let cancel_bridge = tokio::spawn(async move {
+            loop {
+                if *user_cancel_fwd.borrow() {
+                    let _ = forward_tx.send(true);
+                    break;
+                }
+                if user_cancel_fwd.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut join_handles = Vec::with_capacity(slots.len());
         let mut seg0_response = initial_response_for_seg0;
 
@@ -1363,7 +1448,8 @@ impl SegmentEngine {
             let worker_file = Arc::clone(&file_handle);
             let worker_slot = Arc::clone(slot);
             let worker_integrity = Arc::clone(&integrity_engine);
-            let worker_cancel = cancel_rx.clone();
+            let worker_cancel = phase_cancel_rx.clone();
+            let worker_403_hook = Some((Arc::clone(&gvs_403_triggered), phase_cancel_tx.clone()));
             let initial_resp = if idx == 0 { seg0_response.take() } else { None };
 
             join_handles.push(tokio::spawn(async move {
@@ -1374,6 +1460,7 @@ impl SegmentEngine {
                         worker_slot,
                         worker_integrity,
                         worker_cancel,
+                        worker_403_hook,
                         initial_resp,
                         supports_range,
                     )
@@ -1397,12 +1484,49 @@ impl SegmentEngine {
                 }
             }
         }
+        cancel_bridge.abort();
+
+        // Non-fatal YouTube GVS HTTP 403 3-level fallback ladder:
+        // Level 1: Single-connection sequential <= 9 MiB `&range=` loop from current saved offset
+        // Level 2: Single continuous full-stream GET without `range=` param or `Range:` header
+        // Level 3: Live WebView sniffed stream / `pot=` refresh / HLS fallback -> retry cleanly
+        let mut gvs_promoted_to_hls = false;
+        if gvs_403_triggered.load(Ordering::Acquire) && !*cancel_rx.borrow() {
+            first_error = None;
+            match self
+                .run_gvs_403_fallback_ladder(
+                    &state,
+                    &file_handle,
+                    &integrity_engine,
+                    &mut active_url,
+                    &mut active_headers,
+                    total_bytes,
+                    &settings,
+                    &cancel_rx,
+                )
+                .await
+            {
+                Ok(GvsFallbackOutcome::Completed) => {}
+                Ok(GvsFallbackOutcome::Cancelled) => {}
+                Ok(GvsFallbackOutcome::PromotedToHls) => {
+                    gvs_promoted_to_hls = true;
+                }
+                Err(err) => {
+                    first_error = Some(err);
+                }
+            }
+        }
 
         let _ = checkpoint_stop_tx.send(true);
         let _ = cp_handle.await;
 
         let _ = file_handle.fsync();
         self.record_telemetry_tick(&state, 1000, true);
+
+        if gvs_promoted_to_hls {
+            let _ = file_handle.close();
+            return self.run_hls_task(state, cancel_rx).await;
+        }
 
         if *cancel_rx.borrow() {
             let _ = file_handle.close();
@@ -1450,6 +1574,7 @@ impl SegmentEngine {
                         Arc::clone(repair_slot),
                         Arc::clone(&integrity_engine),
                         cancel_rx.clone(),
+                        None,
                         None,
                         supports_range,
                     )
@@ -1697,6 +1822,612 @@ impl SegmentEngine {
         Ok(())
     }
 
+    fn promote_task_to_hls(
+        &self,
+        state: &TaskState,
+        hls_url: String,
+        hls_headers: HashMap<String, String>,
+    ) {
+        {
+            let mut task = state.task.write();
+            task.protocol = DownloadProtocol::Hls;
+            task.url = hls_url;
+            task.custom_headers = hls_headers;
+            task.error_message = None;
+            let cleaned_base = task
+                .name
+                .strip_suffix(".video.part")
+                .unwrap_or(&task.name)
+                .to_string();
+            let norm_name = normalize_hls_filename(&cleaned_base);
+            if let Some(parent) = Path::new(&task.final_path).parent() {
+                task.final_path = join_download_path(&parent.to_string_lossy(), &norm_name);
+            }
+            task.name = norm_name.clone();
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.relative_path = norm_name;
+            }
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+    }
+
+    async fn resolve_gvs_level3_candidate(
+        &self,
+        active_url: &str,
+        active_headers: &HashMap<String, String>,
+        known_video_id: Option<&str>,
+        is_audio: bool,
+        settings: &AppSettings,
+    ) -> Vec<YouTubeFallbackStream> {
+        let mut candidates: Vec<YouTubeFallbackStream> = Vec::new();
+        let mut seen_urls: Vec<String> = Vec::new();
+
+        // 3a. Live WebView-sniffed googlevideo.com stream (zero network round-trip)
+        if let Some(wv) = self.media_fetcher.get_webview_fallback_stream(
+            known_video_id,
+            is_audio,
+            Some(active_url),
+        ) {
+            seen_urls.push(wv.url.clone());
+            candidates.push(wv);
+        }
+
+        // 3b. Attach live WebView `pot=` token directly onto current stream URL if missing
+        if !active_url.contains("pot=") {
+            if let Some((pot, session_hdrs)) = self
+                .media_fetcher
+                .get_webview_session_pot(known_video_id, Some(active_url))
+            {
+                let base_clean = strip_gvs_transient_params(active_url);
+                let pot_url = append_pot_if_missing(&base_clean, Some(&pot));
+                if !seen_urls.iter().any(|u| u == &pot_url) {
+                    let mut merged_hdrs = active_headers.clone();
+                    if !is_mobile_googlevideo_url(&pot_url) {
+                        for (k, v) in session_hdrs {
+                            merged_hdrs.entry(k).or_insert(v);
+                        }
+                    }
+                    let clean_hdrs = sanitize_youtube_stream_headers(&pot_url, &merged_hdrs);
+                    seen_urls.push(pot_url.clone());
+                    candidates.push(YouTubeFallbackStream {
+                        url: pot_url,
+                        protocol: DownloadProtocol::YouTube,
+                        headers: clean_hdrs,
+                        is_hls: false,
+                        description: "Live WebView pot= token attached to stream".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 3c. Cached/fresh InnerTube HLS manifest or alternate client stream fallback
+        if let Some(fb) = self
+            .media_fetcher
+            .resolve_youtube_403_fallback(active_url, known_video_id, settings)
+            .await
+        {
+            if !seen_urls.iter().any(|u| u == &fb.url) {
+                candidates.push(fb);
+            }
+        }
+
+        candidates
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gvs_403_fallback_ladder(
+        &self,
+        state: &Arc<TaskState>,
+        file: &Arc<NativeFileHandle>,
+        integrity: &Arc<IntegrityEngine>,
+        active_url: &mut String,
+        active_headers: &mut HashMap<String, String>,
+        initial_total_bytes: u64,
+        settings: &AppSettings,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<GvsFallbackOutcome, EngineError> {
+        let task_id = state.task.read().id.clone();
+        let mut current_total = initial_total_bytes;
+
+        // Fallback Level 1: Drop to 1 connection, download remaining spans sequentially in <= 9 MiB `&range=` slices
+        info!(
+            "Task {} GVS 403 Fallback Level 1: single-connection sequential <=9MiB &range= loop",
+            task_id
+        );
+        match self
+            .run_gvs_level1_sequential_ranged(
+                state,
+                file,
+                integrity,
+                active_url,
+                active_headers,
+                current_total,
+                settings,
+                cancel_rx,
+                false,
+            )
+            .await?
+        {
+            GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
+            GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+            GvsAttemptOutcome::Forbidden403 => {}
+        }
+
+        // Fallback Level 2: Single continuous full-stream GET without `range=` param and without `Range:` header
+        info!(
+            "Task {} GVS 403 Fallback Level 2: single continuous plain GET without range=",
+            task_id
+        );
+        match self
+            .run_gvs_level2_plain_full_get(
+                state,
+                file,
+                integrity,
+                active_url,
+                active_headers,
+                &mut current_total,
+                settings,
+                cancel_rx,
+            )
+            .await?
+        {
+            GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
+            GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+            GvsAttemptOutcome::Forbidden403 => {}
+        }
+
+        // Fallback Level 3: Live WebView sniffed stream / `pot=` refresh / InnerTube HLS fallback
+        info!(
+            "Task {} GVS 403 Fallback Level 3: querying live WebView session / pot= / InnerTube fallback",
+            task_id
+        );
+        let known_vid = state.source_video_id.read().clone();
+        let is_audio = is_youtube_audio_stream_url(active_url);
+        let old_itag = parse_gvs_itag(active_url);
+
+        let candidates = self
+            .resolve_gvs_level3_candidate(
+                active_url,
+                active_headers,
+                known_vid.as_deref(),
+                is_audio,
+                settings,
+            )
+            .await;
+
+        for candidate in candidates {
+            if *cancel_rx.borrow() {
+                return Ok(GvsFallbackOutcome::Cancelled);
+            }
+            info!(
+                "Task {} GVS Level 3 trying '{}' (hls={})",
+                task_id, candidate.description, candidate.is_hls
+            );
+            if candidate.is_hls {
+                self.promote_task_to_hls(state, candidate.url, candidate.headers);
+                return Ok(GvsFallbackOutcome::PromotedToHls);
+            }
+
+            let new_url = strip_gvs_transient_params(&candidate.url);
+            let new_headers = sanitize_youtube_stream_headers(&new_url, &candidate.headers);
+            let new_itag = parse_gvs_itag(&new_url);
+            let new_clen = parse_gvs_clen(&new_url).unwrap_or(0);
+            let must_restart_from_zero = new_itag != old_itag
+                || (new_clen > 0 && current_total > 0 && new_clen != current_total);
+
+            if new_clen > 0 && new_clen != current_total {
+                current_total = new_clen;
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(file.path()) {
+                    let _ = f.set_len(new_clen);
+                }
+                state
+                    .estimated_total_bytes
+                    .store(new_clen, Ordering::Relaxed);
+            }
+
+            *active_url = new_url.clone();
+            *active_headers = new_headers.clone();
+            {
+                let mut task = state.task.write();
+                task.url = new_url;
+                task.custom_headers = new_headers;
+                if current_total > 0 {
+                    task.total_bytes = current_total;
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.size_bytes = current_total;
+                    }
+                }
+                task.error_message = None;
+                let _ = self.storage.update_existing_task(&task);
+            }
+            crate::bump_state_version();
+
+            // Retry Level 1 -> Level 2 on the refreshed authenticated stream
+            match self
+                .run_gvs_level1_sequential_ranged(
+                    state,
+                    file,
+                    integrity,
+                    active_url,
+                    active_headers,
+                    current_total,
+                    settings,
+                    cancel_rx,
+                    must_restart_from_zero,
+                )
+                .await?
+            {
+                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
+                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+                GvsAttemptOutcome::Forbidden403 => {}
+            }
+
+            match self
+                .run_gvs_level2_plain_full_get(
+                    state,
+                    file,
+                    integrity,
+                    active_url,
+                    active_headers,
+                    &mut current_total,
+                    settings,
+                    cancel_rx,
+                )
+                .await?
+            {
+                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
+                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+                GvsAttemptOutcome::Forbidden403 => {}
+            }
+        }
+
+        Err(EngineError::InvalidState(
+            "YouTube GVS HTTP 403 persisted after 1-conn &range=, plain GET, and WebView/pot fallback"
+                .into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gvs_level1_sequential_ranged(
+        &self,
+        state: &Arc<TaskState>,
+        file: &Arc<NativeFileHandle>,
+        integrity: &Arc<IntegrityEngine>,
+        active_url: &str,
+        active_headers: &HashMap<String, String>,
+        total_bytes: u64,
+        settings: &AppSettings,
+        cancel_rx: &watch::Receiver<bool>,
+        restart_from_zero: bool,
+    ) -> Result<GvsAttemptOutcome, EngineError> {
+        if total_bytes == 0 {
+            return Ok(GvsAttemptOutcome::Forbidden403);
+        }
+
+        let mut remaining_spans: VecDeque<(u64, u64)> = if restart_from_zero {
+            state.total_downloaded.store(0, Ordering::Release);
+            VecDeque::from([(0, total_bytes - 1)])
+        } else {
+            let slots = state.slots.read();
+            let mut spans: Vec<(u64, u64)> = slots
+                .iter()
+                .filter_map(|s| {
+                    let cur = s.cursor_byte.load(Ordering::Acquire);
+                    let end = s.end_byte.load(Ordering::Acquire);
+                    if end != u64::MAX && cur <= end {
+                        Some((cur, end))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            spans.sort_unstable_by_key(|(start, _)| *start);
+            if spans.is_empty() {
+                if state.total_downloaded.load(Ordering::Acquire) >= total_bytes {
+                    return Ok(GvsAttemptOutcome::Done);
+                }
+                VecDeque::from([(0, total_bytes - 1)])
+            } else {
+                // Merge contiguous spans for cleaner sequential keep-alive fetches
+                let mut merged: VecDeque<(u64, u64)> = VecDeque::with_capacity(spans.len());
+                for (s, e) in spans {
+                    if let Some(last) = merged.back_mut() {
+                        if s <= last.1.saturating_add(1) {
+                            last.1 = last.1.max(e);
+                            continue;
+                        }
+                    }
+                    merged.push_back((s, e));
+                }
+                merged
+            }
+        };
+
+        // Drop UI/task concurrency cleanly to 1 active slot
+        let already_written = state.total_downloaded.load(Ordering::Acquire);
+        let single_slot = Arc::new(WorkerSlot::new(0, 0, total_bytes - 1));
+        single_slot
+            .downloaded_bytes
+            .store(already_written, Ordering::Release);
+        single_slot
+            .cumulative_written_bytes
+            .store(already_written, Ordering::Release);
+        single_slot
+            .last_sample_bytes
+            .store(already_written, Ordering::Release);
+        single_slot.reset_crc32c_tracking(false);
+        *state.slots.write() = vec![Arc::clone(&single_slot)];
+        {
+            let mut task = state.task.write();
+            task.max_connections = 1;
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+
+        let restore_uncompleted_spans =
+            |cur: u64, span_end: u64, rest: &VecDeque<(u64, u64)>| {
+                let mut rebuilt: Vec<Arc<WorkerSlot>> = Vec::with_capacity(rest.len() + 1);
+                let mut idx: u8 = 0;
+                if cur <= span_end {
+                    rebuilt.push(Arc::new(WorkerSlot::new(idx, cur, span_end)));
+                    idx = idx.saturating_add(1);
+                }
+                for &(s, e) in rest {
+                    if s <= e {
+                        rebuilt.push(Arc::new(WorkerSlot::new(idx, s, e)));
+                        idx = idx.saturating_add(1);
+                    }
+                }
+                if !rebuilt.is_empty() {
+                    *state.slots.write() = rebuilt;
+                }
+            };
+
+        let client = self.network.client_for_url(active_url)?;
+        let base_url = strip_gvs_transient_params(active_url);
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+        let mut local_cancel = cancel_rx.clone();
+
+        while let Some((span_start, span_end)) = remaining_spans.pop_front() {
+            let mut cur = span_start;
+            let mut consecutive_stream_errs: u32 = 0;
+            while cur <= span_end {
+                if *local_cancel.borrow() {
+                    single_slot.set_status(SegmentStatus::Idle);
+                    restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                    return Ok(GvsAttemptOutcome::Cancelled);
+                }
+                let chunk_end = span_end.min(cur.saturating_add(YT_MAX_CHUNK_BYTES).saturating_sub(1));
+                single_slot.cursor_byte.store(cur, Ordering::Release);
+                single_slot.end_byte.store(chunk_end, Ordering::Release);
+                single_slot.set_status(SegmentStatus::Connecting);
+
+                let req_url = set_gvs_range_query(&base_url, cur, chunk_end);
+                let headers =
+                    self.build_effective_headers(&req_url, settings, active_headers, None);
+
+                let mut attempt: u32 = 0;
+                loop {
+                    if *local_cancel.borrow() {
+                        single_slot.set_status(SegmentStatus::Idle);
+                        restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                        return Ok(GvsAttemptOutcome::Cancelled);
+                    }
+                    match client.get(&req_url).headers(headers.clone()).send().await {
+                        Ok(resp) => {
+                            let code = resp.status();
+                            if code == StatusCode::FORBIDDEN {
+                                warn!(
+                                    "GVS Level 1 sequential &range={}-{} returned HTTP 403; escalating to Level 2",
+                                    cur, chunk_end
+                                );
+                                restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                return Ok(GvsAttemptOutcome::Forbidden403);
+                            }
+                            if code.is_success() {
+                                single_slot.set_status(SegmentStatus::Active);
+                                let prev_cur = cur;
+                                match self
+                                    .pump_response_stream(
+                                        state,
+                                        file,
+                                        &single_slot,
+                                        integrity,
+                                        &base_url,
+                                        resp,
+                                        chunk_end,
+                                        &mut write_buf,
+                                        &mut local_cancel,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if *local_cancel.borrow() {
+                                            single_slot.set_status(SegmentStatus::Idle);
+                                            let next_cur =
+                                                single_slot.cursor_byte.load(Ordering::Acquire);
+                                            restore_uncompleted_spans(
+                                                next_cur,
+                                                span_end,
+                                                &remaining_spans,
+                                            );
+                                            return Ok(GvsAttemptOutcome::Cancelled);
+                                        }
+                                        cur = single_slot.cursor_byte.load(Ordering::Acquire);
+                                        consecutive_stream_errs = 0;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        cur = single_slot.cursor_byte.load(Ordering::Acquire);
+                                        if cur > prev_cur {
+                                            consecutive_stream_errs = 1;
+                                        } else {
+                                            consecutive_stream_errs += 1;
+                                        }
+                                        single_slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                        single_slot.set_status(SegmentStatus::Retrying);
+                                        if consecutive_stream_errs > 6 {
+                                            restore_uncompleted_spans(
+                                                cur,
+                                                span_end,
+                                                &remaining_spans,
+                                            );
+                                            return Err(err);
+                                        }
+                                        let backoff =
+                                            (250u64 << consecutive_stream_errs.min(5)).min(8_000);
+                                        tokio::select! {
+                                            _ = local_cancel.changed() => {
+                                                restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                                return Ok(GvsAttemptOutcome::Cancelled);
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else if code.is_server_error()
+                                || code == StatusCode::TOO_MANY_REQUESTS
+                                || code == StatusCode::REQUEST_TIMEOUT
+                            {
+                                attempt += 1;
+                                if attempt > 6 {
+                                    restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                    return Err(EngineError::InvalidState(format!(
+                                        "GVS Level 1 transient HTTP {}",
+                                        code.as_u16()
+                                    )));
+                                }
+                                let backoff = (300u64 << attempt.min(5)).min(8_000);
+                                tokio::select! {
+                                    _ = local_cancel.changed() => {
+                                        restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                        return Ok(GvsAttemptOutcome::Cancelled);
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                }
+                            } else {
+                                restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                return Ok(GvsAttemptOutcome::Forbidden403);
+                            }
+                        }
+                        Err(err) => {
+                            attempt += 1;
+                            if attempt > 6 {
+                                restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                return Err(EngineError::Http(err));
+                            }
+                            let backoff = (300u64 << attempt.min(5)).min(8_000);
+                            tokio::select! {
+                                _ = local_cancel.changed() => {
+                                    restore_uncompleted_spans(cur, span_end, &remaining_spans);
+                                    return Ok(GvsAttemptOutcome::Cancelled);
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        single_slot.end_byte.store(total_bytes - 1, Ordering::Release);
+        single_slot.speed_bps.store(0, Ordering::Release);
+        single_slot.set_status(SegmentStatus::Completed);
+        Ok(GvsAttemptOutcome::Done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gvs_level2_plain_full_get(
+        &self,
+        state: &Arc<TaskState>,
+        file: &Arc<NativeFileHandle>,
+        integrity: &Arc<IntegrityEngine>,
+        active_url: &str,
+        active_headers: &HashMap<String, String>,
+        current_total: &mut u64,
+        settings: &AppSettings,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<GvsAttemptOutcome, EngineError> {
+        let mut local_cancel = cancel_rx.clone();
+        if *local_cancel.borrow() {
+            return Ok(GvsAttemptOutcome::Cancelled);
+        }
+
+        let base_url = strip_gvs_transient_params(active_url);
+        let client = self.network.client_for_url(&base_url)?;
+        let headers = self.build_effective_headers(&base_url, settings, active_headers, None);
+
+        let resp = match client.get(&base_url).headers(headers).send().await {
+            Ok(r) => r,
+            Err(err) => return Err(EngineError::Http(err)),
+        };
+
+        let code = resp.status();
+        if code == StatusCode::FORBIDDEN || !code.is_success() {
+            warn!(
+                "GVS Level 2 plain full-stream GET returned HTTP {} for {}",
+                code.as_u16(),
+                base_url
+            );
+            return Ok(GvsAttemptOutcome::Forbidden403);
+        }
+
+        if let Some(cl) = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            *current_total = cl;
+            state.estimated_total_bytes.store(cl, Ordering::Relaxed);
+            let mut task = state.task.write();
+            task.total_bytes = cl;
+            task.supports_range = false;
+            task.max_connections = 1;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.size_bytes = cl;
+            }
+            let _ = self.storage.update_existing_task(&task);
+        }
+
+        let end_inclusive = if *current_total > 0 {
+            *current_total - 1
+        } else {
+            u64::MAX
+        };
+        let single_slot = Arc::new(WorkerSlot::new(0, 0, end_inclusive));
+        single_slot.set_status(SegmentStatus::Active);
+        state.total_downloaded.store(0, Ordering::Release);
+        *state.slots.write() = vec![Arc::clone(&single_slot)];
+        crate::bump_state_version();
+
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+        self.pump_response_stream(
+            state,
+            file,
+            &single_slot,
+            integrity,
+            &base_url,
+            resp,
+            end_inclusive,
+            &mut write_buf,
+            &mut local_cancel,
+        )
+        .await?;
+
+        if *local_cancel.borrow() {
+            single_slot.set_status(SegmentStatus::Idle);
+            return Ok(GvsAttemptOutcome::Cancelled);
+        }
+
+        single_slot.speed_bps.store(0, Ordering::Release);
+        single_slot.set_status(SegmentStatus::Completed);
+        Ok(GvsAttemptOutcome::Done)
+    }
+
     fn build_effective_headers(
         &self,
         url: &str,
@@ -1705,12 +2436,15 @@ impl SegmentEngine {
         range_spec: Option<&str>,
     ) -> reqwest::header::HeaderMap {
         if is_googlevideo_url(url) {
+            // ALWAYS use sanitized YouTube headers (exact client UA, Accept: */*,
+            // Accept-Encoding: identity, no Origin/Referer for mobile clients) and NEVER
+            // attach an HTTP `Range:` header on googlevideo.com (GVS uses `&range=` query params).
             let sanitized = sanitize_youtube_stream_headers(url, custom_headers);
             let mut headers = reqwest::header::HeaderMap::new();
             for (k, v) in &sanitized {
                 let key_lower = k.trim().to_ascii_lowercase();
                 let val_trimmed = v.trim();
-                if key_lower.is_empty() || val_trimmed.is_empty() {
+                if key_lower.is_empty() || val_trimmed.is_empty() || key_lower == "range" {
                     continue;
                 }
                 if let (Ok(name), Ok(val)) = (
@@ -1720,11 +2454,6 @@ impl SegmentEngine {
                     headers.insert(name, val);
                 }
             }
-            if let Some(range) = range_spec {
-                if let Ok(range_val) = HeaderValue::from_str(range) {
-                    headers.insert(reqwest::header::RANGE, range_val);
-                }
-            }
             headers
         } else {
             self.network
@@ -1732,37 +2461,101 @@ impl SegmentEngine {
         }
     }
 
+    /// Selects the optimal HTTP client for segmented byte-range transfers:
+    /// - YouTube `googlevideo.com` (GVS): always uses `client_for_url` (HTTP/2+HTTP/3) to
+    ///   preserve mobile/WebView client behavior and avoid anti-bot 403 triggers.
+    /// - Multi-connection and raw byte-range HTTP/HTTPS transfers: uses `multisocket_http1_client`
+    ///   so every worker opens an independent TCP+TLS socket with zero HTTP/2 head-of-line
+    ///   blocking and zero transparent gzip/brotli offset mismatch.
+    /// - Retry attempts (`force_fresh_socket = true`): uses `fresh_single_socket_client`
+    ///   (unpooled) paired with `Connection: close` so stalled/tarpitted sockets are abandoned.
+    /// - Automatic fallback (`fallback_http2 = true`): switches to `client_for_url` (HTTP/2+HTTP/3)
+    ///   if an origin explicitly refuses HTTP/1.1 (`HTTP 426` / `505`).
+    fn select_segment_client(
+        &self,
+        url: &str,
+        is_gvs: bool,
+        multi_socket: bool,
+        force_fresh_socket: bool,
+        fallback_http2: bool,
+    ) -> Result<reqwest::Client, EngineError> {
+        if is_gvs || fallback_http2 {
+            return Ok(self.network.client_for_url(url)?);
+        }
+        if force_fresh_socket {
+            return Ok(self.network.fresh_single_socket_client(url)?);
+        }
+        if multi_socket {
+            return Ok(self.network.multisocket_http1_client(url)?);
+        }
+        Ok(self.network.multisocket_http1_client(url)?)
+    }
+
     async fn send_initial_probe(
         &self,
         url: &str,
         settings: &AppSettings,
         custom_headers: &HashMap<String, String>,
-        use_gvs_query_range: bool,
+        gvs_plain_full_get: bool,
     ) -> Result<Response, EngineError> {
         let is_gvs = is_googlevideo_url(url);
-        let client = self.network.client_for_url(url)?;
-        let (target_url, range_header) = if is_gvs && use_gvs_query_range {
-            (
-                append_gvs_range_query(url, 0, GVS_PROBE_RANGE_END),
-                None,
-            )
+        let (target_url, range_header) = if is_gvs && gvs_plain_full_get {
+            // Level 2 plain full-stream GET: NO `&range=` query param and NO HTTP `Range:` header
+            (strip_gvs_transient_params(url), None)
         } else if is_gvs {
+            // Default GVS probe: native `&range=0-65535` query param and NO HTTP `Range:` header
             (
-                url.to_string(),
-                Some(format!("bytes=0-{GVS_PROBE_RANGE_END}")),
+                set_gvs_range_query(&strip_gvs_transient_params(url), 0, GVS_PROBE_RANGE_END),
+                None,
             )
         } else {
             (url.to_string(), Some("bytes=0-".to_string()))
         };
 
-        let headers = self.build_effective_headers(
+        let mut headers = self.build_effective_headers(
             &target_url,
             settings,
             custom_headers,
             range_header.as_deref(),
         );
-        let resp = client.get(&target_url).headers(headers).send().await?;
-        Ok(resp)
+
+        if is_gvs {
+            let client = self.network.client_for_url(&target_url)?;
+            let resp = client.get(&target_url).headers(headers).send().await?;
+            return Ok(resp);
+        }
+
+        // Non-GVS HTTP/HTTPS: force identity encoding and use an independent HTTP/1.1 socket
+        // so Slot 0 gets its own dedicated TCP+TLS stream with exact byte offsets.
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let h1_client = self.network.multisocket_http1_client(&target_url)?;
+        match h1_client
+            .get(&target_url)
+            .headers(headers.clone())
+            .send()
+            .await
+        {
+            Ok(resp) if !matches!(resp.status().as_u16(), 426 | 505) => Ok(resp),
+            Ok(resp) => {
+                warn!(
+                    "Initial HTTP/1.1 probe received HTTP {} for {}; falling back to HTTP/2+HTTP/3 client",
+                    resp.status().as_u16(),
+                    target_url
+                );
+                let h2_client = self.network.client_for_url(&target_url)?;
+                let fallback_resp = h2_client.get(&target_url).headers(headers).send().await?;
+                Ok(fallback_resp)
+            }
+            Err(h1_err) => {
+                warn!(
+                    "Initial HTTP/1.1 probe failed for {} ({}); retrying probe over HTTP/2+HTTP/3 client",
+                    target_url, h1_err
+                );
+                let h2_client = self.network.client_for_url(&target_url)?;
+                let fallback_resp = h2_client.get(&target_url).headers(headers).send().await?;
+                Ok(fallback_resp)
+            }
+        }
     }
 
     async fn fetch_safe_sidecar_bytes(
@@ -1800,10 +2593,13 @@ impl SegmentEngine {
         slot: Arc<WorkerSlot>,
         integrity: Arc<IntegrityEngine>,
         mut cancel_rx: watch::Receiver<bool>,
+        gvs_403_hook: Option<(Arc<AtomicBool>, watch::Sender<bool>)>,
         mut initial_response: Option<Response>,
         supports_range: bool,
     ) -> Result<(), EngineError> {
         let mut net_rx = self.network.subscribe_network_changes();
+        let is_gvs_task = is_googlevideo_url(&state.task.read().url);
+        let mut fallback_http2 = false;
         // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
@@ -1840,8 +2636,9 @@ impl SegmentEngine {
                     continue;
                 }
 
-                // 2. Work-stealing dynamic splitting: split largest remaining donor range in half
-                if supports_range && self.try_steal_work(&state, &slot) {
+                // 2. Work-stealing dynamic splitting: DISABLED on YouTube googlevideo.com to avoid
+                //    anti-bot 403 triggers from sudden socket/range splits; fully active on HTTP/HTTPS!
+                if supports_range && !is_gvs_task && self.try_steal_work(&state, &slot) {
                     *slot.override_url.write() = None;
                     continue;
                 }
@@ -1881,11 +2678,11 @@ impl SegmentEngine {
                             slot.set_status(SegmentStatus::Connecting);
                         }
 
-                        // Cap YouTube GVS requests to 4 MiB slices to avoid server throttling & 403s
+                        // Cap every YouTube GVS slice to <= 9 MiB (9,437,184 bytes)
                         let req_chunk_end = if is_gvs && supports_range && req_end != u64::MAX {
                             req_end.min(
                                 req_start
-                                    .saturating_add(GVS_MAX_CHUNK_BYTES)
+                                    .saturating_add(YT_MAX_CHUNK_BYTES)
                                     .saturating_sub(1),
                             )
                         } else {
@@ -1895,28 +2692,40 @@ impl SegmentEngine {
 
                         let custom_headers = state.task.read().custom_headers.clone();
                         let settings = self.settings.read().clone();
-                        let client = self.network.client_for_url(&active_url)?;
+                        let multi_socket = !is_gvs && state.slots.read().len() > 1;
+                        let force_fresh_socket = !is_gvs && attempt > 0 && !fallback_http2;
+                        let client = self.select_segment_client(
+                            &active_url,
+                            is_gvs,
+                            multi_socket,
+                            force_fresh_socket,
+                            fallback_http2,
+                        )?;
 
-                        let use_query_range = is_gvs
-                            && supports_range
-                            && req_chunk_end != u64::MAX
-                            && state.use_gvs_query_range.load(Ordering::Acquire);
-
-                        let (request_url, range_header) = if use_query_range {
-                            (
-                                append_gvs_range_query(&active_url, req_start, req_chunk_end),
-                                None,
-                            )
-                        } else if supports_range && req_chunk_end != u64::MAX {
-                            (
-                                active_url.clone(),
-                                Some(format!("bytes={req_start}-{req_chunk_end}")),
-                            )
-                        } else if supports_range && req_start > 0 {
-                            (active_url.clone(), Some(format!("bytes={req_start}-")))
-                        } else {
-                            (active_url.clone(), None)
-                        };
+                        // For googlevideo.com: ALWAYS use native `&range=start-end` query param
+                        // and NEVER attach an HTTP `Range:` header!
+                        let (request_url, range_header) =
+                            if is_gvs && supports_range && req_chunk_end != u64::MAX {
+                                (
+                                    set_gvs_range_query(
+                                        &strip_gvs_transient_params(&active_url),
+                                        req_start,
+                                        req_chunk_end,
+                                    ),
+                                    None,
+                                )
+                            } else if is_gvs {
+                                (strip_gvs_transient_params(&active_url), None)
+                            } else if supports_range && req_chunk_end != u64::MAX {
+                                (
+                                    active_url.clone(),
+                                    Some(format!("bytes={req_start}-{req_chunk_end}")),
+                                )
+                            } else if supports_range && req_start > 0 {
+                                (active_url.clone(), Some(format!("bytes={req_start}-")))
+                            } else {
+                                (active_url.clone(), None)
+                            };
 
                         let mut headers = self.build_effective_headers(
                             &request_url,
@@ -1924,6 +2733,15 @@ impl SegmentEngine {
                             &custom_headers,
                             range_header.as_deref(),
                         );
+
+                        if !is_gvs {
+                            // Guarantee raw byte-range offsets with zero transparent compression.
+                            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                            if force_fresh_socket {
+                                // Abandon any stalled/tarpitted socket on retry attempts.
+                                headers.insert(CONNECTION, HeaderValue::from_static("close"));
+                            }
+                        }
 
                         // Tier 4 / Tier 3 ETag Guard: attach `If-Range: <ETag>` on non-GVS Range requests
                         let sent_if_range = if !is_gvs && range_header.is_some() {
@@ -1953,17 +2771,38 @@ impl SegmentEngine {
                                 }
                                 if code.is_success() {
                                     Ok(resp)
-                                } else if is_gvs
-                                    && supports_range
-                                    && !use_query_range
-                                    && matches!(code.as_u16(), 400 | 403 | 416)
+                                } else if !is_gvs
+                                    && !fallback_http2
+                                    && matches!(code.as_u16(), 426 | 505)
                                 {
-                                    // Switch GVS worker to `&range=start-end` query parameter fallback
-                                    state.use_gvs_query_range.store(true, Ordering::Release);
+                                    warn!(
+                                        "Worker {} received HTTP {} on HTTP/1.1 for {}; switching to HTTP/2+HTTP/3 client",
+                                        slot.connection_index,
+                                        code.as_u16(),
+                                        active_url
+                                    );
+                                    fallback_http2 = true;
                                     Err(EngineError::InvalidState(format!(
-                                        "GVS HTTP {} on Range header; switching to &range= query param",
+                                        "Origin refused HTTP/1.1 (HTTP {}); retrying over HTTP/2+HTTP/3",
                                         code.as_u16()
                                     )))
+                                } else if is_gvs && code == StatusCode::FORBIDDEN {
+                                    // Non-fatal GVS HTTP 403: signal all sibling workers to stop cleanly
+                                    // and escalate into the 3-level fallback ladder in run_download_task!
+                                    if let Some((ref flag, ref tx)) = gvs_403_hook {
+                                        warn!(
+                                            "Worker {} received HTTP 403 on googlevideo.com slice [{}..{}]; escalating to non-fatal 3-level GVS fallback ladder",
+                                            slot.connection_index, req_start, req_chunk_end
+                                        );
+                                        flag.store(true, Ordering::Release);
+                                        let _ = tx.send(true);
+                                        slot.set_status(SegmentStatus::Retrying);
+                                        return Ok(());
+                                    }
+                                    return Err(EngineError::InvalidState(format!(
+                                        "Fatal HTTP 403 on segment {}",
+                                        slot.connection_index
+                                    )));
                                 } else if code.is_server_error()
                                     || code == StatusCode::TOO_MANY_REQUESTS
                                     || code == StatusCode::REQUEST_TIMEOUT
@@ -1980,7 +2819,21 @@ impl SegmentEngine {
                                     )));
                                 }
                             }
-                            Err(err) => Err(EngineError::Http(err)),
+                            Err(err) => {
+                                if !is_gvs && !fallback_http2 {
+                                    let msg_lower = err.to_string().to_ascii_lowercase();
+                                    if msg_lower.contains("http2")
+                                        || msg_lower.contains("invalid http version")
+                                    {
+                                        warn!(
+                                            "Worker {} hit HTTP/1.1 protocol error ({}); switching to HTTP/2+HTTP/3 client",
+                                            slot.connection_index, err
+                                        );
+                                        fallback_http2 = true;
+                                    }
+                                }
+                                Err(EngineError::Http(err))
+                            }
                         }
                     };
 
@@ -2128,6 +2981,12 @@ impl SegmentEngine {
             write_buf,
         );
 
+        let stall_timeout = if is_googlevideo_url(active_url) || self.network.is_orbot_enabled() {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(20)
+        };
+
         loop {
             let next_item = tokio::select! {
                 _ = cancel_rx.changed() => {
@@ -2137,7 +2996,7 @@ impl SegmentEngine {
                     writer.commit_span();
                     return Ok(());
                 }
-                timed = tokio::time::timeout(Duration::from_secs(45), stream.next()) => {
+                timed = tokio::time::timeout(stall_timeout, stream.next()) => {
                     match timed {
                         Ok(item) => item,
                         Err(_) => {
@@ -2147,7 +3006,8 @@ impl SegmentEngine {
                             writer.commit_span();
                             slot.risk_profile.record_stalled_read();
                             return Err(EngineError::InvalidState(format!(
-                                "Stalled read timeout on segment {}",
+                                "Stalled read timeout ({}s) on segment {}",
+                                stall_timeout.as_secs(),
                                 slot.connection_index
                             )));
                         }
@@ -2647,25 +3507,16 @@ fn parse_gvs_clen(url_str: &str) -> Option<u64> {
     None
 }
 
-fn append_gvs_range_query(url_str: &str, start: u64, end_inclusive: u64) -> String {
-    let Ok(mut parsed) = Url::parse(url_str) else {
-        let sep = if url_str.contains('?') { '&' } else { '?' };
-        return format!("{url_str}{sep}range={start}-{end_inclusive}");
-    };
-    let existing: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| k != "range")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    {
-        let mut qp = parsed.query_pairs_mut();
-        qp.clear();
-        for (k, v) in existing {
-            qp.append_pair(&k, &v);
+fn parse_gvs_itag(url_str: &str) -> Option<u32> {
+    let parsed = Url::parse(url_str).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "itag" {
+            if let Ok(tag) = v.parse::<u32>() {
+                return Some(tag);
+            }
         }
-        qp.append_pair("range", &format!("{start}-{end_inclusive}"));
     }
-    parsed.to_string()
+    None
 }
 
 fn join_download_path(dir: &str, filename: &str) -> String {

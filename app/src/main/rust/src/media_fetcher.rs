@@ -156,6 +156,32 @@ struct YouTubeFallbackBundle {
     cached_at: Instant,
 }
 
+/// Live WebView-sniffed YouTube playback session (`pot=`, cookies, UA, and cleaned
+/// `googlevideo.com/videoplayback` streams grouped by `itag`) used to merge authenticated
+/// streams before cache lookup and self-heal mid-download HTTP 403s in `SegmentEngine`.
+#[derive(Debug, Clone)]
+pub struct WebViewYouTubeSession {
+    pub video_id: Option<String>,
+    pub pot: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    pub visitor_data: Option<String>,
+    pub progressive: Vec<MediaStreamFormat>,
+    pub adaptive_video: Vec<MediaStreamFormat>,
+    pub adaptive_audio: Vec<MediaStreamFormat>,
+    pub max_duration_secs: u64,
+    pub updated_at: Instant,
+}
+
+impl WebViewYouTubeSession {
+    fn has_useful_data(&self) -> bool {
+        self.pot.is_some()
+            || !self.progressive.is_empty()
+            || !self.adaptive_video.is_empty()
+            || !self.adaptive_audio.is_empty()
+    }
+}
+
 struct CachedMediaEntry {
     result: MediaFetchResult,
     cached_at: Instant,
@@ -340,9 +366,13 @@ pub fn user_agent_for_yt_client(client_name: &str) -> &'static str {
     }
 }
 
-/// Strips poisoned web `Referer` / `Origin` / `Sec-*` headers on mobile InnerTube streams
-/// (`c=IOS`, `c=ANDROID`, `c=ANDROID_VR`) where GVS returns HTTP 403 whenever web headers are sent,
-/// leaving ONLY the exact matching mobile `User-Agent` and `Accept: */*`.
+/// Strips poisoned web `Referer` / `Origin` / `Sec-*` / `Cookie` headers on mobile InnerTube
+/// streams (`c=IOS`, `c=ANDROID`, `c=ANDROID_VR`) where GVS returns HTTP 403 whenever web headers
+/// are sent, leaving ONLY the exact matching mobile `User-Agent`, `Accept: */*`, and
+/// `Accept-Encoding: identity`. For `c=WEB` / `c=MWEB` WebView-sniffed streams, preserves
+/// `Origin`, `Referer`, `Cookie`, and `User-Agent` alongside `Accept: */*` and
+/// `Accept-Encoding: identity`. Always strips any caller-supplied `Range` header so GVS uses
+/// native `&range=` query parameters exclusively.
 pub fn sanitize_youtube_stream_headers(
     url_str: &str,
     headers: &HashMap<String, String>,
@@ -360,7 +390,7 @@ pub fn sanitize_youtube_stream_headers(
     if is_mobile {
         let client_name = client_tag.as_deref().unwrap_or("IOS");
         let expected_ua = user_agent_for_yt_client(client_name);
-        let mut clean = HashMap::with_capacity(2);
+        let mut clean = HashMap::with_capacity(3);
         // Preserve caller UA only if it genuinely matches the mobile client; otherwise enforce exact mobile UA
         let caller_ua = headers
             .iter()
@@ -380,6 +410,7 @@ pub fn sanitize_youtube_stream_headers(
             caller_ua.unwrap_or(expected_ua).to_string(),
         );
         clean.insert("Accept".to_string(), "*/*".to_string());
+        clean.insert("Accept-Encoding".to_string(), "identity".to_string());
         return clean;
     }
 
@@ -388,11 +419,15 @@ pub fn sanitize_youtube_stream_headers(
         .as_deref()
         .map(|c| c.starts_with("TVHTML5"))
         .unwrap_or(false);
-    let mut cleaned = HashMap::with_capacity(headers.len() + 2);
+    let mut cleaned = HashMap::with_capacity(headers.len() + 3);
     for (k, v) in headers {
         let lower = k.trim().to_ascii_lowercase();
         let val = v.trim();
         if lower.is_empty() || val.is_empty() {
+            continue;
+        }
+        // Always manage Range via GVS `&range=` query param and force identity encoding
+        if lower == "range" || lower == "accept-encoding" {
             continue;
         }
         if is_tv && (lower == "origin" || lower == "referer" || lower.starts_with("sec-")) {
@@ -410,6 +445,7 @@ pub fn sanitize_youtube_stream_headers(
     if !cleaned.keys().any(|k| k.eq_ignore_ascii_case("accept")) {
         cleaned.insert("Accept".to_string(), "*/*".to_string());
     }
+    cleaned.insert("Accept-Encoding".to_string(), "identity".to_string());
     cleaned
 }
 
@@ -444,6 +480,8 @@ pub struct MediaFetcher {
     hls_inflight: DashMap<String, watch::Receiver<Option<SingleProbeOutcome>>>,
     visitor_data: RwLock<Option<(String, Instant)>>,
     youtube_fallbacks: DashMap<String, YouTubeFallbackBundle>,
+    webview_sessions: DashMap<String, WebViewYouTubeSession>,
+    latest_webview_session: RwLock<Option<WebViewYouTubeSession>>,
     stream_to_video_id: DashMap<String, String>,
 }
 
@@ -458,6 +496,8 @@ impl MediaFetcher {
             hls_inflight: DashMap::new(),
             visitor_data: RwLock::new(None),
             youtube_fallbacks: DashMap::new(),
+            webview_sessions: DashMap::new(),
+            latest_webview_session: RwLock::new(None),
             stream_to_video_id: DashMap::new(),
         })
     }
@@ -474,9 +514,237 @@ impl MediaFetcher {
         self.stream_to_video_id.get(&key).map(|e| e.value().clone())
     }
 
+    /// Returns a live WebView-sniffed `googlevideo.com` stream (with `pot=` and WebView
+    /// `Cookie` / `User-Agent` / `Origin` / `Referer` preserved) for the requested video ID
+    /// (or latest active WebView session) so `SegmentEngine` can self-heal HTTP 403s
+    /// immediately without extra network round-trips.
+    pub fn get_webview_fallback_stream(
+        &self,
+        video_id: Option<&str>,
+        is_audio: bool,
+        failed_url: Option<&str>,
+    ) -> Option<YouTubeFallbackStream> {
+        let session = self.lookup_webview_session(video_id, failed_url)?;
+        let failed_key = failed_url.map(canonical_googlevideo_lookup_key);
+        let failed_itag = failed_url.and_then(|u| extract_query_param_u64(u, "itag").map(|v| v as u32));
+        let failed_has_pot = failed_url
+            .and_then(|u| extract_query_param_str(u, "pot"))
+            .is_some();
+
+        let candidates: Vec<&MediaStreamFormat> = if is_audio {
+            session.adaptive_audio.iter().collect()
+        } else {
+            session
+                .adaptive_video
+                .iter()
+                .chain(session.progressive.iter())
+                .collect()
+        };
+
+        let pick_usable = |s: &MediaStreamFormat| -> bool {
+            let same_stream = failed_key
+                .as_deref()
+                .map(|fk| canonical_googlevideo_lookup_key(&s.url) == fk)
+                .unwrap_or(false);
+            if !same_stream {
+                return true;
+            }
+            // Same stream is still an upgrade if WebView session has a `pot=` token missing from failed_url
+            !failed_has_pot && (s.url.contains("pot=") || session.pot.is_some())
+        };
+
+        // Prefer exact same itag from WebView session first, then highest-quality usable WebView stream
+        let chosen = failed_itag
+            .and_then(|it| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|s| s.itag == Some(it) && pick_usable(*s))
+            })
+            .or_else(|| candidates.iter().copied().find(|s| pick_usable(*s)))?;
+
+        let final_url = append_pot_if_missing(&chosen.url, session.pot.as_deref());
+        let mut raw_headers = chosen.required_headers.clone();
+        if !is_mobile_googlevideo_url(&final_url) {
+            if let Some(ref c) = session.cookie {
+                raw_headers
+                    .entry("Cookie".to_string())
+                    .or_insert_with(|| c.clone());
+            }
+            if let Some(ref ua) = session.user_agent {
+                raw_headers
+                    .entry("User-Agent".to_string())
+                    .or_insert_with(|| ua.clone());
+            }
+        }
+        let clean_headers = sanitize_youtube_stream_headers(&final_url, &raw_headers);
+
+        Some(YouTubeFallbackStream {
+            url: final_url,
+            protocol: DownloadProtocol::YouTube,
+            headers: clean_headers,
+            is_hls: false,
+            description: format!(
+                "Live WebView {} stream ({}, pot={})",
+                if is_audio { "audio" } else { "video" },
+                chosen.quality_label,
+                session.pot.is_some()
+            ),
+        })
+    }
+
+    /// Returns the latest live WebView `pot=` token plus WebView session headers (`Cookie`,
+    /// `User-Agent`, `Origin`, `Referer`) for attaching `&pot=<token>` to a failing stream URL.
+    pub fn get_webview_session_pot(
+        &self,
+        video_id: Option<&str>,
+        failed_url: Option<&str>,
+    ) -> Option<(String, HashMap<String, String>)> {
+        let session = self.lookup_webview_session(video_id, failed_url)?;
+        let pot = session.pot.clone()?;
+        let mut hdrs = HashMap::new();
+        if let Some(ref c) = session.cookie {
+            hdrs.insert("Cookie".to_string(), c.clone());
+        }
+        if let Some(ref ua) = session.user_agent {
+            hdrs.insert("User-Agent".to_string(), ua.clone());
+        }
+        hdrs.insert("Origin".to_string(), "https://www.youtube.com".to_string());
+        hdrs.insert("Referer".to_string(), "https://www.youtube.com/".to_string());
+        Some((pot, hdrs))
+    }
+
+    fn lookup_webview_session(
+        &self,
+        video_id: Option<&str>,
+        failed_url: Option<&str>,
+    ) -> Option<WebViewYouTubeSession> {
+        let resolved_vid = video_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| failed_url.and_then(|u| self.lookup_video_id_for_url(u)));
+
+        if let Some(ref vid) = resolved_vid {
+            if let Some(entry) = self.webview_sessions.get(vid) {
+                if entry.updated_at.elapsed() < MEDIA_CACHE_TTL {
+                    return Some(entry.value().clone());
+                }
+            }
+        }
+
+        let latest_guard = self.latest_webview_session.read();
+        if let Some(ref latest) = *latest_guard {
+            if latest.updated_at.elapsed() < MEDIA_CACHE_TTL {
+                // Only use latest session if video_id matches or neither has a conflicting video_id
+                let compatible = match (&resolved_vid, &latest.video_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if compatible {
+                    return Some(latest.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Always runs BEFORE `self.cache` lookup in `fetch_media_formats` so live WebView `pot=`
+    /// tokens, cookies, UA, and `googlevideo.com/videoplayback` streams are captured immediately
+    /// and never masked by a stale unauthenticated cache entry.
+    fn ingest_webview_youtube_session(
+        &self,
+        yt_video_id: Option<&str>,
+        page_url: &str,
+        sniffed_entries: &[SniffedMediaEntry],
+    ) -> Option<WebViewYouTubeSession> {
+        let ctx = extract_sniffed_youtube_context(sniffed_entries, page_url);
+        let has_new = ctx.pot.is_some()
+            || ctx.cookie.is_some()
+            || ctx.visitor_data.is_some()
+            || !ctx.progressive.is_empty()
+            || !ctx.adaptive_video.is_empty()
+            || !ctx.adaptive_audio.is_empty();
+
+        if !has_new {
+            return self.lookup_webview_session(yt_video_id, None);
+        }
+
+        if self.webview_sessions.len() >= MAX_FALLBACK_ENTRIES {
+            let expired: Vec<String> = self
+                .webview_sessions
+                .iter()
+                .filter(|e| e.value().updated_at.elapsed() >= MEDIA_CACHE_TTL)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in expired {
+                self.webview_sessions.remove(&k);
+            }
+        }
+
+        let now = Instant::now();
+        let incoming = WebViewYouTubeSession {
+            video_id: yt_video_id.map(ToString::to_string),
+            pot: ctx.pot.clone(),
+            cookie: ctx.cookie.clone(),
+            user_agent: ctx.user_agent.clone(),
+            visitor_data: ctx.visitor_data.clone(),
+            progressive: ctx.progressive.clone(),
+            adaptive_video: ctx.adaptive_video.clone(),
+            adaptive_audio: ctx.adaptive_audio.clone(),
+            max_duration_secs: ctx.max_duration_secs,
+            updated_at: now,
+        };
+
+        let merged = if let Some(vid) = yt_video_id {
+            let mut result_session = incoming.clone();
+            self.webview_sessions
+                .entry(vid.to_string())
+                .and_modify(|existing| {
+                    merge_webview_session(existing, &incoming);
+                    result_session = existing.clone();
+                })
+                .or_insert_with(|| incoming.clone());
+
+            let all_urls: Vec<String> = result_session
+                .progressive
+                .iter()
+                .chain(result_session.adaptive_video.iter())
+                .chain(result_session.adaptive_audio.iter())
+                .map(|s| s.url.clone())
+                .collect();
+            self.record_youtube_fallback_bundle(
+                vid,
+                None,
+                HashMap::new(),
+                result_session.adaptive_video.clone(),
+                result_session.adaptive_audio.clone(),
+                result_session.pot.clone(),
+                &all_urls,
+            );
+            result_session
+        } else {
+            incoming
+        };
+
+        if merged.has_useful_data() {
+            info!(
+                "Updated WebViewYouTubeSession (vid={:?}, pot={}, prog={}, vid_streams={}, aud_streams={})",
+                merged.video_id,
+                merged.pot.is_some(),
+                merged.progressive.len(),
+                merged.adaptive_video.len(),
+                merged.adaptive_audio.len()
+            );
+            *self.latest_webview_session.write() = Some(merged.clone());
+        }
+
+        Some(merged)
+    }
+
     /// Resolves a working fallback source when `SegmentEngine` encounters HTTP 403 on a
-    /// `googlevideo.com` URL: checks verified browser-sniffed WebView streams first, then
-    /// `IOS` `hlsManifestUrl` (zero-muxing combined video+audio), then performs a live
+    /// `googlevideo.com` URL: checks live WebView-sniffed streams (`WebViewYouTubeSession`) first,
+    /// then `IOS` `hlsManifestUrl` (zero-muxing combined video+audio), then performs a live
     /// fresh `IOS` / `ANDROID_VR` / `TVHTML5` InnerTube refresh for that video ID.
     pub async fn resolve_youtube_403_fallback(
         &self,
@@ -484,13 +752,21 @@ impl MediaFetcher {
         known_video_id: Option<&str>,
         settings: &AppSettings,
     ) -> Option<YouTubeFallbackStream> {
+        let want_audio_only = is_youtube_audio_stream_url(failed_url);
+
+        // 0. Instant check of live WebViewYouTubeSession (zero network round-trip)
+        if let Some(wv) =
+            self.get_webview_fallback_stream(known_video_id, want_audio_only, Some(failed_url))
+        {
+            return Some(wv);
+        }
+
         let video_id = known_video_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| self.lookup_video_id_for_url(failed_url))?;
 
-        let want_audio_only = is_youtube_audio_stream_url(failed_url);
         let failed_key = canonical_googlevideo_lookup_key(failed_url);
 
         // 1. Check cached verified WebView-sniffed streams and cached IOS hlsManifestUrl
@@ -778,10 +1054,21 @@ impl MediaFetcher {
     ) -> MediaFetchResult {
         let trimmed = page_url.trim();
         let yt_video_id = extract_youtube_video_id(trimmed);
+
+        // ALWAYS ingest live WebView pot= / cookies / googlevideo streams BEFORE checking cache
+        // so we never serve a stale unauthenticated cache entry when WebView already captured auth.
+        let active_wv_session =
+            self.ingest_webview_youtube_session(yt_video_id.as_deref(), trimmed, sniffed_entries);
+
         let cache_key = build_cache_key(trimmed, yt_video_id.as_deref(), sniffed_entries);
 
-        // 1. Fast path: 10-minute in-memory cache hit
-        if let Some(cached) = self.get_cached(&cache_key) {
+        // 1. Fast path: 10-minute in-memory cache hit (always enriched with latest WebView session)
+        if let Some(mut cached) = self.get_cached(&cache_key) {
+            if let Some(ref session) = active_wv_session {
+                if yt_video_id.is_some() && apply_webview_session_to_result(&mut cached, session) {
+                    self.put_cached(cache_key.clone(), cached.clone());
+                }
+            }
             info!("MediaFetcher cache hit for {cache_key}");
             return cached;
         }
@@ -792,7 +1079,14 @@ impl MediaFetcher {
             {
                 info!("MediaFetcher coalescing duplicate in-flight request for {cache_key}");
                 let _ = existing_rx.wait_for(|done| *done).await;
-                if let Some(cached) = self.get_cached(&cache_key) {
+                if let Some(mut cached) = self.get_cached(&cache_key) {
+                    if let Some(ref session) = active_wv_session {
+                        if yt_video_id.is_some()
+                            && apply_webview_session_to_result(&mut cached, session)
+                        {
+                            self.put_cached(cache_key.clone(), cached.clone());
+                        }
+                    }
                     return cached;
                 }
                 continue;
@@ -817,6 +1111,7 @@ impl MediaFetcher {
                         trimmed,
                         yt_video_id.as_deref(),
                         sniffed_entries,
+                        active_wv_session.as_ref(),
                         settings,
                     )
                     .await;
@@ -832,21 +1127,33 @@ impl MediaFetcher {
         trimmed: &str,
         yt_video_id: Option<&str>,
         sniffed_entries: &[SniffedMediaEntry],
+        active_wv_session: Option<&WebViewYouTubeSession>,
         settings: &AppSettings,
     ) -> MediaFetchResult {
         if let Some(video_id) = yt_video_id {
             let sniffed_yt = extract_sniffed_youtube_context(sniffed_entries, trimmed);
-            let visitor = self
-                .fetch_visitor_data(sniffed_yt.visitor_data.as_deref())
-                .await;
+            let effective_pot = sniffed_yt
+                .pot
+                .as_deref()
+                .or_else(|| active_wv_session.and_then(|s| s.pot.as_deref()));
+            let effective_visitor = sniffed_yt
+                .visitor_data
+                .as_deref()
+                .or_else(|| active_wv_session.and_then(|s| s.visitor_data.as_deref()));
+            let effective_cookie = sniffed_yt
+                .cookie
+                .as_deref()
+                .or_else(|| active_wv_session.and_then(|s| s.cookie.as_deref()));
+
+            let visitor = self.fetch_visitor_data(effective_visitor).await;
 
             let mut yt_res = self
                 .fetch_youtube_innertube(
                     trimmed,
                     video_id,
-                    sniffed_yt.pot.as_deref(),
+                    effective_pot,
                     visitor.as_deref(),
-                    sniffed_yt.cookie.as_deref(),
+                    effective_cookie,
                     settings,
                 )
                 .await
@@ -859,49 +1166,18 @@ impl MediaFetcher {
                     thumbnail_url: Some(format!(
                         "https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
                     )),
-                    duration_secs: sniffed_yt.max_duration_secs,
+                    duration_secs: sniffed_yt
+                        .max_duration_secs
+                        .max(active_wv_session.map(|s| s.max_duration_secs).unwrap_or(0)),
                     progressive_streams: Vec::new(),
                     adaptive_video_streams: Vec::new(),
                     adaptive_audio_streams: Vec::new(),
                     error: None,
                 });
 
-            // Merge verified WebView-sniffed googlevideo streams at highest priority
-            if !sniffed_yt.progressive.is_empty()
-                || !sniffed_yt.adaptive_video.is_empty()
-                || !sniffed_yt.adaptive_audio.is_empty()
-            {
-                info!(
-                    "Integrating WebView-sniffed YouTube streams for {} (prog={}, vid={}, aud={}, has_pot={})",
-                    video_id,
-                    sniffed_yt.progressive.len(),
-                    sniffed_yt.adaptive_video.len(),
-                    sniffed_yt.adaptive_audio.len(),
-                    sniffed_yt.pot.is_some()
-                );
-
-                // Verified sniffed streams supersede raw InnerTube streams of the same itag
-                prioritize_sniffed_yt_streams(
-                    &mut yt_res.progressive_streams,
-                    sniffed_yt.progressive.clone(),
-                );
-                prioritize_sniffed_yt_streams(
-                    &mut yt_res.adaptive_video_streams,
-                    sniffed_yt.adaptive_video.clone(),
-                );
-                prioritize_sniffed_yt_streams(
-                    &mut yt_res.adaptive_audio_streams,
-                    sniffed_yt.adaptive_audio.clone(),
-                );
-
-                // Re-pair adaptive video with best matching audio (preferring sniffed audio for sniffed video)
-                pair_adaptive_video_with_audio(
-                    &mut yt_res.adaptive_video_streams,
-                    &yt_res.adaptive_audio_streams,
-                );
-                if !yt_res.extractor.contains("sniffed") {
-                    yt_res.extractor = format!("{}+webview_sniffed", yt_res.extractor);
-                }
+            // Merge live WebViewYouTubeSession (covers both current call & previously captured pot/itags)
+            if let Some(session) = active_wv_session {
+                apply_webview_session_to_result(&mut yt_res, session);
             }
 
             // Record all discovered stream URLs & sniffed/HLS fallbacks for 403 self-healing
@@ -917,13 +1193,19 @@ impl MediaFetcher {
                 .iter()
                 .find(|s| s.is_hls)
                 .map(|s| (s.url.clone(), s.required_headers.clone()));
+            let fallback_wv_vid = active_wv_session
+                .map(|s| s.adaptive_video.clone())
+                .unwrap_or(sniffed_yt.adaptive_video);
+            let fallback_wv_aud = active_wv_session
+                .map(|s| s.adaptive_audio.clone())
+                .unwrap_or(sniffed_yt.adaptive_audio);
             self.record_youtube_fallback_bundle(
                 video_id,
                 hls_fallback.as_ref().map(|(u, _)| u.clone()),
                 hls_fallback.map(|(_, h)| h).unwrap_or_default(),
-                sniffed_yt.adaptive_video,
-                sniffed_yt.adaptive_audio,
-                sniffed_yt.pot,
+                fallback_wv_vid,
+                fallback_wv_aud,
+                effective_pot.map(ToString::to_string),
                 &all_urls,
             );
 
@@ -985,7 +1267,6 @@ impl MediaFetcher {
         settings: &AppSettings,
     ) -> Option<MediaFetchResult> {
         let client = self.network.client_for_url(INNERTUBE_PLAYER_ENDPOINT).ok()?;
-        let mut fallback_ios_result: Option<MediaFetchResult> = None;
 
         for profile in INNERTUBE_PROFILES {
             let mut client_obj = (profile.extra_client_fields)();
@@ -1255,36 +1536,12 @@ impl MediaFetcher {
                 );
             }
 
-            // If IOS produced HLS combined streams (or we're already on ANDROID_VR/TVHTML5/WEB), return immediately.
-            // If IOS returned zero HLS/progressive streams (only raw adaptive c=IOS), save as fallback
-            // and also attempt ANDROID_VR (1.62.27) which avoids GVS 403 on adaptive streams.
-            if profile.name == "IOS" && res.progressive_streams.is_empty() {
-                fallback_ios_result = Some(res);
-                continue;
-            }
-
-            if let Some(ios_prev) = fallback_ios_result.take() {
-                let mut merged = res;
-                merge_unique_streams(&mut merged.progressive_streams, ios_prev.progressive_streams);
-                merge_unique_streams(
-                    &mut merged.adaptive_video_streams,
-                    ios_prev.adaptive_video_streams,
-                );
-                merge_unique_streams(
-                    &mut merged.adaptive_audio_streams,
-                    ios_prev.adaptive_audio_streams,
-                );
-                pair_adaptive_video_with_audio(
-                    &mut merged.adaptive_video_streams,
-                    &merged.adaptive_audio_streams,
-                );
-                return Some(merged);
-            }
-
+            // Return IMMEDIATELY once IOS (or any first succeeding InnerTube client) extracts
+            // valid streams instead of wasting ~600ms probing failing fallback clients.
             return Some(res);
         }
 
-        fallback_ios_result
+        None
     }
 
     async fn fill_missing_sizes(
@@ -1346,17 +1603,16 @@ impl MediaFetcher {
                     return Some(clen);
                 }
             }
-            // NEVER send HEAD to googlevideo.com: use GET with Range: bytes=0-65535 + sanitized headers
+            // NEVER send HEAD or HTTP Range header to googlevideo.com: use native `&range=0-65535`
+            // query parameter with sanitized headers (`Accept-Encoding: identity`).
             let clean_hdrs = sanitize_youtube_stream_headers(url, extra_headers);
-            let headers = self.network.build_request_headers(
-                url,
-                settings,
-                &clean_hdrs,
-                Some("bytes=0-65535"),
-            );
+            let probe_url = set_gvs_range_query(url, 0, 65_535);
+            let headers = self
+                .network
+                .build_request_headers(&probe_url, settings, &clean_hdrs, None);
             let resp = tokio::time::timeout(
                 Duration::from_secs(8),
-                client.get(url).headers(headers).send(),
+                client.get(&probe_url).headers(headers).send(),
             )
             .await
             .ok()?
@@ -2184,6 +2440,7 @@ struct SniffedYouTubeContext {
     pot: Option<String>,
     visitor_data: Option<String>,
     cookie: Option<String>,
+    user_agent: Option<String>,
     max_duration_secs: u64,
     progressive: Vec<MediaStreamFormat>,
     adaptive_video: Vec<MediaStreamFormat>,
@@ -2260,6 +2517,7 @@ fn extract_sniffed_youtube_context(
     let mut pot: Option<String> = None;
     let mut visitor_data: Option<String> = None;
     let mut cookie: Option<String> = None;
+    let mut user_agent: Option<String> = None;
     let mut max_duration_secs: u64 = 0;
 
     let mut inputs: Vec<SniffedMediaInput> = Vec::with_capacity(sniffed_entries.len());
@@ -2286,6 +2544,14 @@ fn extract_sniffed_youtube_context(
         if cookie.is_none() {
             cookie = input
                 .cookie
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        if user_agent.is_none() {
+            user_agent = input
+                .user_agent
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2478,11 +2744,120 @@ fn extract_sniffed_youtube_context(
         pot,
         visitor_data,
         cookie,
+        user_agent,
         max_duration_secs,
         progressive,
         adaptive_video,
         adaptive_audio,
     }
+}
+
+fn merge_webview_session(
+    existing: &mut WebViewYouTubeSession,
+    incoming: &WebViewYouTubeSession,
+) {
+    if incoming.pot.is_some() {
+        existing.pot = incoming.pot.clone();
+    }
+    if incoming.cookie.is_some() {
+        existing.cookie = incoming.cookie.clone();
+    }
+    if incoming.user_agent.is_some() {
+        existing.user_agent = incoming.user_agent.clone();
+    }
+    if incoming.visitor_data.is_some() {
+        existing.visitor_data = incoming.visitor_data.clone();
+    }
+    if incoming.max_duration_secs > existing.max_duration_secs {
+        existing.max_duration_secs = incoming.max_duration_secs;
+    }
+    if !incoming.progressive.is_empty() {
+        prioritize_sniffed_yt_streams(&mut existing.progressive, incoming.progressive.clone());
+    }
+    if !incoming.adaptive_video.is_empty() {
+        prioritize_sniffed_yt_streams(
+            &mut existing.adaptive_video,
+            incoming.adaptive_video.clone(),
+        );
+    }
+    if !incoming.adaptive_audio.is_empty() {
+        prioritize_sniffed_yt_streams(
+            &mut existing.adaptive_audio,
+            incoming.adaptive_audio.clone(),
+        );
+    }
+    if let Some(ref pot) = existing.pot {
+        for s in existing
+            .progressive
+            .iter_mut()
+            .chain(existing.adaptive_video.iter_mut())
+            .chain(existing.adaptive_audio.iter_mut())
+        {
+            s.url = append_pot_if_missing(&s.url, Some(pot));
+        }
+    }
+    existing.updated_at = incoming.updated_at;
+}
+
+/// Applies live WebView-sniffed streams and `pot=` token into a `MediaFetchResult` (used on
+/// both fresh InnerTube results and cache hits so stale unauthenticated streams are always
+/// upgraded in place). Returns `true` if the result was modified.
+fn apply_webview_session_to_result(
+    res: &mut MediaFetchResult,
+    session: &WebViewYouTubeSession,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(ref pot) = session.pot {
+        for stream in res
+            .progressive_streams
+            .iter_mut()
+            .chain(res.adaptive_video_streams.iter_mut())
+            .chain(res.adaptive_audio_streams.iter_mut())
+        {
+            if is_googlevideo_url(&stream.url) && !stream.url.contains("pot=") {
+                stream.url = append_pot_if_missing(&stream.url, Some(pot));
+                changed = true;
+            }
+            if let Some(ref mut au) = stream.audio_url {
+                if is_googlevideo_url(au) && !au.contains("pot=") {
+                    *au = append_pot_if_missing(au, Some(pot));
+                    changed = true;
+                }
+            }
+            if let Some(ref mut pau) = stream.paired_audio_url {
+                if is_googlevideo_url(pau) && !pau.contains("pot=") {
+                    *pau = append_pot_if_missing(pau, Some(pot));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !session.progressive.is_empty()
+        || !session.adaptive_video.is_empty()
+        || !session.adaptive_audio.is_empty()
+    {
+        prioritize_sniffed_yt_streams(&mut res.progressive_streams, session.progressive.clone());
+        prioritize_sniffed_yt_streams(
+            &mut res.adaptive_video_streams,
+            session.adaptive_video.clone(),
+        );
+        prioritize_sniffed_yt_streams(
+            &mut res.adaptive_audio_streams,
+            session.adaptive_audio.clone(),
+        );
+        pair_adaptive_video_with_audio(
+            &mut res.adaptive_video_streams,
+            &res.adaptive_audio_streams,
+        );
+        if !res.extractor.contains("sniffed") {
+            res.extractor = format!("{}+webview_sniffed", res.extractor);
+        }
+        changed = true;
+    }
+
+    changed
 }
 
 /// Inserts verified WebView-sniffed streams ahead of InnerTube streams of the same `itag`
@@ -2509,7 +2884,56 @@ fn prioritize_sniffed_yt_streams(
     *target = merged;
 }
 
-fn append_pot_if_missing(url_str: &str, pot: Option<&str>) -> String {
+/// Strips transient GVS playback range/chunking query params (`range`, `rn`, `rbuf`, `ump`,
+/// `srfvp`, `alr`) from a `googlevideo.com/videoplayback` URL.
+pub fn strip_gvs_transient_params(url_str: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url_str.trim()) else {
+        return url_str.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "range" | "rn" | "rbuf" | "ump" | "srfvp" | "alr"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Sets `&range={start}-{end_inclusive}` directly on a `googlevideo.com` URL query string
+/// (stripping any previous `range=` parameter) without sending an HTTP `Range:` header.
+pub fn set_gvs_range_query(url_str: &str, start: u64, end_inclusive: u64) -> String {
+    let Ok(mut parsed) = Url::parse(url_str.trim()) else {
+        let sep = if url_str.contains('?') { '&' } else { '?' };
+        return format!("{url_str}{sep}range={start}-{end_inclusive}");
+    };
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("range"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("range", &format!("{start}-{end_inclusive}"));
+    }
+    parsed.to_string()
+}
+
+pub fn append_pot_if_missing(url_str: &str, pot: Option<&str>) -> String {
     let Some(token) = pot.map(str::trim).filter(|s| !s.is_empty()) else {
         return url_str.to_string();
     };

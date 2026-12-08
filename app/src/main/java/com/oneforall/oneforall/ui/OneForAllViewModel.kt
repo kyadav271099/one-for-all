@@ -65,7 +65,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
   private val engineStarted = AtomicBoolean(false)
-  private val foregroundServiceRunning = AtomicBoolean(false)
 
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
 
@@ -76,8 +75,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private var browserTabManager: BrowserTabManager? = null
 
   /**
-   * Called strictly after the first Compose frame draws so cold-start frame 0 runs with zero
-   * native `.so` loading, SQLite, or snapshot-polling contention.
+   * Called strictly after the first Compose frame draws (from `Dispatchers.IO`) so cold-start
+   * frame 0 runs with zero native `.so` loading, SQLite, or snapshot-polling contention.
    */
   fun startEngineAfterFirstFrame() {
     if (!engineStarted.compareAndSet(false, true)) return
@@ -91,23 +90,25 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   /**
    * Non-blocking lifecycle hook called when [MainActivity] pauses.
-   * Performs zero synchronous JNI or disk/cookie flushes on the main thread.
+   * Performs zero synchronous JNI, zero `pauseTimers()`, and zero `CookieManager.flush()` on the
+   * main thread.
    */
   fun onActivityPaused() {
     val manager = browserTabManager ?: return
     if (manager.state.value.initialized) {
-      manager.flushCookiesAsync()
+      manager.pauseForBackground()
     }
   }
 
   /**
    * Non-blocking lifecycle hook called when [MainActivity] moves to background.
-   * Zero synchronous JNI or disk/cookie flushes run on the main thread.
+   * Deduplicates against `onActivityPaused()` and runs debounced `CookieManager.flush()` strictly
+   * on `Dispatchers.IO` (only if the browser was opened).
    */
   fun onActivityBackgrounded() {
     val manager = browserTabManager ?: return
     if (manager.state.value.initialized) {
-      manager.pauseAll()
+      manager.pauseForBackground()
       manager.flushCookiesAsync()
     }
   }
@@ -133,7 +134,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(toastMessage = message) }
   }
 
-  private fun fetchAndPublishSnapshot(syncService: Boolean = false, checkMux: Boolean = false): EngineSnapshotDto {
+  private fun hasActiveDownloads(snapshot: EngineSnapshotDto): Boolean =
+    snapshot.activeDownloads > 0 || snapshot.tasks.any { it.isActive }
+
+  private fun fetchAndPublishSnapshot(
+    syncService: Boolean = false,
+    checkMux: Boolean = false,
+  ): EngineSnapshotDto {
     val version = NativeRustBridge.safeGetStateVersion()
     val next = NativeRustBridge.safeGetSnapshot()
     if (version > 0L) {
@@ -141,7 +148,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
     publishSnapshot(next, markInitialized = true)
     if (syncService) {
-      syncForegroundService(next.activeDownloads > 0)
+      syncForegroundService(hasActiveDownloads(next))
     }
     if (checkMux) {
       triggerPendingMuxTasksIfAny(next.tasks)
@@ -152,7 +159,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private fun startSnapshotLoop() {
     viewModelScope.launch(Dispatchers.IO) {
       // Wait off the main thread for OneForAllApp lazy .so load + nativeInit()
-      val nativeReady = (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+      val nativeReady =
+        (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
       if (!nativeReady) {
         // Still mark UI initialized so ReportDrawnWhen records first frame cleanly
         publishSnapshot(_snapshot.value, markInitialized = true)
@@ -161,7 +169,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       while (isActive) {
         val currentVersion = NativeRustBridge.safeGetStateVersion()
         val snap =
-          if (currentVersion > 0L && currentVersion == lastRenderedVersion && _uiState.value.isInitialized) {
+          if (
+            currentVersion > 0L &&
+              currentVersion == lastRenderedVersion &&
+              _uiState.value.isInitialized
+          ) {
             _snapshot.value
           } else if (currentVersion > 0L || !_uiState.value.isInitialized) {
             val next = NativeRustBridge.safeGetSnapshot()
@@ -169,14 +181,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               lastRenderedVersion = currentVersion
             }
             publishSnapshot(next, markInitialized = true)
-            syncForegroundService(next.activeDownloads > 0)
+            syncForegroundService(hasActiveDownloads(next))
             triggerPendingMuxTasksIfAny(next.tasks)
             next
           } else {
             _snapshot.value
           }
 
-        val hasActiveWork = snap.activeDownloads > 0 || activeMuxTaskIds.isNotEmpty()
+        val hasActiveWork = hasActiveDownloads(snap) || activeMuxTaskIds.isNotEmpty()
         delay(if (hasActiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
       }
     }
@@ -190,7 +202,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
       viewModelScope.launch(Dispatchers.IO) {
         try {
-          Log.i(TAG, "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}")
+          Log.i(
+            TAG,
+            "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}",
+          )
           val outcome = AndroidMediaMuxerBridge.muxPendingTask(pending)
           NativeRustBridge.safeCompleteMux(
             taskId = task.id,
@@ -213,14 +228,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  private fun syncForegroundService(hasActiveDownloads: Boolean) {
-    val app = getApplication<Application>()
-    if (hasActiveDownloads) {
-      if (foregroundServiceRunning.compareAndSet(false, true)) {
-        DownloadForegroundService.startOrSync(app)
-      }
-    } else {
-      foregroundServiceRunning.set(false)
+  private fun syncForegroundService(hasActive: Boolean) {
+    if (hasActive) {
+      DownloadForegroundService.startOrSync(getApplication<Application>())
     }
   }
 
@@ -315,7 +325,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
-        syncForegroundService(true)
+        // Always start/sync DownloadForegroundService immediately on ok == true so Android 17
+        // grants foreground dataSync priority + WakeLock + WifiLock before any app switch.
+        DownloadForegroundService.startOrSync(getApplication<Application>())
         publishToast("Download started: $displayName")
       } else {
         val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
@@ -325,7 +337,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         )
         publishToast(errMsg)
       }
-      fetchAndPublishSnapshot(checkMux = true)
+      fetchAndPublishSnapshot(syncService = response.ok, checkMux = true)
     }
   }
 
@@ -362,11 +374,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.IO) {
       val rc = NativeRustBridge.safeUpdateTaskUrl(taskId, cleanUrl, headers)
       if (rc == 0) {
-        syncForegroundService(true)
+        DownloadForegroundService.startOrSync(getApplication<Application>())
       } else {
         publishToast("Failed to update URL (code $rc)")
       }
-      fetchAndPublishSnapshot()
+      fetchAndPublishSnapshot(syncService = rc == 0)
     }
   }
 
@@ -375,6 +387,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (cleanHex.isEmpty()) return
     viewModelScope.launch(Dispatchers.IO) {
       val accepted = NativeRustBridge.safeSetExpectedChecksum(taskId, algo, cleanHex)
+      if (accepted) {
+        DownloadForegroundService.startOrSync(getApplication<Application>())
+      }
       publishToast(
         if (accepted) {
           "Expected checksum saved — verifying in native engine"
@@ -382,13 +397,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           "Invalid checksum format or task unavailable"
         }
       )
-      fetchAndPublishSnapshot()
+      fetchAndPublishSnapshot(syncService = accepted)
     }
   }
 
   fun triggerChecksumVerifyAndRepair(taskId: String) {
     viewModelScope.launch(Dispatchers.IO) {
       val started = NativeRustBridge.safeTriggerChecksumVerifyAndRepair(taskId)
+      if (started) {
+        DownloadForegroundService.startOrSync(getApplication<Application>())
+      }
       publishToast(
         if (started) {
           "Post-download checksum verification & auto-repair started"
@@ -396,7 +414,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           "Unable to start verification (task active or file missing)"
         }
       )
-      fetchAndPublishSnapshot()
+      fetchAndPublishSnapshot(syncService = started)
     }
   }
 

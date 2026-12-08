@@ -40,7 +40,9 @@ use crate::protocols::{
     build_ed2k_task, cancel_all_native_tools, fetch_and_cache_favicon, parse_ed2k_uri,
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
 };
-use crate::segment_engine::{normalize_download_protocol, CreateTaskRequest, SegmentEngine};
+use crate::segment_engine::{
+    gvs_connection_cap, normalize_download_protocol, CreateTaskRequest, SegmentEngine,
+};
 use crate::storage::StorageDb;
 use crate::torrent_trackers::TrackerManager;
 
@@ -657,6 +659,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 merged_headers
             };
 
+            let video_max_conns = if is_googlevideo_url(url_trimmed) {
+                let cap = gvs_connection_cap(url_trimmed);
+                Some(payload.max_connections.map(|c| c.min(cap)).unwrap_or(cap))
+            } else {
+                payload.max_connections
+            };
+            let audio_max_conns = if is_googlevideo_url(audio_trimmed) {
+                Some(gvs_connection_cap(audio_trimmed))
+            } else {
+                Some(4)
+            };
+
             let v_req = CreateTaskRequest {
                 id: payload.id.clone(),
                 url: url_trimmed.to_string(),
@@ -664,7 +678,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 dest_dir: Some(resolved_dir.clone()),
                 protocol: normalized_protocol,
                 mime_type: payload.mime_type.clone(),
-                max_connections: payload.max_connections,
+                max_connections: video_max_conns,
                 custom_headers: primary_headers,
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
@@ -679,7 +693,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 dest_dir: Some(resolved_dir),
                 protocol: normalized_protocol,
                 mime_type: None,
-                max_connections: Some(4),
+                max_connections: audio_max_conns,
                 custom_headers: audio_headers,
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
@@ -705,14 +719,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 Ok(t) => t,
                 Err(err) => {
                     error!("nativeEnqueueDownload failed creating adaptive audio task: {err}");
-                    let _ = app.segment_engine.pause_task(&v_task.id);
+                    let _ = app.segment_engine.delete_task(&v_task.id, true);
                     return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
                 }
             };
 
             info!(
-                "nativeEnqueueDownload enqueued adaptive pair: task_id={} audio_task_id={} protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
-                v_task.id, a_task.id, v_task.protocol, final_out, url_trimmed, used_fallback
+                "nativeEnqueueDownload enqueued adaptive pair: task_id={} (conns={}) audio_task_id={} (conns={}) protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
+                v_task.id, v_task.max_connections, a_task.id, a_task.max_connections, v_task.protocol, final_out, url_trimmed, used_fallback
             );
 
             let engine_ref = Arc::clone(&app.segment_engine);
@@ -742,6 +756,57 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                         break;
                     }
 
+                    // Immediate sibling cancellation/cleanup: never leave an orphaned .video.part
+                    // or .audio.part downloading after its paired track fails or is deleted!
+                    match (&v_snap, &a_snap) {
+                        (None, Some(_)) => {
+                            warn!(
+                                "Adaptive video task {} was removed; deleting orphaned audio sibling {}",
+                                v_id, a_id
+                            );
+                            let _ = engine_ref.delete_task(&a_id, true);
+                            break;
+                        }
+                        (Some(_), None) => {
+                            warn!(
+                                "Adaptive audio task {} was removed; deleting orphaned video sibling {}",
+                                a_id, v_id
+                            );
+                            let _ = engine_ref.delete_task(&v_id, true);
+                            break;
+                        }
+                        (None, None) => {
+                            break;
+                        }
+                        (Some(v), Some(a)) => {
+                            let v_failed = v.status == DownloadStatus::Failed;
+                            let a_failed = a.status == DownloadStatus::Failed;
+                            if v_failed || a_failed {
+                                if v_failed && !a_failed {
+                                    warn!(
+                                        "Adaptive video task {} failed; cancelling sibling audio task {}",
+                                        v_id, a_id
+                                    );
+                                    let _ = engine_ref.cancel_and_fail_task(
+                                        &a_id,
+                                        "Cancelled: paired video track failed",
+                                    );
+                                }
+                                if a_failed && !v_failed {
+                                    warn!(
+                                        "Adaptive audio task {} failed; cancelling sibling video task {}",
+                                        a_id, v_id
+                                    );
+                                    let _ = engine_ref.cancel_and_fail_task(
+                                        &v_id,
+                                        "Cancelled: paired audio track failed",
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+
                     let v_done = v_snap
                         .as_ref()
                         .map(|t| t.status == DownloadStatus::Completed)
@@ -750,21 +815,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                         .as_ref()
                         .map(|t| t.status == DownloadStatus::Completed)
                         .unwrap_or(false);
-                    let any_failed = v_snap
-                        .as_ref()
-                        .map(|t| t.status == DownloadStatus::Failed)
-                        .unwrap_or(true)
-                        || a_snap
-                            .as_ref()
-                            .map(|t| t.status == DownloadStatus::Failed)
-                            .unwrap_or(true);
-                    if any_failed {
-                        warn!(
-                            "Adaptive mux watcher exiting: video_task={} or audio_task={} failed/removed",
-                            v_id, a_id
-                        );
-                        break;
-                    }
                     if v_done && a_done {
                         let actual_v_path = v_snap
                             .map(|t| t.final_path)
