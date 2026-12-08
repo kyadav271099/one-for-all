@@ -13,8 +13,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -44,6 +46,13 @@ class MainActivity : ComponentActivity() {
       val windowSizeClass = calculateWindowSizeClass(this)
       val viewModel: OneForAllViewModel = viewModel()
       attachedViewModel = viewModel
+
+      // Defer native .so loading, Rust init, and snapshot polling until AFTER the first Compose
+      // frame draws so Choreographer renders frame 0 without CPU/IO contention.
+      LaunchedEffect(viewModel) {
+        withFrameNanos { }
+        viewModel.startEngineAfterFirstFrame()
+      }
 
       // Isolated composable scope so 250ms download ticks never recompose MainActivity/Theme
       ReportStartupDrawn(viewModel = viewModel)

@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.Message
 import android.util.Base64
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -57,6 +58,7 @@ data class BrowserTabState(
   val isAtTop: Boolean = true,
   val blockedCount: Int = 0,
   val sniffedMediaCount: Int = 0,
+  val sniffedRevision: Int = 0,
 )
 
 data class BrowserTabsUiState(
@@ -109,6 +111,7 @@ class BrowserTabManager {
   private val webViews = LinkedHashMap<String, WebView>()
   private val sniffedEntriesByTab =
     LinkedHashMap<String, ConcurrentHashMap<String, SniffedMediaInputDto>>()
+  private val visitorDataByTab = ConcurrentHashMap<String, String>()
   private val lastPageUrlByTab = LinkedHashMap<String, String>()
 
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
@@ -229,6 +232,7 @@ class BrowserTabManager {
 
     webViews.remove(tabId)?.let { destroyWebViewSafely(it) }
     sniffedEntriesByTab.remove(tabId)
+    visitorDataByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
@@ -263,6 +267,7 @@ class BrowserTabManager {
     }
     val wv = webViews[tabId] ?: return
     sniffedEntriesByTab[tabId]?.clear()
+    visitorDataByTab.remove(tabId)
     lastPageUrlByTab[tabId] = url
     wv.settings.userAgentString = resolveCleanChromeUserAgent(url, currentSettings)
     updateTab(tabId) {
@@ -273,6 +278,7 @@ class BrowserTabManager {
         progress = 10,
         blockedCount = 0,
         sniffedMediaCount = 0,
+        sniffedRevision = 0,
       )
     }
     wv.loadUrl(url)
@@ -283,6 +289,7 @@ class BrowserTabManager {
     val wv = webViews[activeId]
     wv?.stopLoading()
     sniffedEntriesByTab[activeId]?.clear()
+    visitorDataByTab.remove(activeId)
     lastPageUrlByTab[activeId] = ""
     updateTab(activeId) {
       it.copy(
@@ -293,6 +300,7 @@ class BrowserTabManager {
         progress = 0,
         isAtTop = true,
         sniffedMediaCount = 0,
+        sniffedRevision = 0,
       )
     }
   }
@@ -381,6 +389,7 @@ class BrowserTabManager {
     webViews.values.forEach { destroyWebViewSafely(it) }
     webViews.clear()
     sniffedEntriesByTab.clear()
+    visitorDataByTab.clear()
     lastPageUrlByTab.clear()
     _state.value = BrowserTabsUiState()
     ioScope.cancel()
@@ -576,6 +585,7 @@ class BrowserTabManager {
           val safeUrl = url.orEmpty()
           if (safeUrl.isNotEmpty() && safeUrl != lastPageUrlByTab[tabId]) {
             sniffedEntriesByTab[tabId]?.clear()
+            visitorDataByTab.remove(tabId)
           }
           lastPageUrlByTab[tabId] = safeUrl
           updateTab(tabId) {
@@ -587,6 +597,7 @@ class BrowserTabManager {
               canGoBack = view.canGoBack(),
               canGoForward = view.canGoForward(),
               sniffedMediaCount = sniffedEntriesByTab[tabId]?.size ?: 0,
+              sniffedRevision = if (sniffedEntriesByTab[tabId].isNullOrEmpty()) 0 else it.sniffedRevision,
             )
           }
         }
@@ -647,42 +658,100 @@ class BrowserTabManager {
             return emptyBlockedResponse()
           }
 
-          // Sniff downloadable media streams + request headers (Referer/Origin/UA) on Chromium IO thread
+          // Capture YouTube visitorData header from InnerTube XHRs on Chromium IO thread
+          val reqHeaders = request.requestHeaders
+          val reqVisitorId =
+            reqHeaders.entries.firstOrNull { it.key.equals("X-Goog-Visitor-Id", true) }?.value
+              ?.trim()
+              ?.takeIf { it.isNotEmpty() }
+          if (reqVisitorId != null) {
+            visitorDataByTab[tabId] = reqVisitorId
+          }
+
+          // Sniff downloadable media streams (including YouTube googlevideo.com/videoplayback + pot)
           if (isSniffableMediaUrl(reqUrl)) {
             val bag = sniffedEntriesByTab[tabId]
-            if (bag != null && bag.size < 48 && !bag.containsKey(reqUrl)) {
-              val reqHeaders = request.requestHeaders
-              val referer =
-                reqHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                  ?: pageUrl.takeIf { it.isNotBlank() }
-              val origin =
-                reqHeaders.entries.firstOrNull { it.key.equals("Origin", true) }?.value
-                  ?: extractOrigin(referer)
-              val userAgent =
-                reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-                  ?: resolveCleanChromeUserAgent(reqUrl, currentSettings)
-              val accept = reqHeaders.entries.firstOrNull { it.key.equals("Accept", true) }?.value
-              val mimeHint =
-                when {
-                  reqUrl.lowercase(Locale.US).contains(".m3u8") -> "application/vnd.apple.mpegurl"
-                  accept?.contains("mpegurl", ignoreCase = true) == true ->
-                    "application/vnd.apple.mpegurl"
-                  else -> null
+            if (bag != null) {
+              val isGoogleVideo = isGoogleVideoPlaybackUrl(reqUrl)
+              val parsedUri = if (isGoogleVideo) runCatching { Uri.parse(reqUrl) }.getOrNull() else null
+              val dedupKey =
+                if (isGoogleVideo && parsedUri != null) {
+                  buildGoogleVideoDedupKey(parsedUri, reqUrl)
+                } else {
+                  reqUrl
                 }
-              val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
-              val entry =
-                SniffedMediaInputDto(
-                  url = reqUrl,
-                  mimeType = mimeHint,
-                  referer = referer,
-                  origin = origin,
-                  cookie = cookie?.takeIf { it.isNotBlank() },
-                  userAgent = userAgent,
-                )
-              if (bag.putIfAbsent(reqUrl, entry) == null) {
-                val count = bag.size
-                mainHandler.post {
-                  updateTab(tabId) { it.copy(sniffedMediaCount = count) }
+              val existing = bag[dedupKey]
+              val potParam = parsedUri?.getQueryParameter("pot")?.trim()?.takeIf { it.isNotEmpty() }
+              val needsInsert = existing == null && bag.size < 48
+              val needsUpgrade =
+                existing != null &&
+                  isGoogleVideo &&
+                  ((existing.pot == null && potParam != null) ||
+                    (potParam != null && existing.pot != potParam) ||
+                    (existing.visitorData == null && (reqVisitorId != null || visitorDataByTab[tabId] != null)))
+
+              if (needsInsert || needsUpgrade) {
+                val referer =
+                  reqHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                    ?: pageUrl.takeIf { it.isNotBlank() }
+                val origin =
+                  reqHeaders.entries.firstOrNull { it.key.equals("Origin", true) }?.value
+                    ?: extractOrigin(referer)
+                val userAgent =
+                  reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                    ?: resolveCleanChromeUserAgent(reqUrl, currentSettings)
+                val accept = reqHeaders.entries.firstOrNull { it.key.equals("Accept", true) }?.value
+                val mimeHint =
+                  when {
+                    isGoogleVideo ->
+                      parsedUri?.getQueryParameter("mime")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: existing?.mimeType
+                    reqUrl.lowercase(Locale.US).contains(".m3u8") -> "application/vnd.apple.mpegurl"
+                    accept?.contains("mpegurl", ignoreCase = true) == true ->
+                      "application/vnd.apple.mpegurl"
+                    else -> null
+                  }
+                val cookie =
+                  runCatching {
+                    val cm = CookieManager.getInstance()
+                    cm.getCookie(reqUrl)?.takeIf { it.isNotBlank() }
+                      ?: if (isGoogleVideo) {
+                        cm.getCookie("https://www.youtube.com")?.takeIf { it.isNotBlank() }
+                          ?: pageUrl.takeIf { it.isNotBlank() }?.let { cm.getCookie(it) }
+                      } else {
+                        null
+                      }
+                  }.getOrNull()
+                val visitorData = reqVisitorId ?: visitorDataByTab[tabId] ?: existing?.visitorData
+
+                val entry =
+                  SniffedMediaInputDto(
+                    url = reqUrl,
+                    mimeType = mimeHint,
+                    referer = referer ?: existing?.referer,
+                    origin = origin ?: existing?.origin,
+                    cookie = cookie?.takeIf { it.isNotBlank() } ?: existing?.cookie,
+                    userAgent = userAgent,
+                    pot = potParam ?: existing?.pot,
+                    visitorData = visitorData,
+                  )
+                val updated =
+                  if (existing == null) {
+                    bag.putIfAbsent(dedupKey, entry) == null
+                  } else {
+                    bag[dedupKey] = entry
+                    true
+                  }
+                if (updated) {
+                  val count = bag.size
+                  mainHandler.post {
+                    updateTab(tabId) {
+                      it.copy(
+                        sniffedMediaCount = count,
+                        sniffedRevision = it.sniffedRevision + 1,
+                      )
+                    }
+                  }
                 }
               }
             }
@@ -859,6 +928,7 @@ class BrowserTabManager {
             canGoBack = wv?.canGoBack() ?: it.canGoBack,
             canGoForward = wv?.canGoForward() ?: it.canGoForward,
             sniffedMediaCount = 0,
+            sniffedRevision = 0,
           )
         }
       }
@@ -916,6 +986,7 @@ class BrowserTabManager {
       webView.removeJavascriptInterface(JS_BRIDGE_NAME)
       webView.loadUrl("about:blank")
       webView.clearHistory()
+      (webView.parent as? ViewGroup)?.removeView(webView)
       webView.removeAllViews()
       webView.destroy()
     }
@@ -1019,6 +1090,28 @@ class BrowserTabManager {
         host.endsWith("reddit.com")
     }
 
+    private val EMPTY_BYTES = ByteArray(0)
+
+    private fun isGoogleVideoPlaybackUrl(url: String): Boolean {
+      val lower = url.lowercase(Locale.US)
+      return lower.contains("googlevideo.com/videoplayback")
+    }
+
+    private fun buildGoogleVideoDedupKey(uri: Uri, fallbackUrl: String): String {
+      val itag = uri.getQueryParameter("itag")?.trim()?.takeIf { it.isNotEmpty() }
+      if (itag != null) {
+        val mime = uri.getQueryParameter("mime")?.trim().orEmpty()
+        return "gv:$itag:$mime"
+      }
+      val id = uri.getQueryParameter("id")?.trim().orEmpty()
+      val clen = uri.getQueryParameter("clen")?.trim().orEmpty()
+      return if (id.isNotEmpty() || clen.isNotEmpty()) {
+        "gv:$id:$clen"
+      } else {
+        fallbackUrl.substringBefore("&range=").substringBefore("?range=")
+      }
+    }
+
     private fun isSniffableMediaUrl(url: String): Boolean {
       val lower = url.lowercase(Locale.US)
       return lower.contains(".m3u8") ||
@@ -1053,7 +1146,7 @@ class BrowserTabManager {
     }
 
     private fun emptyBlockedResponse(): WebResourceResponse =
-      WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+      WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
 
     private fun sanitizeFileName(raw: String): String {
       val base = File(raw.ifBlank { "download_${System.currentTimeMillis()}.bin" }).name

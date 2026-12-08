@@ -1,26 +1,40 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use log::{info, warn};
-use parking_lot::Mutex;
-use reqwest::header::CONTENT_TYPE;
+use parking_lot::{Mutex, RwLock};
+use reqwest::header::{HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE};
+use reqwest::Client;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
-use crate::models::{AppSettings, SegmentStatus};
-use crate::network::{NetworkError, NetworkManager};
+use crate::models::{now_epoch_secs, AppSettings, SegmentStatus};
+use crate::network::{is_onion_url, NetworkError, NetworkManager};
 use crate::storage::{crc32c_buffer_fast, NativeFileHandle, StorageError};
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLE_SEGMENT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SEGMENT_RETRIES: u32 = 6;
-const PLAYLIST_TIMEOUT_SECS: u64 = 20;
-const SEGMENT_TIMEOUT_SECS: u64 = 30;
+const PLAYLIST_TIMEOUT_SECS: u64 = 15;
+const HLS_CONNECT_TIMEOUT_SECS: u64 = 10;
+const HLS_CHUNK_IDLE_TIMEOUT_SECS: u64 = 8;
+const HLS_INITIAL_CONCURRENCY: usize = 6;
+const HLS_MIN_CONCURRENCY: usize = 2;
+const HLS_MAX_CONCURRENCY: usize = 12;
+const HLS_RAMP_SUCCESS_STREAK: u32 = 4;
+const HLS_RAMP_COOLDOWN_MS: u64 = 1_500;
+const HLS_FAST_SEGMENT_MS: u64 = 6_000;
+const HLS_MAX_RAM_STAGING_BYTES: usize = 8 * 1024 * 1024; // 8 MiB out-of-order RAM cap
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB write-coalescing buffer
 const MAX_RECYCLED_BUF_CAP: usize = 2 * 1024 * 1024; // Cap recycled segment Vec at 2 MiB
+
+static SPOOL_NONCE: AtomicU64 = AtomicU64::new(1);
+static HLS_HTTP_POOL: OnceLock<RwLock<Option<(u64, Client)>>> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum HlsError {
@@ -141,8 +155,57 @@ pub trait HlsProgressSink: Send + Sync + 'static {
     fn on_playlist_ready(&self, total_segments: usize, estimated_bytes: u64, worker_count: u8);
     fn on_worker_status(&self, worker_idx: u8, status: SegmentStatus, last_error: Option<String>);
     fn on_worker_bytes(&self, worker_idx: u8, delta_bytes: u64);
+    fn on_worker_bytes_rollback(&self, worker_idx: u8, rollback_bytes: u64);
     fn on_worker_retry(&self, worker_idx: u8, err: &str);
-    fn on_segment_committed(&self, worker_idx: u8, committed_segments: usize, total_segments: usize, total_written_bytes: u64);
+    fn on_segment_fetched(&self, worker_idx: u8, fetched_segments: usize, total_segments: usize);
+    fn on_segment_committed(
+        &self,
+        worker_idx: u8,
+        committed_segments: usize,
+        total_segments: usize,
+        total_written_bytes: u64,
+    );
+}
+
+/// Persistent pooled HTTP/1.1 + HTTP/2 keep-alive client tuned for third-party HLS CDNs:
+/// - `pool_max_idle_per_host(16)` + `pool_idle_timeout(60s)` for zero-handshake segment reuse
+/// - `tcp_nodelay(true)` + `tcp_keepalive(30s)` + `connect_timeout(10s)`
+/// - `gzip(false)` + `brotli(false)` (paired with `Accept-Encoding: identity`) to avoid wasted CPU
+/// - Automatically refreshes when Android's `NetworkCallback` increments `network_generation`
+/// - Strictly delegates to `NetworkManager` whenever Orbot `socks5h://` is enabled or URL is `.onion`
+fn hls_client_for_url(network: &NetworkManager, url_str: &str) -> Result<Client, HlsError> {
+    if network.is_orbot_enabled() || is_onion_url(url_str) {
+        return Ok(network.client_for_url(url_str)?);
+    }
+
+    let gen = network.network_generation();
+    let pool = HLS_HTTP_POOL.get_or_init(|| RwLock::new(None));
+
+    {
+        let guard = pool.read();
+        if let Some((cached_gen, ref client)) = *guard {
+            if cached_gen == gen {
+                return Ok(client.clone());
+            }
+        }
+    }
+
+    let built = Client::builder()
+        .use_rustls_tls()
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(HLS_CONNECT_TIMEOUT_SECS))
+        .gzip(false)
+        .brotli(false)
+        .redirect(reqwest::redirect::Policy::limited(12))
+        .build()?;
+
+    let mut guard = pool.write();
+    *guard = Some((gen, built.clone()));
+    Ok(built)
 }
 
 /// Returns true if a URL strongly looks like an HLS playlist (.m3u8 / .m3u).
@@ -165,7 +228,8 @@ pub fn is_hls_url(url_str: &str) -> bool {
         || lower.contains(".m3u8&")
         || lower.contains("format=m3u8")
         || lower.contains("type=m3u8")
-        || (lower.contains("/hls/") && (lower.contains("master") || lower.contains("playlist") || lower.contains("index")))
+        || (lower.contains("/hls/")
+            && (lower.contains("master") || lower.contains("playlist") || lower.contains("index")))
 }
 
 /// Returns true if a MIME / Content-Type string indicates an HLS playlist.
@@ -574,7 +638,9 @@ pub fn parse_media_playlist(
     })
 }
 
-/// Fetches an HLS playlist body via `NetworkManager` (honoring Orbot `socks5h` & captured headers).
+/// Fetches an HLS playlist body via the persistent pooled HLS HTTP/1.1+HTTP/2 client
+/// (or Orbot `socks5h://` when enabled), using `Accept-Encoding: identity` so raw `#EXTM3U`
+/// arrives without decompression mismatch.
 async fn fetch_playlist_text(
     network: &NetworkManager,
     url_str: &str,
@@ -585,15 +651,16 @@ async fn fetch_playlist_text(
         Url::parse(url_str.trim()).map_err(|e| HlsError::InvalidUrl(e.to_string()))?;
     ensure_http_url(&parsed_req_url)?;
 
-    let client = network.client_for_url(parsed_req_url.as_str())?;
-    let headers = network.build_request_headers(
+    let client = hls_client_for_url(network, parsed_req_url.as_str())?;
+    let mut headers = network.build_request_headers(
         parsed_req_url.as_str(),
         settings,
         custom_headers,
         None,
     );
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let resp = tokio::time::timeout(
+    let mut resp = tokio::time::timeout(
         Duration::from_secs(PLAYLIST_TIMEOUT_SECS),
         client.get(parsed_req_url.as_str()).headers(headers).send(),
     )
@@ -613,11 +680,15 @@ async fn fetch_playlist_text(
         .unwrap_or("")
         .to_string();
 
-    // Stream with hard cap so huge non-playlist responses never blow up memory
+    // Stream with per-chunk timeout and 4 MiB hard cap
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
+    while let Some(chunk) = tokio::time::timeout(
+        Duration::from_secs(HLS_CHUNK_IDLE_TIMEOUT_SECS),
+        resp.chunk(),
+    )
+    .await
+    .map_err(|_| HlsError::InvalidPlaylist("Timed out reading HLS playlist".into()))??
+    {
         if buf.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BYTES {
             return Err(HlsError::InvalidPlaylist(
                 "Response exceeded 4 MiB HLS playlist limit".into(),
@@ -678,7 +749,10 @@ pub async fn probe_hls_playlist(
                             }
                             Err(HlsError::DrmUnsupported) => return Err(HlsError::DrmUnsupported),
                             Err(err) => {
-                                warn!("Optional media playlist probe failed for {}: {err}", first.url);
+                                warn!(
+                                    "Optional media playlist probe failed for {}: {err}",
+                                    first.url
+                                );
                             }
                         }
                     }
@@ -756,8 +830,218 @@ struct HlsFetchJob {
     byte_range: Option<HlsByteRange>,
 }
 
-/// Downloads an unencrypted HLS stream in parallel (1..=32 connections) directly into `file_handle`
-/// in exact sequential order with bounded memory and zero external `ffmpeg` dependency.
+// ============================================================================
+// Anti-Tarpit Adaptive Concurrency Controller (AIMD)
+// ============================================================================
+
+struct AimdInner {
+    active_limit: usize,
+    min_limit: usize,
+    max_limit: usize,
+    in_flight: usize,
+    fast_streak: u32,
+    last_adjust: Instant,
+}
+
+struct AdaptiveConcurrency {
+    inner: Mutex<AimdInner>,
+    wake_tx: watch::Sender<u64>,
+    wake_rx: watch::Receiver<u64>,
+}
+
+struct AimdPermit {
+    controller: Arc<AdaptiveConcurrency>,
+}
+
+impl Drop for AimdPermit {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.controller.inner.lock();
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+        }
+        let _ = self
+            .controller
+            .wake_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+impl AdaptiveConcurrency {
+    fn new(initial: usize, min_limit: usize, max_limit: usize) -> Arc<Self> {
+        let clamped_max = max_limit.max(1);
+        let clamped_min = min_limit.clamp(1, clamped_max);
+        let clamped_init = initial.clamp(clamped_min, clamped_max);
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        Arc::new(Self {
+            inner: Mutex::new(AimdInner {
+                active_limit: clamped_init,
+                min_limit: clamped_min,
+                max_limit: clamped_max,
+                in_flight: 0,
+                fast_streak: 0,
+                last_adjust: Instant::now(),
+            }),
+            wake_tx,
+            wake_rx,
+        })
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        abort_rx: &mut watch::Receiver<bool>,
+    ) -> Option<AimdPermit> {
+        let mut rx = self.wake_rx.clone();
+        loop {
+            // Level-triggered watch synchronization before checking predicate (zero lost-wakeup race)
+            let _ = rx.borrow_and_update();
+            if *cancel_rx.borrow() || *abort_rx.borrow() {
+                return None;
+            }
+            {
+                let mut inner = self.inner.lock();
+                if inner.in_flight < inner.active_limit {
+                    inner.in_flight += 1;
+                    return Some(AimdPermit {
+                        controller: Arc::clone(self),
+                    });
+                }
+            }
+            tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return None;
+                    }
+                }
+                _ = cancel_rx.changed() => return None,
+                _ = abort_rx.changed() => return None,
+            }
+        }
+    }
+
+    fn on_fast_success(&self, elapsed: Duration) {
+        let mut ramped: Option<(usize, usize)> = None;
+        {
+            let mut inner = self.inner.lock();
+            if elapsed <= Duration::from_millis(HLS_FAST_SEGMENT_MS) {
+                inner.fast_streak = inner.fast_streak.saturating_add(1);
+                if inner.fast_streak >= HLS_RAMP_SUCCESS_STREAK
+                    && inner.active_limit < inner.max_limit
+                    && inner.last_adjust.elapsed() >= Duration::from_millis(HLS_RAMP_COOLDOWN_MS)
+                {
+                    inner.active_limit += 1;
+                    inner.fast_streak = 0;
+                    inner.last_adjust = Instant::now();
+                    ramped = Some((inner.active_limit, inner.max_limit));
+                }
+            } else {
+                inner.fast_streak = 0;
+            }
+        }
+        if let Some((now, max)) = ramped {
+            info!("HLS AIMD ramped concurrency to {now}/{max}");
+            let _ = self.wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    fn on_congestion(&self, reason: &str) {
+        let backed_off = {
+            let mut inner = self.inner.lock();
+            inner.fast_streak = 0;
+            let new_limit = inner.active_limit.saturating_sub(2).max(inner.min_limit);
+            if new_limit < inner.active_limit {
+                inner.active_limit = new_limit;
+                inner.last_adjust = Instant::now();
+                Some((inner.active_limit, inner.max_limit))
+            } else {
+                None
+            }
+        };
+        if let Some((now, max)) = backed_off {
+            warn!("HLS AIMD backed off concurrency to {now}/{max} ({reason})");
+        }
+    }
+}
+
+// ============================================================================
+// RAII Indexed Temp Spooling for Zero Head-of-Line Blocking
+// ============================================================================
+
+struct SpoolDirGuard {
+    dir: PathBuf,
+    created: bool,
+}
+
+impl SpoolDirGuard {
+    fn new_next_to(output_file_path: &str) -> Self {
+        let parent = Path::new(output_file_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/data/local/tmp"));
+        let nonce = SPOOL_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(
+            ".oneforall_hls_spool_{}_{}_{}",
+            std::process::id(),
+            now_epoch_secs(),
+            nonce
+        ));
+        Self {
+            dir,
+            created: false,
+        }
+    }
+
+    fn segment_path(&mut self, seq: usize) -> Result<PathBuf, HlsError> {
+        if !self.created {
+            std::fs::create_dir_all(&self.dir).map_err(StorageError::Io)?;
+            self.created = true;
+        }
+        Ok(self.dir.join(format!("seg_{seq:06}.bin")))
+    }
+}
+
+impl Drop for SpoolDirGuard {
+    fn drop(&mut self) {
+        if self.created {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+enum StagedSegment {
+    Ram(Vec<u8>),
+    SpoolFile(PathBuf),
+}
+
+enum SegmentAttemptError {
+    Cancelled {
+        bytes_counted: u64,
+    },
+    Retryable {
+        err: HlsError,
+        is_congestion: bool,
+        bytes_counted: u64,
+    },
+    Fatal {
+        err: HlsError,
+        bytes_counted: u64,
+    },
+}
+
+fn retry_backoff_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 200,
+        1 => 500,
+        2 => 1_000,
+        _ => 2_000,
+    }
+}
+
+/// Downloads an unencrypted HLS stream in parallel with:
+/// - Persistent HTTP/1.1 + HTTP/2 keep-alive pooling (`Accept-Encoding: identity`)
+/// - Anti-tarpit AIMD adaptive concurrency (starts at `min(max_conns, 6)`, ramps up to `min(max_conns, 12)`, backs off `-2` on stalls/429/503)
+/// - Fast 8-second per-chunk idle stall detection with non-blocking re-queue & exponential backoff
+/// - Zero head-of-line blocking via bounded 8 MiB RAM staging + automatic RAII temp spool files
 #[allow(clippy::too_many_arguments)]
 pub async fn run_hls_download(
     network: Arc<NetworkManager>,
@@ -799,8 +1083,9 @@ pub async fn run_hls_download(
         }
     };
 
-    let mut jobs: Vec<HlsFetchJob> =
-        Vec::with_capacity(media_playlist.segments.len() + usize::from(media_playlist.init_segment.is_some()));
+    let mut jobs: Vec<HlsFetchJob> = Vec::with_capacity(
+        media_playlist.segments.len() + usize::from(media_playlist.init_segment.is_some()),
+    );
 
     if let Some(ref init) = media_playlist.init_segment {
         jobs.push(HlsFetchJob {
@@ -831,44 +1116,60 @@ pub async fn run_hls_download(
         0
     };
 
-    let worker_count = max_connections
-        .clamp(1, 32)
-        .min(total_jobs.min(32) as u8)
+    // Cap HLS parallel workers at 12 (anti-tarpit ceiling) and start smoothly at min(max_workers, 6)
+    let max_workers = max_connections
+        .clamp(1, HLS_MAX_CONCURRENCY as u8)
+        .min(total_jobs.min(HLS_MAX_CONCURRENCY) as u8)
         .max(1);
+    let initial_concurrency = (max_workers as usize).min(HLS_INITIAL_CONCURRENCY).max(1);
+    let min_concurrency = (max_workers as usize).min(HLS_MIN_CONCURRENCY).max(1);
 
     info!(
-        "HLS playlist ready: {} segments (+init={}), duration={:.1}s, fmp4={}, workers={}",
+        "HLS playlist ready: {} segments (+init={}), duration={:.1}s, fmp4={}, aimd_workers={initial_concurrency}..={max_workers}",
         media_playlist.segments.len(),
         media_playlist.init_segment.is_some(),
         media_playlist.total_duration_secs,
-        media_playlist.is_fmp4,
-        worker_count
+        media_playlist.is_fmp4
     );
-    progress.on_playlist_ready(total_jobs, estimated_bytes, worker_count);
+    progress.on_playlist_ready(total_jobs, estimated_bytes, max_workers);
 
-    // Bounded sliding window prevents OOM while remaining 100% deadlock-free and race-free
-    // via a level-triggered watch::channel tracking committed sequence progress.
-    let window_size = ((worker_count as usize) * 2).max(8);
+    let aimd = AdaptiveConcurrency::new(initial_concurrency, min_concurrency, max_workers as usize);
     let jobs_arc = Arc::new(jobs);
-    let next_job_idx = Arc::new(AtomicUsize::new(0));
+
+    // Shared work queue enabling non-blocking retry re-queuing (zero worker pinning on slow retries)
+    let mut initial_queue: VecDeque<(usize, u32)> = VecDeque::with_capacity(total_jobs);
+    for seq in 0..total_jobs {
+        initial_queue.push_back((seq, 0));
+    }
+    let work_queue: Arc<Mutex<VecDeque<(usize, u32)>>> = Arc::new(Mutex::new(initial_queue));
+    let remaining_unfinished = Arc::new(AtomicUsize::new(total_jobs));
+    let fetched_segments = Arc::new(AtomicUsize::new(0));
+    let (queue_wake_tx, queue_wake_rx) = watch::channel(0u64);
+
     let (next_write_tx, next_write_rx) = watch::channel(0usize);
     let total_written_bytes = Arc::new(AtomicU64::new(0));
-
-    let (tx, mut rx) = mpsc::channel::<(usize, u8, Vec<u8>)>(window_size + 4);
-    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>(window_size + 4);
-    let recycle_rx = Arc::new(tokio::sync::Mutex::new(recycle_rx));
     let (abort_tx, abort_rx) = watch::channel(false);
 
-    // Ordered sequential disk writer task with reusable 128 KiB write-coalescing buffer
-    // and in-flight hardware CRC32C tracking to minimize pwrite64 syscalls.
+    // Writer drains immediately without blocking workers (out-of-order segments spill to temp spool
+    // files once RAM staging exceeds 8 MiB -> zero head-of-line blocking!).
+    let (tx, mut rx) = mpsc::channel::<(usize, u8, Vec<u8>)>(32);
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>(32);
+    let recycle_rx = Arc::new(tokio::sync::Mutex::new(recycle_rx));
+
     let writer_file = Arc::clone(&file_handle);
     let writer_total_bytes = Arc::clone(&total_written_bytes);
     let writer_progress = Arc::clone(&progress);
     let writer_abort_tx = abort_tx.clone();
+    let writer_output_path = file_handle.path().to_string();
 
     let writer_handle = tokio::spawn(async move {
-        let mut pending: BTreeMap<usize, (u8, Vec<u8>)> = BTreeMap::new();
+        let mut spool_guard = SpoolDirGuard::new_next_to(&writer_output_path);
+        let mut pending: BTreeMap<usize, (u8, StagedSegment)> = BTreeMap::new();
+        let mut ram_seqs: BTreeSet<usize> = BTreeSet::new();
+        let mut ram_staged_bytes: usize = 0;
+
         let mut coalesce_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+        let mut spool_read_buf: Vec<u8> = vec![0u8; WRITE_COALESCE_BYTES];
         let mut disk_offset: u64 = 0;
         let mut logical_written: u64 = 0;
         let mut in_flight_crc32c: u32 = 0;
@@ -883,37 +1184,75 @@ pub async fn run_hls_download(
             Ok(())
         };
 
-        let commit_ready = |pending_map: &mut BTreeMap<usize, (u8, Vec<u8>)>,
+        let write_slice_coalesced = |data: &[u8],
+                                     coalesce: &mut Vec<u8>,
+                                     d_off: &mut u64,
+                                     l_written: &mut u64,
+                                     crc: &mut u32|
+         -> Result<(), HlsError> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            *crc = crc32c_buffer_fast(data, *crc);
+            let seg_len = data.len();
+            if coalesce.is_empty() && seg_len >= WRITE_COALESCE_BYTES {
+                writer_file.pwrite_all(*d_off, data)?;
+                *d_off = d_off.saturating_add(seg_len as u64);
+            } else if coalesce.len().saturating_add(seg_len) >= WRITE_COALESCE_BYTES {
+                flush_coalesced(coalesce, d_off)?;
+                if seg_len >= WRITE_COALESCE_BYTES {
+                    writer_file.pwrite_all(*d_off, data)?;
+                    *d_off = d_off.saturating_add(seg_len as u64);
+                } else {
+                    coalesce.extend_from_slice(data);
+                }
+            } else {
+                coalesce.extend_from_slice(data);
+            }
+            *l_written = l_written.saturating_add(seg_len as u64);
+            writer_total_bytes.store(*l_written, Ordering::Relaxed);
+            Ok(())
+        };
+
+        let commit_ready = |pending_map: &mut BTreeMap<usize, (u8, StagedSegment)>,
+                            ram_set: &mut BTreeSet<usize>,
+                            ram_bytes: &mut usize,
                             coalesce: &mut Vec<u8>,
+                            read_scratch: &mut [u8],
                             d_off: &mut u64,
                             l_written: &mut u64,
                             crc: &mut u32,
                             exp_seq: &mut usize|
          -> Result<(), HlsError> {
-            while let Some((w_idx, mut seg_buf)) = pending_map.remove(exp_seq) {
-                if !seg_buf.is_empty() {
-                    *crc = crc32c_buffer_fast(&seg_buf, *crc);
-                    let seg_len = seg_buf.len();
-                    if coalesce.is_empty() && seg_len >= WRITE_COALESCE_BYTES {
-                        writer_file.pwrite_all(*d_off, &seg_buf)?;
-                        *d_off = d_off.saturating_add(seg_len as u64);
-                    } else if coalesce.len().saturating_add(seg_len) >= WRITE_COALESCE_BYTES {
-                        flush_coalesced(coalesce, d_off)?;
-                        if seg_len >= WRITE_COALESCE_BYTES {
-                            writer_file.pwrite_all(*d_off, &seg_buf)?;
-                            *d_off = d_off.saturating_add(seg_len as u64);
-                        } else {
-                            coalesce.extend_from_slice(&seg_buf);
+            while let Some((w_idx, staged)) = pending_map.remove(exp_seq) {
+                match staged {
+                    StagedSegment::Ram(mut seg_buf) => {
+                        ram_set.remove(exp_seq);
+                        *ram_bytes = ram_bytes.saturating_sub(seg_buf.len());
+                        write_slice_coalesced(&seg_buf, coalesce, d_off, l_written, crc)?;
+                        if seg_buf.capacity() <= MAX_RECYCLED_BUF_CAP {
+                            seg_buf.clear();
+                            let _ = recycle_tx.try_send(seg_buf);
                         }
-                    } else {
-                        coalesce.extend_from_slice(&seg_buf);
                     }
-                    *l_written = l_written.saturating_add(seg_len as u64);
-                    writer_total_bytes.store(*l_written, Ordering::Relaxed);
-                }
-                if seg_buf.capacity() <= MAX_RECYCLED_BUF_CAP {
-                    seg_buf.clear();
-                    let _ = recycle_tx.try_send(seg_buf);
+                    StagedSegment::SpoolFile(spool_path) => {
+                        let mut f = std::fs::File::open(&spool_path).map_err(StorageError::Io)?;
+                        loop {
+                            let n = f.read(read_scratch).map_err(StorageError::Io)?;
+                            if n == 0 {
+                                break;
+                            }
+                            write_slice_coalesced(
+                                &read_scratch[..n],
+                                coalesce,
+                                d_off,
+                                l_written,
+                                crc,
+                            )?;
+                        }
+                        drop(f);
+                        let _ = std::fs::remove_file(&spool_path);
+                    }
                 }
                 *exp_seq += 1;
                 let _ = next_write_tx.send(*exp_seq);
@@ -922,25 +1261,102 @@ pub async fn run_hls_download(
             Ok(())
         };
 
-        while let Some((seq, worker_idx, data)) = rx.recv().await {
-            pending.insert(seq, (worker_idx, data));
-            if let Err(err) = commit_ready(
-                &mut pending,
-                &mut coalesce_buf,
-                &mut disk_offset,
-                &mut logical_written,
-                &mut in_flight_crc32c,
-                &mut expected_seq,
-            ) {
-                let _ = writer_abort_tx.send(true);
-                return Err(err);
+        while let Some((seq, worker_idx, mut data)) = rx.recv().await {
+            if seq < expected_seq {
+                if data.capacity() <= MAX_RECYCLED_BUF_CAP {
+                    data.clear();
+                    let _ = recycle_tx.try_send(data);
+                }
+                continue;
+            }
+
+            if seq == expected_seq {
+                // Fast path: in-order segment commits directly without BTreeMap or spool overhead
+                if let Err(err) = write_slice_coalesced(
+                    &data,
+                    &mut coalesce_buf,
+                    &mut disk_offset,
+                    &mut logical_written,
+                    &mut in_flight_crc32c,
+                ) {
+                    let _ = writer_abort_tx.send(true);
+                    return Err(err);
+                }
+                if data.capacity() <= MAX_RECYCLED_BUF_CAP {
+                    data.clear();
+                    let _ = recycle_tx.try_send(data);
+                }
+                expected_seq += 1;
+                let _ = next_write_tx.send(expected_seq);
+                writer_progress.on_segment_committed(
+                    worker_idx,
+                    expected_seq,
+                    total_jobs,
+                    logical_written,
+                );
+
+                if let Err(err) = commit_ready(
+                    &mut pending,
+                    &mut ram_seqs,
+                    &mut ram_staged_bytes,
+                    &mut coalesce_buf,
+                    &mut spool_read_buf,
+                    &mut disk_offset,
+                    &mut logical_written,
+                    &mut in_flight_crc32c,
+                    &mut expected_seq,
+                ) {
+                    let _ = writer_abort_tx.send(true);
+                    return Err(err);
+                }
+            } else {
+                // Out-of-order segment: stage in RAM up to 8 MiB, spilling highest-seq segments
+                // to temp spool files so low-seq segments stay hot in RAM and workers never stall.
+                let data_len = data.len();
+                pending.insert(seq, (worker_idx, StagedSegment::Ram(data)));
+                ram_seqs.insert(seq);
+                ram_staged_bytes = ram_staged_bytes.saturating_add(data_len);
+
+                while ram_staged_bytes > HLS_MAX_RAM_STAGING_BYTES {
+                    let Some(spill_seq) = ram_seqs.pop_last() else {
+                        break;
+                    };
+                    if let Some((_, staged_slot)) = pending.get_mut(&spill_seq) {
+                        let spool_path = match spool_guard.segment_path(spill_seq) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let _ = writer_abort_tx.send(true);
+                                return Err(err);
+                            }
+                        };
+                        let prev = std::mem::replace(
+                            staged_slot,
+                            StagedSegment::SpoolFile(spool_path.clone()),
+                        );
+                        if let StagedSegment::Ram(mut ram_buf) = prev {
+                            let spilled_len = ram_buf.len();
+                            ram_staged_bytes = ram_staged_bytes.saturating_sub(spilled_len);
+                            if let Err(io_err) = std::fs::write(&spool_path, &ram_buf) {
+                                let _ = writer_abort_tx.send(true);
+                                return Err(HlsError::Storage(StorageError::Io(io_err)));
+                            }
+                            if ram_buf.capacity() <= MAX_RECYCLED_BUF_CAP {
+                                ram_buf.clear();
+                                let _ = recycle_tx.try_send(ram_buf);
+                            }
+                        }
+                    }
+                }
             }
         }
 
         if expected_seq < total_jobs {
             commit_ready(
                 &mut pending,
+                &mut ram_seqs,
+                &mut ram_staged_bytes,
                 &mut coalesce_buf,
+                &mut spool_read_buf,
                 &mut disk_offset,
                 &mut logical_written,
                 &mut in_flight_crc32c,
@@ -952,20 +1368,25 @@ pub async fn run_hls_download(
         writer_total_bytes.store(disk_offset, Ordering::Release);
         let _ = in_flight_crc32c;
 
+        // `spool_guard` drops here and deletes the temporary spool directory cleanly
         Ok::<u64, HlsError>(disk_offset)
     });
 
-    // Spawn parallel segment workers with recycled buffers to avoid per-segment heap churn
+    // Spawn parallel HLS segment workers governed by AIMD concurrency and shared work queue
     let shared_error: Arc<Mutex<Option<HlsError>>> = Arc::new(Mutex::new(None));
-    let mut worker_handles = Vec::with_capacity(worker_count as usize);
+    let mut worker_handles = Vec::with_capacity(max_workers as usize);
 
-    for worker_idx in 0..worker_count {
+    for worker_idx in 0..max_workers {
         let w_network = Arc::clone(&network);
         let w_settings = settings.clone();
         let w_headers = custom_headers.clone();
         let w_jobs = Arc::clone(&jobs_arc);
-        let w_next_job = Arc::clone(&next_job_idx);
-        let mut w_write_rx = next_write_rx.clone();
+        let w_aimd = Arc::clone(&aimd);
+        let w_queue = Arc::clone(&work_queue);
+        let w_remaining = Arc::clone(&remaining_unfinished);
+        let w_fetched = Arc::clone(&fetched_segments);
+        let w_queue_wake_tx = queue_wake_tx.clone();
+        let mut w_queue_wake_rx = queue_wake_rx.clone();
         let w_tx = tx.clone();
         let w_recycle_rx = Arc::clone(&recycle_rx);
         let w_progress = Arc::clone(&progress);
@@ -975,67 +1396,179 @@ pub async fn run_hls_download(
         let w_err_slot = Arc::clone(&shared_error);
 
         worker_handles.push(tokio::spawn(async move {
+            let mut local_buf: Option<Vec<u8>> = None;
+
             loop {
                 if *w_cancel.borrow() || *w_abort.borrow() {
                     w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
                     return;
                 }
 
-                let seq = w_next_job.fetch_add(1, Ordering::AcqRel);
-                if seq >= w_jobs.len() {
-                    w_progress.on_worker_status(worker_idx, SegmentStatus::Completed, None);
-                    return;
+                // Wait until ready work exists (or all segments finished) BEFORE taking an AIMD permit
+                loop {
+                    let _ = w_queue_wake_rx.borrow_and_update();
+                    if *w_cancel.borrow() || *w_abort.borrow() {
+                        w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
+                        return;
+                    }
+                    if !w_queue.lock().is_empty() {
+                        break;
+                    }
+                    if w_remaining.load(Ordering::Acquire) == 0 {
+                        w_progress.on_worker_status(worker_idx, SegmentStatus::Completed, None);
+                        return;
+                    }
+                    w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
+                    tokio::select! {
+                        res = w_queue_wake_rx.changed() => {
+                            if res.is_err() {
+                                w_progress.on_worker_status(worker_idx, SegmentStatus::Completed, None);
+                                return;
+                            }
+                        }
+                        _ = w_cancel.changed() => {
+                            w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
+                            return;
+                        }
+                        _ = w_abort.changed() => {
+                            w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
+                            return;
+                        }
+                    }
                 }
 
-                // Level-triggered sliding-window backpressure (zero lost-wakeup race)
-                let window_open = tokio::select! {
-                    r = w_write_rx.wait_for(|committed| seq < committed.saturating_add(window_size)) => r.is_ok(),
-                    _ = w_cancel.changed() => false,
-                    _ = w_abort.changed() => false,
-                };
-                if !window_open || *w_cancel.borrow() || *w_abort.borrow() {
+                // Wait for AIMD permit before starting network I/O (respects live anti-tarpit cap)
+                let Some(permit) = w_aimd.acquire(&mut w_cancel, &mut w_abort).await else {
                     w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
                     return;
-                }
+                };
+
+                let Some((seq, attempt)) = w_queue.lock().pop_front() else {
+                    drop(permit);
+                    continue;
+                };
 
                 let job = &w_jobs[seq];
                 w_progress.on_worker_status(worker_idx, SegmentStatus::Connecting, None);
 
-                let recycled_buf = {
-                    let mut guard = w_recycle_rx.lock().await;
-                    guard.try_recv().ok()
-                };
+                let mut scratch = local_buf.take().unwrap_or_else(|| {
+                    w_recycle_rx
+                        .try_lock()
+                        .ok()
+                        .and_then(|mut g| g.try_recv().ok())
+                        .unwrap_or_else(|| Vec::with_capacity(256 * 1024))
+                });
 
-                let fetch_res = fetch_hls_segment_with_retries(
+                let started = Instant::now();
+                let attempt_res = fetch_hls_segment_once(
                     &w_network,
                     &w_settings,
                     &w_headers,
                     job,
+                    attempt,
                     worker_idx,
-                    recycled_buf,
+                    &mut scratch,
                     &w_progress,
                     &mut w_cancel,
                     &mut w_abort,
                 )
                 .await;
+                let elapsed = started.elapsed();
 
-                match fetch_res {
-                    Ok(bytes) => {
-                        if w_tx.send((seq, worker_idx, bytes)).await.is_err() {
+                // Drop AIMD permit immediately after network transfer finishes
+                drop(permit);
+
+                match attempt_res {
+                    Ok(()) => {
+                        w_aimd.on_fast_success(elapsed);
+                        let done_count = w_fetched.fetch_add(1, Ordering::AcqRel) + 1;
+                        w_progress.on_segment_fetched(worker_idx, done_count, total_jobs);
+
+                        if w_tx.send((seq, worker_idx, scratch)).await.is_err() {
                             return;
                         }
+                        let prev_rem = w_remaining.fetch_sub(1, Ordering::AcqRel);
+                        if prev_rem <= 1 {
+                            let _ = w_queue_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
                     }
-                    Err(HlsError::Cancelled) => {
+                    Err(SegmentAttemptError::Cancelled { bytes_counted }) => {
+                        if bytes_counted > 0 {
+                            w_progress.on_worker_bytes_rollback(worker_idx, bytes_counted);
+                        }
                         w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, None);
                         return;
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        w_progress.on_worker_status(
-                            worker_idx,
-                            SegmentStatus::Idle,
-                            Some(msg),
+                    Err(SegmentAttemptError::Retryable {
+                        err,
+                        is_congestion,
+                        bytes_counted,
+                    }) => {
+                        // Reuse scratch allocation on next iteration
+                        if scratch.capacity() <= MAX_RECYCLED_BUF_CAP {
+                            scratch.clear();
+                            local_buf = Some(scratch);
+                        }
+                        if bytes_counted > 0 {
+                            w_progress.on_worker_bytes_rollback(worker_idx, bytes_counted);
+                        }
+                        let err_str = err.to_string();
+                        if is_congestion {
+                            w_aimd.on_congestion(&err_str);
+                        }
+                        let next_attempt = attempt + 1;
+                        warn!(
+                            "HLS worker {} segment #{} attempt {}/{} failed: {}",
+                            worker_idx, seq, next_attempt, MAX_SEGMENT_RETRIES, err_str
                         );
+                        w_progress.on_worker_retry(worker_idx, &err_str);
+
+                        if next_attempt > MAX_SEGMENT_RETRIES {
+                            w_progress.on_worker_status(
+                                worker_idx,
+                                SegmentStatus::Idle,
+                                Some(err_str),
+                            );
+                            {
+                                let mut guard = w_err_slot.lock();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                            }
+                            let _ = w_abort_tx.send(true);
+                            let _ = w_queue_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                            return;
+                        }
+
+                        // Non-blocking retry timer: releases this worker immediately to fetch other segments
+                        let backoff_ms = retry_backoff_ms(attempt);
+                        let r_queue = Arc::clone(&w_queue);
+                        let r_wake_tx = w_queue_wake_tx.clone();
+                        let mut r_cancel = w_cancel.clone();
+                        let mut r_abort = w_abort.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = r_cancel.changed() => return,
+                                _ = r_abort.changed() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
+                            if *r_cancel.borrow() || *r_abort.borrow() {
+                                return;
+                            }
+                            {
+                                let mut q = r_queue.lock();
+                                // Prioritize stalled earlier segments ahead of newer ones
+                                q.push_front((seq, next_attempt));
+                            }
+                            let _ = r_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        });
+                    }
+                    Err(SegmentAttemptError::Fatal { err, bytes_counted }) => {
+                        if bytes_counted > 0 {
+                            w_progress.on_worker_bytes_rollback(worker_idx, bytes_counted);
+                        }
+                        let msg = err.to_string();
+                        w_progress.on_worker_status(worker_idx, SegmentStatus::Idle, Some(msg));
                         {
                             let mut guard = w_err_slot.lock();
                             if guard.is_none() {
@@ -1043,6 +1576,7 @@ pub async fn run_hls_download(
                             }
                         }
                         let _ = w_abort_tx.send(true);
+                        let _ = w_queue_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
                         return;
                     }
                 }
@@ -1094,131 +1628,148 @@ pub async fn run_hls_download(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_hls_segment_with_retries(
+async fn fetch_hls_segment_once(
     network: &NetworkManager,
     settings: &AppSettings,
     custom_headers: &HashMap<String, String>,
     job: &HlsFetchJob,
+    attempt: u32,
     worker_idx: u8,
-    recycled_buf: Option<Vec<u8>>,
+    scratch_buf: &mut Vec<u8>,
     progress: &Arc<dyn HlsProgressSink>,
     cancel_rx: &mut watch::Receiver<bool>,
     abort_rx: &mut watch::Receiver<bool>,
-) -> Result<Vec<u8>, HlsError> {
+) -> Result<(), SegmentAttemptError> {
+    if *cancel_rx.borrow() || *abort_rx.borrow() {
+        return Err(SegmentAttemptError::Cancelled { bytes_counted: 0 });
+    }
+
     let range_spec = job.byte_range.map(|br| {
         let end = br.offset.saturating_add(br.length).saturating_sub(1);
         format!("bytes={}-{end}", br.offset)
     });
 
-    let mut scratch_buf = recycled_buf.unwrap_or_else(|| Vec::with_capacity(256 * 1024));
-    let mut attempt: u32 = 0;
-    loop {
-        if *cancel_rx.borrow() || *abort_rx.borrow() {
-            return Err(HlsError::Cancelled);
+    let client = hls_client_for_url(network, &job.url).map_err(|err| SegmentAttemptError::Fatal {
+        err,
+        bytes_counted: 0,
+    })?;
+    let mut headers = network.build_request_headers(
+        &job.url,
+        settings,
+        custom_headers,
+        range_spec.as_deref(),
+    );
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+    let send_fut = client.get(&job.url).headers(headers).send();
+    let resp_res = tokio::select! {
+        _ = cancel_rx.changed() => return Err(SegmentAttemptError::Cancelled { bytes_counted: 0 }),
+        _ = abort_rx.changed() => return Err(SegmentAttemptError::Cancelled { bytes_counted: 0 }),
+        r = tokio::time::timeout(Duration::from_secs(HLS_CONNECT_TIMEOUT_SECS), send_fut) => r,
+    };
+
+    let mut resp = match resp_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            let is_congestion = err.is_timeout();
+            return Err(SegmentAttemptError::Retryable {
+                err: HlsError::Http(err),
+                is_congestion,
+                bytes_counted: 0,
+            });
         }
+        Err(_) => {
+            return Err(SegmentAttemptError::Retryable {
+                err: HlsError::InvalidPlaylist(format!(
+                    "Connect timeout ({HLS_CONNECT_TIMEOUT_SECS}s) on segment #{}",
+                    job.seq
+                )),
+                is_congestion: true,
+                bytes_counted: 0,
+            });
+        }
+    };
 
-        let client = network.client_for_url(&job.url)?;
-        let headers = network.build_request_headers(
-            &job.url,
-            settings,
-            custom_headers,
-            range_spec.as_deref(),
-        );
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        // Fail fast on permanent client errors after 1 transient edge retry
+        if (code == 403 || code == 404 || code == 410) && attempt >= 1 {
+            return Err(SegmentAttemptError::Fatal {
+                err: HlsError::HttpStatus(code),
+                bytes_counted: 0,
+            });
+        }
+        return Err(SegmentAttemptError::Retryable {
+            err: HlsError::HttpStatus(code),
+            is_congestion: code == 429 || code == 503,
+            bytes_counted: 0,
+        });
+    }
 
-        let send_fut = client.get(&job.url).headers(headers).send();
-        let resp_res = tokio::select! {
-            _ = cancel_rx.changed() => return Err(HlsError::Cancelled),
-            _ = abort_rx.changed() => return Err(HlsError::Cancelled),
-            r = tokio::time::timeout(Duration::from_secs(SEGMENT_TIMEOUT_SECS), send_fut) => r,
-        };
+    progress.on_worker_status(worker_idx, SegmentStatus::Active, None);
+    scratch_buf.clear();
+    if let Some(cl) = resp.content_length() {
+        let target_cap = cl.min(16 * 1024 * 1024) as usize;
+        if scratch_buf.capacity() < target_cap {
+            scratch_buf.reserve(target_cap - scratch_buf.len());
+        }
+    }
 
-        let attempt_res: Result<(), HlsError> = match resp_res {
-            Ok(Ok(resp)) => {
-                let status = resp.status();
-                if !status.is_success() {
-                    if status.as_u16() == 403 || status.as_u16() == 404 || status.as_u16() == 410 {
-                        // Fail fast on permanent client errors after 1 retry in case of transient CDN edge
-                        if attempt >= 1 {
-                            return Err(HlsError::HttpStatus(status.as_u16()));
-                        }
-                    }
-                    Err(HlsError::HttpStatus(status.as_u16()))
-                } else {
-                    progress.on_worker_status(worker_idx, SegmentStatus::Active, None);
-                    scratch_buf.clear();
-                    if let Some(cl) = resp.content_length() {
-                        let target_cap = cl.min(16 * 1024 * 1024) as usize;
-                        if scratch_buf.capacity() < target_cap {
-                            scratch_buf.reserve(target_cap - scratch_buf.len());
-                        }
-                    }
-                    let mut stream = resp.bytes_stream();
-                    let mut stream_err: Option<HlsError> = None;
+    let mut bytes_counted: u64 = 0;
 
-                    loop {
-                        let next_chunk = tokio::select! {
-                            _ = cancel_rx.changed() => {
-                                stream_err = Some(HlsError::Cancelled);
-                                break;
-                            }
-                            _ = abort_rx.changed() => {
-                                stream_err = Some(HlsError::Cancelled);
-                                break;
-                            }
-                            c = tokio::time::timeout(Duration::from_secs(SEGMENT_TIMEOUT_SECS), stream.next()) => c,
-                        };
-                        match next_chunk {
-                            Ok(Some(Ok(chunk))) => {
-                                let n = chunk.len() as u64;
-                                scratch_buf.extend_from_slice(&chunk);
-                                progress.on_worker_bytes(worker_idx, n);
-                            }
-                            Ok(Some(Err(err))) => {
-                                stream_err = Some(HlsError::Http(err));
-                                break;
-                            }
-                            Ok(None) => break,
-                            Err(_) => {
-                                stream_err = Some(HlsError::InvalidPlaylist(
-                                    "Timed out reading HLS segment".into(),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-
-                    match stream_err {
-                        Some(err) => Err(err),
-                        None => Ok(()),
-                    }
-                }
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err(SegmentAttemptError::Cancelled { bytes_counted });
             }
-            Ok(Err(err)) => Err(HlsError::Http(err)),
-            Err(_) => Err(HlsError::InvalidPlaylist(
-                "Timed out connecting to HLS segment".into(),
-            )),
+            _ = abort_rx.changed() => {
+                return Err(SegmentAttemptError::Cancelled { bytes_counted });
+            }
+            c = tokio::time::timeout(
+                Duration::from_secs(HLS_CHUNK_IDLE_TIMEOUT_SECS),
+                resp.chunk(),
+            ) => c,
         };
 
-        match attempt_res {
-            Ok(()) => return Ok(scratch_buf),
-            Err(HlsError::Cancelled) => return Err(HlsError::Cancelled),
-            Err(err) => {
-                attempt += 1;
-                let err_str = err.to_string();
-                warn!(
-                    "HLS worker {} segment #{} attempt {}/{} failed: {}",
-                    worker_idx, job.seq, attempt, MAX_SEGMENT_RETRIES, err_str
-                );
-                progress.on_worker_retry(worker_idx, &err_str);
-                if attempt > MAX_SEGMENT_RETRIES {
-                    return Err(err);
+        match next_chunk {
+            Ok(Ok(Some(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
                 }
-                let backoff_ms = (250u64 << attempt.min(5)).min(8_000);
-                tokio::select! {
-                    _ = cancel_rx.changed() => return Err(HlsError::Cancelled),
-                    _ = abort_rx.changed() => return Err(HlsError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                let n = chunk.len() as u64;
+                bytes_counted = bytes_counted.saturating_add(n);
+                if bytes_counted > MAX_SINGLE_SEGMENT_BYTES {
+                    return Err(SegmentAttemptError::Fatal {
+                        err: HlsError::InvalidPlaylist(format!(
+                            "HLS segment #{} exceeded 128 MiB safety limit",
+                            job.seq
+                        )),
+                        bytes_counted,
+                    });
                 }
+                scratch_buf.extend_from_slice(&chunk);
+                progress.on_worker_bytes(worker_idx, n);
+            }
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(err)) => {
+                let is_congestion = err.is_timeout();
+                return Err(SegmentAttemptError::Retryable {
+                    err: HlsError::Http(err),
+                    is_congestion,
+                    bytes_counted,
+                });
+            }
+            Err(_) => {
+                // Fast 8-second idle stall detection: drop socket immediately & re-queue
+                return Err(SegmentAttemptError::Retryable {
+                    err: HlsError::InvalidPlaylist(format!(
+                        "Idle stall timeout ({HLS_CHUNK_IDLE_TIMEOUT_SECS}s) reading segment #{}",
+                        job.seq
+                    )),
+                    is_congestion: true,
+                    bytes_counted,
+                });
             }
         }
     }

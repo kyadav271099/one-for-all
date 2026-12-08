@@ -6,6 +6,8 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 
@@ -54,8 +56,13 @@ object AndroidMediaMuxerBridge {
     var muxerStarted = false
 
     return try {
-      videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
-      audioExtractor = MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+      val vExtractor = MediaExtractor()
+      videoExtractor = vExtractor
+      vExtractor.setDataSource(videoFile.absolutePath)
+
+      val aExtractor = MediaExtractor()
+      audioExtractor = aExtractor
+      aExtractor.setDataSource(audioFile.absolutePath)
 
       val (videoTrackIdx, videoFormat) =
         selectFirstTrack(videoExtractor, "video/")
@@ -93,7 +100,12 @@ object AndroidMediaMuxerBridge {
         outputFile.delete()
       }
       if (!tmpOutput.renameTo(outputFile)) {
-        tmpOutput.copyTo(outputFile, overwrite = true)
+        FileInputStream(tmpOutput).use { input ->
+          FileOutputStream(outputFile).use { output ->
+            input.copyTo(output, bufferSize = 256 * 1024)
+            output.fd.sync()
+          }
+        }
         tmpOutput.delete()
       }
 

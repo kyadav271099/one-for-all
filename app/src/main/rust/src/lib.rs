@@ -26,11 +26,14 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::IntegrityHints;
-use crate::media_fetcher::{MediaFetcher, SniffedMediaEntry};
+use crate::media_fetcher::{
+    extract_youtube_video_id, is_googlevideo_url, sanitize_youtube_stream_headers, MediaFetcher,
+    SniffedMediaEntry,
+};
 use crate::models::{
-    now_epoch_secs, AppSettings, BrowserFavorite, ChecksumAlgorithm, DownloadProtocol,
-    DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux, PendingMuxStatus,
-    PieceHashManifest,
+    now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
+    DownloadProtocol, DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux,
+    PendingMuxStatus, PieceHashManifest, DEFAULT_MAX_FILENAME_STEM_CHARS,
 };
 use crate::network::NetworkManager;
 use crate::protocols::{
@@ -125,6 +128,8 @@ struct EnqueueDownloadPayload {
     pub aich_root_hash: Option<String>,
     #[serde(default)]
     pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
 }
 
 fn deserialize_protocol_or_default<'de, D>(
@@ -240,9 +245,11 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let _ = std::fs::create_dir_all(&fallback_download_dir);
 
         let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
+        let media_fetcher = MediaFetcher::new(Arc::clone(&network), &tools_pb);
         let segment_engine = match SegmentEngine::new(
             Arc::clone(&storage),
             Arc::clone(&network),
+            Arc::clone(&media_fetcher),
             Arc::clone(&settings_lock),
             fallback_download_dir,
         ) {
@@ -269,7 +276,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             Arc::clone(&settings_lock),
             &cache_pb,
         );
-        let media_fetcher = MediaFetcher::new(Arc::clone(&network), &tools_pb);
         let aria2 = Arc::new(Aria2RpcClient::new(DEFAULT_ARIA2_RPC_PORT, None));
 
         let app_engine = AppEngine {
@@ -408,6 +414,25 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         for (k, v) in payload.custom_headers {
             merged_headers.insert(k, v);
         }
+        let primary_headers = if is_googlevideo_url(url_trimmed) {
+            sanitize_youtube_stream_headers(url_trimmed, &merged_headers)
+        } else {
+            merged_headers.clone()
+        };
+
+        let source_video_id = payload
+            .video_id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| extract_youtube_video_id(url_trimmed))
+            .or_else(|| app.media_fetcher.lookup_video_id_for_url(url_trimmed))
+            .or_else(|| {
+                payload
+                    .audio_url
+                    .as_deref()
+                    .or(payload.paired_audio_url.as_deref())
+                    .and_then(|a| app.media_fetcher.lookup_video_id_for_url(a.trim()))
+            });
 
         let settings_snap = app.settings.read().clone();
         let preferred_dest_dir = payload
@@ -420,7 +445,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             "nativeEnqueueDownload received (requested_protocol={:?}, resolved_protocol={:?}, headers={}, has_audio={}, mime={:?}, url='{}')",
             payload.protocol,
             normalized_protocol,
-            merged_headers.len(),
+            primary_headers.len(),
             payload.audio_url.is_some() || payload.paired_audio_url.is_some(),
             payload.mime_type.as_deref(),
             url_trimmed
@@ -485,11 +510,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     protocol: DownloadProtocol::Ed2k,
                     mime_type: payload.mime_type.clone(),
                     max_connections: payload.max_connections,
-                    custom_headers: merged_headers,
+                    custom_headers: primary_headers,
                     expected_checksum: task.expected_checksum,
                     expected_checksum_algo: task.expected_checksum_algo,
                     piece_manifest: task.piece_manifest,
                     integrity_hints: ed2k_hints,
+                    source_video_id: None,
                 };
                 return match app
                     .segment_engine
@@ -609,14 +635,27 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     }
                 };
 
-            let base_name = payload
+            let raw_base = payload
                 .file_name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("media_{}.mp4", now_epoch_secs()));
+            let base_name = sanitize_download_filename(&raw_base, DEFAULT_MAX_FILENAME_STEM_CHARS);
+            let base_name = if base_name.is_empty() {
+                format!("media_{}.mp4", now_epoch_secs())
+            } else {
+                base_name
+            };
             let video_tmp = format!("{base_name}.video.part");
             let audio_tmp = format!("{base_name}.audio.part");
             let final_out = format!("{}/{}", resolved_dir.trim_end_matches('/'), base_name);
+
+            let audio_trimmed = audio_url.trim();
+            let audio_headers = if is_googlevideo_url(audio_trimmed) {
+                sanitize_youtube_stream_headers(audio_trimmed, &merged_headers)
+            } else {
+                merged_headers
+            };
 
             let v_req = CreateTaskRequest {
                 id: payload.id.clone(),
@@ -626,25 +665,27 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 protocol: normalized_protocol,
                 mime_type: payload.mime_type.clone(),
                 max_connections: payload.max_connections,
-                custom_headers: merged_headers.clone(),
+                custom_headers: primary_headers,
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
                 piece_manifest: None,
                 integrity_hints: IntegrityHints::default(),
+                source_video_id: source_video_id.clone(),
             };
             let a_req = CreateTaskRequest {
                 id: None,
-                url: audio_url.trim().to_string(),
+                url: audio_trimmed.to_string(),
                 file_name: Some(audio_tmp),
                 dest_dir: Some(resolved_dir),
                 protocol: normalized_protocol,
                 mime_type: None,
                 max_connections: Some(4),
-                custom_headers: merged_headers,
+                custom_headers: audio_headers,
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,
                 piece_manifest: None,
                 integrity_hints: IntegrityHints::default(),
+                source_video_id,
             };
 
             let v_task = match app
@@ -685,6 +726,22 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     let v_snap = engine_ref.snapshot_task(&v_id);
                     let a_snap = engine_ref.snapshot_task(&a_id);
+
+                    // If the video task self-healed to combined HLS (e.g. YouTube IOS hlsManifestUrl),
+                    // the separate audio stream is redundant — cancel and delete it cleanly.
+                    if v_snap
+                        .as_ref()
+                        .map(|t| t.protocol == DownloadProtocol::Hls)
+                        .unwrap_or(false)
+                    {
+                        let _ = engine_ref.delete_task(&a_id, true);
+                        info!(
+                            "Adaptive video task {} self-healed to combined HLS; removed redundant audio task {}",
+                            v_id, a_id
+                        );
+                        break;
+                    }
+
                     let v_done = v_snap
                         .as_ref()
                         .map(|t| t.status == DownloadStatus::Completed)
@@ -791,11 +848,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             protocol: normalized_protocol,
             mime_type: payload.mime_type,
             max_connections: payload.max_connections,
-            custom_headers: merged_headers,
+            custom_headers: primary_headers,
             expected_checksum: payload.expected_checksum,
             expected_checksum_algo: payload.expected_checksum_algo,
             piece_manifest: payload.piece_manifest,
             integrity_hints: hints,
+            source_video_id,
         };
 
         match app

@@ -63,6 +63,8 @@ data class SniffedMediaInputDto(
   val origin: String? = null,
   val cookie: String? = null,
   @SerialName("user_agent") val userAgent: String? = null,
+  val pot: String? = null,
+  @SerialName("visitor_data") val visitorData: String? = null,
 )
 
 @Keep
@@ -287,6 +289,7 @@ data class EnqueueDownloadRequestDto(
   @SerialName("dest_dir") val destDir: String? = null,
   val protocol: String = "http",
   @SerialName("mime_type") val mimeType: String? = null,
+  @SerialName("video_id") val videoId: String? = null,
   @SerialName("max_connections") val maxConnections: Int? = null,
   @SerialName("custom_headers") val customHeaders: Map<String, String> = emptyMap(),
   @SerialName("required_headers") val requiredHeaders: Map<String, String> = emptyMap(),

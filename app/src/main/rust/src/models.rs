@@ -12,12 +12,222 @@ pub const ADAPTIVE_PIECE_SIZE_AUTO: u64 = 0;
 pub const DEFAULT_ORBOT_SOCKS_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ORBOT_SOCKS_PORT: u16 = 9050;
 pub const DEFAULT_ORBOT_HTTP_PORT: u16 = 8118;
+pub const DEFAULT_MAX_FILENAME_STEM_CHARS: usize = 100;
 
 pub fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Sanitizes and cleanly truncates a download filename while preserving valid extensions
+/// (including `.video.part` / `.audio.part`), collapsing illegal path characters into `_`,
+/// and removing unclosed parentheses/brackets (including when an upstream caller already
+/// appended a quality suffix such as `_2160p.mp4` after a truncated title).
+pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return String::new();
+    }
+
+    // Replace illegal filename characters (such as '/' in "K/DA") with '_'
+    // rather than stripping path prefixes before knowing if '/' was part of a title.
+    let mut cleaned = String::with_capacity(trimmed_raw.len());
+    let mut prev_was_underscore = false;
+    let mut prev_was_space = false;
+
+    for ch in trimmed_raw.chars() {
+        if ch == '\0' || ch.is_control() {
+            continue;
+        }
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        };
+        if mapped == '_' {
+            if !prev_was_underscore {
+                cleaned.push('_');
+            }
+            prev_was_underscore = true;
+            prev_was_space = false;
+        } else if mapped.is_whitespace() {
+            if !prev_was_space {
+                cleaned.push(' ');
+            }
+            prev_was_space = true;
+            prev_was_underscore = false;
+        } else {
+            cleaned.push(mapped);
+            prev_was_underscore = false;
+            prev_was_space = false;
+        }
+    }
+
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    let (stem_raw, ext_suffix) = split_filename_and_extension(&cleaned);
+    let (base_part, quality_suffix) = split_trailing_quality_suffix(stem_raw);
+
+    let max_base = max_stem_chars
+        .saturating_sub(quality_suffix.chars().count())
+        .max(12);
+    let truncated_base = truncate_utf8_clean(base_part, max_base);
+    let balanced_base = strip_unclosed_delimiters(&truncated_base);
+
+    let final_base = balanced_base
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.' | ','))
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+
+    let mut out = String::with_capacity(
+        final_base.len() + quality_suffix.len() + ext_suffix.len(),
+    );
+    if !final_base.is_empty() {
+        out.push_str(final_base);
+    }
+    if !quality_suffix.is_empty() {
+        if out.is_empty() {
+            out.push_str(quality_suffix.trim_start_matches('_'));
+        } else {
+            out.push_str(quality_suffix);
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    out.push_str(ext_suffix);
+    out
+}
+
+fn split_filename_and_extension(name: &str) -> (&str, &str) {
+    let lower = name.to_ascii_lowercase();
+    for compound in [".video.part", ".audio.part", ".tar.gz", ".tar.xz", ".tar.bz2"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let idx = name.len() - compound.len();
+            if name.is_char_boundary(idx) {
+                return (&name[..idx], &name[idx..]);
+            }
+        }
+    }
+
+    if let Some(dot_idx) = name.rfind('.') {
+        let ext = &name[dot_idx + 1..];
+        if dot_idx > 0
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return (&name[..dot_idx], &name[dot_idx..]);
+        }
+    }
+    (name, "")
+}
+
+/// Detects a trailing quality tag like `_2160p`, `_1080p60`, `_720p`, `_480p`, `_128kbps`
+/// so balanced-parenthesis cleanup preserves the resolution suffix cleanly.
+fn split_trailing_quality_suffix(stem: &str) -> (&str, &str) {
+    if let Some(us_idx) = stem.rfind('_') {
+        let tail = &stem[us_idx + 1..];
+        if !tail.is_empty() && tail.len() <= 12 && looks_like_quality_token(tail) {
+            return (&stem[..us_idx], &stem[us_idx..]);
+        }
+    }
+    (stem, "")
+}
+
+fn looks_like_quality_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some(pos_p) = lower.find('p') {
+        let digits_before = &lower[..pos_p];
+        let after = &lower[pos_p + 1..];
+        if !digits_before.is_empty()
+            && digits_before.len() <= 4
+            && digits_before.chars().all(|c| c.is_ascii_digit())
+            && (after.is_empty() || after.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    if let Some(num) = lower.strip_suffix("kbps") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    matches!(lower.as_str(), "4k" | "8k" | "hd" | "fhd" | "uhd" | "audio" | "hls")
+}
+
+fn truncate_utf8_clean(input: &str, max_chars: usize) -> String {
+    let char_count = input.chars().count();
+    if char_count <= max_chars {
+        return input.to_string();
+    }
+    let cut_byte = input
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(input.len());
+    let slice = &input[..cut_byte];
+
+    // Prefer snapping back to a clean word separator within the last 25% of the window
+    let min_keep_bytes = (cut_byte * 3) / 4;
+    if let Some(sep_idx) = slice.rfind(|c: char| c.is_whitespace() || c == '-' || c == '_') {
+        if sep_idx >= min_keep_bytes {
+            return slice[..sep_idx].to_string();
+        }
+    }
+    slice.to_string()
+}
+
+fn strip_unclosed_delimiters(input: &str) -> String {
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut earliest_unmatched_close: Option<usize> = None;
+
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' | '[' | '{' => stack.push((ch, idx)),
+            ')' => {
+                if stack.last().map(|(c, _)| *c == '(').unwrap_or(false) {
+                    stack.pop();
+                } else if earliest_unmatched_close.is_none() {
+                    earliest_unmatched_close = Some(idx);
+                }
+            }
+            ']' => {
+                if stack.last().map(|(c, _)| *c == '[').unwrap_or(false) {
+                    stack.pop();
+                } else if earliest_unmatched_close.is_none() {
+                    earliest_unmatched_close = Some(idx);
+                }
+            }
+            '}' => {
+                if stack.last().map(|(c, _)| *c == '{').unwrap_or(false) {
+                    stack.pop();
+                } else if earliest_unmatched_close.is_none() {
+                    earliest_unmatched_close = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(&(_, first_open_idx)) = stack.first() {
+        let prefix = input[..first_open_idx].trim();
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+
+    if earliest_unmatched_close.is_some() {
+        return input
+            .chars()
+            .filter(|c| !matches!(c, '(' | ')' | '[' | ']' | '{' | '}'))
+            .collect();
+    }
+
+    input.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

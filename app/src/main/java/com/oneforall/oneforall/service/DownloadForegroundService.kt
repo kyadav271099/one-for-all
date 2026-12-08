@@ -1,5 +1,6 @@
 package com.oneforall.oneforall.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,17 +8,21 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.MainActivity
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,20 +35,32 @@ import kotlinx.coroutines.launch
 /**
  * Thin Android [Service] (`foregroundServiceType="dataSync"`) keeping the Rust native
  * downloader alive in the background with live speed, progress, and Pause/Resume controls.
+ *
+ * IPC & lifecycle hygiene:
+ * - Deduplicates `startForegroundService` calls via [isServiceRunning] so rapid download enqueues
+ *   never trigger overlapping Binder/NotificationManager IPCs.
+ * - Gates notification updates on `NativeRustBridge.safeGetStateVersion()` so unchanged snapshots
+ *   do zero Binder work.
+ * - Uses `START_NOT_STICKY` so Android does not spuriously restart an idle service.
  */
 class DownloadForegroundService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val channelCreated = AtomicBoolean(false)
+  private val isInForeground = AtomicBoolean(false)
   private var monitorJob: Job? = null
 
   override fun onCreate() {
     super.onCreate()
+    isServiceRunning.set(true)
     ensureNotificationChannel()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    ensureNotificationChannel()
     when (intent?.action) {
       ACTION_PAUSE_ALL -> {
         serviceScope.launch {
+          (application as? OneForAllApp)?.awaitNativeCoreReady()
           val snap = NativeRustBridge.safeGetSnapshot()
           snap.tasks.filter { it.isActive }.forEach { NativeRustBridge.safePauseResume(it.id) }
           updateNotification(NativeRustBridge.safeGetSnapshot())
@@ -51,6 +68,7 @@ class DownloadForegroundService : Service() {
       }
       ACTION_RESUME_ALL -> {
         serviceScope.launch {
+          (application as? OneForAllApp)?.awaitNativeCoreReady()
           val snap = NativeRustBridge.safeGetSnapshot()
           snap.tasks.filter { it.isPaused }.forEach { NativeRustBridge.safePauseResume(it.id) }
           updateNotification(NativeRustBridge.safeGetSnapshot())
@@ -61,18 +79,24 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
       }
       else -> {
-        promoteToForeground(EngineSnapshotDto())
+        // Always satisfy startForegroundService() contract on first start without redundant re-calls
+        if (isInForeground.compareAndSet(false, true)) {
+          promoteToForeground(EngineSnapshotDto())
+        }
       }
     }
 
     startProgressMonitor()
-    return START_STICKY
+    return START_NOT_STICKY
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onDestroy() {
+    isServiceRunning.set(false)
+    isInForeground.set(false)
     monitorJob?.cancel()
+    monitorJob = null
     serviceScope.cancel()
     super.onDestroy()
   }
@@ -81,15 +105,34 @@ class DownloadForegroundService : Service() {
     if (monitorJob?.isActive == true) return
     monitorJob =
       serviceScope.launch {
+        (application as? OneForAllApp)?.awaitNativeCoreReady()
         var idleTicks = 0
-        while (isActive) {
-          val snapshot = NativeRustBridge.safeGetSnapshot()
-          val hasActive = snapshot.activeDownloads > 0
-          val hasPaused = snapshot.tasks.any { it.isPaused }
+        var lastNotifiedVersion = Long.MIN_VALUE
+        var lastHasWork = true
 
-          if (hasActive || hasPaused) {
+        while (isActive) {
+          val version = NativeRustBridge.safeGetStateVersion()
+          if (version <= 0L || version != lastNotifiedVersion) {
+            val snapshot = NativeRustBridge.safeGetSnapshot()
+            if (version > 0L) {
+              lastNotifiedVersion = version
+            }
+            val hasActive = snapshot.activeDownloads > 0
+            val hasPaused = snapshot.tasks.any { it.isPaused }
+            lastHasWork = hasActive || hasPaused
+
+            if (lastHasWork) {
+              idleTicks = 0
+              updateNotification(snapshot)
+            } else {
+              idleTicks++
+              if (idleTicks >= 3) {
+                stopSelfCleanly()
+                break
+              }
+            }
+          } else if (lastHasWork) {
             idleTicks = 0
-            updateNotification(snapshot)
           } else {
             idleTicks++
             if (idleTicks >= 3) {
@@ -110,18 +153,37 @@ class DownloadForegroundService : Service() {
       } else {
         0
       }
-    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+    runCatching {
+      ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+    }.onFailure { err ->
+      isInForeground.set(false)
+      Log.w(TAG, "startForeground failed: ${err.message}")
+    }
   }
 
   private fun updateNotification(snapshot: EngineSnapshotDto) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      if (!granted) return
+    }
     val nm = getSystemService(NotificationManager::class.java) ?: return
-    nm.notify(NOTIFICATION_ID, buildNotification(snapshot))
+    runCatching {
+      nm.notify(NOTIFICATION_ID, buildNotification(snapshot))
+    }.onFailure { err ->
+      Log.w(TAG, "NotificationManager.notify failed: ${err.message}")
+    }
   }
 
   private fun stopSelfCleanly() {
+    isServiceRunning.set(false)
     monitorJob?.cancel()
-    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-    stopSelf()
+    monitorJob = null
+    if (isInForeground.compareAndSet(true, false)) {
+      runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+    }
+    runCatching { stopSelf() }
   }
 
   private fun buildNotification(snapshot: EngineSnapshotDto): Notification {
@@ -208,21 +270,28 @@ class DownloadForegroundService : Service() {
   }
 
   private fun ensureNotificationChannel() {
+    if (!channelCreated.compareAndSet(false, true)) return
     val nm = getSystemService(NotificationManager::class.java) ?: return
-    if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-    val channel =
-      NotificationChannel(
-        CHANNEL_ID,
-        getString(R.string.notif_channel_downloads),
-        NotificationManager.IMPORTANCE_LOW,
-      ).apply {
-        description = getString(R.string.notif_channel_downloads_desc)
-        setShowBadge(false)
-      }
-    nm.createNotificationChannel(channel)
+    runCatching {
+      if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+      val channel =
+        NotificationChannel(
+          CHANNEL_ID,
+          getString(R.string.notif_channel_downloads),
+          NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+          description = getString(R.string.notif_channel_downloads_desc)
+          setShowBadge(false)
+        }
+      nm.createNotificationChannel(channel)
+    }.onFailure { err ->
+      channelCreated.set(false)
+      Log.w(TAG, "createNotificationChannel failed: ${err.message}")
+    }
   }
 
   companion object {
+    private const val TAG = "DownloadForegroundSvc"
     const val CHANNEL_ID = "oneforall_downloads"
     private const val NOTIFICATION_ID = 4101
     private const val ACTION_SYNC = "com.oneforall.oneforall.action.SYNC"
@@ -230,14 +299,22 @@ class DownloadForegroundService : Service() {
     private const val ACTION_RESUME_ALL = "com.oneforall.oneforall.action.RESUME_ALL"
     private const val ACTION_STOP = "com.oneforall.oneforall.action.STOP"
 
+    private val isServiceRunning = AtomicBoolean(false)
+
     fun startOrSync(context: Context) {
-      val intent = Intent(context, DownloadForegroundService::class.java).setAction(ACTION_SYNC)
-      runCatching { ContextCompat.startForegroundService(context, intent) }
+      if (isServiceRunning.get()) return
+      val appCtx = context.applicationContext
+      val intent = Intent(appCtx, DownloadForegroundService::class.java).setAction(ACTION_SYNC)
+      runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+        .onFailure { err -> Log.w(TAG, "startForegroundService failed: ${err.message}") }
     }
 
     fun stop(context: Context) {
-      val intent = Intent(context, DownloadForegroundService::class.java).setAction(ACTION_STOP)
-      runCatching { context.startService(intent) }
+      if (!isServiceRunning.get()) return
+      val appCtx = context.applicationContext
+      val intent = Intent(appCtx, DownloadForegroundService::class.java).setAction(ACTION_STOP)
+      runCatching { appCtx.startService(intent) }
+        .onFailure { err -> Log.w(TAG, "stop service intent failed: ${err.message}") }
     }
   }
 }

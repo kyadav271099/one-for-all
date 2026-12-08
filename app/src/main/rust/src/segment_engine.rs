@@ -24,11 +24,14 @@ use crate::integrity_engine::{
     parse_metalink4_xml, parse_probe_integrity_headers, FinalVerificationOutcome, IntegrityEngine,
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
+use crate::media_fetcher::{
+    is_googlevideo_url, sanitize_youtube_stream_headers, MediaFetcher,
+};
 use crate::models::{
-    now_epoch_secs, AppSettings, ChecksumAlgorithm, DownloadProtocol, DownloadStatus,
-    DownloadTask, IntegrityTelemetry, PendingMux, PendingMuxStatus, PieceHashManifest,
-    PostChecksumStatus, SegmentProgress, SegmentStatus, TaskFileEntry, MAX_CONNECTIONS,
-    MIN_CONNECTIONS,
+    now_epoch_secs, sanitize_download_filename, AppSettings, ChecksumAlgorithm, DownloadProtocol,
+    DownloadStatus, DownloadTask, IntegrityTelemetry, PendingMux, PendingMuxStatus,
+    PieceHashManifest, PostChecksumStatus, SegmentProgress, SegmentStatus, TaskFileEntry,
+    DEFAULT_MAX_FILENAME_STEM_CHARS, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 use crate::network::{NetworkError, NetworkManager};
 use crate::post_checksum_repair::{
@@ -49,6 +52,11 @@ const SQLITE_CHECKPOINT_TICKS: u32 = 3;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
+/// YouTube GVS tuning: 64 KiB GET range probe (never HEAD), 4 MiB max per-request range slice,
+/// and conservative connection cap to prevent anti-bot 403 throttling.
+const GVS_PROBE_RANGE_END: u64 = 65_535;
+const GVS_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const GVS_MAX_CONNECTIONS: u8 = 4;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -80,6 +88,7 @@ pub struct CreateTaskRequest {
     pub expected_checksum_algo: ChecksumAlgorithm,
     pub piece_manifest: Option<PieceHashManifest>,
     pub integrity_hints: IntegrityHints,
+    pub source_video_id: Option<String>,
 }
 
 /// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
@@ -216,6 +225,8 @@ struct TaskState {
     integrity_hints: RwLock<IntegrityHints>,
     probe_headers: RwLock<Option<ProbeIntegrityHeaders>>,
     integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
+    source_video_id: RwLock<Option<String>>,
+    use_gvs_query_range: AtomicBool,
     total_downloaded: AtomicU64,
     estimated_total_bytes: AtomicU64,
     aggregate_speed_bps: AtomicU64,
@@ -226,7 +237,11 @@ struct TaskState {
 }
 
 impl TaskState {
-    fn new(task: DownloadTask, hints: IntegrityHints) -> Arc<Self> {
+    fn new(
+        task: DownloadTask,
+        hints: IntegrityHints,
+        source_video_id: Option<String>,
+    ) -> Arc<Self> {
         let downloaded = task.downloaded_bytes;
         let total = task.total_bytes;
         let duration = task.duration_secs;
@@ -242,6 +257,8 @@ impl TaskState {
             integrity_hints: RwLock::new(hints),
             probe_headers: RwLock::new(None),
             integrity_engine: RwLock::new(None),
+            source_video_id: RwLock::new(source_video_id),
+            use_gvs_query_range: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             estimated_total_bytes: AtomicU64::new(total),
             aggregate_speed_bps: AtomicU64::new(0),
@@ -287,6 +304,7 @@ impl TaskState {
 pub struct SegmentEngine {
     storage: Arc<StorageDb>,
     network: Arc<NetworkManager>,
+    media_fetcher: Arc<MediaFetcher>,
     post_repair_engine: Arc<PostChecksumRepairEngine>,
     settings: Arc<RwLock<AppSettings>>,
     fallback_download_dir: PathBuf,
@@ -299,6 +317,7 @@ impl SegmentEngine {
     pub fn new(
         storage: Arc<StorageDb>,
         network: Arc<NetworkManager>,
+        media_fetcher: Arc<MediaFetcher>,
         settings: Arc<RwLock<AppSettings>>,
         fallback_download_dir: PathBuf,
     ) -> Result<Arc<Self>, EngineError> {
@@ -307,6 +326,7 @@ impl SegmentEngine {
         let engine = Arc::new(Self {
             storage: Arc::clone(&storage),
             network,
+            media_fetcher,
             post_repair_engine,
             settings,
             fallback_download_dir,
@@ -323,7 +343,9 @@ impl SegmentEngine {
                 expected_checksum_algo: Some(task.expected_checksum_algo),
                 ..IntegrityHints::default()
             };
-            engine.tasks.insert(task.id.clone(), TaskState::new(task, hints));
+            engine
+                .tasks
+                .insert(task.id.clone(), TaskState::new(task, hints, None));
         }
         Ok(engine)
     }
@@ -364,9 +386,12 @@ impl SegmentEngine {
             req.mime_type.as_deref(),
         );
 
+        let url_trimmed = req.url.trim();
         let mut file_name = req
             .file_name
             .filter(|n| !n.trim().is_empty())
+            .map(|n| sanitize_filename(&n))
+            .filter(|n| !n.is_empty())
             .unwrap_or_else(|| derive_filename_from_url(&parsed));
 
         if effective_protocol == DownloadProtocol::Hls {
@@ -385,6 +410,12 @@ impl SegmentEngine {
             .max_connections
             .unwrap_or(settings_snap.default_connections)
             .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+
+        let sanitized_headers = if is_googlevideo_url(url_trimmed) {
+            sanitize_youtube_stream_headers(url_trimmed, &req.custom_headers)
+        } else {
+            req.custom_headers
+        };
 
         let expected_algo = match (&req.expected_checksum, req.expected_checksum_algo) {
             (Some(hex), ChecksumAlgorithm::None) => ChecksumAlgorithm::infer_from_hex(hex),
@@ -409,13 +440,13 @@ impl SegmentEngine {
             max_conns,
             used_fallback,
             final_path,
-            req.url.trim()
+            url_trimmed
         );
 
         let task = DownloadTask {
             id: id.clone(),
             name: file_name.clone(),
-            url: req.url.trim().to_string(),
+            url: url_trimmed.to_string(),
             final_path,
             protocol: effective_protocol,
             status: DownloadStatus::Downloading,
@@ -427,7 +458,7 @@ impl SegmentEngine {
             completed_at_epoch: None,
             max_connections: max_conns,
             supports_range: false,
-            custom_headers: req.custom_headers,
+            custom_headers: sanitized_headers,
             expected_checksum: req.expected_checksum,
             expected_checksum_algo: expected_algo,
             computed_checksums: Default::default(),
@@ -446,8 +477,9 @@ impl SegmentEngine {
             error_message: None,
         };
 
+        // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
-        let state = TaskState::new(task.clone(), hints);
+        let state = TaskState::new(task.clone(), hints, req.source_video_id);
         self.tasks.insert(id.clone(), Arc::clone(&state));
         crate::bump_state_version();
         self.spawn_task_runner(rt, state);
@@ -548,6 +580,14 @@ impl SegmentEngine {
             self.pause_task(task_id)?;
         }
 
+        let sanitized_headers = new_headers.map(|h| {
+            if is_googlevideo_url(trimmed) {
+                sanitize_youtube_stream_headers(trimmed, &h)
+            } else {
+                h
+            }
+        });
+
         let updated = {
             let mut task = state.task.write();
             if task.status == DownloadStatus::Completed {
@@ -556,7 +596,7 @@ impl SegmentEngine {
                 ));
             }
             task.url = trimmed.to_string();
-            if let Some(ref headers) = new_headers {
+            if let Some(ref headers) = sanitized_headers {
                 task.custom_headers = headers.clone();
             }
             task.error_message = None;
@@ -569,7 +609,7 @@ impl SegmentEngine {
         }
 
         self.storage
-            .update_task_url(task_id, trimmed, new_headers.as_ref())?;
+            .update_task_url(task_id, trimmed, sanitized_headers.as_ref())?;
         crate::bump_state_version();
 
         if auto_resume {
@@ -824,7 +864,7 @@ impl SegmentEngine {
                     Some("Post-download checksum verification failed".to_string())
                 });
             }
-            let _ = self.storage.upsert_task(&task);
+            let _ = self.storage.update_existing_task(&task);
         }
 
         state.is_running.store(false, Ordering::Release);
@@ -932,7 +972,7 @@ impl SegmentEngine {
                     if !slots.is_empty() {
                         task.segments = slots.iter().map(|s| s.snapshot()).collect();
                     }
-                    let _ = engine.storage.upsert_task(&task);
+                    let _ = engine.storage.update_existing_task(&task);
                     error!("Download task {} failed: {err}", task.id);
                 }
             }
@@ -956,7 +996,18 @@ impl SegmentEngine {
         }
 
         let settings = self.settings.read().clone();
-        let client = self.network.client_for_url(&initial_task.url)?;
+        let mut active_url = initial_task.url.clone();
+        let mut active_headers = if is_googlevideo_url(&active_url) {
+            sanitize_youtube_stream_headers(&active_url, &initial_task.custom_headers)
+        } else {
+            initial_task.custom_headers.clone()
+        };
+
+        if is_googlevideo_url(&active_url) && active_headers != initial_task.custom_headers {
+            let mut task = state.task.write();
+            task.custom_headers = active_headers.clone();
+            let _ = self.storage.update_existing_task(&task);
+        }
 
         let mut initial_response_for_seg0: Option<Response> = None;
         let mut probe_integrity = ProbeIntegrityHeaders::default();
@@ -975,33 +1026,139 @@ impl SegmentEngine {
                 slot_count,
             )
         } else {
-            // Single-request probe: reuse the active connection & body stream for Segment 0
-            // (zero duplicate connect/login handshake) while extracting 4-Tier Integrity headers.
-            let probe_headers = self.network.build_request_headers(
-                &initial_task.url,
-                &settings,
-                &initial_task.custom_headers,
-                Some("bytes=0-"),
-            );
-            let resp = client
-                .get(&initial_task.url)
-                .headers(probe_headers)
-                .send()
+            let mut resp = self
+                .send_initial_probe(&active_url, &settings, &active_headers, false)
                 .await?;
+            let mut used_gvs_query_range = false;
+
+            let is_yt_task = is_googlevideo_url(&active_url)
+                || initial_task.protocol == DownloadProtocol::YouTube;
+
+            // YouTube GVS 403 / Range self-healing ladder:
+            // 1. Clean headers + `&range=0-65535` query range (no HTTP Range header)
+            // 2. Fallback to browser-sniffed PO-token stream or fresh IOS `hlsManifestUrl` / multi-client stream
+            if is_yt_task && !resp.status().is_success() {
+                let first_status = resp.status().as_u16();
+                warn!(
+                    "Task {} initial YouTube probe HTTP {} for {}; trying clean &range=0-{} fallback",
+                    initial_task.id, first_status, active_url, GVS_PROBE_RANGE_END
+                );
+                if matches!(first_status, 400 | 403 | 416) {
+                    if let Ok(q_resp) = self
+                        .send_initial_probe(&active_url, &settings, &active_headers, true)
+                        .await
+                    {
+                        if q_resp.status().is_success() {
+                            resp = q_resp;
+                            used_gvs_query_range = true;
+                            state.use_gvs_query_range.store(true, Ordering::Release);
+                            info!(
+                                "Task {} YouTube GVS &range= query probe succeeded (HTTP {})",
+                                initial_task.id,
+                                resp.status().as_u16()
+                            );
+                        }
+                    }
+                }
+
+                if !resp.status().is_success() {
+                    let known_vid = state.source_video_id.read().clone();
+                    if let Some(fallback) = self
+                        .media_fetcher
+                        .resolve_youtube_403_fallback(&active_url, known_vid.as_deref(), &settings)
+                        .await
+                    {
+                        info!(
+                            "Task {} YouTube HTTP {} self-healed via {} (hls={})",
+                            initial_task.id,
+                            resp.status().as_u16(),
+                            fallback.description,
+                            fallback.is_hls
+                        );
+                        if fallback.is_hls {
+                            {
+                                let mut task = state.task.write();
+                                task.protocol = DownloadProtocol::Hls;
+                                task.url = fallback.url;
+                                task.custom_headers = fallback.headers;
+                                task.error_message = None;
+                                // Strip adaptive `.video.part` suffix so HLS saves a directly playable file
+                                let cleaned_base = task
+                                    .name
+                                    .strip_suffix(".video.part")
+                                    .unwrap_or(&task.name)
+                                    .to_string();
+                                let norm_name = normalize_hls_filename(&cleaned_base);
+                                if let Some(parent) = Path::new(&task.final_path).parent() {
+                                    task.final_path =
+                                        join_download_path(&parent.to_string_lossy(), &norm_name);
+                                }
+                                task.name = norm_name.clone();
+                                if let Some(first_file) = task.files.first_mut() {
+                                    first_file.relative_path = norm_name;
+                                }
+                                let _ = self.storage.update_existing_task(&task);
+                            }
+                            crate::bump_state_version();
+                            drop(resp);
+                            return self.run_hls_task(state, cancel_rx).await;
+                        } else {
+                            active_url = fallback.url;
+                            active_headers = if is_googlevideo_url(&active_url) {
+                                sanitize_youtube_stream_headers(&active_url, &fallback.headers)
+                            } else {
+                                fallback.headers
+                            };
+                            {
+                                let mut task = state.task.write();
+                                task.url = active_url.clone();
+                                task.custom_headers = active_headers.clone();
+                                task.error_message = None;
+                                let _ = self.storage.update_existing_task(&task);
+                            }
+                            crate::bump_state_version();
+                            state.use_gvs_query_range.store(false, Ordering::Release);
+                            used_gvs_query_range = false;
+                            resp = self
+                                .send_initial_probe(&active_url, &settings, &active_headers, false)
+                                .await?;
+                            if is_googlevideo_url(&active_url)
+                                && matches!(resp.status().as_u16(), 400 | 403 | 416)
+                            {
+                                if let Ok(q_resp) = self
+                                    .send_initial_probe(
+                                        &active_url,
+                                        &settings,
+                                        &active_headers,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    if q_resp.status().is_success() {
+                                        resp = q_resp;
+                                        used_gvs_query_range = true;
+                                        state.use_gvs_query_range.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             let status = resp.status();
             info!(
                 "Task {} initial probe HTTP {} for {}",
                 initial_task.id,
                 status.as_u16(),
-                initial_task.url
+                active_url
             );
             if !status.is_success() {
                 error!(
                     "Task {} rejected by server with HTTP {} for {}",
                     initial_task.id,
                     status.as_u16(),
-                    initial_task.url
+                    active_url
                 );
                 return Err(EngineError::InvalidState(format!(
                     "Server returned HTTP {}",
@@ -1032,14 +1189,24 @@ impl SegmentEngine {
                     if let Some(first_file) = task.files.first_mut() {
                         first_file.relative_path = norm_name;
                     }
-                    let _ = self.storage.upsert_task(&task);
+                    let _ = self.storage.update_existing_task(&task);
                 }
                 drop(resp);
                 return self.run_hls_task(state, cancel_rx).await;
             }
 
-            let probe = inspect_probe_response(&resp);
-            probe_integrity = parse_probe_integrity_headers(resp.headers(), &initial_task.url);
+            let mut probe = inspect_probe_response(&resp);
+            let is_gvs = is_googlevideo_url(&active_url);
+            if is_gvs {
+                if let Some(clen) = parse_gvs_clen(&active_url) {
+                    if probe.total_bytes == 0 || (used_gvs_query_range && clen > probe.total_bytes) {
+                        probe.total_bytes = clen;
+                    }
+                    probe.supports_range = true;
+                }
+            }
+
+            probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
             *state.probe_headers.write() = Some(probe_integrity.clone());
 
             let mut updated_path = initial_task.final_path.clone();
@@ -1057,7 +1224,11 @@ impl SegmentEngine {
                 .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
             let effective_conns = if probe.supports_range && probe.total_bytes > 0 {
                 let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
-                configured.min(max_by_size.min(MAX_CONNECTIONS as u64) as u8)
+                let mut conns = configured.min(max_by_size.min(MAX_CONNECTIONS as u64) as u8);
+                if is_gvs {
+                    conns = conns.min(GVS_MAX_CONNECTIONS).max(1);
+                }
+                conns
             } else {
                 1
             };
@@ -1079,7 +1250,13 @@ impl SegmentEngine {
                 .store(probe.total_bytes, Ordering::Relaxed);
             crate::bump_state_version();
 
-            initial_response_for_seg0 = Some(resp);
+            if is_gvs && (probe.supports_range || used_gvs_query_range) {
+                // Drain the <=64 KiB GVS probe body so the pooled keep-alive socket is recycled
+                // cleanly, and let Slot 0 start at byte 0 with 4 MiB GVS chunk slicing.
+                let _ = resp.bytes().await;
+            } else {
+                initial_response_for_seg0 = Some(resp);
+            }
             (
                 probe.total_bytes,
                 probe.supports_range,
@@ -1116,7 +1293,7 @@ impl SegmentEngine {
         let integrity_engine = {
             let hints = state.integrity_hints.read().clone();
             Arc::new(IntegrityEngine::negotiate(
-                &initial_task.url,
+                &active_url,
                 total_bytes,
                 &hints,
                 &probe_integrity,
@@ -1147,7 +1324,7 @@ impl SegmentEngine {
             {
                 let mut task = state.task.write();
                 task.segments = built.iter().map(|s| s.snapshot()).collect();
-                let _ = self.storage.upsert_task(&task);
+                let _ = self.storage.update_existing_task(&task);
             }
             built
         };
@@ -1248,7 +1425,7 @@ impl SegmentEngine {
                 state.estimated_total_bytes.store(dl, Ordering::Relaxed);
             }
             task.integrity = integrity_engine.telemetry_snapshot();
-            let _ = self.storage.upsert_task(&task);
+            let _ = self.storage.update_existing_task(&task);
         }
         crate::bump_state_version();
 
@@ -1338,7 +1515,7 @@ impl SegmentEngine {
         if let Some(reason) = failed_reason {
             task.status = DownloadStatus::Failed;
             task.error_message = Some(reason);
-            let _ = self.storage.upsert_task(&task);
+            let _ = self.storage.update_existing_task(&task);
             crate::bump_state_version();
             return Ok(());
         }
@@ -1355,7 +1532,7 @@ impl SegmentEngine {
             first_file.size_bytes = final_total_bytes;
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
-        self.storage.upsert_task(&task)?;
+        let _ = self.storage.update_existing_task(&task)?;
         crate::bump_state_version();
         info!(
             "Download task {} completed ({} bytes, tier={}, zero_reread={}, post_status={:?})",
@@ -1397,7 +1574,7 @@ impl SegmentEngine {
                 {
                     let mut task = state.task.write();
                     task.final_path = fallback_path.clone();
-                    let _ = self.storage.upsert_task(&task);
+                    let _ = self.storage.update_existing_task(&task);
                 }
                 info!("Opened output file in fallback storage: '{fallback_path}'");
                 Ok(handle)
@@ -1511,13 +1688,81 @@ impl SegmentEngine {
             first_file.size_bytes = final_total_bytes;
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
-        self.storage.upsert_task(&task)?;
+        let _ = self.storage.update_existing_task(&task)?;
         crate::bump_state_version();
         info!(
             "HLS task {} completed ({} segments, {} bytes, path='{}')",
             task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
         );
         Ok(())
+    }
+
+    fn build_effective_headers(
+        &self,
+        url: &str,
+        settings: &AppSettings,
+        custom_headers: &HashMap<String, String>,
+        range_spec: Option<&str>,
+    ) -> reqwest::header::HeaderMap {
+        if is_googlevideo_url(url) {
+            let sanitized = sanitize_youtube_stream_headers(url, custom_headers);
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (k, v) in &sanitized {
+                let key_lower = k.trim().to_ascii_lowercase();
+                let val_trimmed = v.trim();
+                if key_lower.is_empty() || val_trimmed.is_empty() {
+                    continue;
+                }
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(key_lower.as_bytes()),
+                    HeaderValue::from_str(val_trimmed),
+                ) {
+                    headers.insert(name, val);
+                }
+            }
+            if let Some(range) = range_spec {
+                if let Ok(range_val) = HeaderValue::from_str(range) {
+                    headers.insert(reqwest::header::RANGE, range_val);
+                }
+            }
+            headers
+        } else {
+            self.network
+                .build_request_headers(url, settings, custom_headers, range_spec)
+        }
+    }
+
+    async fn send_initial_probe(
+        &self,
+        url: &str,
+        settings: &AppSettings,
+        custom_headers: &HashMap<String, String>,
+        use_gvs_query_range: bool,
+    ) -> Result<Response, EngineError> {
+        let is_gvs = is_googlevideo_url(url);
+        let client = self.network.client_for_url(url)?;
+        let (target_url, range_header) = if is_gvs && use_gvs_query_range {
+            (
+                append_gvs_range_query(url, 0, GVS_PROBE_RANGE_END),
+                None,
+            )
+        } else if is_gvs {
+            (
+                url.to_string(),
+                Some(format!("bytes=0-{GVS_PROBE_RANGE_END}")),
+            )
+        } else {
+            (url.to_string(), Some("bytes=0-".to_string()))
+        };
+
+        let headers = self.build_effective_headers(
+            &target_url,
+            settings,
+            custom_headers,
+            range_header.as_deref(),
+        );
+        let resp = client.get(&target_url).headers(headers).send().await?;
+        Ok(resp)
     }
 
     async fn fetch_safe_sidecar_bytes(
@@ -1620,6 +1865,9 @@ impl SegmentEngine {
                     .clone()
                     .unwrap_or_else(|| integrity.current_download_url());
 
+                let is_gvs = is_googlevideo_url(&active_url);
+                let mut expected_req_end = slot.end_byte.load(Ordering::Acquire);
+
                 let response_res: Result<Response, EngineError> =
                     if let Some(resp) = initial_response.take() {
                         Ok(resp)
@@ -1633,25 +1881,52 @@ impl SegmentEngine {
                             slot.set_status(SegmentStatus::Connecting);
                         }
 
+                        // Cap YouTube GVS requests to 4 MiB slices to avoid server throttling & 403s
+                        let req_chunk_end = if is_gvs && supports_range && req_end != u64::MAX {
+                            req_end.min(
+                                req_start
+                                    .saturating_add(GVS_MAX_CHUNK_BYTES)
+                                    .saturating_sub(1),
+                            )
+                        } else {
+                            req_end
+                        };
+                        expected_req_end = req_chunk_end;
+
                         let custom_headers = state.task.read().custom_headers.clone();
                         let settings = self.settings.read().clone();
                         let client = self.network.client_for_url(&active_url)?;
-                        let range_header = if supports_range && req_end != u64::MAX {
-                            Some(format!("bytes={req_start}-{req_end}"))
+
+                        let use_query_range = is_gvs
+                            && supports_range
+                            && req_chunk_end != u64::MAX
+                            && state.use_gvs_query_range.load(Ordering::Acquire);
+
+                        let (request_url, range_header) = if use_query_range {
+                            (
+                                append_gvs_range_query(&active_url, req_start, req_chunk_end),
+                                None,
+                            )
+                        } else if supports_range && req_chunk_end != u64::MAX {
+                            (
+                                active_url.clone(),
+                                Some(format!("bytes={req_start}-{req_chunk_end}")),
+                            )
                         } else if supports_range && req_start > 0 {
-                            Some(format!("bytes={req_start}-"))
+                            (active_url.clone(), Some(format!("bytes={req_start}-")))
                         } else {
-                            None
+                            (active_url.clone(), None)
                         };
-                        let mut headers = self.network.build_request_headers(
-                            &active_url,
+
+                        let mut headers = self.build_effective_headers(
+                            &request_url,
                             &settings,
                             &custom_headers,
                             range_header.as_deref(),
                         );
 
-                        // Tier 4 / Tier 3 ETag Guard: attach `If-Range: <ETag>` on every Range request
-                        let sent_if_range = if range_header.is_some() {
+                        // Tier 4 / Tier 3 ETag Guard: attach `If-Range: <ETag>` on non-GVS Range requests
+                        let sent_if_range = if !is_gvs && range_header.is_some() {
                             if let Some(etag) = integrity.if_range_etag() {
                                 if let Ok(val) = HeaderValue::from_str(&etag) {
                                     headers.insert(HeaderName::from_static("if-range"), val);
@@ -1666,7 +1941,7 @@ impl SegmentEngine {
                             false
                         };
 
-                        match client.get(&active_url).headers(headers).send().await {
+                        match client.get(&request_url).headers(headers).send().await {
                             Ok(resp) => {
                                 let code = resp.status();
                                 // Detect remote file mutation: If-Range sent for offset > 0 but server replied 200 OK
@@ -1678,6 +1953,17 @@ impl SegmentEngine {
                                 }
                                 if code.is_success() {
                                     Ok(resp)
+                                } else if is_gvs
+                                    && supports_range
+                                    && !use_query_range
+                                    && matches!(code.as_u16(), 400 | 403 | 416)
+                                {
+                                    // Switch GVS worker to `&range=start-end` query parameter fallback
+                                    state.use_gvs_query_range.store(true, Ordering::Release);
+                                    Err(EngineError::InvalidState(format!(
+                                        "GVS HTTP {} on Range header; switching to &range= query param",
+                                        code.as_u16()
+                                    )))
                                 } else if code.is_server_error()
                                     || code == StatusCode::TOO_MANY_REQUESTS
                                     || code == StatusCode::REQUEST_TIMEOUT
@@ -1711,6 +1997,7 @@ impl SegmentEngine {
                                 &integrity,
                                 &active_url,
                                 resp,
+                                expected_req_end,
                                 &mut write_buf,
                                 &mut cancel_rx,
                             )
@@ -1827,6 +2114,7 @@ impl SegmentEngine {
         integrity: &IntegrityEngine,
         active_url: &str,
         response: Response,
+        expected_req_end: u64,
         write_buf: &mut Vec<u8>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
@@ -1843,7 +2131,7 @@ impl SegmentEngine {
         loop {
             let next_item = tokio::select! {
                 _ = cancel_rx.changed() => {
-                    let end = slot.end_byte.load(Ordering::Acquire);
+                    let end = slot.end_byte.load(Ordering::Acquire).min(expected_req_end);
                     writer.truncate_to_end(end);
                     let _ = writer.flush();
                     writer.commit_span();
@@ -1853,7 +2141,7 @@ impl SegmentEngine {
                     match timed {
                         Ok(item) => item,
                         Err(_) => {
-                            let end = slot.end_byte.load(Ordering::Acquire);
+                            let end = slot.end_byte.load(Ordering::Acquire).min(expected_req_end);
                             writer.truncate_to_end(end);
                             let _ = writer.flush();
                             writer.commit_span();
@@ -1868,7 +2156,7 @@ impl SegmentEngine {
             };
 
             let Some(chunk_res) = next_item else {
-                let end = slot.end_byte.load(Ordering::Acquire);
+                let end = slot.end_byte.load(Ordering::Acquire).min(expected_req_end);
                 writer.truncate_to_end(end);
                 if let Err(err) = writer.flush() {
                     writer.commit_span();
@@ -1887,7 +2175,7 @@ impl SegmentEngine {
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(e) => {
-                    let end = slot.end_byte.load(Ordering::Acquire);
+                    let end = slot.end_byte.load(Ordering::Acquire).min(expected_req_end);
                     writer.truncate_to_end(end);
                     let _ = writer.flush();
                     writer.commit_span();
@@ -1898,7 +2186,7 @@ impl SegmentEngine {
                 continue;
             }
 
-            let end = slot.end_byte.load(Ordering::Acquire);
+            let end = slot.end_byte.load(Ordering::Acquire).min(expected_req_end);
             let logical_cur = writer.logical_cursor();
 
             let write_slice: &[u8] = if end == u64::MAX {
@@ -2048,14 +2336,23 @@ impl SegmentEngine {
             let duration = state.current_duration_secs();
             let task_id = state.task.read().id.clone();
 
-            if let Err(err) = self.storage.save_segments_checkpoint(
+            match self.storage.save_segments_checkpoint(
                 &task_id,
                 downloaded,
                 total_speed,
                 duration,
                 &snapshots,
             ) {
-                warn!("SQLite segment checkpoint warning for {task_id}: {err}");
+                Ok(true) => {}
+                Ok(false) => {
+                    // Parent task row was deleted by user: stop workers cleanly without FK noise
+                    if let Some(tx) = state.cancel_tx.lock().as_ref() {
+                        let _ = tx.send(true);
+                    }
+                }
+                Err(err) => {
+                    warn!("SQLite segment checkpoint warning for {task_id}: {err}");
+                }
             }
         }
     }
@@ -2333,15 +2630,42 @@ fn derive_filename_from_url(url: &Url) -> String {
 }
 
 fn sanitize_filename(raw: &str) -> String {
-    let base = Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    sanitize_download_filename(raw, DEFAULT_MAX_FILENAME_STEM_CHARS)
+}
+
+fn parse_gvs_clen(url_str: &str) -> Option<u64> {
+    let parsed = Url::parse(url_str).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "clen" {
+            if let Ok(len) = v.parse::<u64>() {
+                if len > 0 {
+                    return Some(len);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn append_gvs_range_query(url_str: &str, start: u64, end_inclusive: u64) -> String {
+    let Ok(mut parsed) = Url::parse(url_str) else {
+        let sep = if url_str.contains('?') { '&' } else { '?' };
+        return format!("{url_str}{sep}range={start}-{end_inclusive}");
+    };
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "range")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    cleaned.trim().to_string()
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("range", &format!("{start}-{end_inclusive}"));
+    }
+    parsed.to_string()
 }
 
 fn join_download_path(dir: &str, filename: &str) -> String {
@@ -2431,7 +2755,7 @@ impl HlsProgressSink for SegmentHlsSink {
             }
         }
         task.segments = built.iter().map(|s| s.snapshot()).collect();
-        let _ = self.storage.upsert_task(&task);
+        let _ = self.storage.update_existing_task(&task);
         crate::bump_state_version();
     }
 
@@ -2474,6 +2798,32 @@ impl HlsProgressSink for SegmentHlsSink {
         }
     }
 
+    fn on_worker_bytes_rollback(&self, worker_idx: u8, rollback_bytes: u64) {
+        if rollback_bytes == 0 {
+            return;
+        }
+        let slots = self.state.slots.read();
+        if let Some(slot) = slots.get(worker_idx as usize) {
+            let mut new_val = 0u64;
+            let _ = slot.cumulative_written_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| {
+                    new_val = cur.saturating_sub(rollback_bytes);
+                    Some(new_val)
+                },
+            );
+            slot.last_sample_bytes
+                .fetch_min(new_val, Ordering::Relaxed);
+        }
+        drop(slots);
+        let _ = self.state.total_downloaded.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(rollback_bytes)),
+        );
+    }
+
     fn on_worker_retry(&self, worker_idx: u8, err: &str) {
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
@@ -2483,13 +2833,8 @@ impl HlsProgressSink for SegmentHlsSink {
         }
     }
 
-    fn on_segment_committed(
-        &self,
-        worker_idx: u8,
-        committed_segments: usize,
-        total_segments: usize,
-        total_written_bytes: u64,
-    ) {
+    fn on_segment_fetched(&self, worker_idx: u8, fetched_segments: usize, total_segments: usize) {
+        // Advance live progress immediately as out-of-order segments complete (zero UI stall behind #7)
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
             let max_span = slot
@@ -2506,6 +2851,27 @@ impl HlsProgressSink for SegmentHlsSink {
             );
         }
         drop(slots);
+
+        let live_downloaded = self.state.total_downloaded.load(Ordering::Relaxed);
+        if total_segments > 0 && fetched_segments > 0 && live_downloaded > 0 {
+            let avg_seg_bytes = live_downloaded / (fetched_segments as u64);
+            let projected_total = avg_seg_bytes
+                .saturating_mul(total_segments as u64)
+                .max(live_downloaded);
+            self.state
+                .estimated_total_bytes
+                .store(projected_total, Ordering::Relaxed);
+        }
+        crate::bump_state_version();
+    }
+
+    fn on_segment_committed(
+        &self,
+        _worker_idx: u8,
+        committed_segments: usize,
+        total_segments: usize,
+        total_written_bytes: u64,
+    ) {
         if total_segments > 0 && committed_segments > 0 {
             let avg_seg_bytes = total_written_bytes / (committed_segments as u64);
             let projected_total = avg_seg_bytes

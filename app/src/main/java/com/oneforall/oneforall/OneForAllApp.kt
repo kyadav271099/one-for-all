@@ -27,6 +27,7 @@ class OneForAllApp : Application() {
   val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val rustInitStarted = AtomicBoolean(false)
+  private val networkCallbackRegistered = AtomicBoolean(false)
   private val nativeReadyDeferred = CompletableDeferred<Boolean>()
 
   @Volatile private var connectivityManager: ConnectivityManager? = null
@@ -34,7 +35,8 @@ class OneForAllApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
-    ensureNativeCoreInitialized()
+    // Strictly zero work on cold start: native .so loading, Rust init, and network callback
+    // registration are deferred until after the first Compose frame draws.
   }
 
   fun ensureNativeCoreInitialized() {
@@ -77,6 +79,7 @@ class OneForAllApp : Application() {
   }
 
   private fun registerQuicNetworkMigrationCallback() {
+    if (!networkCallbackRegistered.compareAndSet(false, true)) return
     val cm = getSystemService(ConnectivityManager::class.java) ?: return
     connectivityManager = cm
     val callback =

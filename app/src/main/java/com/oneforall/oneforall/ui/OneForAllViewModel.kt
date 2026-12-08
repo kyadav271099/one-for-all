@@ -19,6 +19,7 @@ import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,7 +64,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _toastMessage = MutableStateFlow<String?>(null)
   val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
-  @Volatile private var foregroundServiceRunning = false
+  private val engineStarted = AtomicBoolean(false)
+  private val foregroundServiceRunning = AtomicBoolean(false)
 
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
 
@@ -73,8 +75,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
   private var browserTabManager: BrowserTabManager? = null
 
-  init {
-    (application as? OneForAllApp)?.ensureNativeCoreInitialized()
+  /**
+   * Called strictly after the first Compose frame draws so cold-start frame 0 runs with zero
+   * native `.so` loading, SQLite, or snapshot-polling contention.
+   */
+  fun startEngineAfterFirstFrame() {
+    if (!engineStarted.compareAndSet(false, true)) return
+    (getApplication<Application>() as? OneForAllApp)?.ensureNativeCoreInitialized()
     startSnapshotLoop()
   }
 
@@ -208,11 +215,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun syncForegroundService(hasActiveDownloads: Boolean) {
     val app = getApplication<Application>()
-    if (hasActiveDownloads && !foregroundServiceRunning) {
-      foregroundServiceRunning = true
-      DownloadForegroundService.startOrSync(app)
-    } else if (!hasActiveDownloads && foregroundServiceRunning) {
-      foregroundServiceRunning = false
+    if (hasActiveDownloads) {
+      if (foregroundServiceRunning.compareAndSet(false, true)) {
+        DownloadForegroundService.startOrSync(app)
+      }
+    } else {
+      foregroundServiceRunning.set(false)
     }
   }
 
@@ -271,6 +279,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     format: MediaStreamFormatDto,
     suggestedFilename: String,
     maxConnections: Int? = null,
+    videoId: String? = null,
   ) {
     val trimmedUrl = format.url.trim()
     if (trimmedUrl.isEmpty()) return
@@ -283,6 +292,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       format.pairedAudioUrl?.trim()?.takeIf { it.isNotEmpty() }
         ?: format.audioUrl?.trim()?.takeIf { it.isNotEmpty() }
     val cleanFileName = suggestedFilename.trim().takeIf { it.isNotEmpty() }
+    val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
 
     val request =
       EnqueueDownloadRequestDto(
@@ -292,6 +302,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         fileName = cleanFileName,
         protocol = resolvedProtocol,
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
+        videoId = cleanVideoId,
         maxConnections = maxConnections,
         requiredHeaders = format.requiredHeaders,
       )
@@ -300,10 +311,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {
     viewModelScope.launch(Dispatchers.IO) {
+      startEngineAfterFirstFrame()
+      (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
-        DownloadForegroundService.startOrSync(getApplication())
-        foregroundServiceRunning = true
+        syncForegroundService(true)
         publishToast("Download started: $displayName")
       } else {
         val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
@@ -350,8 +362,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.IO) {
       val rc = NativeRustBridge.safeUpdateTaskUrl(taskId, cleanUrl, headers)
       if (rc == 0) {
-        DownloadForegroundService.startOrSync(getApplication())
-        foregroundServiceRunning = true
+        syncForegroundService(true)
       } else {
         publishToast("Failed to update URL (code $rc)")
       }

@@ -751,8 +751,57 @@ pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
 }
 
 // ============================================================================
-// SQLite WAL Persistence Layer
+// SQLite WAL Persistence Layer (Strict Foreign-Key-Safe UPSERTs)
 // ============================================================================
+
+const SQL_UPSERT_DOWNLOAD_TASK: &str = "INSERT INTO download_tasks (
+    id, name, url, final_path, protocol, status, total_bytes, downloaded_bytes,
+    speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
+    supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
+    computed_checksums_json, piece_manifest_json, files_json, error_message,
+    integrity_json, post_checksum_report_json, pending_mux_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+    ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24
+)
+ON CONFLICT(id) DO UPDATE SET
+    name = excluded.name,
+    url = excluded.url,
+    final_path = excluded.final_path,
+    protocol = excluded.protocol,
+    status = excluded.status,
+    total_bytes = excluded.total_bytes,
+    downloaded_bytes = excluded.downloaded_bytes,
+    speed_bps = excluded.speed_bps,
+    duration_secs = excluded.duration_secs,
+    completed_at_epoch = excluded.completed_at_epoch,
+    max_connections = excluded.max_connections,
+    supports_range = excluded.supports_range,
+    custom_headers_json = excluded.custom_headers_json,
+    expected_checksum = excluded.expected_checksum,
+    expected_checksum_algo = excluded.expected_checksum_algo,
+    computed_checksums_json = excluded.computed_checksums_json,
+    piece_manifest_json = excluded.piece_manifest_json,
+    files_json = excluded.files_json,
+    error_message = excluded.error_message,
+    integrity_json = excluded.integrity_json,
+    post_checksum_report_json = excluded.post_checksum_report_json,
+    pending_mux_json = excluded.pending_mux_json";
+
+const SQL_UPSERT_SEGMENT: &str = "INSERT INTO download_segments (
+    task_id, connection_index, start_byte, end_byte, downloaded_bytes,
+    speed_bps, status, retry_count, last_error
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(task_id, connection_index) DO UPDATE SET
+    start_byte = excluded.start_byte,
+    end_byte = excluded.end_byte,
+    downloaded_bytes = excluded.downloaded_bytes,
+    speed_bps = excluded.speed_bps,
+    status = excluded.status,
+    retry_count = excluded.retry_count,
+    last_error = excluded.last_error";
 
 pub struct StorageDb {
     conn: Mutex<Connection>,
@@ -1002,7 +1051,8 @@ impl StorageDb {
         tx.execute("DELETE FROM custom_user_agents", [])?;
         for ua in &sanitized.custom_user_agents {
             tx.execute(
-                "INSERT INTO custom_user_agents (id, name, value) VALUES (?1, ?2, ?3)",
+                "INSERT INTO custom_user_agents (id, name, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, value = excluded.value",
                 params![ua.id, ua.name, ua.value],
             )?;
         }
@@ -1011,7 +1061,12 @@ impl StorageDb {
         for fav in &sanitized.favorites {
             tx.execute(
                 "INSERT INTO browser_favorites (id, title, url, favicon_path, created_at_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    url = excluded.url,
+                    favicon_path = excluded.favicon_path,
+                    created_at_epoch = excluded.created_at_epoch",
                 params![
                     fav.id,
                     fav.title,
@@ -1026,7 +1081,13 @@ impl StorageDb {
         for sub in &sanitized.torrent_tracker_subscriptions {
             tx.execute(
                 "INSERT INTO tracker_subscriptions (id, name, url, enabled, last_updated_epoch, tracker_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    url = excluded.url,
+                    enabled = excluded.enabled,
+                    last_updated_epoch = excluded.last_updated_epoch,
+                    tracker_count = excluded.tracker_count",
                 params![
                     sub.id,
                     sub.name,
@@ -1050,7 +1111,10 @@ impl StorageDb {
         Ok(())
     }
 
-    pub fn upsert_task(&self, task: &DownloadTask) -> Result<(), StorageError> {
+    fn write_task_and_segments_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        task: &DownloadTask,
+    ) -> Result<(), StorageError> {
         let protocol_json = serde_json::to_string(&task.protocol)?;
         let status_json = serde_json::to_string(&task.status)?;
         let headers_json = serde_json::to_string(&task.custom_headers)?;
@@ -1071,46 +1135,9 @@ impl StorageDb {
         };
         let files_json = serde_json::to_string(&task.files)?;
 
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-
-        tx.execute(
-            "INSERT INTO download_tasks (
-                id, name, url, final_path, protocol, status, total_bytes, downloaded_bytes,
-                speed_bps, duration_secs, created_at_epoch, completed_at_epoch, max_connections,
-                supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
-                computed_checksums_json, piece_manifest_json, files_json, error_message,
-                integrity_json, post_checksum_report_json, pending_mux_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23, ?24
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                url = excluded.url,
-                final_path = excluded.final_path,
-                protocol = excluded.protocol,
-                status = excluded.status,
-                total_bytes = excluded.total_bytes,
-                downloaded_bytes = excluded.downloaded_bytes,
-                speed_bps = excluded.speed_bps,
-                duration_secs = excluded.duration_secs,
-                completed_at_epoch = excluded.completed_at_epoch,
-                max_connections = excluded.max_connections,
-                supports_range = excluded.supports_range,
-                custom_headers_json = excluded.custom_headers_json,
-                expected_checksum = excluded.expected_checksum,
-                expected_checksum_algo = excluded.expected_checksum_algo,
-                computed_checksums_json = excluded.computed_checksums_json,
-                piece_manifest_json = excluded.piece_manifest_json,
-                files_json = excluded.files_json,
-                error_message = excluded.error_message,
-                integrity_json = excluded.integrity_json,
-                post_checksum_report_json = excluded.post_checksum_report_json,
-                pending_mux_json = excluded.pending_mux_json",
-            params![
+        {
+            let mut task_stmt = tx.prepare_cached(SQL_UPSERT_DOWNLOAD_TASK)?;
+            task_stmt.execute(params![
                 task.id,
                 task.name,
                 task.url,
@@ -1135,23 +1162,25 @@ impl StorageDb {
                 integrity_json,
                 post_report_json,
                 pending_mux_json,
-            ],
-        )?;
+            ])?;
+        }
 
-        tx.execute(
-            "DELETE FROM download_segments WHERE task_id = ?1",
-            params![task.id],
-        )?;
-        for seg in &task.segments {
-            let seg_status = serde_json::to_string(&seg.status)?;
-            tx.execute(
-                "INSERT INTO download_segments (
-                    task_id, connection_index, start_byte, end_byte, downloaded_bytes,
-                    speed_bps, status, retry_count, last_error
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+        if task.segments.is_empty() {
+            let mut del_stmt =
+                tx.prepare_cached("DELETE FROM download_segments WHERE task_id = ?1")?;
+            del_stmt.execute(params![task.id])?;
+        } else {
+            let mut seg_stmt = tx.prepare_cached(SQL_UPSERT_SEGMENT)?;
+            let mut max_conn_idx: i64 = -1;
+            for seg in &task.segments {
+                let idx_i64 = seg.connection_index as i64;
+                if idx_i64 > max_conn_idx {
+                    max_conn_idx = idx_i64;
+                }
+                let seg_status = serde_json::to_string(&seg.status)?;
+                seg_stmt.execute(params![
                     task.id,
-                    seg.connection_index as i64,
+                    idx_i64,
                     seg.start_byte as i64,
                     seg.end_byte as i64,
                     seg.downloaded_bytes as i64,
@@ -1159,16 +1188,53 @@ impl StorageDb {
                     seg_status,
                     seg.retry_count as i64,
                     seg.last_error,
-                ],
+                ])?;
+            }
+            let mut prune_stmt = tx.prepare_cached(
+                "DELETE FROM download_segments WHERE task_id = ?1 AND connection_index > ?2",
             )?;
+            prune_stmt.execute(params![task.id, max_conn_idx])?;
         }
 
+        Ok(())
+    }
+
+    /// True SQLite UPSERT (`ON CONFLICT(id) DO UPDATE`) that inserts a new parent task row or
+    /// updates it in place without EVER deleting/recreating the parent row (preserving FKs).
+    pub fn upsert_task(&self, task: &DownloadTask) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_task_and_segments_in_tx(&tx, task)?;
         tx.commit()?;
         Ok(())
     }
 
+    /// Background-safe UPSERT: verifies the parent row still exists inside the transaction
+    /// before updating so a user-deleted task is never resurrected and FKs never fail.
+    /// Returns `Ok(false)` silently if the task was already deleted.
+    pub fn update_existing_task(&self, task: &DownloadTask) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent_exists: bool = {
+            let mut exists_stmt =
+                tx.prepare_cached("SELECT 1 FROM download_tasks WHERE id = ?1")?;
+            exists_stmt
+                .query_row(params![task.id], |_| Ok(()))
+                .optional()?
+                .is_some()
+        };
+        if !parent_exists {
+            return Ok(false);
+        }
+        Self::write_task_and_segments_in_tx(&tx, task)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Batched 1.5-second transactional checkpoint persisting exact segment byte offsets in a
-    /// single SQLite IMMEDIATE transaction with cached prepared statements for instant resume.
+    /// single SQLite IMMEDIATE transaction. Verifies the parent task row exists first so
+    /// concurrent user deletion NEVER triggers `FOREIGN KEY constraint failed`.
+    /// Returns `Ok(true)` if persisted, or `Ok(false)` if the task was deleted.
     pub fn save_segments_checkpoint(
         &self,
         task_id: &str,
@@ -1176,9 +1242,21 @@ impl StorageDb {
         speed_bps: u64,
         duration_secs: u64,
         segments: &[SegmentProgress],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let parent_exists: bool = {
+            let mut exists_stmt =
+                tx.prepare_cached("SELECT 1 FROM download_tasks WHERE id = ?1")?;
+            exists_stmt
+                .query_row(params![task_id], |_| Ok(()))
+                .optional()?
+                .is_some()
+        };
+        if !parent_exists {
+            return Ok(false);
+        }
 
         {
             let mut task_stmt = tx.prepare_cached(
@@ -1195,21 +1273,7 @@ impl StorageDb {
         }
 
         if !segments.is_empty() {
-            let mut seg_stmt = tx.prepare_cached(
-                "INSERT INTO download_segments (
-                    task_id, connection_index, start_byte, end_byte, downloaded_bytes,
-                    speed_bps, status, retry_count, last_error
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(task_id, connection_index) DO UPDATE SET
-                    start_byte = excluded.start_byte,
-                    end_byte = excluded.end_byte,
-                    downloaded_bytes = excluded.downloaded_bytes,
-                    speed_bps = excluded.speed_bps,
-                    status = excluded.status,
-                    retry_count = excluded.retry_count,
-                    last_error = excluded.last_error",
-            )?;
-
+            let mut seg_stmt = tx.prepare_cached(SQL_UPSERT_SEGMENT)?;
             for seg in segments {
                 let seg_status = serde_json::to_string(&seg.status)?;
                 seg_stmt.execute(params![
@@ -1227,7 +1291,7 @@ impl StorageDb {
         }
 
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Replaces expired download URL/headers while preserving all segment offsets and disk bytes.

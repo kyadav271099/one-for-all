@@ -90,6 +90,7 @@ import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -235,15 +236,25 @@ fun BrowserScreen(
   }
 
   // Auto background media format pre-fetcher watching URL changes & sniffed media entries
+  // Deduplicates concurrent & back-to-back probes by (tabId, pageUrl, sniffedSignature).
   val currentTabId = activeTab?.id
   val currentUrl = activeTab?.url.orEmpty()
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
+  val sniffedRevision = activeTab?.sniffedRevision ?: 0
+  var activeFetchJob by remember { mutableStateOf<Job?>(null) }
+  var inFlightFetchKey by remember { mutableStateOf<String?>(null) }
+  var lastCompletedFetchKey by remember { mutableStateOf<String?>(null) }
 
-  fun triggerMediaFetch(force: Boolean = false) {
+  fun requestMediaFetch(force: Boolean = false) {
     val tabId = currentTabId ?: return
     val url = currentUrl
     if (url.isBlank() || activeTab?.isHomePage == true) {
+      activeFetchJob?.cancel()
+      activeFetchJob = null
+      inFlightFetchKey = null
+      lastCompletedFetchKey = null
       mediaResult = null
+      isFetchingMedia = false
       return
     }
     val sniffed = tabManager.getSniffedEntries(tabId)
@@ -251,18 +262,49 @@ fun BrowserScreen(
       mediaResult = null
       return
     }
-    coroutineScope.launch {
-      isFetchingMedia = true
-      val res = viewModel.fetchMediaFormats(url, sniffed)
-      if (tabManager.state.value.activeTab?.url == url) {
-        mediaResult = res
-      }
-      isFetchingMedia = false
+
+    val sniffedSignature =
+      sniffed
+        .map { "${it.url}|${it.pot.orEmpty()}|${it.visitorData.orEmpty()}" }
+        .sorted()
+        .joinToString(";")
+    val fetchKey = "$tabId|$url|$sniffedSignature"
+
+    // Never fire a redundant concurrent probe for the exact same pageUrl + sniffed URL set
+    if (inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
+      return
     }
+    // Skip redundant re-fetch when a fresh result for this exact key already exists
+    if (!force && lastCompletedFetchKey == fetchKey && mediaResult != null) {
+      return
+    }
+
+    activeFetchJob?.cancel()
+    inFlightFetchKey = fetchKey
+    isFetchingMedia = true
+    activeFetchJob =
+      coroutineScope.launch {
+        try {
+          val fetched = viewModel.fetchMediaFormats(url, sniffed)
+          if (tabManager.state.value.activeTab?.url == url) {
+            mediaResult = fetched
+            lastCompletedFetchKey = fetchKey
+          }
+        } finally {
+          if (inFlightFetchKey == fetchKey) {
+            inFlightFetchKey = null
+            isFetchingMedia = false
+          }
+        }
+      }
   }
 
-  LaunchedEffect(currentTabId, currentUrl, sniffedCount) {
+  LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
     if (currentUrl.isBlank() || activeTab?.isHomePage == true) {
+      activeFetchJob?.cancel()
+      activeFetchJob = null
+      inFlightFetchKey = null
+      lastCompletedFetchKey = null
       mediaResult = null
       isFetchingMedia = false
       return@LaunchedEffect
@@ -270,13 +312,9 @@ fun BrowserScreen(
     val tabId = currentTabId ?: return@LaunchedEffect
     val sniffed = tabManager.getSniffedEntries(tabId)
     if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty()) {
-      delay(250L)
-      isFetchingMedia = true
-      val fetched = viewModel.fetchMediaFormats(currentUrl, tabManager.getSniffedEntries(tabId))
-      if (tabManager.state.value.activeTab?.url == currentUrl) {
-        mediaResult = fetched
-      }
-      isFetchingMedia = false
+      // Debounce briefly so simultaneous playlist / googlevideo requests coalesce into a single probe
+      delay(300L)
+      requestMediaFetch(force = false)
     } else {
       mediaResult = null
     }
@@ -524,6 +562,9 @@ fun BrowserScreen(
             update = { container ->
               container.attachWebView(activeWebView)
             },
+            onRelease = { container ->
+              container.detachWebView()
+            },
             modifier = Modifier.fillMaxSize().testTag("browser_webview_host"),
           )
         }
@@ -534,8 +575,9 @@ fun BrowserScreen(
         FloatingActionButton(
           onClick = {
             showMediaSheet = true
+            // Opening the sheet reuses any in-flight or freshly completed probe without duplicate calls
             if (mediaResult == null && !isFetchingMedia) {
-              triggerMediaFetch(force = true)
+              requestMediaFetch(force = false)
             }
           },
           shape = CircleShape,
@@ -710,13 +752,14 @@ fun BrowserScreen(
       mediaResult = mediaResult,
       isLoading = isFetchingMedia,
       onDismiss = { showMediaSheet = false },
-      onRefresh = { triggerMediaFetch(force = true) },
+      onRefresh = { requestMediaFetch(force = true) },
       onDownloadFormat = { suggestedFilename, fmt: MediaStreamFormatDto ->
         onRequestNotificationPermission()
         viewModel.enqueueMediaDownload(
           format = fmt,
           suggestedFilename = suggestedFilename,
           maxConnections = snapshot.settings.defaultConnections,
+          videoId = mediaResult?.videoId,
         )
       },
     )
@@ -746,6 +789,11 @@ private class PullGatedWebViewContainer(context: android.content.Context) : Fram
         LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
       )
     }
+  }
+
+  fun detachWebView() {
+    removeAllViews()
+    attachedWebView = null
   }
 
   override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
