@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
 use reqwest::{Client, Proxy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use url::Url;
 
 use crate::models::{AppSettings, NetworkType};
@@ -262,6 +263,7 @@ pub struct NetworkManager {
     network_generation: AtomicU64,
     network_type: RwLock<NetworkType>,
     migration_tx: watch::Sender<u64>,
+    network_recovery_notify: Arc<Notify>,
 }
 
 impl NetworkManager {
@@ -297,15 +299,21 @@ impl NetworkManager {
             network_generation: AtomicU64::new(1),
             network_type: RwLock::new(NetworkType::Unknown),
             migration_tx,
+            network_recovery_notify: Arc::new(Notify::new()),
         }))
     }
 
     fn create_quic_endpoint() -> Option<quinn::Endpoint> {
-        let sock = bind_quic_udp_socket().ok()?;
-        let runtime = quinn::default_runtime()?;
-        let endpoint =
-            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime).ok()?;
-        Some(endpoint)
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let sock = bind_quic_udp_socket().ok()?;
+            let runtime = quinn::default_runtime()?;
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime).ok()
+        }))
+        .ok()
+        .flatten()
     }
 
     pub fn apply_settings(&self, settings: &AppSettings) -> Result<(), NetworkError> {
@@ -347,33 +355,41 @@ impl NetworkManager {
         Ok(())
     }
 
+    fn rebind_quic_safely(&self, network_type: NetworkType, gen: u64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(endpoint) = self.quic_endpoint.read().as_ref() {
+                match bind_quic_udp_socket() {
+                    Ok(new_socket) => {
+                        if let Err(err) = endpoint.rebind(new_socket) {
+                            warn!("QUIC endpoint rebind warning (gen={gen}): {err}");
+                        } else {
+                            info!(
+                                "QUIC connection migration rebind succeeded (type={network_type:?}, gen={gen})"
+                            );
+                        }
+                    }
+                    Err(err) => warn!("Failed to bind fresh UDP socket for QUIC migration: {err}"),
+                }
+            } else if self.quic_enabled.load(Ordering::Acquire) {
+                if let Some(new_ep) = Self::create_quic_endpoint() {
+                    *self.quic_endpoint.write() = Some(new_ep);
+                }
+            }
+        }));
+    }
+
     /// Invoked from Android's `ConnectivityManager.NetworkCallback` on Wi-Fi <-> Cellular
     /// handoffs. Rebinds the QUIC UDP socket for seamless HTTP/3 connection migration without
     /// terminating in-flight transfers, refreshes idle TCP pools onto the new interface, and
-    /// signals workers via watch channel.
+    /// signals waiting workers via watch channel + `Notify`.
     pub fn notify_network_changed(&self, network_type: NetworkType) -> u64 {
         *self.network_type.write() = network_type;
         let gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
 
-        // Rebind QUIC endpoint onto a fresh UDP socket bound to the active default interface
-        if let Some(endpoint) = self.quic_endpoint.read().as_ref() {
-            match bind_quic_udp_socket() {
-                Ok(new_socket) => {
-                    if let Err(err) = endpoint.rebind(new_socket) {
-                        warn!("QUIC endpoint rebind warning (gen={gen}): {err}");
-                    } else {
-                        info!(
-                            "QUIC connection migration rebind succeeded (type={network_type:?}, gen={gen})"
-                        );
-                    }
-                }
-                Err(err) => warn!("Failed to bind fresh UDP socket for QUIC migration: {err}"),
-            }
-        } else if self.quic_enabled.load(Ordering::Acquire) {
-            if let Some(new_ep) = Self::create_quic_endpoint() {
-                *self.quic_endpoint.write() = Some(new_ep);
-            }
-        }
+        self.rebind_quic_safely(network_type, gen);
 
         // Refresh idle direct client pools so newly opened TCP sockets bind to the new interface
         if let Ok(fresh_direct) = build_direct_http_client() {
@@ -384,11 +400,36 @@ impl NetworkManager {
         }
 
         let _ = self.migration_tx.send(gen);
+        self.network_recovery_notify.notify_waiters();
+        gen
+    }
+
+    /// Invoked from Android's `ConnectivityManager.NetworkCallback.onAvailable`.
+    /// Never panics even if no active download tasks or Tokio reactor handles are waiting.
+    pub fn notify_network_available(&self) -> u64 {
+        let current_type = *self.network_type.read();
+        let gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+
+        self.rebind_quic_safely(current_type, gen);
+
+        if let Ok(fresh_direct) = build_direct_http_client() {
+            *self.direct_client.write() = fresh_direct;
+        }
+        if let Ok(fresh_multi) = build_multisocket_http1_client(None) {
+            *self.multisocket_direct_client.write() = fresh_multi;
+        }
+
+        let _ = self.migration_tx.send(gen);
+        self.network_recovery_notify.notify_waiters();
         gen
     }
 
     pub fn subscribe_network_changes(&self) -> watch::Receiver<u64> {
         self.migration_tx.subscribe()
+    }
+
+    pub fn network_recovery_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.network_recovery_notify)
     }
 
     pub fn network_generation(&self) -> u64 {

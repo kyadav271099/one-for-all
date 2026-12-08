@@ -1342,11 +1342,34 @@ impl SegmentEngine {
                     initial_task.id, GVS_PROBE_RANGE_END, first_status, active_url
                 );
                 if matches!(first_status, 400 | 403 | 416) {
+                    let known_vid_pre = state.source_video_id.read().clone();
+                    let mut plain_url = active_url.clone();
+                    let mut plain_headers = active_headers.clone();
+                    if !is_mobile_googlevideo_url(&plain_url) && !plain_url.contains("pot=") {
+                        if let Some((pot, session_hdrs)) = self
+                            .media_fetcher
+                            .get_webview_session_pot(known_vid_pre.as_deref(), Some(&plain_url))
+                        {
+                            plain_url = append_pot_if_missing(&plain_url, Some(&pot));
+                            for (k, v) in session_hdrs {
+                                plain_headers.entry(k).or_insert(v);
+                            }
+                            plain_headers = sanitize_youtube_stream_headers(&plain_url, &plain_headers);
+                        }
+                    }
                     if let Ok(plain_resp) = self
-                        .send_initial_probe(&active_url, &settings, &active_headers, true)
+                        .send_initial_probe(&plain_url, &settings, &plain_headers, true)
                         .await
                     {
                         if plain_resp.status().is_success() {
+                            if plain_url != active_url {
+                                active_url = plain_url;
+                                active_headers = plain_headers;
+                                let mut task = state.task.write();
+                                task.url = active_url.clone();
+                                task.custom_headers = active_headers.clone();
+                                let _ = self.storage.update_existing_task(&task);
+                            }
                             resp = plain_resp;
                             used_gvs_query_range = false;
                             gvs_plain_full_get = true;
@@ -1362,14 +1385,20 @@ impl SegmentEngine {
                 if !resp.status().is_success() {
                     let known_vid = state.source_video_id.read().clone();
                     let is_audio = is_youtube_audio_stream_url(&active_url);
+                    let preferred_height = if is_audio {
+                        None
+                    } else {
+                        infer_target_height_from_task(&active_url, &initial_task.name)
+                    };
 
-                    // Try live WebView sniffed stream -> live WebView pot= attach -> full InnerTube/HLS fallback
+                    // Try byte-verified HLS variant -> live WebView sniffed stream -> live WebView pot= attach -> InnerTube fallback
                     let fallback_opt = self
                         .resolve_gvs_level3_candidate(
                             &active_url,
                             &active_headers,
                             known_vid.as_deref(),
                             is_audio,
+                            preferred_height,
                             &settings,
                         )
                         .await
@@ -2088,10 +2117,12 @@ impl SegmentEngine {
         hls_url: String,
         hls_headers: HashMap<String, String>,
     ) {
-        let old_part_path = {
+        let (task_id, old_part_path, old_child_id) = {
             let mut task = state.task.write();
+            let tid = task.id.clone();
             let old_sp = task.storage_path.take();
-            task.child_task_id = None;
+            let old_child = task.child_task_id.take();
+            task.pending_mux = None;
             task.protocol = DownloadProtocol::Hls;
             task.url = hls_url;
             task.custom_headers = hls_headers;
@@ -2110,10 +2141,20 @@ impl SegmentEngine {
                 first_file.relative_path = norm_name;
             }
             let _ = self.storage.update_existing_task(&task);
-            old_sp
+            (tid, old_sp, old_child)
         };
         if let Some(part) = old_part_path {
             let _ = std::fs::remove_file(part);
+        }
+        // Cancel and delete the hidden companion audio child task so it cannot fail or leak
+        // orphaned `.audio.part` files once the parent task is promoted to combined muxed HLS.
+        if let Some(cid) = old_child_id {
+            if cid != task_id {
+                info!(
+                    "Task {task_id} promoted to combined HLS; removing companion hidden audio task {cid}"
+                );
+                let _ = self.delete_task(&cid, true);
+            }
         }
         crate::bump_state_version();
     }
@@ -2124,28 +2165,49 @@ impl SegmentEngine {
         active_headers: &HashMap<String, String>,
         known_video_id: Option<&str>,
         is_audio: bool,
+        preferred_height: Option<u32>,
         settings: &AppSettings,
     ) -> Vec<YouTubeFallbackStream> {
         let mut candidates: Vec<YouTubeFallbackStream> = Vec::new();
         let mut seen_urls: Vec<String> = Vec::new();
 
-        // 3a. Live WebView-sniffed googlevideo.com stream (verified via 16 KiB payload check)
+        // 3a. Fresh InnerTube fallback prioritizing byte-verified HLS variants (IOS / WEB_SAFARI)
+        //     matching `preferred_height` (or nearest available). For video tasks, promote verified
+        //     HLS FIRST because googlevideo HLS manifests are immune to mid-stream GVS 403 bans
+        //     and deliver combined video+audio on the same task ID.
+        let innertube_fb = self
+            .media_fetcher
+            .resolve_youtube_403_fallback(active_url, known_video_id, preferred_height, settings)
+            .await;
+
+        let mut deferred_non_hls_fb: Option<YouTubeFallbackStream> = None;
+        if let Some(fb) = innertube_fb {
+            if fb.is_hls && !is_audio {
+                seen_urls.push(fb.url.clone());
+                candidates.push(fb);
+            } else {
+                deferred_non_hls_fb = Some(fb);
+            }
+        }
+
+        // 3b. Live WebView-sniffed googlevideo.com stream (verified via 16 KiB payload check)
         if let Some(wv) = self.media_fetcher.get_webview_fallback_stream(
             known_video_id,
             is_audio,
             Some(active_url),
         ) {
-            if self
-                .media_fetcher
-                .verify_stream_16kb(&wv.url, &wv.headers, settings)
-                .await
+            if !seen_urls.iter().any(|u| u == &wv.url)
+                && self
+                    .media_fetcher
+                    .verify_stream_16kb(&wv.url, &wv.headers, settings)
+                    .await
             {
                 seen_urls.push(wv.url.clone());
                 candidates.push(wv);
             }
         }
 
-        // 3b. Attach live WebView `pot=` token ONLY onto non-mobile (`c=WEB`/`c=MWEB`) URLs
+        // 3c. Attach live WebView `pot=` token ONLY onto non-mobile (`c=WEB`/`c=MWEB`) URLs
         //     (attaching a WEB `pot=` onto mobile `c=IOS`/`c=ANDROID_VR` causes client-mismatch 403)
         if !active_url.contains("pot=") && !is_mobile_googlevideo_url(active_url) {
             if let Some((pot, session_hdrs)) = self
@@ -2179,14 +2241,8 @@ impl SegmentEngine {
             }
         }
 
-        // 3c. Fresh InnerTube fallback explicitly EXCLUDING the failing `c=` client
-        //     (e.g. if c=IOS failed -> tries ANDROID_VR 1.60.19 with fresh visitorData, then
-        //     IOS hlsManifestUrl-only, then TVHTML5/MWEB — every candidate 16 KiB byte-verified!)
-        if let Some(fb) = self
-            .media_fetcher
-            .resolve_youtube_403_fallback(active_url, known_video_id, settings)
-            .await
-        {
+        // 3d. Non-HLS InnerTube fallback (e.g. ANDROID_VR direct stream or audio fallback)
+        if let Some(fb) = deferred_non_hls_fb {
             if !seen_urls.iter().any(|u| u == &fb.url) {
                 candidates.push(fb);
             }
@@ -2257,14 +2313,20 @@ impl SegmentEngine {
             GvsAttemptOutcome::Forbidden403 => {}
         }
 
-        // Fallback Level 3: Live WebView sniffed stream / `pot=` refresh / InnerTube HLS fallback
+        // Fallback Level 3: Byte-verified HLS promotion / Live WebView sniffed stream / `pot=` refresh / InnerTube fallback
         info!(
-            "Task {} GVS 403 Fallback Level 3: querying live WebView session / pot= / InnerTube fallback",
+            "Task {} GVS 403 Fallback Level 3: querying verified HLS / live WebView session / pot= / InnerTube fallback",
             task_id
         );
         let known_vid = state.source_video_id.read().clone();
         let is_audio = is_youtube_audio_stream_url(active_url);
         let old_itag = parse_gvs_itag(active_url);
+        let task_name_snapshot = state.task.read().name.clone();
+        let preferred_height = if is_audio {
+            None
+        } else {
+            infer_target_height_from_task(active_url, &task_name_snapshot)
+        };
 
         let candidates = self
             .resolve_gvs_level3_candidate(
@@ -2272,6 +2334,7 @@ impl SegmentEngine {
                 active_headers,
                 known_vid.as_deref(),
                 is_audio,
+                preferred_height,
                 settings,
             )
             .await;
@@ -2639,9 +2702,27 @@ impl SegmentEngine {
             return Ok(GvsAttemptOutcome::Cancelled);
         }
 
-        let base_url = strip_gvs_transient_params(active_url);
+        let mut base_url = strip_gvs_transient_params(active_url);
+        let mut effective_custom_headers = active_headers.clone();
+        // On non-mobile (`c=WEB`/`c=MWEB`) URLs missing `pot=`, attach live WebView PO token
+        // and session Cookie/User-Agent before attempting Level 2 plain GET.
+        if !is_mobile_googlevideo_url(&base_url) && !base_url.contains("pot=") {
+            let known_vid = state.source_video_id.read().clone();
+            if let Some((pot, session_hdrs)) = self
+                .media_fetcher
+                .get_webview_session_pot(known_vid.as_deref(), Some(&base_url))
+            {
+                base_url = append_pot_if_missing(&base_url, Some(&pot));
+                for (k, v) in session_hdrs {
+                    effective_custom_headers.entry(k).or_insert(v);
+                }
+                effective_custom_headers =
+                    sanitize_youtube_stream_headers(&base_url, &effective_custom_headers);
+            }
+        }
         let client = self.network.client_for_url(&base_url)?;
-        let headers = self.build_effective_headers(&base_url, settings, active_headers, None);
+        let headers =
+            self.build_effective_headers(&base_url, settings, &effective_custom_headers, None);
 
         let resp = match client.get(&base_url).headers(headers).send().await {
             Ok(r) => r,
@@ -3801,6 +3882,37 @@ fn parse_gvs_itag(url_str: &str) -> Option<u32> {
         }
     }
     None
+}
+
+fn infer_target_height_from_task(url_str: &str, task_name: &str) -> Option<u32> {
+    let lower = task_name.to_ascii_lowercase();
+    for (needle, height) in [
+        ("4320p", 4320u32),
+        ("2160p", 2160u32),
+        ("1440p", 1440u32),
+        ("1080p", 1080u32),
+        ("720p", 720u32),
+        ("480p", 480u32),
+        ("360p", 360u32),
+        ("240p", 240u32),
+        ("144p", 144u32),
+    ] {
+        if lower.contains(needle) {
+            return Some(height);
+        }
+    }
+    match parse_gvs_itag(url_str)? {
+        402 | 571 | 272 => Some(4320),
+        313 | 315 | 401 | 337 | 701 | 266 => Some(2160),
+        271 | 308 | 400 | 336 | 700 | 264 => Some(1440),
+        137 | 299 | 248 | 303 | 399 | 335 | 699 | 614 | 616 | 617 | 270 | 96 | 301 => Some(1080),
+        22 | 136 | 298 | 247 | 302 | 398 | 334 | 698 | 232 | 609 | 612 | 95 | 300 => Some(720),
+        135 | 244 | 397 | 333 | 697 | 231 | 606 | 94 => Some(480),
+        18 | 134 | 243 | 396 | 332 | 696 | 230 | 605 | 93 => Some(360),
+        133 | 242 | 395 | 331 | 695 | 229 | 604 | 92 => Some(240),
+        160 | 278 | 394 | 330 | 694 | 269 | 602 | 603 | 91 => Some(144),
+        _ => None,
+    }
 }
 
 fn join_download_path(dir: &str, filename: &str) -> String {

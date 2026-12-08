@@ -28,7 +28,7 @@ use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::IntegrityHints;
 use crate::media_fetcher::{
     extract_youtube_video_id, is_googlevideo_url, sanitize_youtube_stream_headers, MediaFetcher,
-    SniffedMediaEntry,
+    SniffedMediaEntry, SniffedMediaInput,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
@@ -1128,6 +1128,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         if app.storage.save_settings(&updated).is_err() {
             return -2;
         }
+        let _rt_guard = app.runtime.enter();
         if app.network.apply_settings(&updated).is_err() {
             return -3;
         }
@@ -1147,12 +1148,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 ) -> jint {
     let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
         let Some(app) = ENGINE.get() else {
-            return -1;
+            info!("OneForAllRust: Network change signal received before engine init; ignoring cleanly");
+            return 0;
         };
+        let _rt_guard = app.runtime.enter();
         let net_type = NetworkType::from_code(network_type);
         let gen = app.network.notify_network_changed(net_type);
         bump_state_version();
-        info!("QUIC connection migration notified (type={net_type:?}, gen={gen})");
+        info!("OneForAllRust: Network change signal processed (type={net_type:?}, gen={gen})");
         0
     }));
 
@@ -1166,12 +1169,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 ) -> jint {
     let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
         let Some(app) = ENGINE.get() else {
-            return -1;
+            info!("OneForAllRust: Network available signal received before engine init; ignoring cleanly");
+            return 0;
         };
+        let _rt_guard = app.runtime.enter();
         let cur_type = app.network.network_type();
-        let gen = app.network.notify_network_changed(cur_type);
+        let gen = app.network.notify_network_available();
         bump_state_version();
-        info!("Network available notified; triggered socket/QUIC wakeup (type={cur_type:?}, gen={gen})");
+        info!("OneForAllRust: Network available signal processed (type={cur_type:?}, gen={gen})");
         0
     }));
 
@@ -1237,6 +1242,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         if app.storage.save_settings(&parsed).is_err() {
             return -4;
         }
+        let _rt_guard = app.runtime.enter();
         if app.network.apply_settings(&parsed).is_err() {
             return -5;
         }
@@ -1273,6 +1279,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         if app.storage.save_settings(&parsed).is_err() {
             return -4;
         }
+        let _rt_guard = app.runtime.enter();
         if app.network.apply_settings(&parsed).is_err() {
             return -5;
         }
@@ -1415,9 +1422,22 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let Some(url) = read_jstring(&mut env, &page_url) else {
             return std::ptr::null_mut();
         };
-        // Accepts BOTH legacy `["https://..."]` and structured `[{"url":...,"referer":...}]`
+        // Accepts legacy `["https://..."]`, structured arrays `[{"url":...}]`,
+        // AND a single structured WebView JSON object `{"video_id":...,"formats":[...]}`
         let sniffed: Vec<SniffedMediaEntry> = read_jstring(&mut env, &sniffed_urls_json)
-            .and_then(|s| serde_json::from_str::<Vec<SniffedMediaEntry>>(&s).ok())
+            .map(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Vec::new();
+                }
+                if let Ok(entries) = serde_json::from_str::<Vec<SniffedMediaEntry>>(trimmed) {
+                    entries
+                } else if let Ok(single) = serde_json::from_str::<SniffedMediaInput>(trimmed) {
+                    vec![SniffedMediaEntry::Structured(single)]
+                } else {
+                    Vec::new()
+                }
+            })
             .unwrap_or_default();
         let settings_snap = app.settings.read().clone();
 
@@ -1434,6 +1454,79 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateWebViewYouTubeSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return 0;
+        };
+        let Some(raw) = read_jstring(&mut env, &session_json) else {
+            return -2;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+
+        let entries: Vec<SniffedMediaEntry> =
+            if let Ok(single) = serde_json::from_str::<SniffedMediaInput>(trimmed) {
+                vec![SniffedMediaEntry::Structured(single)]
+            } else if let Ok(list) = serde_json::from_str::<Vec<SniffedMediaEntry>>(trimmed) {
+                list
+            } else {
+                return -3;
+            };
+
+        let mut video_id: Option<String> = None;
+        let mut page_url: String = String::new();
+        for entry in &entries {
+            if let SniffedMediaEntry::Structured(s) = entry {
+                if video_id.is_none() {
+                    video_id = s
+                        .video_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            s.referer
+                                .as_deref()
+                                .and_then(extract_youtube_video_id)
+                                .or_else(|| extract_youtube_video_id(&s.url))
+                        });
+                }
+                if page_url.is_empty() {
+                    if let Some(ref r) = s.referer {
+                        if !r.trim().is_empty() {
+                            page_url = r.trim().to_string();
+                        }
+                    } else if s.url.starts_with("http://") || s.url.starts_with("https://") {
+                        page_url = s.url.trim().to_string();
+                    }
+                }
+            }
+        }
+        if page_url.is_empty() {
+            if let Some(ref vid) = video_id {
+                page_url = format!("https://www.youtube.com/watch?v={vid}");
+            }
+        }
+
+        let _ = app.media_fetcher.ingest_webview_youtube_session(
+            video_id.as_deref(),
+            &page_url,
+            &entries,
+        );
+        0
+    }));
+
+    result.unwrap_or(-99)
 }
 
 #[no_mangle]

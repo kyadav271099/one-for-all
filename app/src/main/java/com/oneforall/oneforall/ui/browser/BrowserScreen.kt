@@ -235,19 +235,36 @@ fun BrowserScreen(
     }
   }
 
-  // Auto background media format pre-fetcher watching URL changes & sniffed media entries
-  // Deduplicates concurrent & back-to-back probes by (tabId, pageUrl, sniffedSignature).
+  // Auto background media format pre-fetcher watching logical page/video changes,
+  // sniffed media entries, and YouTube WebView player session revisions.
   val currentTabId = activeTab?.id
   val currentUrl = activeTab?.url.orEmpty()
+  val currentYtVideoId = remember(currentUrl) { BrowserTabManager.extractYouTubeVideoId(currentUrl) }
+  val currentLogicalPageKey =
+    remember(currentUrl, currentYtVideoId) {
+      currentYtVideoId?.let { "yt:$it" } ?: currentUrl.substringBefore('#')
+    }
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
   val sniffedRevision = activeTab?.sniffedRevision ?: 0
+  val ytSessionRevision = activeTab?.ytSessionRevision ?: 0
   var activeFetchJob by remember { mutableStateOf<Job?>(null) }
   var inFlightFetchKey by remember { mutableStateOf<String?>(null) }
   var lastCompletedFetchKey by remember { mutableStateOf<String?>(null) }
 
+  // Immediately wipe stale qualities on SPA video switches (e.g. Mmw-PpWhKFg -> 6v_LVsOl-uo)
+  LaunchedEffect(currentTabId, currentLogicalPageKey) {
+    activeFetchJob?.cancel()
+    activeFetchJob = null
+    inFlightFetchKey = null
+    lastCompletedFetchKey = null
+    mediaResult = null
+    isFetchingMedia = false
+  }
+
   fun computeFetchKey(
     tabId: String,
-    url: String,
+    logicalKey: String,
+    sessionRev: Int,
     sniffed: List<com.oneforall.oneforall.nativebridge.SniffedMediaInputDto>,
   ): String {
     val sniffedSignature =
@@ -257,12 +274,14 @@ fun BrowserScreen(
         }
         .sorted()
         .joinToString(";")
-    return "$tabId|$url|$sniffedSignature"
+    return "$tabId|$logicalKey|yt:$sessionRev|$sniffedSignature"
   }
 
   fun requestMediaFetch(force: Boolean = false) {
     val tabId = currentTabId ?: return
     val url = currentUrl
+    val logicalKey = currentLogicalPageKey
+    val sessionRev = tabManager.state.value.activeTab?.ytSessionRevision ?: ytSessionRevision
     if (url.isBlank() || activeTab?.isHomePage == true) {
       activeFetchJob?.cancel()
       activeFetchJob = null
@@ -278,10 +297,10 @@ fun BrowserScreen(
       return
     }
 
-    val fetchKey = computeFetchKey(tabId, url, sniffed)
+    val fetchKey = computeFetchKey(tabId, logicalKey, sessionRev, sniffed)
 
-    // Never fire a redundant concurrent probe for the exact same pageUrl + sniffed URL set
-    if (inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
+    // Never fire a redundant concurrent probe for the exact same logical page + session + sniffed set
+    if (!force && inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
       return
     }
     // Skip redundant re-fetch when a fresh result for this exact key already exists
@@ -310,7 +329,7 @@ fun BrowserScreen(
       }
   }
 
-  LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
+  LaunchedEffect(currentTabId, currentLogicalPageKey, sniffedCount, sniffedRevision, ytSessionRevision) {
     if (currentUrl.isBlank() || activeTab?.isHomePage == true) {
       activeFetchJob?.cancel()
       activeFetchJob = null
@@ -322,9 +341,9 @@ fun BrowserScreen(
     }
     val tabId = currentTabId ?: return@LaunchedEffect
     val sniffed = tabManager.getSniffedEntries(tabId)
-    if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty()) {
-      // Debounce briefly so simultaneous playlist / googlevideo requests coalesce into a single probe
-      delay(300L)
+    if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty() || ytSessionRevision > 0) {
+      // Debounce briefly so simultaneous player/googlevideo events coalesce into a single Rust fetch
+      delay(if (ytSessionRevision > 0) 180L else 280L)
       requestMediaFetch(force = false)
     } else {
       mediaResult = null
@@ -588,19 +607,26 @@ fun BrowserScreen(
           onClick = {
             showMediaSheet = true
             tabManager.rescanActiveYouTubeStreams()
-            // Always forward newly sniffed googlevideo.com + pot= URLs, cookies, and WebView UA
-            // to Rust if playback captured fresher entries since the initial page probe.
             val tabId = currentTabId
+            val latestSessionRev = tabManager.state.value.activeTab?.ytSessionRevision ?: ytSessionRevision
             val latestKey =
               if (tabId != null && currentUrl.isNotBlank()) {
-                computeFetchKey(tabId, currentUrl, tabManager.getSniffedEntries(tabId))
+                computeFetchKey(
+                  tabId = tabId,
+                  logicalKey = currentLogicalPageKey,
+                  sessionRev = latestSessionRev,
+                  sniffed = tabManager.getSniffedEntries(tabId),
+                )
               } else {
                 null
               }
             val hasFresherSniffedEntries =
               latestKey != null && latestKey != lastCompletedFetchKey && latestKey != inFlightFetchKey
-            if (mediaResult == null || hasFresherSniffedEntries) {
-              requestMediaFetch(force = false)
+            val needsYouTubeRefresh =
+              currentYtVideoId != null &&
+                (mediaResult?.videoId != currentYtVideoId || totalDetectedQualities <= 1)
+            if (mediaResult == null || needsYouTubeRefresh || hasFresherSniffedEntries) {
+              requestMediaFetch(force = true)
             }
           },
           shape = CircleShape,

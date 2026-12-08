@@ -534,7 +534,30 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     sniffedEntries: List<SniffedMediaInputDto>,
   ): MediaFetchResultDto? =
     withContext(Dispatchers.IO) {
-      NativeRustBridge.safeFetchMediaFormats(pageUrl, sniffedEntries)
+      val enrichedEntries =
+        if (sniffedEntries.isEmpty() && BrowserTabManager.isYouTubeUrl(pageUrl)) {
+          val manager = browserTabManager
+          val liveCookie = manager?.readLiveCookies(pageUrl)
+          val liveUa = manager?.resolveUserAgentForUrl(pageUrl)
+          val videoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
+          if (!liveCookie.isNullOrBlank() || !liveUa.isNullOrBlank() || videoId != null) {
+            listOf(
+              SniffedMediaInputDto(
+                url = pageUrl,
+                referer = pageUrl,
+                origin = "https://www.youtube.com",
+                cookie = liveCookie,
+                userAgent = liveUa,
+                videoId = videoId,
+              )
+            )
+          } else {
+            sniffedEntries
+          }
+        } else {
+          sniffedEntries
+        }
+      NativeRustBridge.safeFetchMediaFormats(pageUrl, enrichedEntries)
     }
 
   fun addFavorite(title: String, url: String) {

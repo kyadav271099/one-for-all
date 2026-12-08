@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use parking_lot::Mutex;
 use reqwest::header::{HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE};
+use reqwest::StatusCode;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use url::Url;
@@ -136,8 +137,10 @@ pub struct HlsProbedVariant {
 pub struct HlsProbeResult {
     pub is_master: bool,
     pub variants: Vec<HlsProbedVariant>,
+    pub audio_renditions: Vec<HlsAudioRendition>,
     pub total_duration_secs: f64,
     pub is_fmp4: bool,
+    pub first_segment_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -607,13 +610,44 @@ async fn fetch_playlist_text(
         Url::parse(url_str.trim()).map_err(|e| HlsError::InvalidUrl(e.to_string()))?;
     ensure_http_url(&parsed_req_url)?;
 
-    let mut headers = network.build_request_headers(
-        parsed_req_url.as_str(),
-        settings,
-        custom_headers,
-        None,
-    );
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    let is_googlevideo = parsed_req_url
+        .host_str()
+        .map(|h| {
+            let lower = h.to_ascii_lowercase();
+            lower == "googlevideo.com" || lower.ends_with(".googlevideo.com")
+        })
+        .unwrap_or(false);
+
+    let headers = if is_googlevideo {
+        let mut hmap = reqwest::header::HeaderMap::new();
+        for (k, v) in custom_headers {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl.is_empty() || vt.is_empty() || kl == "range" {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(kl.as_bytes()),
+                HeaderValue::from_str(vt),
+            ) {
+                hmap.insert(name, val);
+            }
+        }
+        if !hmap.contains_key(reqwest::header::ACCEPT) {
+            hmap.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
+        }
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        hmap
+    } else {
+        let mut hmap = network.build_request_headers(
+            parsed_req_url.as_str(),
+            settings,
+            custom_headers,
+            None,
+        );
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        hmap
+    };
 
     let playlist_timeout = Duration::from_secs(if settings.orbot_enabled {
         40
@@ -621,35 +655,51 @@ async fn fetch_playlist_text(
         PLAYLIST_TIMEOUT_SECS
     });
 
-    let primary_client = network.multisocket_http1_client(parsed_req_url.as_str())?;
-    let primary_resp = tokio::time::timeout(
-        playlist_timeout,
-        primary_client
-            .get(parsed_req_url.as_str())
-            .headers(headers.clone())
-            .send(),
-    )
-    .await;
+    // For YouTube/googlevideo.com HLS manifests, ALWAYS use HTTP/2+ (`client_for_url`) first
+    // to match mobile/Safari TLS & HTTP/2 fingerprints; keep multi-socket HTTP/1.1 first for
+    // non-YouTube HLS origins (e.g. Vidara) to preserve maximum parallel throughput.
+    let mut resp = if is_googlevideo {
+        let h2_client = network.client_for_url(parsed_req_url.as_str())?;
+        tokio::time::timeout(
+            playlist_timeout,
+            h2_client
+                .get(parsed_req_url.as_str())
+                .headers(headers)
+                .send(),
+        )
+        .await
+        .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching YouTube HLS playlist".into()))??
+    } else {
+        let primary_client = network.multisocket_http1_client(parsed_req_url.as_str())?;
+        let primary_resp = tokio::time::timeout(
+            playlist_timeout,
+            primary_client
+                .get(parsed_req_url.as_str())
+                .headers(headers.clone())
+                .send(),
+        )
+        .await;
 
-    let mut resp = match primary_resp {
-        Ok(Ok(r)) if !matches!(r.status().as_u16(), 426 | 505) => r,
-        Ok(Ok(_)) | Ok(Err(_)) => {
-            // Fallback to HTTP/2 + HTTP/3 client if origin strictly requires HTTP/2+
-            let fallback_client = network.client_for_url(parsed_req_url.as_str())?;
-            tokio::time::timeout(
-                playlist_timeout,
-                fallback_client
-                    .get(parsed_req_url.as_str())
-                    .headers(headers)
-                    .send(),
-            )
-            .await
-            .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into()))??
-        }
-        Err(_) => {
-            return Err(HlsError::InvalidPlaylist(
-                "Timed out fetching HLS playlist".into(),
-            ));
+        match primary_resp {
+            Ok(Ok(r)) if !matches!(r.status().as_u16(), 426 | 505) => r,
+            Ok(Ok(_)) | Ok(Err(_)) => {
+                // Fallback to HTTP/2 + HTTP/3 client if origin strictly requires HTTP/2+
+                let fallback_client = network.client_for_url(parsed_req_url.as_str())?;
+                tokio::time::timeout(
+                    playlist_timeout,
+                    fallback_client
+                        .get(parsed_req_url.as_str())
+                        .headers(headers)
+                        .send(),
+                )
+                .await
+                .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into()))??
+            }
+            Err(_) => {
+                return Err(HlsError::InvalidPlaylist(
+                    "Timed out fetching HLS playlist".into(),
+                ));
+            }
         }
     };
 
@@ -722,9 +772,12 @@ pub async fn probe_hls_playlist(
 
     match parsed {
         ParsedHlsPlaylist::Master(master) => {
-            // Probe the first variant's media playlist to discover duration, fMP4 vs TS, and DRM
+            // Probe the first variant's media playlist to discover duration, fMP4 vs TS, first segment, and DRM
             let mut duration_secs = 0.0f64;
             let mut is_fmp4 = false;
+            let mut first_segment_url: Option<String> = None;
+            let audio_renditions = master.audio_renditions.clone();
+
             if let Some(first) = master.variants.first() {
                 match fetch_playlist_text(network, &first.url, custom_headers, settings).await {
                     Ok((var_url, var_text)) => {
@@ -732,6 +785,11 @@ pub async fn probe_hls_playlist(
                             Ok(media) => {
                                 duration_secs = media.total_duration_secs;
                                 is_fmp4 = media.is_fmp4;
+                                first_segment_url = media
+                                    .init_segment
+                                    .as_ref()
+                                    .map(|i| i.url.clone())
+                                    .or_else(|| media.segments.first().map(|s| s.url.clone()));
                             }
                             Err(HlsError::DrmUnsupported) => return Err(HlsError::DrmUnsupported),
                             Err(err) => {
@@ -777,11 +835,18 @@ pub async fn probe_hls_playlist(
             Ok(HlsProbeResult {
                 is_master: true,
                 variants,
+                audio_renditions,
                 total_duration_secs: duration_secs,
                 is_fmp4,
+                first_segment_url,
             })
         }
         ParsedHlsPlaylist::Media(media) => {
+            let first_segment_url = media
+                .init_segment
+                .as_ref()
+                .map(|i| i.url.clone())
+                .or_else(|| media.segments.first().map(|s| s.url.clone()));
             let single = HlsProbedVariant {
                 url: final_url.to_string(),
                 label: if media.is_fmp4 {
@@ -802,11 +867,112 @@ pub async fn probe_hls_playlist(
             Ok(HlsProbeResult {
                 is_master: false,
                 variants: vec![single],
+                audio_renditions: Vec::new(),
                 total_duration_secs: media.total_duration_secs,
                 is_fmp4: media.is_fmp4,
+                first_segment_url,
             })
         }
     }
+}
+
+/// Fast end-to-end verification of an HLS playlist URL (master or media variant):
+/// 1. Confirms the M3U8 playlist returns HTTP 200 and parses cleanly (no DRM).
+/// 2. Confirms the first media segment (or init segment) returns HTTP 200/206 with >= 1 payload byte.
+pub async fn verify_hls_variant_playable(
+    network: &NetworkManager,
+    playlist_url: &str,
+    custom_headers: &HashMap<String, String>,
+    settings: &AppSettings,
+) -> bool {
+    let Ok((final_url, text)) =
+        fetch_playlist_text(network, playlist_url, custom_headers, settings).await
+    else {
+        return false;
+    };
+    let Ok(parsed) = parse_hls_playlist(&final_url, &text) else {
+        return false;
+    };
+
+    let first_seg_url = match parsed {
+        ParsedHlsPlaylist::Media(media) => media
+            .init_segment
+            .map(|i| i.url)
+            .or_else(|| media.segments.into_iter().next().map(|s| s.url)),
+        ParsedHlsPlaylist::Master(master) => {
+            let Some(var) = master.variants.first() else {
+                return false;
+            };
+            let Ok((var_url, var_text)) =
+                fetch_playlist_text(network, &var.url, custom_headers, settings).await
+            else {
+                return false;
+            };
+            let Ok(media) = parse_media_playlist(&var_url, &var_text) else {
+                return false;
+            };
+            media
+                .init_segment
+                .map(|i| i.url)
+                .or_else(|| media.segments.into_iter().next().map(|s| s.url))
+        }
+    };
+
+    let Some(seg_url) = first_seg_url else {
+        return false;
+    };
+
+    let Ok(client) = network.client_for_url(&seg_url) else {
+        return false;
+    };
+    let is_googlevideo = Url::parse(&seg_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| h == "googlevideo.com" || h.ends_with(".googlevideo.com"))
+        .unwrap_or(false);
+
+    let headers = if is_googlevideo {
+        let mut hmap = reqwest::header::HeaderMap::new();
+        for (k, v) in custom_headers {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl.is_empty() || vt.is_empty() || kl == "range" {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(kl.as_bytes()),
+                HeaderValue::from_str(vt),
+            ) {
+                hmap.insert(name, val);
+            }
+        }
+        if !hmap.contains_key(reqwest::header::ACCEPT) {
+            hmap.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
+        }
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        hmap
+    } else {
+        let mut hmap = network.build_request_headers(&seg_url, settings, custom_headers, None);
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        hmap
+    };
+
+    let Ok(Ok(mut resp)) = tokio::time::timeout(
+        Duration::from_secs(7),
+        client.get(&seg_url).headers(headers).send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    let status = resp.status();
+    if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await,
+        Ok(Ok(Some(bytes))) if !bytes.is_empty()
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1657,10 +1823,17 @@ async fn fetch_hls_segment_once(
         format!("bytes={}-{end}", br.offset)
     });
 
-    // Primary path: True Multi-Socket HTTP/1.1 client so every worker opens an independent TCP socket.
-    // Retry path (`attempt > 0`): Zero-pool fresh TCP connection (`fresh_single_socket_client` +
-    // `Connection: close`) so a timed-out or tarpitted socket is never reused.
-    let client = if use_http2_fallback {
+    let is_googlevideo = Url::parse(&job.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| h == "googlevideo.com" || h.ends_with(".googlevideo.com"))
+        .unwrap_or(false);
+
+    // Primary path for non-YouTube HLS (e.g. Vidara): True Multi-Socket HTTP/1.1 client so every
+    // worker opens an independent TCP socket; retries use zero-pool fresh TCP connection.
+    // YouTube/googlevideo.com HLS segments ALWAYS use HTTP/2+ (`client_for_url`) with clean
+    // sanitized headers to preserve mobile/Safari TLS & HTTP/2 parity and avoid 403s.
+    let client = if is_googlevideo || use_http2_fallback {
         network.client_for_url(&job.url)
     } else if attempt > 0 {
         network.fresh_single_socket_client(&job.url)
@@ -1672,16 +1845,44 @@ async fn fetch_hls_segment_once(
         bytes_counted: 0,
     })?;
 
-    let mut headers = network.build_request_headers(
-        &job.url,
-        settings,
-        custom_headers,
-        range_spec.as_deref(),
-    );
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    if attempt > 0 && !use_http2_fallback {
-        headers.insert(CONNECTION, HeaderValue::from_static("close"));
-    }
+    let headers = if is_googlevideo {
+        let mut hmap = reqwest::header::HeaderMap::new();
+        for (k, v) in custom_headers {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl.is_empty() || vt.is_empty() || kl == "range" {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(kl.as_bytes()),
+                HeaderValue::from_str(vt),
+            ) {
+                hmap.insert(name, val);
+            }
+        }
+        if let Some(ref range_val) = range_spec {
+            if let Ok(val) = HeaderValue::from_str(range_val) {
+                hmap.insert(reqwest::header::RANGE, val);
+            }
+        }
+        if !hmap.contains_key(reqwest::header::ACCEPT) {
+            hmap.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
+        }
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        hmap
+    } else {
+        let mut hmap = network.build_request_headers(
+            &job.url,
+            settings,
+            custom_headers,
+            range_spec.as_deref(),
+        );
+        hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        if attempt > 0 && !use_http2_fallback {
+            hmap.insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        hmap
+    };
 
     let connect_timeout_secs = if settings.orbot_enabled {
         40

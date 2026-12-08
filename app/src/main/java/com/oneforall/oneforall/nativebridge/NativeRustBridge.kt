@@ -128,6 +128,9 @@ object NativeRustBridge {
   @JvmStatic
   external fun nativeFetchMediaFormats(pageUrl: String, sniffedUrlsJson: String): ByteArray?
 
+  @JvmStatic
+  external fun nativeUpdateWebViewYouTubeSession(sessionJson: String): Int
+
   @JvmStatic external fun nativeRefreshTrackers(): ByteArray?
 
   @JvmStatic external fun nativeAddTrackerSub(url: String): Int
@@ -347,6 +350,11 @@ object NativeRustBridge {
       val bytes = nativeFetchMediaFormats(pageUrl, sniffedJson) ?: return null
       json.decodeFromString<MediaFetchResultDto>(bytes.decodeToString())
     }.getOrNull()
+  }
+
+  fun safeUpdateWebViewYouTubeSession(sessionJson: String): Int {
+    if (!isLoaded || sessionJson.isBlank()) return 0
+    return runCatching { nativeUpdateWebViewYouTubeSession(sessionJson) }.getOrDefault(-101)
   }
 
   fun safeAddFavorite(title: String, url: String): Int {

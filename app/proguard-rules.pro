@@ -20,6 +20,7 @@
 
 # ------------------------------------------------------------------------------
 # 1. Surgical JNI Safety (Exact Native Bridge Classes & Native Methods Only)
+#    Preserves nativeOnNetworkAvailable, nativeUpdateWebViewYouTubeSession, etc.
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
@@ -30,10 +31,18 @@
 
 # ------------------------------------------------------------------------------
 # 2. Surgical WebView @JavascriptInterface Safety
-#    Preserves SPA URL bar hooks, hls.js sniffing, and Proton Drive Blob bridge
+#    Preserves SPA URL bar hooks, YouTube player session bridge, media sniffing,
+#    visitorData capture, and Proton Drive Blob bridge under R8 full mode
 # ------------------------------------------------------------------------------
--keepclassmembers class * {
+-keepclassmembers,includedescriptorclasses class * {
     @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$BrowserJsBridge {
+    public void onUrlChanged(java.lang.String);
+    public void onVisitorData(java.lang.String);
+    public void onYouTubeSessionCaptured(java.lang.String);
+    public void onMediaSniffed(java.lang.String, java.lang.String);
+    public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
 }
 -keep class android.webkit.JavascriptInterface
 

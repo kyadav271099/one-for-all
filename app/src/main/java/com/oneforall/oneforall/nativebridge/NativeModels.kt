@@ -65,6 +65,10 @@ data class SniffedMediaInputDto(
   @SerialName("user_agent") val userAgent: String? = null,
   val pot: String? = null,
   @SerialName("visitor_data") val visitorData: String? = null,
+  @SerialName("video_id") val videoId: String? = null,
+  val sts: Long? = null,
+  @SerialName("client_version") val clientVersion: String? = null,
+  @SerialName("hls_manifest_url") val hlsManifestUrl: String? = null,
 )
 
 @Keep
