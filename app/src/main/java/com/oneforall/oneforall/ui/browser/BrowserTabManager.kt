@@ -883,17 +883,16 @@ class BrowserTabManager {
             return emptyBlockedResponse()
           }
 
-          // Capture strictly validated YouTube visitorData header from InnerTube XHRs on Chromium IO thread
+          // Capture strictly validated YouTube visitorData header from InnerTube/googlevideo XHRs on Chromium IO thread
           val reqHeaders = request.requestHeaders
           val reqVisitorId =
             reqHeaders.entries.firstOrNull { it.key.equals("X-Goog-Visitor-Id", true) }?.value
               ?.let(::sanitizeVisitorData)
-          if (reqVisitorId != null) {
-            visitorDataByTab[tabId] = reqVisitorId
-          }
+          val prevVisitorId = if (reqVisitorId != null) visitorDataByTab.put(tabId, reqVisitorId) else null
+          val visitorDataChanged = reqVisitorId != null && prevVisitorId != reqVisitorId
 
           // Unconditionally inspect EVERY googlevideo.com request (GET & POST, including sabr=1)
-          // for live Play-Integrity pot=, itag, and mime, then return null so playback never stalls.
+          // for live Play-Integrity pot=, X-Goog-Visitor-Id, itag, and mime, then return null so playback never stalls.
           val parsedReqUri = request.url
           if (isGoogleVideoHost(parsedReqUri, reqUrl)) {
             captureGoogleVideoRequest(
@@ -903,8 +902,18 @@ class BrowserTabManager {
               reqUrl = reqUrl,
               reqHeaders = reqHeaders,
               reqVisitorId = reqVisitorId,
+              visitorDataChanged = visitorDataChanged,
             )
             return super.shouldInterceptRequest(view, request)
+          }
+
+          if (visitorDataChanged && extractYouTubeVideoId(pageUrl) != null) {
+            scheduleYouTubeTokenOrVisitorPush(
+              tabId = tabId,
+              pageUrl = pageUrl,
+              poToken = capturedPotByTab[tabId],
+              visitorData = reqVisitorId,
+            )
           }
 
           // Sniff downloadable media streams (HLS/DASH/MP4/WebM)
@@ -1094,6 +1103,7 @@ class BrowserTabManager {
     reqUrl: String,
     reqHeaders: Map<String, String>,
     reqVisitorId: String?,
+    visitorDataChanged: Boolean = false,
   ) {
     val activeVid = extractYouTubeVideoId(pageUrl) ?: return
     val potParam = extractGoogleVideoPot(reqUri, reqUrl)
@@ -1105,6 +1115,7 @@ class BrowserTabManager {
         reqUrl.contains("sabr=1", ignoreCase = true) ||
         reqUrl.contains("/sabr/1", ignoreCase = true)
 
+    var shouldSyncSession = false
     if (potParam != null) {
       val prevPot = capturedPotByTab.put(tabId, potParam)
       val potLogKey = "pot:$activeVid:${potParam.hashCode()}:${itagParsed ?: "none"}:$isSabr"
@@ -1115,7 +1126,20 @@ class BrowserTabManager {
           "Captured live PlayIntegrity pot= (len=${potParam.length}, itag=${itagParsed ?: "none"}, sabr=$isSabr)",
         )
       }
-      scheduleYouTubePotOnlyPush(tabId = tabId, pageUrl = pageUrl, poToken = potParam)
+      shouldSyncSession = true
+    }
+
+    if (visitorDataChanged && reqVisitorId != null) {
+      shouldSyncSession = true
+    }
+
+    if (shouldSyncSession) {
+      scheduleYouTubeTokenOrVisitorPush(
+        tabId = tabId,
+        pageUrl = pageUrl,
+        poToken = potParam ?: capturedPotByTab[tabId],
+        visitorData = reqVisitorId ?: visitorDataByTab[tabId],
+      )
     }
 
     if (itagParsed != null && isGoogleVideoPlaybackUrl(reqUrl)) {
@@ -1165,7 +1189,12 @@ class BrowserTabManager {
           SNIFFER_TAG,
           "Captured live PlayIntegrity pot= (len=${potParam.length}, itag=${itagParsed ?: "none"}, sabr=$isSabr)",
         )
-        scheduleYouTubePotOnlyPush(tabId = tabId, pageUrl = pageUrl, poToken = potParam)
+        scheduleYouTubeTokenOrVisitorPush(
+          tabId = tabId,
+          pageUrl = pageUrl,
+          poToken = potParam,
+          visitorData = cachedVisitor,
+        )
       }
       // Ignore SABR/UMP/itag-less playback URLs for individual stream listing (still captured pot= above!)
       val isSabr =
@@ -1317,19 +1346,31 @@ class BrowserTabManager {
   }
 
   /**
-   * Debounces & deduplicates pot-only YouTube session pushes (e.g. from `sabr=1` requests) on
-   * [Dispatchers.IO] using `Triple(videoId, poToken, streamSignature)` so JNI is never spammed.
+   * Debounces & deduplicates pot/visitorData YouTube session pushes (e.g. from `sabr=1` requests
+   * or `X-Goog-Visitor-Id` headers) on [Dispatchers.IO] so JNI is never spammed.
    */
-  private fun scheduleYouTubePotOnlyPush(tabId: String, pageUrl: String, poToken: String) {
+  private fun scheduleYouTubeTokenOrVisitorPush(
+    tabId: String,
+    pageUrl: String,
+    poToken: String?,
+    visitorData: String?,
+  ) {
     val videoId = extractYouTubeVideoId(pageUrl) ?: return
+    val cleanPot = poToken?.trim()?.takeIf { it.length >= 8 }
+    val cleanVd = sanitizeVisitorData(visitorData) ?: visitorDataByTab[tabId]
+    if (cleanPot == null && cleanVd == null) return
     val payload =
       JSONObject().apply {
         put("video_id", videoId)
-        put("po_token", poToken)
-        put("pot", poToken)
+        if (cleanPot != null) {
+          put("po_token", cleanPot)
+          put("pot", cleanPot)
+        }
         put("referer", pageUrl)
         put("origin", "https://www.youtube.com")
-        visitorDataByTab[tabId]?.let { put("visitor_data", it) }
+        if (cleanVd != null) {
+          put("visitor_data", cleanVd)
+        }
         capturedStsByTab[tabId]?.let { put("sts", it) }
         capturedClientVerByTab[tabId]?.let { put("client_version", it) }
         capturedHlsByTab[tabId]?.let { put("hls_manifest_url", it) }
@@ -1557,7 +1598,18 @@ class BrowserTabManager {
     @JavascriptInterface
     fun onVisitorData(visitorData: String?) {
       val clean = sanitizeVisitorData(visitorData) ?: return
-      visitorDataByTab[tabId] = clean
+      val prev = visitorDataByTab.put(tabId, clean)
+      if (prev != clean) {
+        val pageUrl = lastPageUrlByTab[tabId].orEmpty()
+        if (extractYouTubeVideoId(pageUrl) != null) {
+          scheduleYouTubeTokenOrVisitorPush(
+            tabId = tabId,
+            pageUrl = pageUrl,
+            poToken = capturedPotByTab[tabId],
+            visitorData = clean,
+          )
+        }
+      }
     }
 
     @JavascriptInterface
@@ -2049,6 +2101,13 @@ class BrowserTabManager {
         var cachedVd = '';
         var cachedSts = 0;
         var cachedClientVer = '';
+        var delayedTimers = [];
+
+        function clearDelayedRescans(){
+          while (delayedTimers.length > 0) {
+            try { clearTimeout(delayedTimers.pop()); } catch (_ct) {}
+          }
+        }
 
         function isYtHost(){
           try {
@@ -2129,33 +2188,79 @@ class BrowserTabManager {
           return '';
         }
 
+        function readHeaderCaseInsensitive(headersObj, targetLower){
+          try {
+            if (!headersObj) return '';
+            if (typeof headersObj.get === 'function') {
+              return headersObj.get(targetLower) || headersObj.get('X-Goog-Visitor-Id') || '';
+            }
+            if (Array.isArray(headersObj)) {
+              for (var i = 0; i < headersObj.length; i++) {
+                var pair = headersObj[i];
+                if (Array.isArray(pair) && pair.length >= 2 && String(pair[0]).toLowerCase() === targetLower) {
+                  return String(pair[1] || '');
+                }
+              }
+              return '';
+            }
+            if (typeof headersObj === 'object') {
+              var keys = Object.keys(headersObj);
+              for (var k = 0; k < keys.length; k++) {
+                if (keys[k].toLowerCase() === targetLower) {
+                  return String(headersObj[keys[k]] || '');
+                }
+              }
+            }
+          } catch (_rh) {}
+          return '';
+        }
+
         function readYtCfg(){
           try {
+            var cfg = window.ytcfg;
+            var cfgD = null;
+            try {
+              if (cfg && typeof cfg.d === 'function') cfgD = cfg.d();
+            } catch (_cd) {}
+            var cfgData = (cfg && cfg.data_) ? cfg.data_ : null;
+            var cfgCtx = null;
+            try {
+              if (cfg && typeof cfg.get === 'function') cfgCtx = cfg.get('INNERTUBE_CONTEXT');
+            } catch (_cc) {}
+            if (!cfgCtx && cfgD && cfgD.INNERTUBE_CONTEXT) cfgCtx = cfgD.INNERTUBE_CONTEXT;
+            if (!cfgCtx && cfgData && cfgData.INNERTUBE_CONTEXT) cfgCtx = cfgData.INNERTUBE_CONTEXT;
+
             var rawVd =
-              (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('VISITOR_DATA')) ||
-              (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.VISITOR_DATA) ||
-              (window.ytInitialData && window.ytInitialData.responseContext && window.ytInitialData.responseContext.visitorData) ||
+              (cfg && typeof cfg.get === 'function' && cfg.get('VISITOR_DATA')) ||
+              (cfgD && cfgD.VISITOR_DATA) ||
+              (cfgData && cfgData.VISITOR_DATA) ||
+              (cfgCtx && cfgCtx.client && cfgCtx.client.visitorData) ||
               (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.responseContext && window.ytInitialPlayerResponse.responseContext.visitorData) ||
+              (window.ytInitialData && window.ytInitialData.responseContext && window.ytInitialData.responseContext.visitorData) ||
               '';
             var vd = cleanVd(rawVd);
             if (vd) cachedVd = vd;
 
             var rawSts =
-              (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('STS')) ||
-              (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.STS) ||
+              (cfg && typeof cfg.get === 'function' && cfg.get('STS')) ||
+              (cfgD && cfgD.STS) ||
+              (cfgData && cfgData.STS) ||
               0;
             var sts = cleanSts(rawSts);
             if (sts) cachedSts = sts;
 
             var cv =
-              (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('INNERTUBE_CLIENT_VERSION')) ||
-              (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.INNERTUBE_CLIENT_VERSION) ||
+              (cfg && typeof cfg.get === 'function' && cfg.get('INNERTUBE_CLIENT_VERSION')) ||
+              (cfgD && cfgD.INNERTUBE_CLIENT_VERSION) ||
+              (cfgData && cfgData.INNERTUBE_CLIENT_VERSION) ||
+              (cfgCtx && cfgCtx.client && cfgCtx.client.clientVersion) ||
               '';
             if (cv && typeof cv === 'string') cachedClientVer = cv.trim();
 
             var pt =
-              (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('PO_TOKEN')) ||
-              (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.PO_TOKEN) ||
+              (cfg && typeof cfg.get === 'function' && cfg.get('PO_TOKEN')) ||
+              (cfgD && cfgD.PO_TOKEN) ||
+              (cfgData && cfgData.PO_TOKEN) ||
               '';
             if (pt && typeof pt === 'string' && pt.length >= 8) {
               cachedPot = pt.trim();
@@ -2320,13 +2425,15 @@ class BrowserTabManager {
             if (!text || text.length > 262144 || text.charAt(0) !== '{') return meta;
             var obj = JSON.parse(text);
             if (obj.videoId && typeof obj.videoId === 'string') meta.video_id = obj.videoId.trim();
+            var activeVid = getActivePageVideoId(window.location.href);
+            var matchesActive = !!(activeVid && (!meta.video_id || meta.video_id === activeVid));
+
             if (obj.serviceIntegrityDimensions && typeof obj.serviceIntegrityDimensions.poToken === 'string') {
               var pt = obj.serviceIntegrityDimensions.poToken.trim();
               if (pt.length >= 8) {
                 meta.po_token = pt;
                 // Only cache poToken onto active watch/shorts video if videoId matches active page
-                var activeVid = getActivePageVideoId(window.location.href);
-                if (activeVid && (!meta.video_id || meta.video_id === activeVid)) {
+                if (matchesActive) {
                   cachedPot = pt;
                   window.__ofaPoToken = pt;
                 }
@@ -2350,6 +2457,15 @@ class BrowserTabManager {
               var s = cleanSts(obj.playbackContext.contentPlaybackContext.signatureTimestamp);
               if (s) { meta.sts = s; cachedSts = s; }
             }
+            if (matchesActive && (meta.po_token || meta.visitor_data)) {
+              emitYouTubeSession({
+                video_id: activeVid,
+                po_token: meta.po_token,
+                visitor_data: meta.visitor_data,
+                sts: meta.sts,
+                client_version: meta.client_version
+              });
+            }
           } catch (_m) {}
           return meta;
         }
@@ -2357,6 +2473,7 @@ class BrowserTabManager {
         function resetStateForNewVideo(forceReset){
           var activeVid = getActivePageVideoId(window.location.href);
           if (!forceReset && activeVid === lastVideoId) return false;
+          clearDelayedRescans();
           lastVideoId = activeVid;
           seenMedia = Object.create(null);
           seenMediaCount = 0;
@@ -2465,13 +2582,37 @@ class BrowserTabManager {
           } catch (_y) {}
         }
 
+        function scheduleDelayedRescansIfMissing(){
+          try {
+            clearDelayedRescans();
+            if (!isYtHost()) return;
+            var scheduledVid = getActivePageVideoId(window.location.href);
+            if (!scheduledVid) return;
+            if (cachedVd && (window.__ofaPoToken || cachedPot)) return;
+            var delays = [600, 1800];
+            for (var i = 0; i < delays.length; i++) {
+              (function(ms){
+                var tid = setTimeout(function(){
+                  try {
+                    var curVid = getActivePageVideoId(window.location.href);
+                    if (!curVid || curVid !== scheduledVid) return;
+                    if (cachedVd && (window.__ofaPoToken || cachedPot)) return;
+                    readYtCfg();
+                    scanYouTubePlayerResponse();
+                  } catch (_dr) {}
+                }, ms);
+                delayedTimers.push(tid);
+              })(delays[i]);
+            }
+          } catch (_sd) {}
+        }
+
         function resetAndScanYouTube(){
           try {
             resetStateForNewVideo(true);
             notifyUrl();
             scanYouTubePlayerResponse();
-            setTimeout(scanYouTubePlayerResponse, 400);
-            setTimeout(scanYouTubePlayerResponse, 1200);
+            scheduleDelayedRescansIfMissing();
           } catch (_r) {}
         }
 
@@ -2484,8 +2625,7 @@ class BrowserTabManager {
             notifyUrl();
             if (changed || forceScan) {
               scanYouTubePlayerResponse();
-              setTimeout(scanYouTubePlayerResponse, 400);
-              setTimeout(scanYouTubePlayerResponse, 1200);
+              scheduleDelayedRescansIfMissing();
             }
           } catch (_n) {}
         }
@@ -2508,10 +2648,14 @@ class BrowserTabManager {
           window.addEventListener('yt-navigate-finish', function(){ onSpaNavigation(true); }, true);
           window.addEventListener('state-navigateend', function(){ onSpaNavigation(true); }, true);
           window.addEventListener('yt-page-data-updated', function(){ onSpaNavigation(true); }, true);
-          window.addEventListener('yt-player-updated', scanYouTubePlayerResponse, true);
+          window.addEventListener('yt-player-updated', function(){
+            scanYouTubePlayerResponse();
+            scheduleDelayedRescansIfMissing();
+          }, true);
           document.addEventListener('DOMContentLoaded', function(){
             readYtCfg();
             scanYouTubePlayerResponse();
+            scheduleDelayedRescansIfMissing();
           }, true);
         } catch (_e) {}
 
@@ -2523,7 +2667,19 @@ class BrowserTabManager {
               var isYtPlayer = false;
               var reqMetaPromise = null;
               try {
-                reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                reqUrl = typeof input === 'string'
+                  ? input
+                  : (input && input.url ? input.url : String(input || ''));
+                var hdrVd = cleanVd(
+                  readHeaderCaseInsensitive(init && init.headers, 'x-goog-visitor-id') ||
+                  readHeaderCaseInsensitive(input && input.headers, 'x-goog-visitor-id')
+                );
+                if (hdrVd) {
+                  cachedVd = hdrVd;
+                  if (window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onVisitorData) {
+                    window.$JS_BRIDGE_NAME.onVisitorData(hdrVd);
+                  }
+                }
                 if (reqUrl) {
                   reportMediaUrl(reqUrl, '');
                   isYtPlayer = reqUrl.indexOf('/youtubei/v1/player') !== -1;
@@ -2560,6 +2716,23 @@ class BrowserTabManager {
           if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
             var origOpen = window.XMLHttpRequest.prototype.open;
             var origSend = window.XMLHttpRequest.prototype.send;
+            var origSetHeader = window.XMLHttpRequest.prototype.setRequestHeader;
+            if (typeof origSetHeader === 'function') {
+              window.XMLHttpRequest.prototype.setRequestHeader = function(name, value){
+                try {
+                  if (name && String(name).toLowerCase() === 'x-goog-visitor-id') {
+                    var xvd = cleanVd(String(value || ''));
+                    if (xvd) {
+                      cachedVd = xvd;
+                      if (window.$JS_BRIDGE_NAME && window.$JS_BRIDGE_NAME.onVisitorData) {
+                        window.$JS_BRIDGE_NAME.onVisitorData(xvd);
+                      }
+                    }
+                  }
+                } catch (_xh) {}
+                return origSetHeader.apply(this, arguments);
+              };
+            }
             window.XMLHttpRequest.prototype.open = function(method, url){
               try {
                 var uStr = (typeof url === 'string') ? url : ((url && typeof url.toString === 'function') ? url.toString() : '');
@@ -2618,7 +2791,7 @@ class BrowserTabManager {
 
         if (document.readyState !== 'loading') {
           scanYouTubePlayerResponse();
-          setTimeout(scanYouTubePlayerResponse, 550);
+          scheduleDelayedRescansIfMissing();
         }
       })();
       """.trimIndent()

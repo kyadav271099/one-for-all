@@ -14,7 +14,7 @@ use reqwest::header::{
 };
 use reqwest::{Response, StatusCode};
 use thiserror::Error;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use url::Url;
 
 use crate::hls_downloader::{
@@ -25,7 +25,7 @@ use crate::integrity_engine::{
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::media_fetcher::{
-    append_pot_if_missing, detect_googlevideo_client, is_googlevideo_url,
+    append_pot_if_missing, detect_googlevideo_client, extract_youtube_video_id, is_googlevideo_url,
     is_mobile_googlevideo_url, is_youtube_audio_stream_url, sanitize_youtube_stream_headers,
     set_gvs_range_query, set_gvs_range_rn_query, strip_gvs_transient_params, MediaFetcher,
     VerifyTier, YouTubeFallbackStream,
@@ -56,37 +56,27 @@ const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 /// YouTube GVS tuning:
-/// - `conns = 1` strictly for all `googlevideo.com` URLs (multi-socket bursts trip GVS anti-bot 403)
-/// - Skip guaranteed-403 plain GET on `c=IOS`/`c=ANDROID` adaptive (`gir=yes`) URLs
-/// - Sequential `&range={offset}-{end}&rn={rn}&rbuf=0` chunks: 1 MiB for audio, 4 MiB for video
+/// - NEVER use un-ranged plain GET when `clen`/`total_bytes > 0` (YouTube throttles un-ranged
+///   plain GET to ~2x playback speed = 103s+ stalls!).
+/// - ALWAYS fetch explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks strictly under YouTube's
+///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), 8 MiB for video/*.
+/// - Safe parallel acceleration (`conns=3`) on `c=ANDROID_VR` video streams (`>= 16 MiB`) with
+///   instant zero-loss graceful downgrade to `conns=1` sequential 8 MiB `&range=` on ANY HTTP 403.
 /// - Non-YouTube HTTP/HTTPS downloads keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
 const GVS_PROBE_RANGE_END: u64 = 65_535;
-const YT_AUDIO_CHUNK_BYTES: u64 = 1_048_576; // 1 MiB for audio/*
-const YT_VIDEO_CHUNK_BYTES: u64 = 4_194_304; // 4 MiB for video/*
+const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
+const YT_VIDEO_CHUNK_BYTES: u64 = 8_388_608; // 8 MiB for video/* (strictly under 10 MiB GVS throttle)
+const YT_ANDROID_VR_PARALLEL_CONNS: u8 = 3;
+const YT_ANDROID_VR_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const YT_VIDEO_MAX_CONNECTIONS: u8 = 1;
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
 
-/// Returns `true` when `url` is a `c=IOS` or `c=ANDROID` adaptive (`gir=yes`) GVS URL where
-/// an un-ranged plain GET is guaranteed to return HTTP 403 and must be skipped in favor of
-/// sequential `&range={offset}-{end}&rn={rn}&rbuf=0` chunks.
-fn is_gvs_gir_mobile_adaptive(url: &str) -> bool {
-    if !is_googlevideo_url(url) {
-        return false;
-    }
-    let has_gir = Url::parse(url.trim())
-        .ok()
-        .map(|u| {
-            u.query_pairs()
-                .any(|(k, v)| k.eq_ignore_ascii_case("gir") && v.eq_ignore_ascii_case("yes"))
-        })
-        .unwrap_or_else(|| url.contains("gir=yes"));
-    if !has_gir {
-        return false;
-    }
-    matches!(
-        detect_googlevideo_client(url).as_deref(),
-        Some("IOS" | "IOS_MUSIC" | "ANDROID" | "ANDROID_MUSIC")
-    )
+/// Returns `true` when `url` is a YouTube `c=ANDROID_VR` video stream eligible for safe 3-way
+/// parallel 8 MiB `&range=` acceleration (with instant downgrade to `conns = 1` on any 403).
+pub fn is_android_vr_video_gvs_url(url: &str) -> bool {
+    is_googlevideo_url(url)
+        && !is_youtube_audio_stream_url(url)
+        && detect_googlevideo_client(url).as_deref() == Some("ANDROID_VR")
 }
 
 fn truncate_staging_file(path: &str) {
@@ -95,10 +85,15 @@ fn truncate_staging_file(path: &str) {
     }
 }
 
-/// Strictly enforces `conns = 1` for all `googlevideo.com` URLs to eliminate parallel-socket HTTP 403 bans.
+/// Connection cap for YouTube `googlevideo.com` URLs:
+/// - `audio/*`: strictly `conns = 1`
+/// - `c=ANDROID_VR` video: `conns = 3` (parallel 8 MiB `&range=` with instant 403 downgrade to 1)
+/// - all other YouTube GVS clients: strictly `conns = 1`
 pub fn gvs_connection_cap(url: &str) -> u8 {
     if is_youtube_audio_stream_url(url) {
         YT_AUDIO_MAX_CONNECTIONS
+    } else if is_android_vr_video_gvs_url(url) {
+        YT_ANDROID_VR_PARALLEL_CONNS
     } else {
         YT_VIDEO_MAX_CONNECTIONS
     }
@@ -114,6 +109,12 @@ enum GvsAttemptOutcome {
     Done,
     Cancelled,
     Forbidden403,
+}
+
+enum ParallelGvsOutcome {
+    Done,
+    Cancelled,
+    DowngradeToSequential(Vec<bool>),
 }
 
 #[derive(Debug, Error)]
@@ -297,10 +298,11 @@ struct TaskState {
     cancelled: AtomicBool,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
+    completion_waiters: Mutex<Vec<oneshot::Sender<Result<(), String>>>>,
 }
 
-/// RAII guard guaranteeing `is_running`, speed, `started_at`, and `abort_handle` are ALWAYS
-/// cleaned up even when a Tokio download task is immediately `.abort()`ed mid-flight.
+/// RAII guard guaranteeing `is_running`, speed, `started_at`, `cancel_tx`, and `abort_handle` are
+/// ALWAYS cleaned up even when a Tokio download task is immediately `.abort()`ed mid-flight.
 struct TaskRunningGuard(Arc<TaskState>);
 
 impl Drop for TaskRunningGuard {
@@ -311,6 +313,7 @@ impl Drop for TaskRunningGuard {
             .store(elapsed_total, Ordering::Release);
         *self.0.started_at.write() = None;
         self.0.aggregate_speed_bps.store(0, Ordering::Release);
+        *self.0.cancel_tx.lock() = None;
         *self.0.abort_handle.lock() = None;
         self.0.is_running.store(false, Ordering::Release);
     }
@@ -347,14 +350,27 @@ impl TaskState {
             cancelled: AtomicBool::new(false),
             cancel_tx: Mutex::new(None),
             abort_handle: Mutex::new(None),
+            completion_waiters: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Notifies all registered one-shot adaptive pair coordinators of a terminal outcome
+    /// (`Ok(())` on `Completed`, `Err(reason)` on `Failed`/`Deleted`/`Cancelled`).
+    fn notify_terminal(&self, outcome: Result<(), String>) {
+        let waiters: Vec<oneshot::Sender<Result<(), String>>> = {
+            let mut guard = self.completion_waiters.lock();
+            std::mem::take(&mut *guard)
+        };
+        for tx in waiters {
+            let _ = tx.send(outcome.clone());
+        }
     }
 
     /// Immediately marks the task cancelled, notifies all `cancel_rx` waiters, and `.abort()`s
     /// any active Tokio task handle so a failed/cancelled/paused task can NEVER resurrect.
     fn trigger_cancel_and_abort(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(tx) = self.cancel_tx.lock().as_ref() {
+        if let Some(tx) = self.cancel_tx.lock().take() {
             let _ = tx.send(true);
         }
         if let Some(handle) = self.abort_handle.lock().take() {
@@ -430,6 +446,10 @@ impl SegmentEngine {
 
         let restored = storage.load_all_tasks()?;
         for task in restored {
+            let restored_vid = task
+                .youtube_video_id
+                .clone()
+                .or_else(|| extract_youtube_video_id(&task.url));
             let hints = IntegrityHints {
                 piece_manifest: task.piece_manifest.clone(),
                 expected_checksum: task.expected_checksum.clone(),
@@ -438,7 +458,7 @@ impl SegmentEngine {
             };
             engine
                 .tasks
-                .insert(task.id.clone(), TaskState::new(task, hints, None));
+                .insert(task.id.clone(), TaskState::new(task, hints, restored_vid));
         }
         Ok(engine)
     }
@@ -549,6 +569,12 @@ impl SegmentEngine {
             clean_url
         );
 
+        let resolved_video_id = req
+            .source_video_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| extract_youtube_video_id(&clean_url));
+
         let task = DownloadTask {
             id: id.clone(),
             name: file_name.clone(),
@@ -585,11 +611,12 @@ impl SegmentEngine {
             parent_task_id: req.parent_task_id,
             child_task_id: req.child_task_id,
             storage_path: req.storage_path,
+            youtube_video_id: resolved_video_id.clone(),
         };
 
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
-        let state = TaskState::new(task.clone(), hints, req.source_video_id);
+        let state = TaskState::new(task.clone(), hints, resolved_video_id);
         self.tasks.insert(id, Arc::clone(&state));
         crate::bump_state_version();
         Ok((task, state))
@@ -612,37 +639,69 @@ impl SegmentEngine {
         Ok(task)
     }
 
+    /// Registers a deterministic `oneshot` listener that resolves the instant `task_id` reaches a
+    /// terminal state (`Ok(())` on `Completed`, `Err(reason)` on `Failed`/`Deleted`/`Cancelled`).
+    /// Resolves immediately if the task is already terminal or missing.
+    pub fn subscribe_task_completion(&self, task_id: &str) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        let Some(state) = self.tasks.get(task_id).map(|e| Arc::clone(e.value())) else {
+            let _ = tx.send(Err("Task was removed".to_string()));
+            return rx;
+        };
+        let mut waiters = state.completion_waiters.lock();
+        let task = state.task.read();
+        match task.status {
+            DownloadStatus::Completed => {
+                let _ = tx.send(Ok(()));
+            }
+            DownloadStatus::Failed => {
+                let reason = task
+                    .error_message
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Download failed".to_string());
+                let _ = tx.send(Err(reason));
+            }
+            _ => {
+                waiters.push(tx);
+            }
+        }
+        rx
+    }
+
     /// Starts a previously deferred task ONLY if it still exists in memory & SQLite, has not
-    /// been cancelled/failed/paused, and its paired hidden audio child (if any) has not failed.
+    /// been cancelled/failed/paused, and its paired hidden audio child (if any) is `Completed`!
     pub fn start_deferred_task(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
         task_id: &str,
-    ) {
+    ) -> bool {
         let Some(state) = self.tasks.get(task_id).map(|e| Arc::clone(e.value())) else {
-            return;
+            return false;
         };
         if state.cancelled.load(Ordering::Acquire) || self.storage.is_task_terminal_or_missing(task_id) {
-            return;
+            return false;
         }
         let (status, child_id_opt) = {
             let t = state.task.read();
             (t.status, t.child_task_id.clone())
         };
         if status != DownloadStatus::Downloading {
-            return;
+            return false;
         }
         if let Some(ref cid) = child_id_opt {
-            if let Some(child_state) = self.tasks.get(cid) {
-                let child_status = child_state.task.read().status;
-                if child_state.cancelled.load(Ordering::Acquire)
-                    || child_status == DownloadStatus::Failed
-                {
-                    return;
-                }
+            let Some(child_state) = self.tasks.get(cid).map(|e| Arc::clone(e.value())) else {
+                return false;
+            };
+            let child_status = child_state.task.read().status;
+            if child_state.cancelled.load(Ordering::Acquire)
+                || child_status != DownloadStatus::Completed
+            {
+                return false;
             }
         }
         self.spawn_task_runner(rt, state);
+        true
     }
 
     pub fn pause_task(&self, task_id: &str) -> Result<(), EngineError> {
@@ -702,23 +761,40 @@ impl SegmentEngine {
             Arc::clone(entry.value())
         };
 
-        let (should_start_self, child_to_resume) = {
+        let (should_start_self, child_to_resume, is_gvs_parent) = {
             let mut task = state.task.write();
             let child_id = task.child_task_id.clone();
+            let is_gvs = is_googlevideo_url(&task.url);
             if state.is_running.load(Ordering::Acquire) || task.status == DownloadStatus::Completed
             {
-                (false, child_id)
+                (false, child_id, is_gvs)
             } else {
                 task.status = DownloadStatus::Downloading;
                 task.error_message = None;
                 let _ = self.storage.upsert_task(&task);
-                (true, child_id)
+                (true, child_id, is_gvs)
             }
         };
 
-        if should_start_self {
+        // For serialized YouTube adaptive pairs: if hidden audio child is not yet Completed,
+        // resume the audio child FIRST and keep video parent deferred until audio finishes!
+        let mut defer_parent_for_audio = false;
+        if let Some(ref child_id) = child_to_resume {
+            if child_id != task_id {
+                if let Some(child_state) = self.tasks.get(child_id).map(|e| Arc::clone(e.value())) {
+                    let child_status = child_state.task.read().status;
+                    if is_gvs_parent && child_status != DownloadStatus::Completed {
+                        defer_parent_for_audio = true;
+                    }
+                }
+            }
+        }
+
+        if should_start_self && !defer_parent_for_audio {
             crate::bump_state_version();
             self.spawn_task_runner(rt, state);
+        } else if should_start_self {
+            crate::bump_state_version();
         }
 
         if let Some(child_id) = child_to_resume {
@@ -797,6 +873,7 @@ impl SegmentEngine {
         let mut child_to_delete: Option<String> = None;
         if let Some((_, state)) = self.tasks.remove(task_id) {
             state.trigger_cancel_and_abort();
+            state.notify_terminal(Err("Download deleted".to_string()));
             let t = state.task.read();
             child_to_delete = t.child_task_id.clone();
             if remove_file {
@@ -854,6 +931,7 @@ impl SegmentEngine {
         };
 
         let _ = self.storage.update_existing_task(&snap);
+        state.notify_terminal(Err(reason.to_string()));
         crate::bump_state_version();
         Ok(())
     }
@@ -945,6 +1023,10 @@ impl SegmentEngine {
             let _ = self.storage.update_existing_task(&snap);
             // Re-trigger cancel/abort in case a concurrent spawn raced during lock release
             parent_state.trigger_cancel_and_abort();
+            parent_state.notify_terminal(Err(reason.to_string()));
+        }
+        if let Some(ref child_state) = child_state_opt {
+            child_state.notify_terminal(Err(reason.to_string()));
         }
 
         // 4. Delete hidden child task row and remove ALL staging `.part` files
@@ -1468,35 +1550,76 @@ impl SegmentEngine {
                 .await;
 
             let elapsed_total = state.current_duration_secs();
-            if let Err(err) = outcome {
-                if !engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
-                    let err_msg = err.to_string();
-                    let (task_id, parent_link, child_link) = {
-                        let mut task = state.task.write();
-                        task.status = DownloadStatus::Failed;
-                        task.speed_bps = 0;
-                        task.duration_secs = elapsed_total;
-                        task.error_message = Some(err_msg.clone());
-                        if let Some(ref integrity) = *state.integrity_engine.read() {
-                            task.integrity = integrity.telemetry_snapshot();
-                        }
-                        let slots = state.slots.read();
-                        if !slots.is_empty() {
-                            task.segments = slots.iter().map(|s| s.snapshot()).collect();
-                        }
-                        let _ = engine.storage.update_existing_task(&task);
-                        error!("Download task {} failed: {err_msg}", task.id);
+            match outcome {
+                Ok(()) => {
+                    let (task_id, final_status, final_err, parent_link, child_link) = {
+                        let task = state.task.read();
                         (
                             task.id.clone(),
+                            task.status,
+                            task.error_message.clone(),
                             task.parent_task_id.clone(),
                             task.child_task_id.clone(),
                         )
                     };
-                    // Synchronously abort & clean up adaptive sibling immediately (zero poll lag!)
-                    if let Some(pid) = parent_link {
-                        engine.fail_adaptive_parent_and_cleanup_child(&pid, &task_id, &err_msg);
-                    } else if let Some(cid) = child_link {
-                        engine.fail_adaptive_parent_and_cleanup_child(&task_id, &cid, &err_msg);
+                    match final_status {
+                        DownloadStatus::Completed => {
+                            state.notify_terminal(Ok(()));
+                        }
+                        DownloadStatus::Failed => {
+                            let reason = final_err
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "Download failed".to_string());
+                            *state.cancel_tx.lock() = None;
+                            state.notify_terminal(Err(reason.clone()));
+                            if let Some(pid) = parent_link {
+                                engine.fail_adaptive_parent_and_cleanup_child(
+                                    &pid, &task_id, &reason,
+                                );
+                            } else if let Some(cid) = child_link {
+                                engine.fail_adaptive_parent_and_cleanup_child(
+                                    &task_id, &cid, &reason,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if !engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                        let (task_id, parent_link, child_link) = {
+                            let mut task = state.task.write();
+                            task.status = DownloadStatus::Failed;
+                            task.speed_bps = 0;
+                            task.duration_secs = elapsed_total;
+                            task.error_message = Some(err_msg.clone());
+                            if let Some(ref integrity) = *state.integrity_engine.read() {
+                                task.integrity = integrity.telemetry_snapshot();
+                            }
+                            let slots = state.slots.read();
+                            if !slots.is_empty() {
+                                task.segments = slots.iter().map(|s| s.snapshot()).collect();
+                            }
+                            let _ = engine.storage.update_existing_task(&task);
+                            error!("Download task {} failed: {err_msg}", task.id);
+                            (
+                                task.id.clone(),
+                                task.parent_task_id.clone(),
+                                task.child_task_id.clone(),
+                            )
+                        };
+                        *state.cancel_tx.lock() = None;
+                        state.notify_terminal(Err(err_msg.clone()));
+                        // Synchronously abort & clean up adaptive sibling immediately (zero poll lag!)
+                        if let Some(pid) = parent_link {
+                            engine.fail_adaptive_parent_and_cleanup_child(&pid, &task_id, &err_msg);
+                        } else if let Some(cid) = child_link {
+                            engine.fail_adaptive_parent_and_cleanup_child(&task_id, &cid, &err_msg);
+                        }
+                    } else if state.task.read().status == DownloadStatus::Failed {
+                        *state.cancel_tx.lock() = None;
+                        state.notify_terminal(Err(err_msg));
                     }
                 }
             }
@@ -1554,23 +1677,24 @@ impl SegmentEngine {
         let mut gvs_plain_get_already_failed = false;
 
         // Determine if we are resuming from persisted segment offsets or starting fresh
-        let is_resuming = initial_task.total_bytes > 0
+        let is_gvs_url = is_googlevideo_url(&active_url);
+        let is_resuming = !is_gvs_url
+            && initial_task.total_bytes > 0
             && initial_task.supports_range
             && !state.slots.read().is_empty();
 
         let (total_bytes, supports_range, target_disk_path, target_connections) = if is_resuming {
-            let mut slot_count = state.slots.read().len().clamp(1, MAX_CONNECTIONS as usize) as u8;
-            if is_googlevideo_url(&active_url) {
-                slot_count = slot_count.min(gvs_connection_cap(&active_url)).max(1);
-            }
+            let slot_count = state.slots.read().len().clamp(1, MAX_CONNECTIONS as usize) as u8;
             (
                 initial_task.total_bytes,
                 true,
                 initial_task.active_disk_path().to_string(),
                 slot_count,
             )
-        } else if is_googlevideo_url(&active_url) {
-            let known_clen = parse_gvs_clen(&active_url).unwrap_or(0);
+        } else if is_gvs_url {
+            let mut known_clen = parse_gvs_clen(&active_url)
+                .unwrap_or(0)
+                .max(initial_task.total_bytes);
             if !is_mobile_googlevideo_url(&active_url) && !active_url.contains("pot=") {
                 let known_vid_pre = state.source_video_id.read().clone();
                 if let Some((pot, session_hdrs)) = self
@@ -1593,39 +1717,12 @@ impl SegmentEngine {
                 return Ok(());
             }
 
-            // Skip guaranteed-403 plain GET on c=IOS / c=ANDROID adaptive (`gir=yes`) URLs;
-            // go straight to sequential `&range={offset}-{end}&rn={rn}&rbuf=0` (1 MiB audio / 4 MiB video).
-            if is_gvs_gir_mobile_adaptive(&active_url) && known_clen > 0 {
-                info!(
-                    "Task {} skipping guaranteed-403 plain GET on mobile gir=yes URL (clen={}, audio={}); entering sequential ranged loop",
-                    initial_task.id,
-                    known_clen,
-                    is_youtube_audio_stream_url(&active_url)
-                );
-                gvs_needs_immediate_ladder = true;
-                gvs_plain_get_already_failed = true;
-                {
-                    let mut task = state.task.write();
-                    task.total_bytes = known_clen;
-                    task.supports_range = true;
-                    task.max_connections = 1;
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.size_bytes = known_clen;
-                    }
-                }
-                state
-                    .estimated_total_bytes
-                    .store(known_clen, Ordering::Relaxed);
-                crate::bump_state_version();
-                (
-                    known_clen,
-                    true,
-                    initial_task.active_disk_path().to_string(),
-                    1u8,
-                )
-            } else {
+            // NEVER send un-ranged plain GET on googlevideo.com when clen/total_bytes > 0!
+            // If clen is missing from URL/state, send a tiny 64 KiB `&range=0-65535` probe ONLY to
+            // learn Content-Range/Content-Length (or detect HLS), then enter explicit ranged chunks.
+            if known_clen == 0 {
                 match self
-                    .send_initial_probe(&active_url, &settings, &active_headers, true)
+                    .send_initial_probe(&active_url, &settings, &active_headers, false)
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
@@ -1645,103 +1742,67 @@ impl SegmentEngine {
                             drop(resp);
                             return self.run_hls_task(state, cancel_rx).await;
                         }
-
                         let probe = inspect_probe_response(&resp);
-                        let resolved_total = if known_clen > 0 {
-                            known_clen
-                        } else {
-                            probe.total_bytes
-                        };
                         probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
                         *state.probe_headers.write() = Some(probe_integrity.clone());
-
-                        info!(
-                            "Task {} YouTube continuous HTTP/2 plain GET opened (HTTP {}, total_bytes={}, conns=1)",
-                            initial_task.id,
-                            resp.status().as_u16(),
-                            resolved_total
-                        );
-
-                        {
-                            let mut task = state.task.write();
-                            task.total_bytes = resolved_total;
-                            task.supports_range = false;
-                            task.max_connections = 1;
-                            if let Some(first_file) = task.files.first_mut() {
-                                first_file.size_bytes = resolved_total;
-                            }
-                        }
-                        state
-                            .estimated_total_bytes
-                            .store(resolved_total, Ordering::Relaxed);
-                        crate::bump_state_version();
-
-                        initial_response_for_seg0 = Some(resp);
-                        (
-                            resolved_total,
-                            false,
-                            initial_task.active_disk_path().to_string(),
-                            1u8,
-                        )
+                        known_clen = probe.total_bytes;
+                        drop(resp);
                     }
                     Ok(resp) => {
-                        let code = resp.status().as_u16();
                         warn!(
-                            "Task {} YouTube direct plain GET returned HTTP {} (clen={}); escalating to sequential ranged + FullRangeVerified fallback",
-                            initial_task.id, code, known_clen
+                            "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + fallback ladder",
+                            initial_task.id,
+                            resp.status().as_u16()
                         );
                         drop(resp);
-                        gvs_needs_immediate_ladder = true;
-                        gvs_plain_get_already_failed = true;
-                        {
-                            let mut task = state.task.write();
-                            task.total_bytes = known_clen;
-                            task.supports_range = true;
-                            task.max_connections = 1;
-                            if let Some(first_file) = task.files.first_mut() {
-                                first_file.size_bytes = known_clen;
-                            }
-                        }
-                        state
-                            .estimated_total_bytes
-                            .store(known_clen, Ordering::Relaxed);
-                        crate::bump_state_version();
-                        (
-                            known_clen,
-                            true,
-                            initial_task.active_disk_path().to_string(),
-                            1u8,
-                        )
                     }
                     Err(err) => {
                         warn!(
-                            "Task {} YouTube direct plain GET transport error ({}); escalating to GVS fallback ladder",
+                            "Task {} GVS ranged probe transport error ({}); escalating to GVS ranged + fallback ladder",
                             initial_task.id, err
                         );
-                        gvs_needs_immediate_ladder = true;
-                        gvs_plain_get_already_failed = true;
-                        {
-                            let mut task = state.task.write();
-                            task.total_bytes = known_clen;
-                            task.supports_range = true;
-                            task.max_connections = 1;
-                            if let Some(first_file) = task.files.first_mut() {
-                                first_file.size_bytes = known_clen;
-                            }
-                        }
-                        state
-                            .estimated_total_bytes
-                            .store(known_clen, Ordering::Relaxed);
-                        crate::bump_state_version();
-                        (
-                            known_clen,
-                            true,
-                            initial_task.active_disk_path().to_string(),
-                            1u8,
-                        )
                     }
                 }
             }
+
+            let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
+            let effective_conns = if is_android_vr_video_gvs_url(&active_url)
+                && known_clen >= YT_ANDROID_VR_PARALLEL_MIN_BYTES
+            {
+                YT_ANDROID_VR_PARALLEL_CONNS
+            } else {
+                1u8
+            };
+            info!(
+                "Task {} entering YouTube GVS explicit ranged downloader (clen={}, audio={}, conns={}, chunk={}B, client={:?})",
+                initial_task.id,
+                known_clen,
+                is_audio_gvs,
+                effective_conns,
+                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { YT_VIDEO_CHUNK_BYTES },
+                detect_googlevideo_client(&active_url)
+            );
+            gvs_needs_immediate_ladder = true;
+            gvs_plain_get_already_failed = true;
+            {
+                let mut task = state.task.write();
+                task.total_bytes = known_clen;
+                task.supports_range = true;
+                task.max_connections = effective_conns;
+                if let Some(first_file) = task.files.first_mut() {
+                    first_file.size_bytes = known_clen;
+                }
+            }
+            state
+                .estimated_total_bytes
+                .store(known_clen, Ordering::Relaxed);
+            crate::bump_state_version();
+            (
+                known_clen,
+                true,
+                initial_task.active_disk_path().to_string(),
+                effective_conns,
+            )
         } else {
             // Non-YouTube HTTP/HTTPS path: keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
             let resp = self
@@ -2529,7 +2590,7 @@ impl SegmentEngine {
         active_url: &mut String,
         active_headers: &mut HashMap<String, String>,
         initial_total_bytes: u64,
-        skip_initial_plain_get: bool,
+        _skip_initial_plain_get: bool,
         settings: &AppSettings,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<GvsFallbackOutcome, EngineError> {
@@ -2539,32 +2600,27 @@ impl SegmentEngine {
 
         let task_id = state.task.read().id.clone();
         let mut current_total = initial_total_bytes;
-
-        // Level 1: Single-connection sequential &range={offset}-{end}&rn={rn}&rbuf=0
-        // (1 MiB for audio/*, 4 MiB for video/*) resuming strictly from actual on-disk file length.
-        let disk_len_before = std::fs::metadata(file.path())
+        let mut contiguous_resume_offset = std::fs::metadata(file.path())
             .map(|m| m.len())
             .unwrap_or(0);
-        let clamped_before = if current_total > 0 {
-            disk_len_before.min(current_total)
-        } else {
-            disk_len_before
-        };
-        info!(
-            "Task {} GVS Level 1 sequential ranged loop (audio={}, offset={}/{})",
-            task_id,
-            is_youtube_audio_stream_url(active_url),
-            clamped_before,
-            current_total
-        );
+        if current_total > 0 {
+            contiguous_resume_offset = contiguous_resume_offset.min(current_total);
+        }
+
+        // Level 1: Explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks (NEVER un-ranged plain GET!):
+        // - 2 MiB chunks for audio/* (`conns = 1`)
+        // - 8 MiB chunks for video/* (`conns = 3` parallel on `c=ANDROID_VR` >= 16 MiB with instant
+        //   zero-loss graceful downgrade to `conns = 1` sequential 8 MiB on any HTTP 403; `conns = 1`
+        //   sequential 8 MiB for all other clients).
         match self
-            .run_gvs_level1_sequential_ranged(
+            .run_gvs_ranged_with_parallel_vr(
                 state,
                 file,
                 integrity,
                 active_url,
                 active_headers,
                 current_total,
+                &mut contiguous_resume_offset,
                 settings,
                 cancel_rx,
                 false,
@@ -2580,53 +2636,15 @@ impl SegmentEngine {
             return Ok(GvsFallbackOutcome::Cancelled);
         }
 
-        // Level 2: Plain continuous HTTP/2 GET (ONLY when 0 bytes written AND NOT c=IOS/c=ANDROID gir=yes)
-        let disk_len_now = std::fs::metadata(file.path())
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if !skip_initial_plain_get
-            && !is_gvs_gir_mobile_adaptive(active_url)
-            && disk_len_now == 0
-        {
-            info!(
-                "Task {} GVS Level 2: single continuous plain GET without range=",
-                task_id
-            );
-            match self
-                .run_gvs_level2_plain_full_get(
-                    state,
-                    file,
-                    integrity,
-                    active_url,
-                    active_headers,
-                    &mut current_total,
-                    settings,
-                    cancel_rx,
-                )
-                .await?
-            {
-                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
-                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
-                GvsAttemptOutcome::Forbidden403 => {}
-            }
-        }
-
-        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
-            return Ok(GvsFallbackOutcome::Cancelled);
-        }
-
         let known_vid = state.source_video_id.read().clone();
         let old_itag = parse_gvs_itag(active_url);
-        let resume_offset = std::fs::metadata(file.path())
-            .map(|m| m.len())
-            .unwrap_or(0);
         let resume_offset = if current_total > 0 {
-            resume_offset.min(current_total)
+            contiguous_resume_offset.min(current_total)
         } else {
-            resume_offset
+            contiguous_resume_offset
         };
 
-        // Level 3a: Single FullRangeVerified same-itag refresh (NO 4-loop HeadOnlyCapped60s rotation!)
+        // Level 2: Single FullRangeVerified same-itag refresh (NO un-ranged plain GET, NO HeadOnlyCapped60s)
         if let Some(refreshed) = self
             .media_fetcher
             .refresh_youtube_same_itag_stream(
@@ -2654,6 +2672,7 @@ impl SegmentEngine {
             }
             if restart_from_zero {
                 truncate_staging_file(file.path());
+                contiguous_resume_offset = 0;
                 state.total_downloaded.store(0, Ordering::Release);
             }
 
@@ -2678,20 +2697,21 @@ impl SegmentEngine {
             crate::bump_state_version();
 
             info!(
-                "Task {} GVS Level 3a FullRangeVerified same-itag switch: '{}' (offset={}/{})",
+                "Task {} GVS Level 2 FullRangeVerified same-itag switch: '{}' (offset={}/{})",
                 task_id,
                 refreshed.description,
-                if restart_from_zero { 0 } else { resume_offset },
+                contiguous_resume_offset,
                 current_total
             );
             match self
-                .run_gvs_level1_sequential_ranged(
+                .run_gvs_ranged_with_parallel_vr(
                     state,
                     file,
                     integrity,
                     active_url,
                     active_headers,
                     current_total,
+                    &mut contiguous_resume_offset,
                     settings,
                     cancel_rx,
                     restart_from_zero,
@@ -2708,7 +2728,7 @@ impl SegmentEngine {
             return Ok(GvsFallbackOutcome::Cancelled);
         }
 
-        // Level 3b: Immediately resolve FullRangeVerified fallback (verified HLS or FullRange direct)
+        // Level 3: Immediately resolve FullRangeVerified fallback (verified HLS or FullRange direct)
         let is_audio = is_youtube_audio_stream_url(active_url);
         let task_name_snapshot = state.task.read().name.clone();
         let preferred_height = if is_audio {
@@ -2716,18 +2736,15 @@ impl SegmentEngine {
         } else {
             infer_target_height_from_task(active_url, &task_name_snapshot)
         };
-        let resume_offset_now = std::fs::metadata(file.path())
-            .map(|m| m.len())
-            .unwrap_or(0);
         let resume_offset_now = if current_total > 0 {
-            resume_offset_now.min(current_total)
+            contiguous_resume_offset.min(current_total)
         } else {
-            resume_offset_now
+            contiguous_resume_offset
         };
 
         info!(
-            "Task {} GVS Level 3b: resolving FullRangeVerified YouTube fallback (audio={}, offset={})",
-            task_id, is_audio, resume_offset_now
+            "Task {} GVS Level 3: resolving FullRangeVerified YouTube fallback (audio={}, offset={}, vid={:?})",
+            task_id, is_audio, resume_offset_now, known_vid
         );
 
         let candidates = self
@@ -2747,7 +2764,7 @@ impl SegmentEngine {
                 return Ok(GvsFallbackOutcome::Cancelled);
             }
             info!(
-                "Task {} GVS Level 3b trying '{}' (hls={})",
+                "Task {} GVS Level 3 trying '{}' (hls={})",
                 task_id, candidate.description, candidate.is_hls
             );
             if candidate.is_hls {
@@ -2771,6 +2788,7 @@ impl SegmentEngine {
             if must_restart_from_zero {
                 // Explicitly truncate staging file to 0 and reset counters on itag/codec/clen switch!
                 truncate_staging_file(file.path());
+                contiguous_resume_offset = 0;
                 state.total_downloaded.store(0, Ordering::Release);
             }
 
@@ -2798,13 +2816,14 @@ impl SegmentEngine {
             crate::bump_state_version();
 
             match self
-                .run_gvs_level1_sequential_ranged(
+                .run_gvs_ranged_with_parallel_vr(
                     state,
                     file,
                     integrity,
                     active_url,
                     active_headers,
                     current_total,
+                    &mut contiguous_resume_offset,
                     settings,
                     cancel_rx,
                     must_restart_from_zero,
@@ -2823,8 +2842,16 @@ impl SegmentEngine {
         ))
     }
 
+    /// Dispatches YouTube `googlevideo.com` downloads strictly via explicit `&range={start}-{end}&rn={rn}&rbuf=0`
+    /// chunks:
+    /// - `c=ANDROID_VR` video streams (`total_bytes >= 16 MiB`): runs **3 parallel HTTP/2 workers**
+    ///   pulling 8 MiB slices with independent incrementing `rn`; if ANY parallel slice hits HTTP 403,
+    ///   instantly downgrades to `conns = 1` sequential 8 MiB `&range=` over ONLY the remaining missing
+    ///   chunks (zero bytes lost, zero failure!).
+    /// - Audio streams (`audio/*`, 2 MiB) and non-`ANDROID_VR` video streams (8 MiB): runs `conns = 1`
+    ///   sequential ranged loop.
     #[allow(clippy::too_many_arguments)]
-    async fn run_gvs_level1_sequential_ranged(
+    async fn run_gvs_ranged_with_parallel_vr(
         &self,
         state: &Arc<TaskState>,
         file: &Arc<NativeFileHandle>,
@@ -2832,6 +2859,7 @@ impl SegmentEngine {
         active_url: &str,
         active_headers: &HashMap<String, String>,
         total_bytes: u64,
+        contiguous_offset: &mut u64,
         settings: &AppSettings,
         cancel_rx: &watch::Receiver<bool>,
         restart_from_zero: bool,
@@ -2843,220 +2871,810 @@ impl SegmentEngine {
             return Ok(GvsAttemptOutcome::Forbidden403);
         }
 
-        // Authoritative sequential byte offset strictly anchored to actual on-disk file length
-        // (clamped to total_bytes so `written` can NEVER exceed `clen`!).
-        let mut offset: u64 = if restart_from_zero {
+        if restart_from_zero {
             truncate_staging_file(file.path());
+            *contiguous_offset = 0;
             state.total_downloaded.store(0, Ordering::Release);
-            0
-        } else {
-            let actual_len = std::fs::metadata(file.path())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let clamped = actual_len.min(total_bytes);
-            state.total_downloaded.store(clamped, Ordering::Release);
-            clamped
-        };
-
-        if offset >= total_bytes {
-            state.total_downloaded.store(total_bytes, Ordering::Release);
-            return Ok(GvsAttemptOutcome::Done);
         }
 
-        let single_slot = Arc::new(WorkerSlot::new(0, 0, total_bytes - 1));
-        single_slot.cursor_byte.store(offset, Ordering::Release);
-        single_slot.downloaded_bytes.store(offset, Ordering::Release);
-        single_slot
-            .cumulative_written_bytes
-            .store(offset, Ordering::Release);
-        single_slot.last_sample_bytes.store(offset, Ordering::Release);
-        single_slot.reset_crc32c_tracking(false);
-        *state.slots.write() = vec![Arc::clone(&single_slot)];
+        if is_android_vr_video_gvs_url(active_url)
+            && total_bytes >= YT_ANDROID_VR_PARALLEL_MIN_BYTES
+        {
+            match self
+                .run_gvs_parallel_android_vr_ranged(
+                    state,
+                    file,
+                    integrity,
+                    active_url,
+                    active_headers,
+                    total_bytes,
+                    contiguous_offset,
+                    settings,
+                    cancel_rx,
+                )
+                .await?
+            {
+                ParallelGvsOutcome::Done => return Ok(GvsAttemptOutcome::Done),
+                ParallelGvsOutcome::Cancelled => return Ok(GvsAttemptOutcome::Cancelled),
+                ParallelGvsOutcome::DowngradeToSequential(completed_chunks) => {
+                    let done_cnt = completed_chunks.iter().filter(|&&b| b).count();
+                    warn!(
+                        "Task {} ANDROID_VR parallel conns=3 hit HTTP 403; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
+                        state.task.read().id,
+                        done_cnt,
+                        completed_chunks.len()
+                    );
+                    return self
+                        .run_gvs_level1_sequential_ranged(
+                            state,
+                            file,
+                            integrity,
+                            active_url,
+                            active_headers,
+                            total_bytes,
+                            contiguous_offset,
+                            settings,
+                            cancel_rx,
+                            Some(&completed_chunks),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        self.run_gvs_level1_sequential_ranged(
+            state,
+            file,
+            integrity,
+            active_url,
+            active_headers,
+            total_bytes,
+            contiguous_offset,
+            settings,
+            cancel_rx,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gvs_parallel_android_vr_ranged(
+        &self,
+        state: &Arc<TaskState>,
+        file: &Arc<NativeFileHandle>,
+        integrity: &Arc<IntegrityEngine>,
+        active_url: &str,
+        active_headers: &HashMap<String, String>,
+        total_bytes: u64,
+        contiguous_offset: &mut u64,
+        settings: &AppSettings,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<ParallelGvsOutcome, EngineError> {
+        let chunk_size = YT_VIDEO_CHUNK_BYTES; // 8 MiB
+        let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
+        if num_chunks == 0 {
+            return Ok(ParallelGvsOutcome::Done);
+        }
+
+        let precompleted_count = ((*contiguous_offset).min(total_bytes) / chunk_size) as usize;
+        if precompleted_count >= num_chunks {
+            *contiguous_offset = total_bytes;
+            state.total_downloaded.store(total_bytes, Ordering::Release);
+            return Ok(ParallelGvsOutcome::Done);
+        }
+
+        let initial_completed_bytes = (precompleted_count as u64)
+            .saturating_mul(chunk_size)
+            .min(total_bytes);
+        let mut completed_init = vec![false; num_chunks];
+        for flag in completed_init.iter_mut().take(precompleted_count) {
+            *flag = true;
+        }
+
+        let worker_count = (YT_ANDROID_VR_PARALLEL_CONNS as usize).min(num_chunks - precompleted_count).max(1);
+        let worker_slots: Vec<Arc<WorkerSlot>> = (0..worker_count)
+            .map(|idx| {
+                let s = Arc::new(WorkerSlot::new(idx as u8, 0, total_bytes - 1));
+                s.reset_crc32c_tracking(false);
+                s
+            })
+            .collect();
+
+        state
+            .total_downloaded
+            .store(initial_completed_bytes, Ordering::Release);
+        *state.slots.write() = worker_slots.clone();
         {
             let mut task = state.task.write();
-            task.max_connections = 1;
-            task.downloaded_bytes = offset;
+            task.max_connections = worker_count as u8;
+            task.supports_range = true;
+            task.downloaded_bytes = initial_completed_bytes;
             if let Some(first_file) = task.files.first_mut() {
-                first_file.downloaded_bytes = offset;
+                first_file.downloaded_bytes = initial_completed_bytes;
             }
             let _ = self.storage.update_existing_task(&task);
         }
         crate::bump_state_version();
 
-        let client = self.network.client_for_url(active_url)?;
+        info!(
+            "Task {} starting ANDROID_VR parallel ranged download (conns={}, chunks={}/{}, chunk=8MiB, total={})",
+            state.task.read().id,
+            worker_count,
+            precompleted_count,
+            num_chunks,
+            total_bytes
+        );
+
+        let base_url = strip_gvs_transient_params(active_url);
+        let client = self.network.client_for_url(&base_url)?;
+        let shared_next_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(precompleted_count));
+        let shared_rn = Arc::new(AtomicU32::new(0));
+        let completed_chunks = Arc::new(Mutex::new(completed_init));
+        let hit_403 = Arc::new(AtomicBool::new(false));
+
+        let (phase_cancel_tx, phase_cancel_rx) = watch::channel(*cancel_rx.borrow());
+        let forward_tx = phase_cancel_tx.clone();
+        let mut user_cancel_fwd = cancel_rx.clone();
+        let cancel_bridge = tokio::spawn(async move {
+            loop {
+                if *user_cancel_fwd.borrow() {
+                    let _ = forward_tx.send(true);
+                    break;
+                }
+                if user_cancel_fwd.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for slot in worker_slots.iter() {
+            let w_client = client.clone();
+            let w_base_url = base_url.clone();
+            let w_headers =
+                self.build_effective_headers(&base_url, settings, active_headers, None);
+            let w_file = Arc::clone(file);
+            let w_integrity = Arc::clone(integrity);
+            let w_state = Arc::clone(state);
+            let w_slot = Arc::clone(slot);
+            let w_next_chunk = Arc::clone(&shared_next_chunk);
+            let w_rn = Arc::clone(&shared_rn);
+            let w_completed = Arc::clone(&completed_chunks);
+            let w_hit_403 = Arc::clone(&hit_403);
+            let w_phase_tx = phase_cancel_tx.clone();
+            let mut w_cancel = phase_cancel_rx.clone();
+            let mut w_net_rx = self.network.subscribe_network_changes();
+
+            handles.push(tokio::spawn(async move {
+                let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+                loop {
+                    if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
+                        w_slot.set_status(SegmentStatus::Idle);
+                        return Ok::<(), EngineError>(());
+                    }
+                    let chunk_idx = w_next_chunk.fetch_add(1, Ordering::AcqRel);
+                    if chunk_idx >= num_chunks {
+                        w_slot.speed_bps.store(0, Ordering::Release);
+                        w_slot.set_status(SegmentStatus::Completed);
+                        return Ok(());
+                    }
+
+                    let chunk_start = (chunk_idx as u64).saturating_mul(chunk_size);
+                    let chunk_end = (total_bytes - 1)
+                        .min(chunk_start.saturating_add(chunk_size).saturating_sub(1));
+                    let chunk_len = chunk_end.saturating_sub(chunk_start).saturating_add(1);
+
+                    w_slot.start_byte.store(chunk_start, Ordering::Release);
+                    w_slot.end_byte.store(chunk_end, Ordering::Release);
+                    w_slot.cursor_byte.store(chunk_start, Ordering::Release);
+                    w_slot.downloaded_bytes.store(0, Ordering::Release);
+                    w_slot.set_status(SegmentStatus::Connecting);
+
+                    let mut offset = chunk_start;
+                    let mut retries: u32 = 0;
+
+                    while offset <= chunk_end {
+                        if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
+                            w_slot.set_status(SegmentStatus::Idle);
+                            return Ok(());
+                        }
+                        let rn = w_rn.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+                        let req_url = set_gvs_range_rn_query(&w_base_url, offset, chunk_end, rn);
+                        match w_client.get(&req_url).headers(w_headers.clone()).send().await {
+                            Ok(resp) => {
+                                let code = resp.status();
+                                if code == StatusCode::FORBIDDEN {
+                                    warn!(
+                                        "ANDROID_VR parallel worker {} hit HTTP 403 on chunk #{} [&range={}-{}&rn={}]",
+                                        w_slot.connection_index, chunk_idx, offset, chunk_end, rn
+                                    );
+                                    w_hit_403.store(true, Ordering::Release);
+                                    let _ = w_phase_tx.send(true);
+                                    w_slot.set_status(SegmentStatus::Retrying);
+                                    return Ok(());
+                                }
+                                if code.is_success() {
+                                    w_slot.set_status(SegmentStatus::Active);
+                                    let prev_off = offset;
+                                    let mut stream = resp.bytes_stream();
+                                    write_buf.clear();
+                                    let mut stream_err: Option<EngineError> = None;
+
+                                    loop {
+                                        if *w_cancel.borrow()
+                                            || w_state.cancelled.load(Ordering::Acquire)
+                                        {
+                                            w_slot.set_status(SegmentStatus::Idle);
+                                            return Ok(());
+                                        }
+                                        let next_item = tokio::select! {
+                                            biased;
+                                            _ = w_cancel.changed() => {
+                                                w_slot.set_status(SegmentStatus::Idle);
+                                                return Ok(());
+                                            }
+                                            item = tokio::time::timeout(Duration::from_secs(20), stream.next()) => item,
+                                        };
+                                        match next_item {
+                                            Ok(Some(Ok(bytes))) => {
+                                                if bytes.is_empty() {
+                                                    continue;
+                                                }
+                                                let remain_in_chunk = (chunk_end + 1)
+                                                    .saturating_sub(offset)
+                                                    .saturating_sub(write_buf.len() as u64);
+                                                if remain_in_chunk == 0 {
+                                                    break;
+                                                }
+                                                let take =
+                                                    (bytes.len() as u64).min(remain_in_chunk) as usize;
+                                                write_buf.extend_from_slice(&bytes[..take]);
+                                                if write_buf.len() >= WRITE_COALESCE_BYTES {
+                                                    let wlen = write_buf.len() as u64;
+                                                    w_file.pwrite_all(offset, &write_buf)?;
+                                                    let written_off = offset;
+                                                    offset = offset.saturating_add(wlen);
+                                                    w_slot.cursor_byte.store(offset, Ordering::Release);
+                                                    w_slot.downloaded_bytes.store(
+                                                        offset.saturating_sub(chunk_start).min(chunk_len),
+                                                        Ordering::Release,
+                                                    );
+                                                    w_slot
+                                                        .cumulative_written_bytes
+                                                        .fetch_add(wlen, Ordering::Relaxed);
+                                                    let _ = w_state.total_downloaded.fetch_update(
+                                                        Ordering::Release,
+                                                        Ordering::Relaxed,
+                                                        |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
+                                                    );
+                                                    crate::bump_state_version();
+                                                    let _ = w_integrity.on_bytes_written(
+                                                        &w_file,
+                                                        written_off,
+                                                        wlen,
+                                                        &w_base_url,
+                                                    );
+                                                    write_buf.clear();
+                                                }
+                                                if offset.saturating_add(write_buf.len() as u64)
+                                                    > chunk_end
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Ok(Some(Err(err))) => {
+                                                stream_err = Some(EngineError::Http(err));
+                                                break;
+                                            }
+                                            Ok(None) => break,
+                                            Err(_) => {
+                                                stream_err = Some(EngineError::InvalidState(
+                                                    "ANDROID_VR parallel chunk stalled (>20s)".into(),
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !write_buf.is_empty() {
+                                        let remain_in_chunk =
+                                            (chunk_end + 1).saturating_sub(offset);
+                                        let allowed =
+                                            (write_buf.len() as u64).min(remain_in_chunk) as usize;
+                                        if allowed > 0 {
+                                            w_file.pwrite_all(offset, &write_buf[..allowed])?;
+                                            let written_off = offset;
+                                            let wlen = allowed as u64;
+                                            offset = offset.saturating_add(wlen);
+                                            w_slot.cursor_byte.store(offset, Ordering::Release);
+                                            w_slot.downloaded_bytes.store(
+                                                offset.saturating_sub(chunk_start).min(chunk_len),
+                                                Ordering::Release,
+                                            );
+                                            w_slot
+                                                .cumulative_written_bytes
+                                                .fetch_add(wlen, Ordering::Relaxed);
+                                            let _ = w_state.total_downloaded.fetch_update(
+                                                Ordering::Release,
+                                                Ordering::Relaxed,
+                                                |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
+                                            );
+                                            crate::bump_state_version();
+                                            let _ = w_integrity.on_bytes_written(
+                                                &w_file,
+                                                written_off,
+                                                wlen,
+                                                &w_base_url,
+                                            );
+                                        }
+                                        write_buf.clear();
+                                    }
+
+                                    if let Some(err) = stream_err {
+                                        if offset > prev_off {
+                                            retries = 1;
+                                        } else {
+                                            retries += 1;
+                                        }
+                                        w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                        w_slot.set_status(SegmentStatus::Retrying);
+                                        if retries > 4 {
+                                            return Err(err);
+                                        }
+                                        let backoff = (250u64 << retries.min(5)).min(6_000);
+                                        tokio::select! {
+                                            _ = w_cancel.changed() => return Ok(()),
+                                            _ = w_net_rx.changed() => {}
+                                            _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                        }
+                                        continue;
+                                    }
+
+                                    if offset == prev_off {
+                                        w_hit_403.store(true, Ordering::Release);
+                                        let _ = w_phase_tx.send(true);
+                                        return Ok(());
+                                    }
+                                    retries = 0;
+                                } else if code.is_server_error()
+                                    || code == StatusCode::TOO_MANY_REQUESTS
+                                    || code == StatusCode::REQUEST_TIMEOUT
+                                {
+                                    retries += 1;
+                                    w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                    w_slot.set_status(SegmentStatus::Retrying);
+                                    if retries > 4 {
+                                        return Err(EngineError::InvalidState(format!(
+                                            "ANDROID_VR parallel chunk transient HTTP {}",
+                                            code.as_u16()
+                                        )));
+                                    }
+                                    let backoff = (300u64 << retries.min(5)).min(6_000);
+                                    tokio::select! {
+                                        _ = w_cancel.changed() => return Ok(()),
+                                        _ = w_net_rx.changed() => {}
+                                        _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                    }
+                                } else {
+                                    w_hit_403.store(true, Ordering::Release);
+                                    let _ = w_phase_tx.send(true);
+                                    return Ok(());
+                                }
+                            }
+                            Err(err) => {
+                                retries += 1;
+                                w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                w_slot.set_status(SegmentStatus::Retrying);
+                                if retries > 4 {
+                                    return Err(EngineError::Http(err));
+                                }
+                                let backoff = (300u64 << retries.min(5)).min(6_000);
+                                tokio::select! {
+                                    _ = w_cancel.changed() => return Ok(()),
+                                    _ = w_net_rx.changed() => {}
+                                    _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                }
+                            }
+                        }
+                    }
+
+                    // Mark this entire 8 MiB chunk durably written on disk
+                    w_completed.lock()[chunk_idx] = true;
+                }
+            }));
+        }
+
+        let mut worker_err: Option<EngineError> = None;
+        for h in handles {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(e);
+                    }
+                }
+                Err(je) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(EngineError::InvalidState(je.to_string()));
+                    }
+                }
+            }
+        }
+        cancel_bridge.abort();
+
+        let completed_snapshot = completed_chunks.lock().clone();
+        // Advance authoritative contiguous completed prefix
+        let mut contig_chunks = 0usize;
+        while contig_chunks < num_chunks && completed_snapshot[contig_chunks] {
+            contig_chunks += 1;
+        }
+        *contiguous_offset = (contig_chunks as u64)
+            .saturating_mul(chunk_size)
+            .min(total_bytes);
+
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            // Truncate any trailing out-of-order chunks above the verified contiguous prefix
+            // so a future resume never skips sparse holes between chunks.
+            if contig_chunks < num_chunks {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(file.path())
+                    .and_then(|f| f.set_len(*contiguous_offset));
+                state
+                    .total_downloaded
+                    .store(*contiguous_offset, Ordering::Release);
+            }
+            return Ok(ParallelGvsOutcome::Cancelled);
+        }
+
+        if hit_403.load(Ordering::Acquire) {
+            return Ok(ParallelGvsOutcome::DowngradeToSequential(completed_snapshot));
+        }
+
+        if let Some(err) = worker_err {
+            return Err(err);
+        }
+
+        if contig_chunks >= num_chunks {
+            *contiguous_offset = total_bytes;
+            state.total_downloaded.store(total_bytes, Ordering::Release);
+            return Ok(ParallelGvsOutcome::Done);
+        }
+
+        Ok(ParallelGvsOutcome::DowngradeToSequential(completed_snapshot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gvs_level1_sequential_ranged(
+        &self,
+        state: &Arc<TaskState>,
+        file: &Arc<NativeFileHandle>,
+        integrity: &Arc<IntegrityEngine>,
+        active_url: &str,
+        active_headers: &HashMap<String, String>,
+        total_bytes: u64,
+        contiguous_offset: &mut u64,
+        settings: &AppSettings,
+        cancel_rx: &watch::Receiver<bool>,
+        precompleted_chunks: Option<&[bool]>,
+    ) -> Result<GvsAttemptOutcome, EngineError> {
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            return Ok(GvsAttemptOutcome::Cancelled);
+        }
+        if total_bytes == 0 {
+            return Ok(GvsAttemptOutcome::Forbidden403);
+        }
+
         let base_url = strip_gvs_transient_params(active_url);
         let chunk_size = if is_youtube_audio_stream_url(&base_url) {
             YT_AUDIO_CHUNK_BYTES
         } else {
             YT_VIDEO_CHUNK_BYTES
         };
+
+        let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
+        let mut completed_map: Vec<bool> = match precompleted_chunks {
+            Some(existing) if existing.len() == num_chunks => existing.to_vec(),
+            _ => {
+                let mut m = vec![false; num_chunks];
+                let full_done = ((*contiguous_offset).min(total_bytes) / chunk_size) as usize;
+                for flag in m.iter_mut().take(full_done.min(num_chunks)) {
+                    *flag = true;
+                }
+                m
+            }
+        };
+
+        let compute_done_bytes = |map: &[bool]| -> u64 {
+            let mut sum = 0u64;
+            for (idx, &done) in map.iter().enumerate() {
+                if done {
+                    let s = (idx as u64).saturating_mul(chunk_size);
+                    let e = (total_bytes - 1).min(s.saturating_add(chunk_size).saturating_sub(1));
+                    sum = sum.saturating_add(e.saturating_sub(s).saturating_add(1));
+                }
+            }
+            sum.min(total_bytes)
+        };
+
+        let mut total_done_bytes = if precompleted_chunks.is_some() {
+            compute_done_bytes(&completed_map)
+        } else {
+            (*contiguous_offset).min(total_bytes)
+        };
+
+        if total_done_bytes >= total_bytes && completed_map.iter().all(|&b| b) {
+            *contiguous_offset = total_bytes;
+            state.total_downloaded.store(total_bytes, Ordering::Release);
+            return Ok(GvsAttemptOutcome::Done);
+        }
+
+        let single_slot = Arc::new(WorkerSlot::new(0, 0, total_bytes - 1));
+        single_slot
+            .cursor_byte
+            .store(total_done_bytes, Ordering::Release);
+        single_slot
+            .downloaded_bytes
+            .store(total_done_bytes, Ordering::Release);
+        single_slot
+            .cumulative_written_bytes
+            .store(total_done_bytes, Ordering::Release);
+        single_slot
+            .last_sample_bytes
+            .store(total_done_bytes, Ordering::Release);
+        single_slot.reset_crc32c_tracking(false);
+        state
+            .total_downloaded
+            .store(total_done_bytes, Ordering::Release);
+        *state.slots.write() = vec![Arc::clone(&single_slot)];
+        {
+            let mut task = state.task.write();
+            task.max_connections = 1;
+            task.downloaded_bytes = total_done_bytes;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.downloaded_bytes = total_done_bytes;
+            }
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+
+        let client = self.network.client_for_url(&base_url)?;
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
         let mut local_cancel = cancel_rx.clone();
         let mut net_rx = self.network.subscribe_network_changes();
         let mut req_num: u32 = 0;
         let mut consecutive_stream_errs: u32 = 0;
 
-        while offset < total_bytes {
-            if self.is_task_cancelled_or_terminal(state, &local_cancel) {
-                single_slot.set_status(SegmentStatus::Idle);
-                return Ok(GvsAttemptOutcome::Cancelled);
+        for chunk_idx in 0..num_chunks {
+            if completed_map[chunk_idx] {
+                continue;
             }
+            let chunk_start = (chunk_idx as u64).saturating_mul(chunk_size);
             let chunk_end = (total_bytes - 1)
-                .min(offset.saturating_add(chunk_size).saturating_sub(1));
-            single_slot.cursor_byte.store(offset, Ordering::Release);
-            single_slot.end_byte.store(chunk_end, Ordering::Release);
-            single_slot.set_status(SegmentStatus::Connecting);
+                .min(chunk_start.saturating_add(chunk_size).saturating_sub(1));
+            // Resume mid-chunk cleanly if sequential offset already wrote part of this first missing chunk
+            let mut offset = if precompleted_chunks.is_none()
+                && *contiguous_offset > chunk_start
+                && *contiguous_offset <= chunk_end
+            {
+                *contiguous_offset
+            } else {
+                chunk_start
+            };
 
-            req_num = req_num.saturating_add(1);
-            let req_url = set_gvs_range_rn_query(&base_url, offset, chunk_end, req_num);
-            let headers =
-                self.build_effective_headers(&req_url, settings, active_headers, None);
-
-            let mut attempt: u32 = 0;
-            loop {
+            while offset <= chunk_end {
                 if self.is_task_cancelled_or_terminal(state, &local_cancel) {
                     single_slot.set_status(SegmentStatus::Idle);
                     return Ok(GvsAttemptOutcome::Cancelled);
                 }
-                match client.get(&req_url).headers(headers.clone()).send().await {
-                    Ok(resp) => {
-                        let code = resp.status();
-                        if code == StatusCode::FORBIDDEN {
-                            warn!(
-                                "GVS sequential &range={}-{}&rn={}&rbuf=0 returned HTTP 403 (offset={}/{})",
-                                offset, chunk_end, req_num, offset, total_bytes
-                            );
-                            return Ok(GvsAttemptOutcome::Forbidden403);
-                        }
-                        if code.is_success() {
-                            single_slot.set_status(SegmentStatus::Active);
-                            let prev_offset = offset;
-                            let mut stream = resp.bytes_stream();
-                            write_buf.clear();
-                            let mut stream_err: Option<EngineError> = None;
+                single_slot.cursor_byte.store(offset, Ordering::Release);
+                single_slot.end_byte.store(chunk_end, Ordering::Release);
+                single_slot.set_status(SegmentStatus::Connecting);
 
-                            loop {
-                                if self.is_task_cancelled_or_terminal(state, &local_cancel) {
-                                    if !write_buf.is_empty() {
-                                        let allowed =
-                                            total_bytes.saturating_sub(offset).min(write_buf.len() as u64)
-                                                as usize;
-                                        if allowed > 0 && file.pwrite_all(offset, &write_buf[..allowed]).is_ok() {
-                                            offset = offset.saturating_add(allowed as u64).min(total_bytes);
-                                            single_slot.cursor_byte.store(offset, Ordering::Release);
-                                            single_slot.downloaded_bytes.store(offset, Ordering::Release);
-                                            single_slot.cumulative_written_bytes.store(offset, Ordering::Release);
-                                            state.total_downloaded.store(offset, Ordering::Release);
+                req_num = req_num.saturating_add(1);
+                let req_url = set_gvs_range_rn_query(&base_url, offset, chunk_end, req_num);
+                let headers =
+                    self.build_effective_headers(&req_url, settings, active_headers, None);
+
+                let mut attempt: u32 = 0;
+                loop {
+                    if self.is_task_cancelled_or_terminal(state, &local_cancel) {
+                        single_slot.set_status(SegmentStatus::Idle);
+                        return Ok(GvsAttemptOutcome::Cancelled);
+                    }
+                    match client.get(&req_url).headers(headers.clone()).send().await {
+                        Ok(resp) => {
+                            let code = resp.status();
+                            if code == StatusCode::FORBIDDEN {
+                                warn!(
+                                    "GVS sequential &range={}-{}&rn={}&rbuf=0 returned HTTP 403 (offset={}/{})",
+                                    offset, chunk_end, req_num, offset, total_bytes
+                                );
+                                return Ok(GvsAttemptOutcome::Forbidden403);
+                            }
+                            if code.is_success() {
+                                single_slot.set_status(SegmentStatus::Active);
+                                let prev_offset = offset;
+                                let mut stream = resp.bytes_stream();
+                                write_buf.clear();
+                                let mut stream_err: Option<EngineError> = None;
+
+                                loop {
+                                    if self.is_task_cancelled_or_terminal(state, &local_cancel) {
+                                        if !write_buf.is_empty() {
+                                            let remain = (chunk_end + 1).saturating_sub(offset);
+                                            let allowed = (write_buf.len() as u64).min(remain) as usize;
+                                            if allowed > 0
+                                                && file.pwrite_all(offset, &write_buf[..allowed]).is_ok()
+                                            {
+                                                let wlen = allowed as u64;
+                                                offset = offset.saturating_add(wlen);
+                                                total_done_bytes =
+                                                    total_done_bytes.saturating_add(wlen).min(total_bytes);
+                                                if chunk_idx == 0
+                                                    || completed_map[..chunk_idx].iter().all(|&b| b)
+                                                {
+                                                    *contiguous_offset = offset.min(total_bytes);
+                                                }
+                                                single_slot.cursor_byte.store(offset, Ordering::Release);
+                                                single_slot.downloaded_bytes.store(total_done_bytes, Ordering::Release);
+                                                single_slot.cumulative_written_bytes.store(total_done_bytes, Ordering::Release);
+                                                state.total_downloaded.store(total_done_bytes, Ordering::Release);
+                                            }
+                                            write_buf.clear();
                                         }
-                                        write_buf.clear();
-                                    }
-                                    single_slot.set_status(SegmentStatus::Idle);
-                                    return Ok(GvsAttemptOutcome::Cancelled);
-                                }
-
-                                let next_item = tokio::select! {
-                                    biased;
-                                    _ = local_cancel.changed() => {
                                         single_slot.set_status(SegmentStatus::Idle);
                                         return Ok(GvsAttemptOutcome::Cancelled);
                                     }
-                                    item = tokio::time::timeout(Duration::from_secs(20), stream.next()) => item,
-                                };
 
-                                match next_item {
-                                    Ok(Some(Ok(bytes))) => {
-                                        if bytes.is_empty() {
-                                            continue;
+                                    let next_item = tokio::select! {
+                                        biased;
+                                        _ = local_cancel.changed() => {
+                                            single_slot.set_status(SegmentStatus::Idle);
+                                            return Ok(GvsAttemptOutcome::Cancelled);
                                         }
-                                        let max_can_accept = total_bytes
-                                            .saturating_sub(offset)
-                                            .saturating_sub(write_buf.len() as u64);
-                                        if max_can_accept == 0 {
+                                        item = tokio::time::timeout(Duration::from_secs(20), stream.next()) => item,
+                                    };
+
+                                    match next_item {
+                                        Ok(Some(Ok(bytes))) => {
+                                            if bytes.is_empty() {
+                                                continue;
+                                            }
+                                            let max_can_accept = (chunk_end + 1)
+                                                .saturating_sub(offset)
+                                                .saturating_sub(write_buf.len() as u64);
+                                            if max_can_accept == 0 {
+                                                break;
+                                            }
+                                            let take = (bytes.len() as u64).min(max_can_accept) as usize;
+                                            write_buf.extend_from_slice(&bytes[..take]);
+                                            if write_buf.len() >= WRITE_COALESCE_BYTES {
+                                                let wlen = write_buf.len() as u64;
+                                                file.pwrite_all(offset, &write_buf)?;
+                                                let written_off = offset;
+                                                offset = offset.saturating_add(wlen);
+                                                total_done_bytes =
+                                                    total_done_bytes.saturating_add(wlen).min(total_bytes);
+                                                if chunk_idx == 0
+                                                    || completed_map[..chunk_idx].iter().all(|&b| b)
+                                                {
+                                                    *contiguous_offset = offset.min(total_bytes);
+                                                }
+                                                single_slot.cursor_byte.store(offset, Ordering::Release);
+                                                single_slot.downloaded_bytes.store(total_done_bytes, Ordering::Release);
+                                                single_slot
+                                                    .cumulative_written_bytes
+                                                    .store(total_done_bytes, Ordering::Release);
+                                                state.total_downloaded.store(total_done_bytes, Ordering::Release);
+                                                crate::bump_state_version();
+                                                let _ = integrity.on_bytes_written(
+                                                    file,
+                                                    written_off,
+                                                    wlen,
+                                                    &base_url,
+                                                );
+                                                write_buf.clear();
+                                            }
+                                            if offset.saturating_add(write_buf.len() as u64)
+                                                > chunk_end
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Ok(Some(Err(err))) => {
+                                            stream_err = Some(EngineError::Http(err));
                                             break;
                                         }
-                                        let take = (bytes.len() as u64).min(max_can_accept) as usize;
-                                        write_buf.extend_from_slice(&bytes[..take]);
-                                        if write_buf.len() >= WRITE_COALESCE_BYTES {
-                                            let wlen = write_buf.len() as u64;
-                                            file.pwrite_all(offset, &write_buf)?;
-                                            let written_off = offset;
-                                            offset = offset.saturating_add(wlen).min(total_bytes);
-                                            single_slot.cursor_byte.store(offset, Ordering::Release);
-                                            single_slot.downloaded_bytes.store(offset, Ordering::Release);
-                                            single_slot
-                                                .cumulative_written_bytes
-                                                .store(offset, Ordering::Release);
-                                            state.total_downloaded.store(offset, Ordering::Release);
-                                            crate::bump_state_version();
-                                            let _ = integrity.on_bytes_written(
-                                                file,
-                                                written_off,
-                                                wlen,
-                                                &base_url,
-                                            );
-                                            write_buf.clear();
+                                        Ok(None) => break,
+                                        Err(_) => {
+                                            stream_err = Some(EngineError::InvalidState(
+                                                "GVS sequential chunk read stalled (>20s)".into(),
+                                            ));
+                                            break;
                                         }
-                                        if offset.saturating_add(write_buf.len() as u64)
-                                            > chunk_end
+                                    }
+                                }
+
+                                // Flush remaining coalesced bytes strictly at `offset`
+                                if !write_buf.is_empty() {
+                                    let remain = (chunk_end + 1).saturating_sub(offset);
+                                    let allowed = (write_buf.len() as u64).min(remain) as usize;
+                                    if allowed > 0 {
+                                        file.pwrite_all(offset, &write_buf[..allowed])?;
+                                        let written_off = offset;
+                                        let wlen = allowed as u64;
+                                        offset = offset.saturating_add(wlen);
+                                        total_done_bytes =
+                                            total_done_bytes.saturating_add(wlen).min(total_bytes);
+                                        if chunk_idx == 0
+                                            || completed_map[..chunk_idx].iter().all(|&b| b)
                                         {
-                                            break;
+                                            *contiguous_offset = offset.min(total_bytes);
                                         }
+                                        single_slot.cursor_byte.store(offset, Ordering::Release);
+                                        single_slot.downloaded_bytes.store(total_done_bytes, Ordering::Release);
+                                        single_slot
+                                            .cumulative_written_bytes
+                                            .store(total_done_bytes, Ordering::Release);
+                                        state.total_downloaded.store(total_done_bytes, Ordering::Release);
+                                        crate::bump_state_version();
+                                        let _ = integrity.on_bytes_written(
+                                            file,
+                                            written_off,
+                                            wlen,
+                                            &base_url,
+                                        );
                                     }
-                                    Ok(Some(Err(err))) => {
-                                        stream_err = Some(EngineError::Http(err));
-                                        break;
-                                    }
-                                    Ok(None) => break,
-                                    Err(_) => {
-                                        stream_err = Some(EngineError::InvalidState(
-                                            "GVS sequential chunk read stalled (>20s)".into(),
-                                        ));
-                                        break;
-                                    }
+                                    write_buf.clear();
                                 }
-                            }
 
-                            // Flush remaining coalesced bytes strictly at `offset`
-                            if !write_buf.is_empty() {
-                                let allowed = total_bytes
-                                    .saturating_sub(offset)
-                                    .min(write_buf.len() as u64)
-                                    as usize;
-                                if allowed > 0 {
-                                    file.pwrite_all(offset, &write_buf[..allowed])?;
-                                    let written_off = offset;
-                                    let wlen = allowed as u64;
-                                    offset = offset.saturating_add(wlen).min(total_bytes);
-                                    single_slot.cursor_byte.store(offset, Ordering::Release);
-                                    single_slot.downloaded_bytes.store(offset, Ordering::Release);
-                                    single_slot
-                                        .cumulative_written_bytes
-                                        .store(offset, Ordering::Release);
-                                    state.total_downloaded.store(offset, Ordering::Release);
-                                    crate::bump_state_version();
-                                    let _ = integrity.on_bytes_written(
-                                        file,
-                                        written_off,
-                                        wlen,
-                                        &base_url,
-                                    );
+                                if let Some(err) = stream_err {
+                                    if offset > prev_offset {
+                                        consecutive_stream_errs = 1;
+                                    } else {
+                                        consecutive_stream_errs += 1;
+                                    }
+                                    single_slot.retry_count.fetch_add(1, Ordering::AcqRel);
+                                    single_slot.set_status(SegmentStatus::Retrying);
+                                    if consecutive_stream_errs > 4 {
+                                        return Err(err);
+                                    }
+                                    let backoff =
+                                        (250u64 << consecutive_stream_errs.min(5)).min(8_000);
+                                    tokio::select! {
+                                        _ = local_cancel.changed() => {
+                                            single_slot.set_status(SegmentStatus::Idle);
+                                            return Ok(GvsAttemptOutcome::Cancelled);
+                                        }
+                                        _ = net_rx.changed() => {
+                                            if self.is_task_cancelled_or_terminal(state, &local_cancel) {
+                                                single_slot.set_status(SegmentStatus::Idle);
+                                                return Ok(GvsAttemptOutcome::Cancelled);
+                                            }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                                    }
+                                    break;
                                 }
-                                write_buf.clear();
-                            }
 
-                            if let Some(err) = stream_err {
-                                if offset > prev_offset {
-                                    consecutive_stream_errs = 1;
-                                } else {
-                                    consecutive_stream_errs += 1;
+                                if offset == prev_offset {
+                                    return Ok(GvsAttemptOutcome::Forbidden403);
                                 }
-                                single_slot.retry_count.fetch_add(1, Ordering::AcqRel);
-                                single_slot.set_status(SegmentStatus::Retrying);
-                                if consecutive_stream_errs > 4 {
-                                    return Err(err);
+                                consecutive_stream_errs = 0;
+                                break;
+                            } else if code.is_server_error()
+                                || code == StatusCode::TOO_MANY_REQUESTS
+                                || code == StatusCode::REQUEST_TIMEOUT
+                            {
+                                attempt += 1;
+                                if attempt > 5 {
+                                    return Err(EngineError::InvalidState(format!(
+                                        "GVS sequential ranged transient HTTP {}",
+                                        code.as_u16()
+                                    )));
                                 }
-                                let backoff =
-                                    (250u64 << consecutive_stream_errs.min(5)).min(8_000);
+                                let backoff = (300u64 << attempt.min(5)).min(8_000);
                                 tokio::select! {
                                     _ = local_cancel.changed() => {
                                         single_slot.set_status(SegmentStatus::Idle);
@@ -3070,24 +3688,14 @@ impl SegmentEngine {
                                     }
                                     _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                                 }
-                                break;
-                            }
-
-                            if offset == prev_offset {
+                            } else {
                                 return Ok(GvsAttemptOutcome::Forbidden403);
                             }
-                            consecutive_stream_errs = 0;
-                            break;
-                        } else if code.is_server_error()
-                            || code == StatusCode::TOO_MANY_REQUESTS
-                            || code == StatusCode::REQUEST_TIMEOUT
-                        {
+                        }
+                        Err(err) => {
                             attempt += 1;
                             if attempt > 5 {
-                                return Err(EngineError::InvalidState(format!(
-                                    "GVS sequential ranged transient HTTP {}",
-                                    code.as_u16()
-                                )));
+                                return Err(EngineError::Http(err));
                             }
                             let backoff = (300u64 << attempt.min(5)).min(8_000);
                             tokio::select! {
@@ -3103,171 +3711,28 @@ impl SegmentEngine {
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                             }
-                        } else {
-                            return Ok(GvsAttemptOutcome::Forbidden403);
-                        }
-                    }
-                    Err(err) => {
-                        attempt += 1;
-                        if attempt > 5 {
-                            return Err(EngineError::Http(err));
-                        }
-                        let backoff = (300u64 << attempt.min(5)).min(8_000);
-                        tokio::select! {
-                            _ = local_cancel.changed() => {
-                                single_slot.set_status(SegmentStatus::Idle);
-                                return Ok(GvsAttemptOutcome::Cancelled);
-                            }
-                            _ = net_rx.changed() => {
-                                if self.is_task_cancelled_or_terminal(state, &local_cancel) {
-                                    single_slot.set_status(SegmentStatus::Idle);
-                                    return Ok(GvsAttemptOutcome::Cancelled);
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                         }
                     }
                 }
             }
+
+            completed_map[chunk_idx] = true;
+            let mut contig = 0usize;
+            while contig < num_chunks && completed_map[contig] {
+                contig += 1;
+            }
+            *contiguous_offset = (contig as u64)
+                .saturating_mul(chunk_size)
+                .min(total_bytes);
         }
 
+        *contiguous_offset = total_bytes;
         state.total_downloaded.store(total_bytes, Ordering::Release);
         single_slot.cursor_byte.store(total_bytes, Ordering::Release);
         single_slot
             .downloaded_bytes
             .store(total_bytes, Ordering::Release);
         single_slot.end_byte.store(total_bytes - 1, Ordering::Release);
-        single_slot.speed_bps.store(0, Ordering::Release);
-        single_slot.set_status(SegmentStatus::Completed);
-        Ok(GvsAttemptOutcome::Done)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_gvs_level2_plain_full_get(
-        &self,
-        state: &Arc<TaskState>,
-        file: &Arc<NativeFileHandle>,
-        integrity: &Arc<IntegrityEngine>,
-        active_url: &str,
-        active_headers: &HashMap<String, String>,
-        current_total: &mut u64,
-        settings: &AppSettings,
-        cancel_rx: &watch::Receiver<bool>,
-    ) -> Result<GvsAttemptOutcome, EngineError> {
-        let mut local_cancel = cancel_rx.clone();
-        if self.is_task_cancelled_or_terminal(state, &local_cancel) {
-            return Ok(GvsAttemptOutcome::Cancelled);
-        }
-
-        let mut base_url = strip_gvs_transient_params(active_url);
-        let mut effective_custom_headers = active_headers.clone();
-        if !is_mobile_googlevideo_url(&base_url) && !base_url.contains("pot=") {
-            let known_vid = state.source_video_id.read().clone();
-            if let Some((pot, session_hdrs)) = self
-                .media_fetcher
-                .get_webview_session_pot(known_vid.as_deref(), Some(&base_url))
-            {
-                base_url = append_pot_if_missing(&base_url, Some(&pot));
-                for (k, v) in session_hdrs {
-                    effective_custom_headers.entry(k).or_insert(v);
-                }
-                effective_custom_headers =
-                    sanitize_youtube_stream_headers(&base_url, &effective_custom_headers);
-            }
-        }
-        let client = self.network.client_for_url(&base_url)?;
-        let headers =
-            self.build_effective_headers(&base_url, settings, &effective_custom_headers, None);
-
-        let resp = match client.get(&base_url).headers(headers).send().await {
-            Ok(r) => r,
-            Err(err) => {
-                warn!("GVS plain full-stream GET transport error ({}); handing off", err);
-                return Ok(GvsAttemptOutcome::Forbidden403);
-            }
-        };
-
-        let code = resp.status();
-        if code == StatusCode::FORBIDDEN || !code.is_success() {
-            warn!(
-                "GVS plain full-stream GET returned HTTP {} for {}",
-                code.as_u16(),
-                base_url
-            );
-            return Ok(GvsAttemptOutcome::Forbidden403);
-        }
-
-        if let Some(cl) = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-        {
-            *current_total = cl;
-            state.estimated_total_bytes.store(cl, Ordering::Relaxed);
-            let mut task = state.task.write();
-            task.total_bytes = cl;
-            task.supports_range = false;
-            task.max_connections = 1;
-            if let Some(first_file) = task.files.first_mut() {
-                first_file.size_bytes = cl;
-            }
-            let _ = self.storage.update_existing_task(&task);
-        }
-
-        // Truncate staging file cleanly before writing from byte 0
-        truncate_staging_file(file.path());
-        let end_inclusive = if *current_total > 0 {
-            *current_total - 1
-        } else {
-            u64::MAX
-        };
-        let single_slot = Arc::new(WorkerSlot::new(0, 0, end_inclusive));
-        single_slot.set_status(SegmentStatus::Active);
-        state.total_downloaded.store(0, Ordering::Release);
-        *state.slots.write() = vec![Arc::clone(&single_slot)];
-        crate::bump_state_version();
-
-        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
-        let pump_res = self
-            .pump_response_stream(
-                state,
-                file,
-                &single_slot,
-                integrity,
-                &base_url,
-                resp,
-                end_inclusive,
-                &mut write_buf,
-                &mut local_cancel,
-            )
-            .await;
-
-        if self.is_task_cancelled_or_terminal(state, &local_cancel) {
-            single_slot.set_status(SegmentStatus::Idle);
-            return Ok(GvsAttemptOutcome::Cancelled);
-        }
-
-        let written = single_slot.cursor_byte.load(Ordering::Acquire);
-        let clamped_written = if *current_total > 0 {
-            written.min(*current_total)
-        } else {
-            written
-        };
-        state
-            .total_downloaded
-            .store(clamped_written, Ordering::Release);
-        if pump_res.is_err() || (*current_total > 0 && clamped_written < *current_total) {
-            warn!(
-                "GVS plain full-stream GET ended early at {}/{} bytes ({:?}); handing off to sequential ranged resume",
-                clamped_written,
-                *current_total,
-                pump_res.err()
-            );
-            return Ok(GvsAttemptOutcome::Forbidden403);
-        }
-
         single_slot.speed_bps.store(0, Ordering::Release);
         single_slot.set_status(SegmentStatus::Completed);
         Ok(GvsAttemptOutcome::Done)

@@ -493,6 +493,40 @@ impl NetworkManager {
         build_fresh_single_socket_client(None)
     }
 
+    /// Builds a fresh, zero-cookie, unpooled HTTP/2 ALPN client for clean InnerTube
+    /// `ANDROID_VR` `visitor_id` + `player` recovery without reusing any stale connection state.
+    pub fn fresh_zero_cookie_client(&self, url_str: &str) -> Result<Client, NetworkError> {
+        let onion = is_onion_url(url_str);
+        let mut builder = Client::builder()
+            .use_rustls_tls()
+            .http2_adaptive_window(true)
+            .pool_max_idle_per_host(0)
+            .pool_idle_timeout(None::<Duration>)
+            .tcp_nodelay(true)
+            .gzip(true)
+            .brotli(true)
+            .redirect(reqwest::redirect::Policy::limited(12));
+
+        if self.orbot_enabled.load(Ordering::Acquire) {
+            let (host, port) = {
+                let state = self.orbot_state.read();
+                (state.host.clone(), state.port)
+            };
+            let proxy_uri = format!("socks5h://{host}:{port}");
+            let proxy = Proxy::all(&proxy_uri)
+                .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
+            builder = builder
+                .proxy(proxy)
+                .connect_timeout(Duration::from_secs(40));
+        } else if onion {
+            return Err(NetworkError::OnionRequiresOrbot);
+        } else {
+            builder = builder.connect_timeout(Duration::from_secs(15));
+        }
+
+        Ok(builder.build()?)
+    }
+
     pub fn build_request_headers(
         &self,
         url_str: &str,

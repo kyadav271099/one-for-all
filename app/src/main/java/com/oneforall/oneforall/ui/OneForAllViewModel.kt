@@ -17,6 +17,7 @@ import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -68,8 +69,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
 
-  // Deduplicates background Android MediaMuxer jobs for Rust pending_mux tasks
+  // Deduplicates background Android MediaMuxer jobs for Rust pending_mux tasks and guarantees
+  // failed/completed muxes are never re-triggered automatically on snapshot polling ticks.
   private val activeMuxTaskIds = ConcurrentHashMap.newKeySet<String>()
+  private val terminalMuxTaskIds = ConcurrentHashMap.newKeySet<String>()
 
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
   private var browserTabManager: BrowserTabManager? = null
@@ -196,8 +199,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun triggerPendingMuxTasksIfAny(tasks: List<DownloadTaskDto>) {
     for (task in tasks) {
+      if (
+        task.status.equals("failed", ignoreCase = true) ||
+          task.status.equals("completed", ignoreCase = true)
+      ) {
+        continue
+      }
       val pending = task.pendingMux ?: continue
-      if (pending.status != "pending") continue
+      if (!pending.status.equals("pending", ignoreCase = true)) continue
+      if (terminalMuxTaskIds.contains(task.id)) continue
       if (!activeMuxTaskIds.add(task.id)) continue
 
       viewModelScope.launch(Dispatchers.IO) {
@@ -206,7 +216,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             TAG,
             "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}",
           )
-          val outcome = AndroidMediaMuxerBridge.muxPendingTask(pending)
+          val outcome =
+            AndroidMediaMuxerBridge.muxPendingTask(
+              context = getApplication<Application>(),
+              pending = pending,
+            )
+          terminalMuxTaskIds.add(task.id)
           NativeRustBridge.safeCompleteMux(
             taskId = task.id,
             outputPath = outcome.outputPath,
@@ -214,7 +229,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             errorMsg = outcome.errorMessage.orEmpty(),
           )
           if (outcome.ok) {
-            publishToast("Merged video & audio: ${task.name}")
+            val finalDisplayName = File(outcome.outputPath).name.ifBlank { task.name }
+            publishToast("Merged video & audio: $finalDisplayName")
           } else {
             val errMsg = outcome.errorMessage ?: "Failed to merge adaptive video and audio"
             Log.e(TAG, "Mux failed for task ${task.id}: $errMsg")
@@ -368,6 +384,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun pauseOrResume(taskId: String) {
+    terminalMuxTaskIds.remove(taskId)
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safePauseResume(taskId)
       fetchAndPublishSnapshot(syncService = true)
@@ -376,6 +393,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun pauseOrResumeTasks(taskIds: Collection<String>) {
     if (taskIds.isEmpty()) return
+    taskIds.forEach { terminalMuxTaskIds.remove(it) }
     viewModelScope.launch(Dispatchers.IO) {
       taskIds.forEach { id -> NativeRustBridge.safePauseResume(id) }
       fetchAndPublishSnapshot(syncService = true)
@@ -384,6 +402,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun deleteTasks(taskIds: Collection<String>, deleteFiles: Boolean) {
     if (taskIds.isEmpty()) return
+    taskIds.forEach { terminalMuxTaskIds.remove(it) }
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeDeleteTasks(taskIds.toList(), deleteFiles)
       fetchAndPublishSnapshot(syncService = true)
@@ -393,6 +412,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateTaskUrl(taskId: String, newUrl: String, cookie: String?, referer: String?) {
     val cleanUrl = newUrl.trim()
     if (cleanUrl.isEmpty()) return
+    terminalMuxTaskIds.remove(taskId)
     val headers = buildMap {
       cookie?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
       referer?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Referer", it) }

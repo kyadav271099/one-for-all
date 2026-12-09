@@ -789,6 +789,7 @@ pub fn build_ed2k_task(uri: &Ed2kUri, download_dir: &str, max_connections: u8) -
         parent_task_id: None,
         child_task_id: None,
         storage_path: None,
+        youtube_video_id: None,
     }
 }
 

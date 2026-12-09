@@ -1,9 +1,11 @@
 package com.oneforall.oneforall.nativebridge
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
@@ -17,10 +19,18 @@ import java.util.Locale
  * muxing of adaptive YouTube video + audio tracks when Rust marks a task `pending_mux`
  * (and no standalone `ffmpeg` binary is bundled).
  *
- * Resource-safety invariant:
+ * Container & resource-safety invariants:
+ * - Automatically selects [MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM] (`.webm`) for VP8/VP9/Opus/
+ *   Vorbis tracks and [MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4] (`.mp4`) for AVC/AV1/HEVC/AAC
+ *   tracks, normalizing the final output filename extension accordingly.
  * - Every [ParcelFileDescriptor], [MediaExtractor], and [MediaMuxer] is deterministically closed /
  *   released inside `.use {}` and `try/finally` blocks so Android `CloseGuard` never logs
  *   `W System: A resource failed to call release.`.
+ * - Staging `.video.part` / `.audio.part` files are deleted inside `finally` ONLY after
+ *   `muxer.stop()`, `muxer.release()`, and atomic output commit succeed; they are preserved if
+ *   muxing throws so failures remain diagnosable.
+ * - Triggers [MediaScannerConnection.scanFile] on the final output file so it appears immediately
+ *   in Android Gallery / Files.
  * - Must always be invoked from `Dispatchers.IO`, never on the main thread.
  */
 object AndroidMediaMuxerBridge {
@@ -33,10 +43,16 @@ object AndroidMediaMuxerBridge {
     val errorMessage: String? = null,
   )
 
-  fun muxPendingTask(pending: PendingMuxDto): MuxOutcome {
+  private data class MuxContainerSpec(
+    val outputFormat: Int,
+    val extension: String,
+    val mimeType: String,
+  )
+
+  fun muxPendingTask(context: Context, pending: PendingMuxDto): MuxOutcome {
     val videoFile = File(pending.videoPath)
     val audioFile = File(pending.audioPath)
-    val outputFile = File(pending.outputPath)
+    val requestedOutputFile = File(pending.outputPath)
 
     if (!videoFile.isFile || !audioFile.isFile) {
       return MuxOutcome(
@@ -46,16 +62,12 @@ object AndroidMediaMuxerBridge {
       )
     }
 
-    outputFile.parentFile?.mkdirs()
-    val tmpOutput = File(outputFile.parentFile, "${outputFile.name}.muxing.tmp")
-    if (tmpOutput.exists()) {
-      tmpOutput.delete()
-    }
-
     var videoExtractor: MediaExtractor? = null
     var audioExtractor: MediaExtractor? = null
     var muxer: MediaMuxer? = null
     var muxerStarted = false
+    var muxCommittedSuccessfully = false
+    var tmpOutput: File? = null
 
     return try {
       val vExtractor = MediaExtractor()
@@ -85,15 +97,24 @@ object AndroidMediaMuxerBridge {
             errorMessage = "No audio track found in adaptive stream",
           )
 
-      val outputFormat = resolveMuxerOutputFormat(outputFile.name, videoFormat, audioFormat)
-      val activeMuxer =
-        ParcelFileDescriptor.open(
-            tmpOutput,
-            ParcelFileDescriptor.MODE_READ_WRITE or
-              ParcelFileDescriptor.MODE_CREATE or
-              ParcelFileDescriptor.MODE_TRUNCATE,
-          )
-          .use { outPfd -> MediaMuxer(outPfd.fileDescriptor, outputFormat) }
+      val vMime = videoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+      val aMime = audioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+      val containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
+      val finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+
+      finalOutputFile.parentFile?.mkdirs()
+      val stagingTmp = File(finalOutputFile.parentFile, "${finalOutputFile.name}.muxing.tmp")
+      if (stagingTmp.exists()) {
+        stagingTmp.delete()
+      }
+      tmpOutput = stagingTmp
+
+      Log.i(
+        TAG,
+        "Muxing adaptive tracks (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${finalOutputFile.absolutePath}",
+      )
+
+      val activeMuxer = MediaMuxer(stagingTmp.absolutePath, containerSpec.outputFormat)
       muxer = activeMuxer
 
       val muxVideoTrack = activeMuxer.addTrack(videoFormat)
@@ -115,28 +136,36 @@ object AndroidMediaMuxerBridge {
       activeMuxer.release()
       muxer = null
 
-      if (outputFile.exists()) {
-        outputFile.delete()
+      if (finalOutputFile.exists()) {
+        finalOutputFile.delete()
       }
-      if (!tmpOutput.renameTo(outputFile)) {
-        FileInputStream(tmpOutput).use { input ->
-          FileOutputStream(outputFile).use { output ->
+      if (!stagingTmp.renameTo(finalOutputFile)) {
+        FileInputStream(stagingTmp).use { input ->
+          FileOutputStream(finalOutputFile).use { output ->
             input.copyTo(output, bufferSize = 256 * 1024)
             output.fd.sync()
           }
         }
-        tmpOutput.delete()
+        stagingTmp.delete()
+      }
+      muxCommittedSuccessfully = true
+
+      runCatching {
+        MediaScannerConnection.scanFile(
+          context.applicationContext,
+          arrayOf(finalOutputFile.absolutePath),
+          arrayOf(containerSpec.mimeType),
+          null,
+        )
+      }.onFailure { scanErr ->
+        Log.w(TAG, "MediaScanner scanFile warning for ${finalOutputFile.absolutePath}: ${scanErr.message}")
       }
 
-      // Clean up temporary elementary streams after atomic output commit
-      runCatching { videoFile.delete() }
-      runCatching { audioFile.delete() }
-
-      Log.i(TAG, "Muxed adaptive tracks cleanly -> ${outputFile.absolutePath}")
-      MuxOutcome(ok = true, outputPath = outputFile.absolutePath)
+      Log.i(TAG, "Muxed adaptive tracks cleanly -> ${finalOutputFile.absolutePath}")
+      MuxOutcome(ok = true, outputPath = finalOutputFile.absolutePath)
     } catch (err: Throwable) {
       Log.e(TAG, "Android MediaMuxer failed for ${pending.outputPath}: ${err.message}", err)
-      runCatching { tmpOutput.delete() }
+      runCatching { tmpOutput?.delete() }
       MuxOutcome(
         ok = false,
         outputPath = pending.outputPath,
@@ -158,6 +187,12 @@ object AndroidMediaMuxerBridge {
       if (remainingAudio != null) {
         runCatching { remainingAudio.release() }
       }
+      // Delete staging elementary streams ONLY after muxer.stop(), muxer.release(), and atomic
+      // output commit all succeeded; preserve them on failure for diagnostics.
+      if (muxCommittedSuccessfully) {
+        runCatching { videoFile.delete() }
+        runCatching { audioFile.delete() }
+      }
     }
   }
 
@@ -176,25 +211,74 @@ object AndroidMediaMuxerBridge {
     return null
   }
 
-  private fun resolveMuxerOutputFormat(
+  private fun resolveMuxContainerSpec(
     outputFileName: String,
-    videoFormat: MediaFormat,
-    audioFormat: MediaFormat,
-  ): Int {
+    vMime: String,
+    aMime: String,
+  ): MuxContainerSpec {
     val lowerName = outputFileName.lowercase(Locale.US)
-    val vMime = videoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-    val aMime = audioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-    val isWebm =
-      lowerName.endsWith(".webm") ||
-        vMime.contains("vp8") ||
+    val isWebmVideo =
+      vMime == "video/x-vnd.on2.vp9" ||
+        vMime == "video/x-vnd.on2.vp8" ||
         vMime.contains("vp9") ||
+        vMime.contains("vp8")
+    val isWebmAudio =
+      aMime == "audio/opus" ||
+        aMime == "audio/vorbis" ||
         aMime.contains("opus") ||
         aMime.contains("vorbis")
-    return if (isWebm) {
-      MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+    val isMp4ExclusiveVideo =
+      vMime == "video/avc" ||
+        vMime == "video/hevc" ||
+        vMime == "video/av01" ||
+        vMime.contains("av01") ||
+        vMime.contains("avc") ||
+        vMime.contains("hevc")
+    val isMp4ExclusiveAudio =
+      aMime == "audio/mp4a-latm" ||
+        aMime.contains("mp4a") ||
+        aMime.contains("aac")
+
+    val useWebm =
+      isWebmVideo ||
+        isWebmAudio ||
+        (lowerName.endsWith(".webm") && !isMp4ExclusiveVideo && !isMp4ExclusiveAudio)
+
+    return if (useWebm) {
+      MuxContainerSpec(
+        outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM,
+        extension = "webm",
+        mimeType = "video/webm",
+      )
     } else {
-      MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+      MuxContainerSpec(
+        outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+        extension = "mp4",
+        mimeType = "video/mp4",
+      )
     }
+  }
+
+  private fun resolveNormalizedOutputFile(requestedFile: File, targetExt: String): File {
+    val suffix = ".$targetExt"
+    if (requestedFile.name.endsWith(suffix, ignoreCase = true)) {
+      return requestedFile
+    }
+    val parent = requestedFile.parentFile
+    val baseStem =
+      requestedFile.name.substringBeforeLast('.', missingDelimiterValue = requestedFile.name)
+        .ifBlank { "video" }
+    val primary = File(parent, "$baseStem$suffix")
+    if (!primary.exists()) {
+      return primary
+    }
+    for (idx in 1..999) {
+      val candidate = File(parent, "$baseStem ($idx)$suffix")
+      if (!candidate.exists()) {
+        return candidate
+      }
+    }
+    return File(parent, "${baseStem}_${System.currentTimeMillis()}$suffix")
   }
 
   private fun copyTrackSamples(

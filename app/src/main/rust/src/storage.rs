@@ -915,13 +915,13 @@ const SQL_UPSERT_DOWNLOAD_TASK: &str = "INSERT INTO download_tasks (
     supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
     computed_checksums_json, piece_manifest_json, files_json, error_message,
     integrity_json, post_checksum_report_json, pending_mux_json,
-    internal_hidden, parent_task_id, child_task_id, storage_path
+    internal_hidden, parent_task_id, child_task_id, storage_path, youtube_video_id
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12, ?13,
     ?14, ?15, ?16, ?17,
     ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-    ?25, ?26, ?27, ?28
+    ?25, ?26, ?27, ?28, ?29
 )
 ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
@@ -949,7 +949,8 @@ ON CONFLICT(id) DO UPDATE SET
     internal_hidden = excluded.internal_hidden,
     parent_task_id = excluded.parent_task_id,
     child_task_id = excluded.child_task_id,
-    storage_path = excluded.storage_path";
+    storage_path = excluded.storage_path,
+    youtube_video_id = COALESCE(excluded.youtube_video_id, download_tasks.youtube_video_id)";
 
 const SQL_UPSERT_SEGMENT: &str = "INSERT INTO download_segments (
     task_id, connection_index, start_byte, end_byte, downloaded_bytes,
@@ -1101,6 +1102,19 @@ impl StorageDb {
         );
         let _ = conn.execute(
             "ALTER TABLE download_tasks ADD COLUMN storage_path TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE download_tasks ADD COLUMN youtube_video_id TEXT",
+            [],
+        );
+
+        // On process startup, cleanly pause any leftover active tasks from a previous killed
+        // process so they can never auto-resurrect in the background or stay stuck "downloading".
+        let _ = conn.execute(
+            "UPDATE download_tasks
+             SET status = '\"paused\"', speed_bps = 0
+             WHERE status IN ('\"downloading\"', '\"verifying\"')",
             [],
         );
 
@@ -1344,6 +1358,7 @@ impl StorageDb {
                 task.parent_task_id,
                 task.child_task_id,
                 task.storage_path,
+                task.youtube_video_id,
             ])?;
         }
 
@@ -1542,7 +1557,7 @@ impl StorageDb {
                 supports_range, custom_headers_json, expected_checksum, expected_checksum_algo,
                 computed_checksums_json, piece_manifest_json, files_json, error_message,
                 integrity_json, post_checksum_report_json, pending_mux_json,
-                internal_hidden, parent_task_id, child_task_id, storage_path
+                internal_hidden, parent_task_id, child_task_id, storage_path, youtube_video_id
              FROM download_tasks
              ORDER BY created_at_epoch DESC",
         )?;
@@ -1562,6 +1577,7 @@ impl StorageDb {
             let parent_task_id: Option<String> = r.get(25)?;
             let child_task_id: Option<String> = r.get(26)?;
             let storage_path: Option<String> = r.get(27)?;
+            let youtube_video_id: Option<String> = r.get(28)?;
 
             Ok(DownloadTask {
                 id: r.get(0)?,
@@ -1604,6 +1620,7 @@ impl StorageDb {
                 parent_task_id,
                 child_task_id,
                 storage_path,
+                youtube_video_id,
             })
         })?;
 

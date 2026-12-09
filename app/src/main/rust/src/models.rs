@@ -621,6 +621,8 @@ pub struct DownloadTask {
     pub child_task_id: Option<String>,
     #[serde(default)]
     pub storage_path: Option<String>,
+    #[serde(default)]
+    pub youtube_video_id: Option<String>,
 }
 
 impl DownloadTask {

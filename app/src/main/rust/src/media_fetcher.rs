@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -51,21 +52,43 @@ fn web_visitor_cache() -> &'static RwLock<Option<(String, Instant)>> {
 
 pub const ANDROID_VR_YT_USER_AGENT: &str =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-pub const IOS_19_YT_USER_AGENT: &str =
-    "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
+pub const ANDROID_VR_ALT_VERSION: &str = "1.65.10";
+pub const ANDROID_VR_ALT_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 pub const IOS_YT_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-pub const WEB_SAFARI_YT_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 pub const ANDROID_YT_USER_AGENT: &str =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 15; Pixel 9 Pro) gzip";
-pub const ANDROID_TESTSUITE_YT_USER_AGENT: &str =
-    "com.google.android.youtube/1.9 (Linux; U; Android 11) gzip";
 pub const TV_YT_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 pub const MWEB_YT_USER_AGENT: &str =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
 pub const WEB_YT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+static CPN_NONCE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Generates a randomized 16-char YouTube Client Playback Nonce (`cpn`) per InnerTube attempt.
+fn generate_random_cpn() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678_9ABC_DEF0);
+    let seq = CPN_NONCE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut state = now_ns ^ seq.rotate_left(17) ^ 0xA5A5_5A5A_F0F0_0F0F;
+    if state == 0 {
+        state = 0xDEAD_BEEF_CAFE_BABE;
+    }
+    let mut out = String::with_capacity(16);
+    for _ in 0..16 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let idx = (state as usize) & 63;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
 
 /// Dual-point verification outcome distinguishing true full-range streams from
 /// ~60-second GVS-capped unauthenticated streams (`HeadOnlyCapped60s`).
@@ -345,17 +368,13 @@ struct InnerTubeClientProfile {
     extra_client_fields: fn() -> Value,
 }
 
-/// Full-range-verified multi-client InnerTube extraction ladder (stops at FIRST `FullRangeVerified`
+/// Lean full-range-verified InnerTube extraction ladder (stops at FIRST `FullRangeVerified`
 /// source or first+last segment-verified HLS manifest; NEVER stops early on `HeadOnlyCapped60s`):
-/// 1. `MWEB` (when live WebView `poToken` is present — full-range authenticated!)
-/// 2. `ANDROID_VR` (`1.60.19`, Oculus Quest 3 Android 12L SDK 32 — NO Cookie/Origin/Referer, NO WEB `visitorData`)
-/// 3. `IOS_19` (`19.29.1`) & `IOS` (`20.10.4`) — parses `hlsManifestUrl` FIRST (first+last seg verified) + adaptive
-/// 4. `WEB_SAFARI` (`WEB` Safari 18.3 — checks `hlsManifestUrl` + adaptive)
-/// 5. `TVHTML5` (tried WITHOUT cookies first, then WITH WebView cookies if signed in)
-/// 6. `WEB_EMBEDDED_PLAYER` (`1.20250310.01.00`, `X-YouTube-Client-Name: "56"`, `thirdParty.embedUrl`)
-/// 7. `TVHTML5_SIMPLY_EMBEDDED_PLAYER`
-/// 8. `ANDROID` (`20.10.38`) & `ANDROID_TESTSUITE` (`1.9`, `X-YouTube-Client-Name: "30"`)
-/// 9. `WEB` (Desktop Web fallback with WebView cookies/`poToken`)
+/// 1. `MWEB` (ONLY when live WebView `poToken` or `Cookie` is present)
+/// 2. `ANDROID_VR` (4-attempt native `visitorData` invalidation & fresh zero-cookie recovery)
+/// 3. `IOS` (`20.10.4` — parses `hlsManifestUrl` FIRST + adaptive)
+/// 4. `ANDROID` (`20.10.38`)
+/// 5. `TVHTML5` (cookieless first, then retries once WITH WebView cookies if signed in)
 const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
     InnerTubeClientProfile {
         profile_id: "MWEB",
@@ -399,28 +418,6 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
-        profile_id: "IOS_19",
-        name: "IOS",
-        version: "19.29.1",
-        client_header_id: "5",
-        user_agent: IOS_19_YT_USER_AGENT,
-        is_mobile: true,
-        include_third_party_embed: false,
-        include_sts: false,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "17.5.1.21F90",
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
         profile_id: "IOS",
         name: "IOS",
         version: "20.10.4",
@@ -437,99 +434,6 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
                 "deviceModel": "iPhone16,2",
                 "osName": "iPhone",
                 "osVersion": "18.3.2.22D82",
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "WEB_SAFARI",
-        name: "WEB",
-        version: "2.20250312.04.00",
-        client_header_id: "1",
-        user_agent: WEB_SAFARI_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: false,
-        include_sts: true,
-        allow_webview_client_version: true,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "platform": "DESKTOP",
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "TVHTML5",
-        name: "TVHTML5",
-        version: "7.20250312.16.00",
-        client_header_id: "7",
-        user_agent: TV_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: false,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "TVHTML5_COOKIES",
-        name: "TVHTML5",
-        version: "7.20250312.16.00",
-        client_header_id: "7",
-        user_agent: TV_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: false,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "WEB_EMBEDDED_PLAYER",
-        name: "WEB_EMBEDDED_PLAYER",
-        version: "1.20250310.01.00",
-        client_header_id: "56",
-        user_agent: WEB_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: true,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "clientScreen": "EMBED",
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version: "2.0",
-        client_header_id: "85",
-        user_agent: TV_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: true,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "clientScreen": "EMBED",
                 "hl": "en",
                 "gl": "US"
             })
@@ -559,40 +463,18 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
-        profile_id: "ANDROID_TESTSUITE",
-        name: "ANDROID_TESTSUITE",
-        version: "1.9",
-        client_header_id: "30",
-        user_agent: ANDROID_TESTSUITE_YT_USER_AGENT,
-        is_mobile: true,
+        profile_id: "TVHTML5",
+        name: "TVHTML5",
+        version: "7.20250312.16.00",
+        client_header_id: "7",
+        user_agent: TV_YT_USER_AGENT,
+        is_mobile: false,
         include_third_party_embed: false,
-        include_sts: false,
+        include_sts: true,
         allow_webview_client_version: false,
         allow_webview_user_agent: false,
         extra_client_fields: || {
             json!({
-                "osName": "Android",
-                "osVersion": "11",
-                "androidSdkVersion": 30,
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "WEB",
-        name: "WEB",
-        version: "2.20250312.04.00",
-        client_header_id: "1",
-        user_agent: WEB_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: false,
-        include_sts: true,
-        allow_webview_client_version: true,
-        allow_webview_user_agent: true,
-        extra_client_fields: || {
-            json!({
-                "platform": "DESKTOP",
                 "hl": "en",
                 "gl": "US"
             })
@@ -630,7 +512,7 @@ pub fn detect_googlevideo_client(url_str: &str) -> Option<String> {
 pub fn is_mobile_yt_client(client_name: &str) -> bool {
     matches!(
         client_name.to_ascii_uppercase().as_str(),
-        "IOS" | "IOS_MUSIC" | "ANDROID" | "ANDROID_VR" | "ANDROID_MUSIC" | "ANDROID_TESTSUITE"
+        "IOS" | "IOS_MUSIC" | "ANDROID" | "ANDROID_VR" | "ANDROID_MUSIC"
     )
 }
 
@@ -646,11 +528,9 @@ pub fn is_mobile_googlevideo_url(url_str: &str) -> bool {
 pub fn user_agent_for_yt_client(client_name: &str) -> &'static str {
     match client_name.to_ascii_uppercase().as_str() {
         "IOS" | "IOS_MUSIC" => IOS_YT_USER_AGENT,
-        "IOS_19" => IOS_19_YT_USER_AGENT,
         "ANDROID_VR" => ANDROID_VR_YT_USER_AGENT,
-        "ANDROID_TESTSUITE" => ANDROID_TESTSUITE_YT_USER_AGENT,
         "ANDROID" | "ANDROID_MUSIC" => ANDROID_YT_USER_AGENT,
-        "TVHTML5" | "TVHTML5_SIMPLY_EMBEDDED_PLAYER" => TV_YT_USER_AGENT,
+        "TVHTML5" => TV_YT_USER_AGENT,
         "MWEB" => MWEB_YT_USER_AGENT,
         _ => WEB_YT_USER_AGENT,
     }
@@ -1427,15 +1307,9 @@ impl MediaFetcher {
                     .and_then(|e| e.pot.clone())
             });
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        // Use 20-minute cached WEB visitorData (NEVER force-refresh 12x/min)
-        let base_visitor = self
-            .fetch_base_visitor_data(
-                session_opt
-                    .as_ref()
-                    .and_then(|s| s.visitor_data.as_deref()),
-                false,
-            )
-            .await;
+        let webview_visitor_hint = session_opt
+            .as_ref()
+            .and_then(|s| s.visitor_data.as_deref());
 
         let excluded_list: Vec<&str> = failed_client
             .as_deref()
@@ -1447,10 +1321,10 @@ impl MediaFetcher {
                 &watch_url,
                 &video_id,
                 cached_pot.as_deref(),
-                base_visitor.as_deref(),
+                webview_visitor_hint,
                 session_opt.as_ref(),
                 &excluded_list,
-                true,  // Still allow IOS / IOS_19 / WEB_SAFARI hlsManifestUrl even if c=IOS direct failed
+                true,  // Still allow IOS hlsManifestUrl even if c=IOS direct failed
                 false, // NEVER return unverified or HeadOnlyCapped60s for 403 fallback!
                 settings,
             )
@@ -1638,26 +1512,13 @@ impl MediaFetcher {
             .unwrap_or(DEFAULT_YT_SIGNATURE_TIMESTAMP);
         let webview_cookie = session_opt.as_ref().and_then(|s| s.cookie.as_deref());
         let cached_pot = session_opt.as_ref().and_then(|s| s.pot.as_deref());
-        let base_visitor = self
-            .fetch_base_visitor_data(
-                session_opt
-                    .as_ref()
-                    .and_then(|s| s.visitor_data.as_deref()),
-                false,
-            )
-            .await;
+        let webview_visitor_hint = session_opt
+            .as_ref()
+            .and_then(|s| s.visitor_data.as_deref());
+        let mut lazy_web_visitor: Option<Option<String>> = None;
 
-        // Prioritize full-range-capable clients, skipping the client that just tripped 403
-        let candidate_profiles = [
-            "MWEB",
-            "ANDROID_VR",
-            "TVHTML5",
-            "WEB_EMBEDDED_PLAYER",
-            "IOS_19",
-            "IOS",
-            "ANDROID_TESTSUITE",
-            "ANDROID",
-        ];
+        // Lean fallback ladder for same-itag refresh, skipping the client that just tripped 403
+        let candidate_profiles = ["MWEB", "ANDROID_VR", "IOS", "ANDROID", "TVHTML5"];
 
         for profile_id in candidate_profiles {
             let Some(profile) = INNERTUBE_PROFILES
@@ -1694,6 +1555,17 @@ impl MediaFetcher {
                 profile.user_agent
             };
             let effective_pot = if profile.is_mobile { None } else { cached_pot };
+            let web_visitor_for_profile: Option<&str> = if profile.is_mobile {
+                None
+            } else {
+                if lazy_web_visitor.is_none() {
+                    lazy_web_visitor = Some(
+                        self.fetch_base_visitor_data(webview_visitor_hint, false)
+                            .await,
+                    );
+                }
+                lazy_web_visitor.as_ref().and_then(|v| v.as_deref())
+            };
 
             let root_opt = self
                 .post_innertube_player_with_retries(
@@ -1702,19 +1574,19 @@ impl MediaFetcher {
                     video_id.as_str(),
                     effective_version,
                     effective_ua,
-                    base_visitor.as_deref(),
+                    web_visitor_for_profile,
                     webview_sts,
                     effective_pot,
                     webview_cookie,
                 )
                 .await;
-            let Some((root, used_cookie)) = root_opt else {
+            let Some((root, used_cookie, used_ua)) = root_opt else {
                 continue;
             };
 
             let stream_headers = build_innertube_stream_headers(
                 profile,
-                effective_ua,
+                &used_ua,
                 if used_cookie { webview_cookie } else { None },
             );
 
@@ -1979,15 +1851,21 @@ impl MediaFetcher {
     }
 
     /// Strictly isolated per-client native `visitorData` resolver (20-minute TTL per profile).
-    /// NEVER passes `WEB`-minted `visitorData` to mobile clients (`ANDROID_VR`, `IOS`, `ANDROID`,
-    /// `ANDROID_TESTSUITE`)! Reads strictly `json["responseContext"]["visitorData"].as_str()`.
+    /// NEVER passes `WEB`-minted `visitorData` to mobile clients (`ANDROID_VR`, `IOS`, `ANDROID`).
+    /// When `force_fresh == true`, immediately clears any cached entry and mints a brand-new
+    /// native `visitorData` via `POST /youtubei/v1/visitor_id?prettyPrint=false` on the provided
+    /// (zero-cookie) client, reading strictly `json["responseContext"]["visitorData"].as_str()`.
     async fn fetch_client_native_visitor_data(
         &self,
+        client: &reqwest::Client,
         profile: &InnerTubeClientProfile,
         effective_version: &str,
         effective_ua: &str,
+        force_fresh: bool,
     ) -> Option<String> {
-        if let Some(entry) = self.client_visitor_data.get(profile.profile_id) {
+        if force_fresh {
+            self.client_visitor_data.remove(profile.profile_id);
+        } else if let Some(entry) = self.client_visitor_data.get(profile.profile_id) {
             if entry.1.elapsed() < VISITOR_DATA_TTL {
                 if let Some(valid) = sanitize_visitor_data(&entry.0) {
                     return Some(valid);
@@ -1995,7 +1873,6 @@ impl MediaFetcher {
             }
         }
 
-        let client = self.network.client_for_url(INNERTUBE_VISITOR_ENDPOINT).ok()?;
         let mut client_obj = (profile.extra_client_fields)();
         if let Some(map) = client_obj.as_object_mut() {
             map.insert("clientName".into(), json!(profile.name));
@@ -2048,19 +1925,29 @@ impl MediaFetcher {
             (clean_vd.clone(), Instant::now()),
         );
         info!(
-            "Fetched & cached native visitorData for {} ({} chars, ttl=20m)",
+            "Fetched & cached native visitorData for {} v{} ({} chars, fresh={}, ttl=20m)",
             profile.profile_id,
-            clean_vd.len()
+            effective_version,
+            clean_vd.len(),
+            force_fresh
         );
         Some(clean_vd)
     }
 
     /// Executes `/youtubei/v1/player` with clean client-isolated `visitorData` & cookie policy:
-    /// - Mobile clients (`ANDROID_VR`, `IOS_19`, `IOS`, `ANDROID`, `ANDROID_TESTSUITE`):
-    ///   - NEVER receive `WEB`-minted `visitorData`, `Cookie`, `Origin`, or `Referer`.
-    ///   - Try 1 omits `visitorData` completely; if playability != `OK` or HTTP 400, retries ONCE
-    ///     with that client's own native `responseContext.visitorData`.
-    /// - `TVHTML5`: tries WITHOUT cookies first, then retries WITH WebView cookies if signed in.
+    /// - **`ANDROID_VR` (4-attempt native `visitorData` invalidation & fresh zero-cookie recovery)**:
+    ///   - Attempt 1: `1.60.19` + cached native `ANDROID_VR` `visitorData` (or mint fresh FIRST).
+    ///   - On `LOGIN_REQUIRED` / `UNPLAYABLE` / HTTP error: IMMEDIATELY invalidates cached
+    ///     `ANDROID_VR` `visitorData`, builds a fresh zero-cookie unpooled HTTP client, mints a
+    ///     brand-new native `ANDROID_VR` `visitorData` with randomized `cpn`, and retries Attempt 2.
+    ///   - Attempt 3: Alternate `ANDROID_VR` profile (`1.65.10`, `Quest 3`), fresh zero-cookie
+    ///     client, brand-new native `visitorData`, new randomized `cpn`.
+    ///   - Attempt 4: `1.60.19` on fresh zero-cookie client with NO `visitorData` field and NO
+    ///     `X-Goog-Visitor-Id` header.
+    /// - **`IOS` / `ANDROID`**: Try 1 omits `visitorData`; Try 2 uses client-native `visitorData`.
+    ///   NEVER receives `WEB`-minted `visitorData`, `Cookie`, `Origin`, or `Referer`.
+    /// - **`TVHTML5`**: Tries cookieless first; retries once WITH WebView cookies if signed in.
+    /// Returns `(response_json, used_cookie, effective_ua_used)`.
     #[allow(clippy::too_many_arguments)]
     async fn post_innertube_player_with_retries(
         &self,
@@ -2073,50 +1960,151 @@ impl MediaFetcher {
         webview_sts: u64,
         effective_profile_pot: Option<&str>,
         webview_cookie: Option<&str>,
-    ) -> Option<(Value, bool)> {
+    ) -> Option<(Value, bool, String)> {
+        #[derive(Clone, Copy)]
+        enum VdPolicy {
+            Omit,
+            NativeCachedOrFresh,
+            NativeForceFresh,
+            WebVisitor,
+        }
+        struct PlayerAttempt<'a> {
+            version: &'a str,
+            ua: &'a str,
+            vd_policy: VdPolicy,
+            use_fresh_client: bool,
+            send_cookie: bool,
+        }
+
         let has_cookie = webview_cookie
             .map(|c| !c.trim().is_empty())
             .unwrap_or(false);
 
-        // Build attempt schedule: (use_native_mobile_vd, send_cookie)
-        let attempts: Vec<(bool, bool)> = if profile.is_mobile {
-            // Mobile: try 1 omits visitorData; try 2 uses client-native visitorData only
-            vec![(false, false), (true, false)]
+        let attempts: Vec<PlayerAttempt<'_>> = if profile.profile_id == "ANDROID_VR" {
+            vec![
+                PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::NativeCachedOrFresh,
+                    use_fresh_client: false,
+                    send_cookie: false,
+                },
+                PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::NativeForceFresh,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                },
+                PlayerAttempt {
+                    version: ANDROID_VR_ALT_VERSION,
+                    ua: ANDROID_VR_ALT_USER_AGENT,
+                    vd_policy: VdPolicy::NativeForceFresh,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                },
+                PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::Omit,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                },
+            ]
+        } else if profile.is_mobile {
+            vec![
+                PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::Omit,
+                    use_fresh_client: false,
+                    send_cookie: false,
+                },
+                PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::NativeCachedOrFresh,
+                    use_fresh_client: false,
+                    send_cookie: false,
+                },
+            ]
         } else if profile.profile_id == "TVHTML5" {
-            // TVHTML5: cookieless first (TVHTML5_COOKIES immediately follows if signed in)
-            vec![(false, false)]
-        } else if profile.profile_id == "TVHTML5_COOKIES" {
+            let mut v = vec![PlayerAttempt {
+                version: effective_version,
+                ua: effective_ua,
+                vd_policy: VdPolicy::WebVisitor,
+                use_fresh_client: false,
+                send_cookie: false,
+            }];
             if has_cookie {
-                vec![(false, true)]
-            } else {
-                return None;
+                v.push(PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::WebVisitor,
+                    use_fresh_client: false,
+                    send_cookie: true,
+                });
             }
+            v
         } else {
-            vec![(false, has_cookie)]
+            vec![PlayerAttempt {
+                version: effective_version,
+                ua: effective_ua,
+                vd_policy: VdPolicy::WebVisitor,
+                use_fresh_client: false,
+                send_cookie: has_cookie,
+            }]
         };
 
-        for (attempt_idx, (use_native_mobile_vd, send_cookie)) in attempts.into_iter().enumerate() {
-            let client_vd: Option<String> = if profile.is_mobile {
-                if use_native_mobile_vd {
-                    let native_vd = self
-                        .fetch_client_native_visitor_data(profile, effective_version, effective_ua)
-                        .await;
-                    if native_vd.is_none() {
-                        break;
-                    }
-                    native_vd
-                } else {
-                    None
-                }
+        for (attempt_idx, attempt) in attempts.into_iter().enumerate() {
+            let fresh_client_holder = if attempt.use_fresh_client {
+                self.network
+                    .fresh_zero_cookie_client(INNERTUBE_PLAYER_ENDPOINT)
+                    .ok()
             } else {
-                web_visitor_data
-                    .and_then(sanitize_short_visitor_data)
+                None
             };
+            let active_client: &reqwest::Client = fresh_client_holder.as_ref().unwrap_or(client);
+
+            let client_vd: Option<String> = match attempt.vd_policy {
+                VdPolicy::Omit => None,
+                VdPolicy::NativeCachedOrFresh => {
+                    self.fetch_client_native_visitor_data(
+                        active_client,
+                        profile,
+                        attempt.version,
+                        attempt.ua,
+                        false,
+                    )
+                    .await
+                }
+                VdPolicy::NativeForceFresh => {
+                    self.fetch_client_native_visitor_data(
+                        active_client,
+                        profile,
+                        attempt.version,
+                        attempt.ua,
+                        true,
+                    )
+                    .await
+                }
+                VdPolicy::WebVisitor => web_visitor_data.and_then(sanitize_short_visitor_data),
+            };
+
+            // If a non-ANDROID_VR mobile retry specifically required native visitorData and
+            // minting returned None, skip duplicate omit request.
+            if profile.is_mobile
+                && profile.profile_id != "ANDROID_VR"
+                && matches!(attempt.vd_policy, VdPolicy::NativeCachedOrFresh)
+                && client_vd.is_none()
+            {
+                break;
+            }
 
             let mut client_obj = (profile.extra_client_fields)();
             if let Some(map) = client_obj.as_object_mut() {
                 map.insert("clientName".into(), json!(profile.name));
-                map.insert("clientVersion".into(), json!(effective_version));
+                map.insert("clientVersion".into(), json!(attempt.version));
                 if let Some(ref vd) = client_vd {
                     map.insert("visitorData".into(), json!(vd));
                 }
@@ -2134,8 +2122,10 @@ impl MediaFetcher {
                 }
             }
 
+            let cpn = generate_random_cpn();
             let mut payload = json!({
                 "videoId": video_id,
+                "cpn": cpn,
                 "context": context_obj,
                 "contentCheckOk": true,
                 "racyCheckOk": true
@@ -2163,11 +2153,11 @@ impl MediaFetcher {
                 }
             }
 
-            let mut req = client
+            let mut req = active_client
                 .post(INNERTUBE_PLAYER_ENDPOINT)
-                .header(USER_AGENT, effective_ua)
+                .header(USER_AGENT, attempt.ua)
                 .header("X-YouTube-Client-Name", profile.client_header_id)
-                .header("X-YouTube-Client-Version", effective_version)
+                .header("X-YouTube-Client-Version", attempt.version)
                 .header("Content-Type", "application/json");
             if let Some(ref vd) = client_vd {
                 req = req.header("X-Goog-Visitor-Id", vd.as_str());
@@ -2178,7 +2168,7 @@ impl MediaFetcher {
                         .header("Origin", "https://www.youtube.com")
                         .header("Referer", "https://www.youtube.com/");
                 }
-                if send_cookie {
+                if attempt.send_cookie {
                     if let Some(cookie) = webview_cookie.filter(|c| !c.trim().is_empty()) {
                         req = req.header("Cookie", cookie);
                     }
@@ -2189,28 +2179,40 @@ impl MediaFetcher {
                 tokio::time::timeout(Duration::from_secs(12), req.json(&payload).send()).await
             else {
                 warn!(
-                    "InnerTube {} request timed out for {video_id} (attempt={})",
+                    "InnerTube {} v{} request timed out for {video_id} (attempt={})",
                     profile.profile_id,
+                    attempt.version,
                     attempt_idx + 1
                 );
+                if profile.is_mobile {
+                    self.client_visitor_data.remove(profile.profile_id);
+                }
                 continue;
             };
             let Ok(resp) = resp_res else {
                 warn!(
-                    "InnerTube {} request failed for {video_id} (attempt={})",
+                    "InnerTube {} v{} request failed for {video_id} (attempt={})",
                     profile.profile_id,
+                    attempt.version,
                     attempt_idx + 1
                 );
+                if profile.is_mobile {
+                    self.client_visitor_data.remove(profile.profile_id);
+                }
                 continue;
             };
             let status_u16 = resp.status().as_u16();
             if !resp.status().is_success() {
                 warn!(
-                    "InnerTube {} returned HTTP {} for {video_id} (attempt={})",
+                    "InnerTube {} v{} returned HTTP {} for {video_id} (attempt={})",
                     profile.profile_id,
+                    attempt.version,
                     status_u16,
                     attempt_idx + 1
                 );
+                if profile.is_mobile {
+                    self.client_visitor_data.remove(profile.profile_id);
+                }
                 continue;
             }
             let Ok(root) = resp.json::<Value>().await else {
@@ -2223,16 +2225,23 @@ impl MediaFetcher {
                 .unwrap_or("");
             if playability != "OK" {
                 warn!(
-                    "InnerTube {} playability status '{}' for {video_id} (attempt={}, cookie={})",
+                    "InnerTube {} v{} playability status '{}' for {video_id} (attempt={}, has_vd={}, fresh_client={}, cookie={})",
                     profile.profile_id,
+                    attempt.version,
                     playability,
                     attempt_idx + 1,
-                    send_cookie
+                    client_vd.is_some(),
+                    attempt.use_fresh_client,
+                    attempt.send_cookie
                 );
+                if profile.is_mobile {
+                    // Immediately invalidate stale native visitorData (e.g. ANDROID_VR LOGIN_REQUIRED)
+                    self.client_visitor_data.remove(profile.profile_id);
+                }
                 continue;
             }
 
-            return Some((root, send_cookie));
+            return Some((root, attempt.send_cookie, attempt.ua.to_string()));
         }
 
         None
@@ -2424,10 +2433,6 @@ impl MediaFetcher {
                 .as_deref()
                 .or_else(|| active_wv_session.and_then(|s| s.visitor_data.as_deref()));
 
-            let base_visitor = self
-                .fetch_base_visitor_data(effective_visitor_hint, false)
-                .await;
-
             // Step 1: Expand & verify WebView HLS manifest (first+last seg) + dual-point verify live WebView streams
             let mut webview_hls_verified_video: Vec<MediaStreamFormat> = Vec::new();
             let mut webview_hls_verified_audio: Vec<MediaStreamFormat> = Vec::new();
@@ -2566,14 +2571,14 @@ impl MediaFetcher {
                 unverified_wv_session = Some(session.clone());
             }
 
-            // Step 2: Run full-range-verified multi-client InnerTube ladder
+            // Step 2: Run full-range-verified lean InnerTube ladder
             // (stops ONLY on FullRangeVerified or first+last verified HLS; never stops early on HeadOnlyCapped60s)
             let mut yt_res = self
                 .fetch_youtube_innertube(
                     trimmed,
                     video_id,
                     effective_pot,
-                    base_visitor.as_deref(),
+                    effective_visitor_hint,
                     active_wv_session,
                     &[],
                     true,
@@ -2755,7 +2760,7 @@ impl MediaFetcher {
         source_url: &str,
         video_id: &str,
         pot: Option<&str>,
-        base_visitor_data: Option<&str>,
+        webview_visitor_hint: Option<&str>,
         webview_session: Option<&WebViewYouTubeSession>,
         excluded_clients: &[&str],
         hls_only_for_excluded: bool,
@@ -2778,6 +2783,7 @@ impl MediaFetcher {
         let has_cookie = webview_cookie
             .map(|c| !c.trim().is_empty())
             .unwrap_or(false);
+        let mut lazy_web_visitor: Option<Option<String>> = None;
 
         // Tier 1: Strictly FullRangeVerified (head + 75% tail) or first+last segment-verified HLS
         let mut verified_progressive: Vec<MediaStreamFormat> = Vec::new();
@@ -2807,21 +2813,13 @@ impl MediaFetcher {
             if profile.profile_id == "MWEB" && !has_pot && !has_cookie {
                 continue;
             }
-            // Skip TVHTML5_COOKIES unless signed-in WebView cookies are present
-            if profile.profile_id == "TVHTML5_COOKIES" && !has_cookie {
-                continue;
-            }
-            // Skip WEB at bottom of ladder if we have no WebView session auth at all
-            if profile.profile_id == "WEB" && !has_pot && !has_cookie {
-                continue;
-            }
 
             let is_excluded = excluded_clients.iter().any(|c| {
                 c.eq_ignore_ascii_case(profile.name) || c.eq_ignore_ascii_case(profile.profile_id)
             });
             let hls_only_mode = is_excluded
                 && hls_only_for_excluded
-                && matches!(profile.profile_id, "IOS" | "IOS_19" | "WEB_SAFARI");
+                && matches!(profile.profile_id, "IOS");
             if is_excluded && !hls_only_mode {
                 info!(
                     "InnerTube ladder skipping excluded failing client '{}' for {}",
@@ -2850,15 +2848,26 @@ impl MediaFetcher {
                 profile.user_agent
             };
             let effective_profile_pot = if profile.is_mobile { None } else { pot };
+            let web_visitor_for_profile: Option<&str> = if profile.is_mobile {
+                None
+            } else {
+                if lazy_web_visitor.is_none() {
+                    lazy_web_visitor = Some(
+                        self.fetch_base_visitor_data(webview_visitor_hint, false)
+                            .await,
+                    );
+                }
+                lazy_web_visitor.as_ref().and_then(|v| v.as_deref())
+            };
 
-            let Some((root, used_cookie)) = self
+            let Some((root, used_cookie, used_ua)) = self
                 .post_innertube_player_with_retries(
                     &client,
                     profile,
                     video_id,
                     effective_version,
                     effective_ua,
-                    base_visitor_data,
+                    web_visitor_for_profile,
                     webview_sts,
                     effective_profile_pot,
                     webview_cookie,
@@ -2900,7 +2909,7 @@ impl MediaFetcher {
 
             let stream_headers = build_innertube_stream_headers(
                 profile,
-                effective_ua,
+                &used_ua,
                 if used_cookie { webview_cookie } else { None },
             );
 
@@ -2911,7 +2920,7 @@ impl MediaFetcher {
             let mut adaptive_audio = Vec::new();
             let mut discovered_hls_manifest: Option<String> = None;
 
-            // 1. ALWAYS parse streamingData.hlsManifestUrl FIRST (IOS_19, IOS, WEB_SAFARI)
+            // 1. ALWAYS parse streamingData.hlsManifestUrl FIRST (IOS)
             if let Some(hls_manifest_url) = root
                 .pointer("/streamingData/hlsManifestUrl")
                 .and_then(Value::as_str)
@@ -5185,8 +5194,48 @@ fn infer_hls_audio_bitrate(group_id: &str, name: &str, uri: &str) -> u64 {
     }
 }
 
-/// Deduplicates YouTube streams cleanly by `(resolution_height, fps, is_audio, container)` while
-/// ALWAYS preferring a byte-verified HLS stream or verified direct stream over an unverified one.
+/// Ranks video streams so MP4 (`avc1`/`av01`) ALWAYS wins over WebM at the same resolution/fps
+/// (ensuring Android `MediaMuxer` produces universal `.mp4` files by default; WebM is retained
+/// only when no MP4 stream exists for that resolution).
+fn mp4_video_codec_rank(s: &MediaStreamFormat) -> u8 {
+    let is_mp4 = s.is_hls
+        || s.container.eq_ignore_ascii_case("mp4")
+        || s.mime_type.to_ascii_lowercase().contains("video/mp4");
+    if !is_mp4 {
+        return 0;
+    }
+    let codec_hint = format!(
+        "{} {}",
+        s.codec.as_deref().unwrap_or(""),
+        s.mime_type
+    )
+    .to_ascii_lowercase();
+    if codec_hint.contains("avc1") || codec_hint.contains("h264") {
+        3
+    } else if codec_hint.contains("av01") || codec_hint.contains("av1") {
+        2
+    } else {
+        1
+    }
+}
+
+fn mp4_audio_rank(s: &MediaStreamFormat) -> u8 {
+    if s.itag == Some(140) {
+        3
+    } else if s.container.eq_ignore_ascii_case("m4a")
+        || s.mime_type.to_ascii_lowercase().contains("audio/mp4")
+    {
+        2
+    } else if s.is_hls {
+        1
+    } else {
+        0
+    }
+}
+
+/// Deduplicates YouTube streams cleanly by `(resolution_height, fps_bucket)` for video (so MP4
+/// strictly replaces WebM at the same resolution/fps, keeping WebM only when no MP4 exists) and
+/// `(kbps_tier, container)` for audio, while ALWAYS preferring verified streams over unverified.
 fn merge_youtube_streams_dedup(
     target: &mut Vec<MediaStreamFormat>,
     incoming: Vec<MediaStreamFormat>,
@@ -5196,24 +5245,31 @@ fn merge_youtube_streams_dedup(
         let is_audio = !s.has_video && s.has_audio;
         let h = s.height.unwrap_or(0);
         let fps_bucket = if s.fps.unwrap_or(30) >= 48 { 60 } else { 30 };
-        let container_norm = if s.is_hls && s.has_video {
-            "mp4".to_string()
-        } else {
-            s.container.to_ascii_lowercase()
-        };
         if is_audio {
-            // For audio tracks, distinguish bitrate tier (kbps rounded to 32 kbps) + container
+            let container_norm = if s.is_hls {
+                "m4a".to_string()
+            } else {
+                s.container.to_ascii_lowercase()
+            };
             let kbps_tier = ((s.bitrate_bps / 1000) / 32) as u32;
             (kbps_tier, 0, true, container_norm)
         } else {
-            (h, fps_bucket, false, container_norm)
+            // Drop container from video dedup key so MP4 (avc1/av01) strictly wins over WebM at same (height, fps)
+            (h, fps_bucket, false, String::new())
         }
     };
 
-    let quality_rank = |s: &MediaStreamFormat, verified: bool| -> (u8, u8, u8, u64) {
+    let quality_rank = |s: &MediaStreamFormat, verified: bool| -> (u8, u8, u8, u8, u64) {
+        let is_audio = !s.has_video && s.has_audio;
+        let container_codec_rank = if is_audio {
+            mp4_audio_rank(s)
+        } else {
+            mp4_video_codec_rank(s)
+        };
         (
             u8::from(verified),
             u8::from(s.is_hls),
+            container_codec_rank,
             u8::from(s.url.contains("pot=")),
             s.bitrate_bps.max(s.content_length_bytes),
         )
@@ -5225,7 +5281,6 @@ fn merge_youtube_streams_dedup(
             .iter_mut()
             .find(|e| e.url == item.url || (key.0 > 0 && dedup_key(e) == key))
         {
-            // Existing streams already in `target` from verified sources keep verified precedence
             let existing_rank = quality_rank(existing, true);
             let incoming_rank = quality_rank(&item, incoming_verified);
             if incoming_rank > existing_rank {
@@ -5238,12 +5293,22 @@ fn merge_youtube_streams_dedup(
 }
 
 fn sort_youtube_result_streams(res: &mut MediaFetchResult) {
+    // Re-dedup adaptive video by (height, fps_bucket) so MP4 always beats WebM even if pushed directly
+    let mut deduped_video = Vec::with_capacity(res.adaptive_video_streams.len());
+    merge_youtube_streams_dedup(
+        &mut deduped_video,
+        std::mem::take(&mut res.adaptive_video_streams),
+        true,
+    );
+    res.adaptive_video_streams = deduped_video;
+
     res.progressive_streams.sort_by(|a, b| {
         b.height
             .unwrap_or(0)
             .cmp(&a.height.unwrap_or(0))
             .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
             .then_with(|| u8::from(b.is_hls).cmp(&u8::from(a.is_hls)))
+            .then_with(|| mp4_video_codec_rank(b).cmp(&mp4_video_codec_rank(a)))
             .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
     });
     res.adaptive_video_streams.sort_by(|a, b| {
@@ -5251,11 +5316,13 @@ fn sort_youtube_result_streams(res: &mut MediaFetchResult) {
             .unwrap_or(0)
             .cmp(&a.height.unwrap_or(0))
             .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| mp4_video_codec_rank(b).cmp(&mp4_video_codec_rank(a)))
             .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
     });
     res.adaptive_audio_streams.sort_by(|a, b| {
         u8::from(b.is_hls)
             .cmp(&u8::from(a.is_hls))
+            .then_with(|| mp4_audio_rank(b).cmp(&mp4_audio_rank(a)))
             .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
     });
     pair_adaptive_video_with_audio(&mut res.adaptive_video_streams, &res.adaptive_audio_streams);
@@ -5348,11 +5415,16 @@ fn pair_adaptive_video_with_audio(
 
     let best_mp4_audio = adaptive_audio
         .iter()
-        .find(|a| a.container == "m4a" || a.mime_type.contains("mp4"));
+        .find(|a| a.itag == Some(140))
+        .or_else(|| {
+            adaptive_audio
+                .iter()
+                .find(|a| a.container == "m4a" || a.mime_type.contains("mp4"))
+        });
     let best_webm_audio = adaptive_audio
         .iter()
         .find(|a| a.container == "webm" || a.mime_type.contains("webm"));
-    let best_overall = adaptive_audio.first();
+    let best_overall = best_mp4_audio.or_else(|| adaptive_audio.first());
 
     for v in adaptive_video.iter_mut() {
         let is_sniffed_vid = v.quality_label.contains("(WebView)");

@@ -805,125 +805,253 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             let a_id = a_task.id.clone();
             let v_part_cleanup = video_part_path;
             let a_part_cleanup = audio_part_path;
-            let mut video_started = !is_gvs_pair;
+            let audio_done_rx = app.segment_engine.subscribe_task_completion(&a_id);
+            let video_done_rx = app.segment_engine.subscribe_task_completion(&v_id);
 
             app.runtime.spawn(async move {
-                loop {
-                    let poll_ms = if video_started { 1000 } else { 250 };
-                    tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
-                    let v_snap = engine_ref.snapshot_task_raw(&v_id);
-                    let a_snap = engine_ref.snapshot_task_raw(&a_id);
-
-                    // If the video parent self-healed to combined HLS (e.g. YouTube IOS hlsManifestUrl),
-                    // the hidden audio child is redundant — remove it cleanly and clear child linkage.
-                    if v_snap
-                        .as_ref()
-                        .map(|t| t.protocol == DownloadProtocol::Hls)
-                        .unwrap_or(false)
-                    {
-                        let _ = engine_ref.delete_task(&a_id, true);
-                        let _ = std::fs::remove_file(&v_part_cleanup);
-                        let _ = std::fs::remove_file(&a_part_cleanup);
-                        engine_ref.clear_child_linkage(&v_id);
-                        info!(
-                            "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
-                            v_id, a_id
-                        );
-                        break;
-                    }
-
-                    match (&v_snap, &a_snap) {
-                        (None, Some(_)) => {
-                            warn!(
-                                "Adaptive parent task {} was removed; deleting orphaned hidden audio child {}",
-                                v_id, a_id
-                            );
-                            let _ = engine_ref.delete_task(&a_id, true);
-                            let _ = std::fs::remove_file(&v_part_cleanup);
-                            let _ = std::fs::remove_file(&a_part_cleanup);
-                            break;
-                        }
-                        (Some(v), None) => {
-                            if v.status == DownloadStatus::Completed || v.child_task_id.is_none() {
-                                break;
-                            }
-                            warn!(
-                                "Hidden audio child {} disappeared while parent {} was active; failing parent cleanly",
-                                a_id, v_id
-                            );
-                            engine_ref.fail_adaptive_parent_and_cleanup_child(
-                                &v_id,
-                                &a_id,
-                                "Adaptive audio track was cancelled",
-                            );
-                            let _ = std::fs::remove_file(&v_part_cleanup);
-                            let _ = std::fs::remove_file(&a_part_cleanup);
-                            break;
-                        }
-                        (None, None) => {
-                            let _ = std::fs::remove_file(&v_part_cleanup);
-                            let _ = std::fs::remove_file(&a_part_cleanup);
-                            break;
-                        }
-                        (Some(v), Some(a)) => {
-                            let v_failed = v.status == DownloadStatus::Failed;
-                            let a_failed = a.status == DownloadStatus::Failed;
-                            if v_failed || a_failed {
-                                let root_error = if v_failed {
-                                    v.error_message
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or_else(|| {
-                                            a.error_message
-                                                .as_deref()
-                                                .filter(|s| !s.trim().is_empty())
-                                        })
-                                        .unwrap_or("Adaptive video stream failed")
-                                        .to_string()
-                                } else {
-                                    a.error_message
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or_else(|| {
-                                            v.error_message
-                                                .as_deref()
-                                                .filter(|s| !s.trim().is_empty())
-                                        })
-                                        .unwrap_or("Adaptive audio stream failed")
-                                        .to_string()
+                // Phase 1: Deterministic handoff for serialized YouTube GVS adaptive pairs
+                // (await hidden audio child's oneshot directly — ZERO polling, ZERO blind sleep).
+                let video_outcome: Result<Result<(), String>, tokio::sync::oneshot::error::RecvError> =
+                    if is_gvs_pair {
+                        tokio::pin!(audio_done_rx);
+                        tokio::pin!(video_done_rx);
+                        let audio_res = tokio::select! {
+                            res = &mut audio_done_rx => Some(res),
+                            v_res = &mut video_done_rx => {
+                                // Parent was deleted, failed, or promoted to HLS while audio was running
+                                let v_is_hls = engine_ref
+                                    .snapshot_task_raw(&v_id)
+                                    .map(|t| t.protocol == DownloadProtocol::Hls)
+                                    .unwrap_or(false);
+                                if v_is_hls {
+                                    let _ = engine_ref.delete_task(&a_id, true);
+                                    let _ = std::fs::remove_file(&v_part_cleanup);
+                                    let _ = std::fs::remove_file(&a_part_cleanup);
+                                    engine_ref.clear_child_linkage(&v_id);
+                                    info!(
+                                        "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
+                                        v_id, a_id
+                                    );
+                                    return;
+                                }
+                                let reason = match v_res {
+                                    Ok(Err(e)) if !e.trim().is_empty() => e,
+                                    _ => "Adaptive parent task was cancelled".to_string(),
                                 };
                                 warn!(
-                                    "Adaptive pair failed (parent={} {:?}, hidden_child={} {:?}); aborting both and cleaning up staging files: {}",
-                                    v_id, v.status, a_id, a.status, root_error
+                                    "Adaptive parent {} terminated while audio child {} was active ({}); aborting audio child",
+                                    v_id, a_id, reason
                                 );
-                                engine_ref.fail_adaptive_parent_and_cleanup_child(
-                                    &v_id,
-                                    &a_id,
-                                    &root_error,
-                                );
+                                let _ = engine_ref.delete_task(&a_id, true);
                                 let _ = std::fs::remove_file(&v_part_cleanup);
                                 let _ = std::fs::remove_file(&a_part_cleanup);
-                                break;
+                                return;
                             }
+                        };
 
-                            // Serialized YouTube GVS handoff: start video stream immediately once
-                            // the small audio track finishes (zero concurrent GVS sockets!).
-                            if !video_started && a.status == DownloadStatus::Completed {
-                                if v.status == DownloadStatus::Downloading {
-                                    info!(
-                                        "Serialized YouTube audio child {} completed ({} bytes); starting video parent {} (conns=1)",
-                                        a_id, a.downloaded_bytes, v_id
+                        match audio_res {
+                            Some(Ok(Ok(()))) => {
+                                // Verify hidden audio child is genuinely Completed AND staging file exists (> 0 bytes)
+                                let a_snap = engine_ref.snapshot_task_raw(&a_id);
+                                let audio_disk_ok = a_snap.as_ref().is_some_and(|a| {
+                                    a.status == DownloadStatus::Completed
+                                        && std::fs::metadata(a.active_disk_path())
+                                            .map(|m| m.len() > 0)
+                                            .unwrap_or(false)
+                                });
+                                if !audio_disk_ok {
+                                    let err = "Hidden audio track completed without valid staging file"
+                                        .to_string();
+                                    warn!(
+                                        "Adaptive audio child {} failed disk verification for parent {}: {}",
+                                        a_id, v_id, err
                                     );
-                                    engine_ref.start_deferred_task(&rt_handle, &v_id);
-                                    video_started = true;
+                                    engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &err);
+                                    let _ = std::fs::remove_file(&v_part_cleanup);
+                                    let _ = std::fs::remove_file(&a_part_cleanup);
+                                    return;
+                                }
+
+                                let audio_bytes = a_snap.as_ref().map(|a| a.downloaded_bytes).unwrap_or(0);
+                                let started = engine_ref.start_deferred_task(&rt_handle, &v_id);
+                                if started {
+                                    info!(
+                                        "Deterministic adaptive handoff: audio child {} completed ({} bytes); started video parent {}",
+                                        a_id, audio_bytes, v_id
+                                    );
+                                } else {
+                                    let v_status = engine_ref
+                                        .snapshot_task_raw(&v_id)
+                                        .map(|t| t.status);
+                                    if v_status != Some(DownloadStatus::Paused) {
+                                        warn!(
+                                            "Adaptive parent {} could not start after audio child {} completed (status={:?}); cleaning up",
+                                            v_id, a_id, v_status
+                                        );
+                                        let _ = engine_ref.delete_task(&a_id, true);
+                                        let _ = std::fs::remove_file(&v_part_cleanup);
+                                        let _ = std::fs::remove_file(&a_part_cleanup);
+                                        return;
+                                    }
+                                    info!(
+                                        "Audio child {} completed ({} bytes) while parent {} is paused; waiting for user resume",
+                                        a_id, audio_bytes, v_id
+                                    );
+                                }
+
+                                // Phase 2: Await video parent's terminal oneshot directly
+                                video_done_rx.await
+                            }
+                            Some(Ok(Err(err))) => {
+                                let reason = if err.trim().is_empty() {
+                                    "Adaptive audio stream failed".to_string()
+                                } else {
+                                    err
+                                };
+                                warn!(
+                                    "Adaptive audio child {} failed before video parent {} started: {}; aborting pair",
+                                    a_id, v_id, reason
+                                );
+                                engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &reason);
+                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                let _ = std::fs::remove_file(&a_part_cleanup);
+                                return;
+                            }
+                            _ => {
+                                let reason = "Adaptive audio stream was cancelled".to_string();
+                                warn!(
+                                    "Adaptive audio child {} channel closed before video parent {} started; aborting pair",
+                                    a_id, v_id
+                                );
+                                engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &reason);
+                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                let _ = std::fs::remove_file(&a_part_cleanup);
+                                return;
+                            }
+                        }
+                    } else {
+                        // Non-GVS adaptive pair: both video and audio run concurrently; abort both on first error
+                        tokio::pin!(audio_done_rx);
+                        tokio::pin!(video_done_rx);
+                        let mut audio_finished = false;
+                        let mut video_finished: Option<Result<Result<(), String>, _>> = None;
+                        while !audio_finished || video_finished.is_none() {
+                            tokio::select! {
+                                res = &mut audio_done_rx, if !audio_finished => {
+                                    match res {
+                                        Ok(Ok(())) => {
+                                            audio_finished = true;
+                                        }
+                                        Ok(Err(err)) => {
+                                            let v_is_hls = engine_ref
+                                                .snapshot_task_raw(&v_id)
+                                                .map(|t| t.protocol == DownloadProtocol::Hls)
+                                                .unwrap_or(false);
+                                            if !v_is_hls {
+                                                let reason = if err.trim().is_empty() {
+                                                    "Adaptive audio stream failed".to_string()
+                                                } else {
+                                                    err
+                                                };
+                                                engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &reason);
+                                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                                let _ = std::fs::remove_file(&a_part_cleanup);
+                                                return;
+                                            }
+                                            audio_finished = true;
+                                        }
+                                        Err(_) => {
+                                            engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                                &v_id,
+                                                &a_id,
+                                                "Adaptive audio track was cancelled",
+                                            );
+                                            let _ = std::fs::remove_file(&v_part_cleanup);
+                                            let _ = std::fs::remove_file(&a_part_cleanup);
+                                            return;
+                                        }
+                                    }
+                                }
+                                res = &mut video_done_rx, if video_finished.is_none() => {
+                                    let v_is_hls = engine_ref
+                                        .snapshot_task_raw(&v_id)
+                                        .map(|t| t.protocol == DownloadProtocol::Hls)
+                                        .unwrap_or(false);
+                                    if v_is_hls {
+                                        let _ = engine_ref.delete_task(&a_id, true);
+                                        let _ = std::fs::remove_file(&v_part_cleanup);
+                                        let _ = std::fs::remove_file(&a_part_cleanup);
+                                        engine_ref.clear_child_linkage(&v_id);
+                                        info!(
+                                            "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
+                                            v_id, a_id
+                                        );
+                                        return;
+                                    }
+                                    if !matches!(res, Ok(Ok(()))) {
+                                        let reason = match res {
+                                            Ok(Err(e)) if !e.trim().is_empty() => e,
+                                            _ => "Adaptive video stream failed".to_string(),
+                                        };
+                                        engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &reason);
+                                        let _ = std::fs::remove_file(&v_part_cleanup);
+                                        let _ = std::fs::remove_file(&a_part_cleanup);
+                                        return;
+                                    }
+                                    video_finished = Some(res);
                                 }
                             }
+                        }
+                        video_finished.unwrap_or(Ok(Ok(())))
+                    };
 
-                            let v_done = v.status == DownloadStatus::Completed;
-                            let a_done = a.status == DownloadStatus::Completed;
-                            if v_done && a_done {
+                // Phase 3: Finalize video parent + hidden audio child -> ffmpeg or PendingMux
+                let v_snap_opt = engine_ref.snapshot_task_raw(&v_id);
+                if v_snap_opt
+                    .as_ref()
+                    .map(|t| t.protocol == DownloadProtocol::Hls)
+                    .unwrap_or(false)
+                {
+                    let _ = engine_ref.delete_task(&a_id, true);
+                    let _ = std::fs::remove_file(&v_part_cleanup);
+                    let _ = std::fs::remove_file(&a_part_cleanup);
+                    engine_ref.clear_child_linkage(&v_id);
+                    info!(
+                        "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
+                        v_id, a_id
+                    );
+                    return;
+                }
+
+                match video_outcome {
+                    Ok(Ok(())) => {
+                        let a_snap_opt = engine_ref.snapshot_task_raw(&a_id);
+                        match (v_snap_opt, a_snap_opt) {
+                            (Some(v), Some(a))
+                                if v.status == DownloadStatus::Completed
+                                    && a.status == DownloadStatus::Completed =>
+                            {
                                 let actual_v_path = v.active_disk_path().to_string();
                                 let actual_a_path = a.active_disk_path().to_string();
+                                let v_len = std::fs::metadata(&actual_v_path)
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                let a_len = std::fs::metadata(&actual_a_path)
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                if v_len == 0 || a_len == 0 {
+                                    let reason = format!(
+                                        "Adaptive staging file missing before mux (video={v_len}B, audio={a_len}B)"
+                                    );
+                                    warn!("Parent {} failed pre-mux verification: {}", v_id, reason);
+                                    engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                        &v_id, &a_id, &reason,
+                                    );
+                                    let _ = std::fs::remove_file(&v_part_cleanup);
+                                    let _ = std::fs::remove_file(&a_part_cleanup);
+                                    return;
+                                }
+
                                 let actual_final_out =
                                     resolve_non_colliding_public_path(&v.final_path);
 
@@ -947,7 +1075,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                                 true,
                                                 None,
                                             );
-                                            break;
+                                            return;
                                         }
                                         Err(err) => {
                                             warn!(
@@ -957,7 +1085,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                     }
                                 }
 
-                                // Persist PendingMux metadata so Kotlin's Android MediaMuxer glue muxes cleanly
                                 let pending = PendingMux {
                                     video_path: actual_v_path.clone(),
                                     audio_path: actual_a_path.clone(),
@@ -971,13 +1098,54 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                     error!("Failed persisting pending_mux for {v_id}: {err}");
                                 } else {
                                     info!(
-                                        "Marked adaptive parent {} ready for Android MediaMuxer handoff: video='{}' + audio='{}' -> '{}'",
-                                        v_id, actual_v_path, actual_a_path, actual_final_out
+                                        "Marked adaptive parent {} ready for Android MediaMuxer handoff: video='{}' ({}B) + audio='{}' ({}B) -> '{}'",
+                                        v_id, actual_v_path, v_len, actual_a_path, a_len, actual_final_out
                                     );
                                 }
-                                break;
+                            }
+                            (Some(_), _) => {
+                                let reason =
+                                    "Hidden audio track was not completed when video finished"
+                                        .to_string();
+                                warn!(
+                                    "Adaptive parent {} completed without valid audio child {}; failing cleanly",
+                                    v_id, a_id
+                                );
+                                engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                    &v_id, &a_id, &reason,
+                                );
+                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                let _ = std::fs::remove_file(&a_part_cleanup);
+                            }
+                            (None, _) => {
+                                let _ = engine_ref.delete_task(&a_id, true);
+                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                let _ = std::fs::remove_file(&a_part_cleanup);
                             }
                         }
+                    }
+                    Ok(Err(err)) => {
+                        let reason = if err.trim().is_empty() {
+                            "Adaptive video stream failed".to_string()
+                        } else {
+                            err
+                        };
+                        warn!(
+                            "Adaptive video parent {} failed ({}); cleaning up hidden audio child {} and staging files",
+                            v_id, reason, a_id
+                        );
+                        if v_snap_opt.is_some() {
+                            engine_ref.fail_adaptive_parent_and_cleanup_child(&v_id, &a_id, &reason);
+                        } else {
+                            let _ = engine_ref.delete_task(&a_id, true);
+                        }
+                        let _ = std::fs::remove_file(&v_part_cleanup);
+                        let _ = std::fs::remove_file(&a_part_cleanup);
+                    }
+                    Err(_) => {
+                        let _ = engine_ref.delete_task(&a_id, true);
+                        let _ = std::fs::remove_file(&v_part_cleanup);
+                        let _ = std::fs::remove_file(&a_part_cleanup);
                     }
                 }
             });
