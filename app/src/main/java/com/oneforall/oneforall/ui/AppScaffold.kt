@@ -58,7 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.ui.browser.BrowserScreen
-import com.oneforall.oneforall.ui.downloads.AddDownloadDialog
+import com.oneforall.oneforall.ui.downloads.AddDownloadBottomSheet
 import com.oneforall.oneforall.ui.downloads.DownloadsScreen
 import com.oneforall.oneforall.ui.downloads.TaskDetailsScreen
 import com.oneforall.oneforall.ui.settings.SettingsCategory
@@ -95,6 +95,7 @@ fun AppScaffold(
   val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
   val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
   val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+  val urlProbeState by viewModel.urlProbeState.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   LaunchedEffect(toastMessage) {
@@ -239,6 +240,7 @@ fun AppScaffold(
               onPauseResumeTasks = viewModel::pauseOrResumeTasks,
               onDeleteTasks = viewModel::deleteTasks,
               onUpdateTaskUrl = viewModel::updateTaskUrl,
+              onRenameTask = viewModel::renameTask,
             )
           RootDestination.SETTINGS ->
             SettingsHubScreen(
@@ -252,17 +254,38 @@ fun AppScaffold(
   }
 
   if (showAddDownloadDialog) {
-    AddDownloadDialog(
+    AddDownloadBottomSheet(
+      probeState = urlProbeState,
       defaultConnections = snapshot.settings.defaultConnections,
-      onDismiss = { showAddDownloadDialog = false },
-      onConfirm = { url, fileName, maxConnections, checksum ->
+      savePath = snapshot.settings.defaultDownloadDir,
+      onProbeUrl = { viewModel.probeDownloadUrl(it) },
+      onClearProbe = viewModel::clearUrlProbe,
+      onDismiss = {
+        viewModel.clearUrlProbe()
+        showAddDownloadDialog = false
+      },
+      onConfirmDirect = { url, fileName, originalExt, maxConnections, checksum ->
         onRequestNotificationPermission()
         viewModel.enqueueDownload(
           url = url,
           fileName = fileName,
           maxConnections = maxConnections,
           expectedChecksum = checksum,
+          originalExt = originalExt,
         )
+        viewModel.clearUrlProbe()
+        showAddDownloadDialog = false
+      },
+      onConfirmMedia = { format, fileName, originalExt, maxConnections, videoId ->
+        onRequestNotificationPermission()
+        viewModel.enqueueMediaDownload(
+          format = format,
+          suggestedFilename = fileName,
+          maxConnections = maxConnections,
+          videoId = videoId,
+          originalExt = originalExt,
+        )
+        viewModel.clearUrlProbe()
         showAddDownloadDialog = false
       },
     )

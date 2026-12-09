@@ -15,13 +15,14 @@ import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
+import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +42,17 @@ data class UiState(
   val isRefreshingTrackers: Boolean = false,
   val isRefreshingFilters: Boolean = false,
   val toastMessage: String? = null,
+)
+
+/**
+ * UI state for the auto-fetch-on-paste download Bottom Sheet backed by Rust's
+ * `nativeProbeDownloadUrl`.
+ */
+@Immutable
+data class UrlProbeUiState(
+  val url: String = "",
+  val isLoading: Boolean = false,
+  val result: UrlProbeResultDto? = null,
 )
 
 /**
@@ -65,14 +77,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _toastMessage = MutableStateFlow<String?>(null)
   val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+  private val _urlProbeState = MutableStateFlow(UrlProbeUiState())
+  val urlProbeState: StateFlow<UrlProbeUiState> = _urlProbeState.asStateFlow()
+
+  private var urlProbeJob: Job? = null
+
   private val engineStarted = AtomicBoolean(false)
 
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
-
-  // Deduplicates background Android MediaMuxer jobs for Rust pending_mux tasks and guarantees
-  // failed/completed muxes are never re-triggered automatically on snapshot polling ticks.
-  private val activeMuxTaskIds = ConcurrentHashMap.newKeySet<String>()
-  private val terminalMuxTaskIds = ConcurrentHashMap.newKeySet<String>()
 
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
   private var browserTabManager: BrowserTabManager? = null
@@ -138,7 +150,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun hasActiveDownloads(snapshot: EngineSnapshotDto): Boolean =
-    snapshot.activeDownloads > 0 || snapshot.tasks.any { it.isActive }
+    snapshot.activeDownloads > 0 ||
+      snapshot.tasks.any { it.isActive || AndroidMediaMuxerBridge.isTaskPendingMux(it) }
 
   private fun fetchAndPublishSnapshot(
     syncService: Boolean = false,
@@ -191,56 +204,27 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             _snapshot.value
           }
 
-        val hasActiveWork = hasActiveDownloads(snap) || activeMuxTaskIds.isNotEmpty()
+        val hasActiveWork = hasActiveDownloads(snap) || AndroidMediaMuxerBridge.hasActiveMuxJobs()
         delay(if (hasActiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
       }
     }
   }
 
   private fun triggerPendingMuxTasksIfAny(tasks: List<DownloadTaskDto>) {
-    for (task in tasks) {
-      if (
-        task.status.equals("failed", ignoreCase = true) ||
-          task.status.equals("completed", ignoreCase = true)
-      ) {
-        continue
+    AndroidMediaMuxerBridge.launchPendingMuxJobs(
+      context = getApplication<Application>(),
+      scope = viewModelScope,
+      tasks = tasks,
+    ) { task, outcome ->
+      if (outcome.ok) {
+        val finalDisplayName = File(outcome.outputPath).name.ifBlank { task.name }
+        publishToast("Merged video & audio: $finalDisplayName")
+      } else {
+        val errMsg = outcome.errorMessage ?: "Failed to merge adaptive video and audio"
+        Log.e(TAG, "Mux failed for task ${task.id}: $errMsg")
+        publishToast(errMsg)
       }
-      val pending = task.pendingMux ?: continue
-      if (!pending.status.equals("pending", ignoreCase = true)) continue
-      if (terminalMuxTaskIds.contains(task.id)) continue
-      if (!activeMuxTaskIds.add(task.id)) continue
-
-      viewModelScope.launch(Dispatchers.IO) {
-        try {
-          Log.i(
-            TAG,
-            "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}",
-          )
-          val outcome =
-            AndroidMediaMuxerBridge.muxPendingTask(
-              context = getApplication<Application>(),
-              pending = pending,
-            )
-          terminalMuxTaskIds.add(task.id)
-          NativeRustBridge.safeCompleteMux(
-            taskId = task.id,
-            outputPath = outcome.outputPath,
-            ok = outcome.ok,
-            errorMsg = outcome.errorMessage.orEmpty(),
-          )
-          if (outcome.ok) {
-            val finalDisplayName = File(outcome.outputPath).name.ifBlank { task.name }
-            publishToast("Merged video & audio: $finalDisplayName")
-          } else {
-            val errMsg = outcome.errorMessage ?: "Failed to merge adaptive video and audio"
-            Log.e(TAG, "Mux failed for task ${task.id}: $errMsg")
-            publishToast(errMsg)
-          }
-          fetchAndPublishSnapshot()
-        } finally {
-          activeMuxTaskIds.remove(task.id)
-        }
-      }
+      fetchAndPublishSnapshot()
     }
   }
 
@@ -264,12 +248,72 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     publishToast(null)
   }
 
+  fun probeDownloadUrl(
+    url: String,
+    headers: Map<String, String> = emptyMap(),
+  ) {
+    val trimmed = url.trim()
+    urlProbeJob?.cancel()
+    if (trimmed.isEmpty()) {
+      _urlProbeState.value = UrlProbeUiState()
+      return
+    }
+    val lower = trimmed.lowercase(Locale.US)
+    val isSupportedScheme =
+      lower.startsWith("http://") ||
+        lower.startsWith("https://") ||
+        lower.startsWith("magnet:") ||
+        lower.startsWith("ed2k://")
+    if (!isSupportedScheme) {
+      _urlProbeState.value = UrlProbeUiState(url = trimmed, isLoading = false, result = null)
+      return
+    }
+
+    _urlProbeState.value = UrlProbeUiState(url = trimmed, isLoading = true, result = null)
+    urlProbeJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        delay(URL_PROBE_DEBOUNCE_MS)
+        startEngineAfterFirstFrame()
+        (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+        val probed = NativeRustBridge.safeProbeDownloadUrl(trimmed, headers)
+        if (_urlProbeState.value.url == trimmed) {
+          _urlProbeState.value =
+            UrlProbeUiState(
+              url = trimmed,
+              isLoading = false,
+              result = probed,
+            )
+        }
+      }
+  }
+
+  fun clearUrlProbe() {
+    urlProbeJob?.cancel()
+    urlProbeJob = null
+    _urlProbeState.value = UrlProbeUiState()
+  }
+
+  fun renameTask(taskId: String, newBaseName: String, lockedExtension: String) {
+    val combined = Formatters.combineFilenameWithLockedExtension(newBaseName, lockedExtension)
+    if (combined.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val rc = NativeRustBridge.safeRenameTask(taskId, combined)
+      if (rc == 0) {
+        publishToast("Renamed to $combined")
+      } else {
+        publishToast("Unable to rename file (code $rc)")
+      }
+      fetchAndPublishSnapshot()
+    }
+  }
+
   fun enqueueDownload(
     url: String,
     fileName: String? = null,
     maxConnections: Int? = null,
     expectedChecksum: String? = null,
     customHeaders: Map<String, String> = emptyMap(),
+    originalExt: String? = null,
   ) {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return
@@ -283,10 +327,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       }
     val cleanName = fileName?.trim()?.takeIf { it.isNotEmpty() }
     val cleanChecksum = expectedChecksum?.trim()?.takeIf { it.isNotEmpty() }
+    val resolvedOriginalExt =
+      originalExt?.trim()?.trimStart('.')?.takeIf { it.isNotEmpty() }
+        ?: cleanName?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
     val request =
       EnqueueDownloadRequestDto(
         url = trimmed,
         fileName = cleanName,
+        originalExt = resolvedOriginalExt,
         protocol = protocol,
         maxConnections = maxConnections,
         customHeaders = customHeaders,
@@ -297,15 +345,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   /**
-   * Enqueues a media stream selected from [MediaFetcherBottomSheet], forwarding the exact
-   * `format.protocol` (`"hls"`, `"youtube"`, or `"http"`), `pairedAudioUrl`, `mimeType`,
-   * `suggestedFilename`, and `requiredHeaders` produced by Rust verbatim.
+   * Enqueues a media stream selected from [MediaFetcherBottomSheet] or [AddDownloadBottomSheet],
+   * forwarding the exact `format.protocol` (`"hls"`, `"youtube"`, or `"http"`), `pairedAudioUrl`,
+   * `mimeType`, `suggestedFilename`, `originalExt`, and `requiredHeaders` produced by Rust verbatim.
    */
   fun enqueueMediaDownload(
     format: MediaStreamFormatDto,
     suggestedFilename: String,
     maxConnections: Int? = null,
     videoId: String? = null,
+    originalExt: String? = null,
   ) {
     val trimmedUrl = format.url.trim()
     if (trimmedUrl.isEmpty()) return
@@ -319,6 +368,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         ?: format.audioUrl?.trim()?.takeIf { it.isNotEmpty() }
     val cleanFileName = suggestedFilename.trim().takeIf { it.isNotEmpty() }
     val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
+    val resolvedOriginalExt =
+      originalExt?.trim()?.trimStart('.')?.takeIf { it.isNotEmpty() }
+        ?: cleanFileName?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
+        ?: format.container.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() && it != "m3u8" && it != "m3u" }
+        ?: if (format.hasVideo) "mp4" else "m4a"
 
     val sanitizedRequiredHeaders = sanitizeMediaHeadersForUrl(trimmedUrl, format.requiredHeaders)
 
@@ -328,6 +382,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         audioUrl = pairedAudio,
         pairedAudioUrl = pairedAudio,
         fileName = cleanFileName,
+        originalExt = resolvedOriginalExt,
         protocol = resolvedProtocol,
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         videoId = cleanVideoId,
@@ -384,25 +439,25 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun pauseOrResume(taskId: String) {
-    terminalMuxTaskIds.remove(taskId)
+    AndroidMediaMuxerBridge.clearTerminalState(taskId)
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safePauseResume(taskId)
-      fetchAndPublishSnapshot(syncService = true)
+      fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
   }
 
   fun pauseOrResumeTasks(taskIds: Collection<String>) {
     if (taskIds.isEmpty()) return
-    taskIds.forEach { terminalMuxTaskIds.remove(it) }
+    taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
       taskIds.forEach { id -> NativeRustBridge.safePauseResume(id) }
-      fetchAndPublishSnapshot(syncService = true)
+      fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
   }
 
   fun deleteTasks(taskIds: Collection<String>, deleteFiles: Boolean) {
     if (taskIds.isEmpty()) return
-    taskIds.forEach { terminalMuxTaskIds.remove(it) }
+    taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
       NativeRustBridge.safeDeleteTasks(taskIds.toList(), deleteFiles)
       fetchAndPublishSnapshot(syncService = true)
@@ -412,7 +467,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateTaskUrl(taskId: String, newUrl: String, cookie: String?, referer: String?) {
     val cleanUrl = newUrl.trim()
     if (cleanUrl.isEmpty()) return
-    terminalMuxTaskIds.remove(taskId)
+    AndroidMediaMuxerBridge.clearTerminalState(taskId)
     val headers = buildMap {
       cookie?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
       referer?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Referer", it) }
@@ -424,7 +479,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       } else {
         publishToast("Failed to update URL (code $rc)")
       }
-      fetchAndPublishSnapshot(syncService = rc == 0)
+      fetchAndPublishSnapshot(syncService = rc == 0, checkMux = true)
     }
   }
 
@@ -645,7 +700,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   companion object {
     private const val TAG = "OneForAllViewModel"
-    private const val ACTIVE_POLL_INTERVAL_MS = 250L
-    private const val IDLE_POLL_INTERVAL_MS = 1500L
+    private const val ACTIVE_POLL_INTERVAL_MS = 350L
+    private const val IDLE_POLL_INTERVAL_MS = 2000L
+    private const val URL_PROBE_DEBOUNCE_MS = 300L
   }
 }

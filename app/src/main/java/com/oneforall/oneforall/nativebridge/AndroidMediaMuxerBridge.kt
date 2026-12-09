@@ -13,6 +13,10 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Minimal Android framework [MediaExtractor] + [MediaMuxer] bridge for lossless stream-copy
@@ -31,11 +35,109 @@ import java.util.Locale
  *   muxing throws so failures remain diagnosable.
  * - Triggers [MediaScannerConnection.scanFile] on the final output file so it appears immediately
  *   in Android Gallery / Files.
+ * - Exposes a process-wide thread-safe [muxingInProgress] set shared between
+ *   `DownloadForegroundService` and `OneForAllViewModel` so every `pending_mux` task muxes
+ *   immediately in the background (even on Browser tab or screen-off) and can NEVER be muxed twice.
  * - Must always be invoked from `Dispatchers.IO`, never on the main thread.
  */
 object AndroidMediaMuxerBridge {
   private const val TAG = "AndroidMediaMuxerBridge"
   private const val SAMPLE_BUFFER_BYTES = 1024 * 1024 // 1 MiB reusable direct copy buffer
+
+  /**
+   * Process-wide deduplication set shared between `DownloadForegroundService` and
+   * `OneForAllViewModel` so an adaptive task can NEVER be muxed twice concurrently.
+   */
+  val muxingInProgress: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+  /**
+   * Tracks task IDs whose muxing has already reached a terminal result (completed or failed)
+   * until the user explicitly retries/resumes/updates URL or deletes the task.
+   */
+  private val terminalMuxTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+  fun hasActiveMuxJobs(): Boolean = muxingInProgress.isNotEmpty()
+
+  fun activeMuxCount(): Int = muxingInProgress.size
+
+  fun clearTerminalState(taskId: String) {
+    terminalMuxTaskIds.remove(taskId)
+  }
+
+  /**
+   * Returns true when Rust has marked [task] ready for Android MediaMuxer handoff.
+   * Note: Rust sets `pending_mux.status = "pending"` immediately after the adaptive video track
+   * reaches `Completed`, so we intentionally check `pendingMux` regardless of whether `task.status`
+   * is `"completed"`, `"muxing"`, or `"muxing_ready"` (only excluding `"failed"`).
+   */
+  fun isTaskPendingMux(task: DownloadTaskDto): Boolean {
+    if (task.status.equals("failed", ignoreCase = true)) return false
+    val pending = task.pendingMux ?: return false
+    val pendingStatusOk =
+      pending.status.equals("pending", ignoreCase = true) ||
+        task.status.equals("muxing", ignoreCase = true) ||
+        task.status.equals("muxing_ready", ignoreCase = true)
+    if (!pendingStatusOk) return false
+    return pending.videoPath.isNotBlank() &&
+      pending.audioPath.isNotBlank() &&
+      pending.outputPath.isNotBlank()
+  }
+
+  /**
+   * Scans [tasks] and immediately launches background `Dispatchers.IO` muxing jobs for every
+   * task awaiting Android `MediaMuxer` handoff, guarded by process-wide [muxingInProgress].
+   */
+  fun launchPendingMuxJobs(
+    context: Context,
+    scope: CoroutineScope,
+    tasks: List<DownloadTaskDto>,
+    onMuxFinished: ((DownloadTaskDto, MuxOutcome) -> Unit)? = null,
+  ): Int {
+    val appCtx = context.applicationContext
+    var launched = 0
+    for (task in tasks) {
+      if (!isTaskPendingMux(task)) continue
+      val pending = task.pendingMux ?: continue
+      if (terminalMuxTaskIds.contains(task.id)) continue
+      if (!muxingInProgress.add(task.id)) continue
+
+      launched += 1
+      scope.launch(Dispatchers.IO) {
+        try {
+          Log.i(
+            TAG,
+            "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}",
+          )
+          val outcome = muxPendingTask(context = appCtx, pending = pending)
+          terminalMuxTaskIds.add(task.id)
+          NativeRustBridge.safeCompleteMux(
+            taskId = task.id,
+            outputPath = outcome.outputPath,
+            ok = outcome.ok,
+            errorMsg = outcome.errorMessage.orEmpty(),
+          )
+          onMuxFinished?.invoke(task, outcome)
+        } catch (err: Throwable) {
+          Log.e(TAG, "Unexpected mux handoff error for ${task.id}: ${err.message}", err)
+          terminalMuxTaskIds.add(task.id)
+          val errMsg = err.message ?: "Android MediaMuxer error"
+          NativeRustBridge.safeCompleteMux(
+            taskId = task.id,
+            outputPath = pending.outputPath,
+            ok = false,
+            errorMsg = errMsg,
+          )
+          onMuxFinished?.invoke(
+            task,
+            MuxOutcome(ok = false, outputPath = pending.outputPath, errorMessage = errMsg),
+          )
+        } finally {
+          muxingInProgress.remove(task.id)
+        }
+      }
+    }
+    return launched
+  }
 
   data class MuxOutcome(
     val ok: Boolean,

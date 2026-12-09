@@ -42,16 +42,23 @@ use crate::post_checksum_repair::{
     SegmentRiskProfile, SegmentRiskSnapshot,
 };
 use crate::storage::{
-    crc32c_buffer_fast, resolve_writable_download_dir, NativeFileHandle, StorageDb, StorageError,
+    crc32c_buffer_fast, enforce_preserved_extension, extract_preserved_extension,
+    resolve_non_colliding_public_path, resolve_writable_download_dir, NativeFileHandle, StorageDb,
+    StorageError,
 };
 
 /// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
 const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KB
 /// Per-worker reusable write-coalescing buffer reducing pwrite64 syscalls on 4–16 KB TLS frames.
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB
-/// Lock-free atomic speed/progress tick interval (ms); SQLite commits batch every 3 ticks (1.5s).
-const TELEMETRY_TICK_MS: u64 = 500;
-const SQLITE_CHECKPOINT_TICKS: u32 = 3;
+/// Lock-free atomic speed/progress tick interval (250ms); SQLite commits batch every 6 ticks (1.5s).
+const TELEMETRY_TICK_MS: u64 = 250;
+const SQLITE_CHECKPOINT_TICKS: u32 = 6;
+/// 2.0-second sliding window ring buffer (8 intervals @ 250ms) blended with EWMA (alpha = 0.35).
+const SPEED_WINDOW_MAX_SAMPLES: usize = 9;
+const SPEED_WINDOW_SECS: f64 = 2.0;
+const SPEED_EWMA_ALPHA: f64 = 0.35;
+const ETA_NONE_SENTINEL: u64 = u64::MAX;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
@@ -60,11 +67,13 @@ const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 ///   plain GET to ~2x playback speed = 103s+ stalls!).
 /// - ALWAYS fetch explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks strictly under YouTube's
 ///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), 8 MiB for video/*.
+/// - On `&spc=` audio or 403 on a 2 MiB audio chunk, test a 512 KiB fallback chunk before rotating.
 /// - Safe parallel acceleration (`conns=3`) on `c=ANDROID_VR` video streams (`>= 16 MiB`) with
 ///   instant zero-loss graceful downgrade to `conns=1` sequential 8 MiB `&range=` on ANY HTTP 403.
 /// - Non-YouTube HTTP/HTTPS downloads keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
 const GVS_PROBE_RANGE_END: u64 = 65_535;
-const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
+const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for FullRangeVerified audio/*
+const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback ONLY on &spc= / 403 audio
 const YT_VIDEO_CHUNK_BYTES: u64 = 8_388_608; // 8 MiB for video/* (strictly under 10 MiB GVS throttle)
 const YT_ANDROID_VR_PARALLEL_CONNS: u8 = 3;
 const YT_ANDROID_VR_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
@@ -176,6 +185,72 @@ pub fn normalize_download_protocol(
     }
 }
 
+/// Smooth 2.0-second sliding-window + EWMA (`alpha = 0.35`) throughput estimator eliminating
+/// 128/256/512 KiB/s quantization jumps caused by write-buffer flush boundaries.
+struct SpeedEstimator {
+    samples: VecDeque<(Instant, u64)>,
+    smoothed_bps: f64,
+}
+
+impl SpeedEstimator {
+    fn new(initial_bytes: u64) -> Self {
+        let mut samples = VecDeque::with_capacity(SPEED_WINDOW_MAX_SAMPLES + 1);
+        samples.push_back((Instant::now(), initial_bytes));
+        Self {
+            samples,
+            smoothed_bps: 0.0,
+        }
+    }
+
+    fn reset(&mut self, current_bytes: u64) {
+        self.samples.clear();
+        self.samples.push_back((Instant::now(), current_bytes));
+        self.smoothed_bps = 0.0;
+    }
+
+    fn sample(&mut self, current_bytes: u64) -> u64 {
+        let now = Instant::now();
+        if let Some(&(_, last_bytes)) = self.samples.back() {
+            if current_bytes < last_bytes {
+                self.reset(current_bytes);
+                return 0;
+            }
+        }
+        self.samples.push_back((now, current_bytes));
+        while self.samples.len() > 2 {
+            let too_many = self.samples.len() > SPEED_WINDOW_MAX_SAMPLES;
+            let too_old = self
+                .samples
+                .front()
+                .map(|(t, _)| now.duration_since(*t).as_secs_f64() > SPEED_WINDOW_SECS)
+                .unwrap_or(false);
+            if too_many || too_old {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.samples.len() < 2 {
+            return 0;
+        }
+        let Some(&(window_start_t, window_start_bytes)) = self.samples.front() else {
+            return 0;
+        };
+        let elapsed_secs = now.duration_since(window_start_t).as_secs_f64().max(0.25);
+        let delta_bytes = current_bytes.saturating_sub(window_start_bytes);
+        let raw_bps = (delta_bytes as f64) / elapsed_secs;
+        self.smoothed_bps = if self.smoothed_bps <= 0.0 {
+            raw_bps
+        } else {
+            SPEED_EWMA_ALPHA * raw_bps + (1.0 - SPEED_EWMA_ALPHA) * self.smoothed_bps
+        };
+        if delta_bytes == 0 && self.smoothed_bps < 64.0 {
+            self.smoothed_bps = 0.0;
+        }
+        self.smoothed_bps.round().max(0.0) as u64
+    }
+}
+
 struct WorkerSlot {
     connection_index: u8,
     start_byte: AtomicU64,
@@ -183,8 +258,10 @@ struct WorkerSlot {
     cursor_byte: AtomicU64,
     downloaded_bytes: AtomicU64,
     cumulative_written_bytes: AtomicU64,
+    live_received_bytes: AtomicU64,
     speed_bps: AtomicU64,
     last_sample_bytes: AtomicU64,
+    speed_estimator: Mutex<SpeedEstimator>,
     status: AtomicU8,
     retry_count: AtomicU32,
     last_error: RwLock<Option<String>>,
@@ -204,8 +281,10 @@ impl WorkerSlot {
             cursor_byte: AtomicU64::new(start_byte),
             downloaded_bytes: AtomicU64::new(0),
             cumulative_written_bytes: AtomicU64::new(0),
+            live_received_bytes: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
             last_sample_bytes: AtomicU64::new(0),
+            speed_estimator: Mutex::new(SpeedEstimator::new(0)),
             status: AtomicU8::new(SegmentStatus::Connecting.as_u8()),
             retry_count: AtomicU32::new(0),
             last_error: RwLock::new(None),
@@ -226,8 +305,10 @@ impl WorkerSlot {
             cursor_byte: AtomicU64::new(cursor),
             downloaded_bytes: AtomicU64::new(seg.downloaded_bytes),
             cumulative_written_bytes: AtomicU64::new(seg.downloaded_bytes),
+            live_received_bytes: AtomicU64::new(seg.downloaded_bytes),
             speed_bps: AtomicU64::new(0),
             last_sample_bytes: AtomicU64::new(seg.downloaded_bytes),
+            speed_estimator: Mutex::new(SpeedEstimator::new(seg.downloaded_bytes)),
             status: AtomicU8::new(seg.status.as_u8()),
             retry_count: AtomicU32::new(seg.retry_count),
             last_error: RwLock::new(seg.last_error.clone()),
@@ -290,8 +371,13 @@ struct TaskState {
     integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
     source_video_id: RwLock<Option<String>>,
     total_downloaded: AtomicU64,
+    /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
+    /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
+    live_downloaded_bytes: Arc<AtomicU64>,
     estimated_total_bytes: AtomicU64,
     aggregate_speed_bps: AtomicU64,
+    eta_seconds: AtomicU64,
+    speed_estimator: Mutex<SpeedEstimator>,
     base_duration_secs: AtomicU64,
     started_at: RwLock<Option<Instant>>,
     is_running: AtomicBool,
@@ -301,7 +387,7 @@ struct TaskState {
     completion_waiters: Mutex<Vec<oneshot::Sender<Result<(), String>>>>,
 }
 
-/// RAII guard guaranteeing `is_running`, speed, `started_at`, `cancel_tx`, and `abort_handle` are
+/// RAII guard guaranteeing `is_running`, speed, ETA, `started_at`, `cancel_tx`, and `abort_handle` are
 /// ALWAYS cleaned up even when a Tokio download task is immediately `.abort()`ed mid-flight.
 struct TaskRunningGuard(Arc<TaskState>);
 
@@ -313,6 +399,14 @@ impl Drop for TaskRunningGuard {
             .store(elapsed_total, Ordering::Release);
         *self.0.started_at.write() = None;
         self.0.aggregate_speed_bps.store(0, Ordering::Release);
+        self.0
+            .eta_seconds
+            .store(ETA_NONE_SENTINEL, Ordering::Release);
+        let durable = self.0.total_downloaded.load(Ordering::Acquire);
+        self.0
+            .live_downloaded_bytes
+            .store(durable, Ordering::Release);
+        self.0.speed_estimator.lock().reset(durable);
         *self.0.cancel_tx.lock() = None;
         *self.0.abort_handle.lock() = None;
         self.0.is_running.store(false, Ordering::Release);
@@ -342,8 +436,11 @@ impl TaskState {
             integrity_engine: RwLock::new(None),
             source_video_id: RwLock::new(source_video_id),
             total_downloaded: AtomicU64::new(downloaded),
+            live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
             aggregate_speed_bps: AtomicU64::new(0),
+            eta_seconds: AtomicU64::new(ETA_NONE_SENTINEL),
+            speed_estimator: Mutex::new(SpeedEstimator::new(downloaded)),
             base_duration_secs: AtomicU64::new(duration),
             started_at: RwLock::new(None),
             is_running: AtomicBool::new(false),
@@ -352,6 +449,35 @@ impl TaskState {
             abort_handle: Mutex::new(None),
             completion_waiters: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Immediately accounts incoming network packet bytes BEFORE 128 KiB disk write coalescing.
+    #[inline]
+    fn add_live_packet_bytes(&self, slot: &WorkerSlot, delta: u64, cap_total: u64) {
+        if delta == 0 {
+            return;
+        }
+        slot.live_received_bytes
+            .fetch_add(delta, Ordering::Relaxed);
+        if cap_total > 0 {
+            let _ = self.live_downloaded_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_add(delta).min(cap_total)),
+            );
+        } else {
+            self.live_downloaded_bytes
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Synchronizes both durable and live downloaded byte counters (used on start, reset, truncate, or completion).
+    fn sync_downloaded_bytes(&self, bytes: u64) {
+        let prev_live = self.live_downloaded_bytes.swap(bytes, Ordering::Release);
+        self.total_downloaded.store(bytes, Ordering::Release);
+        if bytes < prev_live {
+            self.speed_estimator.lock().reset(bytes);
+        }
     }
 
     /// Notifies all registered one-shot adaptive pair coordinators of a terminal outcome
@@ -401,8 +527,28 @@ impl TaskState {
         if est_total > 0 {
             t.total_bytes = est_total;
         }
-        t.downloaded_bytes = self.total_downloaded.load(Ordering::Relaxed);
+        let durable = self.total_downloaded.load(Ordering::Relaxed);
+        let live = if self.is_running.load(Ordering::Relaxed) {
+            self.live_downloaded_bytes
+                .load(Ordering::Relaxed)
+                .max(durable)
+        } else {
+            durable
+        };
+        t.downloaded_bytes = if t.total_bytes > 0 {
+            live.min(t.total_bytes)
+        } else {
+            live
+        };
         t.speed_bps = self.aggregate_speed_bps.load(Ordering::Relaxed);
+        t.eta_seconds = if self.is_running.load(Ordering::Relaxed) && t.speed_bps > 0 {
+            match self.eta_seconds.load(Ordering::Relaxed) {
+                ETA_NONE_SENTINEL => None,
+                secs => Some(secs),
+            }
+        } else {
+            None
+        };
         t.duration_secs = self.current_duration_secs();
         t
     }
@@ -585,6 +731,7 @@ impl SegmentEngine {
             total_bytes: 0,
             downloaded_bytes: 0,
             speed_bps: 0,
+            eta_seconds: None,
             duration_secs: 0,
             created_at_epoch: now_epoch_secs(),
             completed_at_epoch: None,
@@ -1056,6 +1203,12 @@ impl SegmentEngine {
             .saturating_add(child.downloaded_bytes);
         parent.total_bytes = parent.total_bytes.saturating_add(child.total_bytes);
         parent.speed_bps = parent.speed_bps.saturating_add(child.speed_bps);
+        parent.eta_seconds = if parent.speed_bps > 0 && parent.total_bytes > parent.downloaded_bytes
+        {
+            Some((parent.total_bytes - parent.downloaded_bytes).div_ceil(parent.speed_bps))
+        } else {
+            None
+        };
         if let Some(first_file) = parent.files.first_mut() {
             first_file.size_bytes = parent.total_bytes;
             first_file.downloaded_bytes = parent.downloaded_bytes;
@@ -1174,6 +1327,89 @@ impl SegmentEngine {
             }
         }
         (active, total_speed)
+    }
+
+    /// Renames a download task while strictly enforcing and preserving its original file format
+    /// extension (`enforce_preserved_extension`), safely renaming the file on disk when present
+    /// and persisting the updated metadata to SQLite.
+    pub fn rename_task(
+        &self,
+        task_id: &str,
+        requested_name: &str,
+    ) -> Result<String, EngineError> {
+        let entry = self
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
+        let state = Arc::clone(entry.value());
+        drop(entry);
+
+        let is_running = state.is_running.load(Ordering::Acquire);
+        let mut task = state.task.write();
+
+        let original_ext = {
+            let from_path = extract_preserved_extension(&task.final_path);
+            if !from_path.is_empty() {
+                from_path
+            } else {
+                extract_preserved_extension(&task.name)
+            }
+        };
+
+        let enforced_name = enforce_preserved_extension(requested_name, &original_ext);
+        if enforced_name == task.name {
+            return Ok(enforced_name);
+        }
+
+        let old_final_path = task.final_path.clone();
+        let parent_dir = Path::new(&old_final_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.fallback_download_dir.to_string_lossy().into_owned());
+        let candidate_path = join_download_path(&parent_dir, &enforced_name);
+        let new_final_path = if candidate_path == old_final_path {
+            old_final_path.clone()
+        } else {
+            resolve_non_colliding_public_path(&candidate_path)
+        };
+        let final_name = Path::new(&new_final_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(enforced_name);
+
+        // If the task is not actively writing to `old_final_path` and the file exists on disk,
+        // rename it atomically in-place so the filesystem stays in sync with the task card.
+        let disk_is_separate_part = task
+            .storage_path
+            .as_deref()
+            .map(|sp| !sp.trim().is_empty() && sp != old_final_path)
+            .unwrap_or(false);
+        if (!is_running || disk_is_separate_part)
+            && old_final_path != new_final_path
+            && Path::new(&old_final_path).exists()
+        {
+            std::fs::rename(&old_final_path, &new_final_path).map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "Failed to rename '{}' -> '{}': {e}",
+                    old_final_path, new_final_path
+                ))
+            })?;
+        }
+
+        task.name = final_name.clone();
+        task.final_path = new_final_path.clone();
+        if let Some(first_file) = task.files.first_mut() {
+            first_file.relative_path = final_name.clone();
+        }
+        if let Some(ref mut pm) = task.pending_mux {
+            pm.output_path = new_final_path;
+        }
+        let _ = self.storage.update_existing_task(&task);
+        drop(task);
+        crate::bump_state_version();
+        Ok(final_name)
     }
 
     /// Sets or updates a task's expected checksum (auto-parsing `"sha256:..."`, `"blake3:..."`,
@@ -1345,7 +1581,7 @@ impl SegmentEngine {
                         task.total_bytes = sz;
                         task.downloaded_bytes = sz;
                         state.estimated_total_bytes.store(sz, Ordering::Relaxed);
-                        state.total_downloaded.store(sz, Ordering::Release);
+                        state.sync_downloaded_bytes(sz);
                         if let Some(first_file) = task.files.first_mut() {
                             first_file.size_bytes = sz;
                             first_file.downloaded_bytes = sz;
@@ -2342,7 +2578,7 @@ impl SegmentEngine {
         let settings = self.settings.read().clone();
 
         // Reset live byte counters when starting an HLS download pass
-        state.total_downloaded.store(0, Ordering::Release);
+        state.sync_downloaded_bytes(0);
 
         let file_handle = Arc::new(self.open_output_file_with_fallback(
             &state,
@@ -2673,7 +2909,7 @@ impl SegmentEngine {
             if restart_from_zero {
                 truncate_staging_file(file.path());
                 contiguous_resume_offset = 0;
-                state.total_downloaded.store(0, Ordering::Release);
+                state.sync_downloaded_bytes(0);
             }
 
             *active_url = new_url.clone();
@@ -2789,7 +3025,7 @@ impl SegmentEngine {
                 // Explicitly truncate staging file to 0 and reset counters on itag/codec/clen switch!
                 truncate_staging_file(file.path());
                 contiguous_resume_offset = 0;
-                state.total_downloaded.store(0, Ordering::Release);
+                state.sync_downloaded_bytes(0);
             }
 
             *active_url = new_url.clone();
@@ -2874,7 +3110,7 @@ impl SegmentEngine {
         if restart_from_zero {
             truncate_staging_file(file.path());
             *contiguous_offset = 0;
-            state.total_downloaded.store(0, Ordering::Release);
+            state.sync_downloaded_bytes(0);
         }
 
         if is_android_vr_video_gvs_url(active_url)
@@ -2959,7 +3195,7 @@ impl SegmentEngine {
         let precompleted_count = ((*contiguous_offset).min(total_bytes) / chunk_size) as usize;
         if precompleted_count >= num_chunks {
             *contiguous_offset = total_bytes;
-            state.total_downloaded.store(total_bytes, Ordering::Release);
+            state.sync_downloaded_bytes(total_bytes);
             return Ok(ParallelGvsOutcome::Done);
         }
 
@@ -2980,9 +3216,7 @@ impl SegmentEngine {
             })
             .collect();
 
-        state
-            .total_downloaded
-            .store(initial_completed_bytes, Ordering::Release);
+        state.sync_downloaded_bytes(initial_completed_bytes);
         *state.slots.write() = worker_slots.clone();
         {
             let mut task = state.task.write();
@@ -3129,6 +3363,11 @@ impl SegmentEngine {
                                                 let take =
                                                     (bytes.len() as u64).min(remain_in_chunk) as usize;
                                                 write_buf.extend_from_slice(&bytes[..take]);
+                                                w_state.add_live_packet_bytes(
+                                                    &w_slot,
+                                                    take as u64,
+                                                    total_bytes,
+                                                );
                                                 if write_buf.len() >= WRITE_COALESCE_BYTES {
                                                     let wlen = write_buf.len() as u64;
                                                     w_file.pwrite_all(offset, &write_buf)?;
@@ -3320,9 +3559,7 @@ impl SegmentEngine {
                     .write(true)
                     .open(file.path())
                     .and_then(|f| f.set_len(*contiguous_offset));
-                state
-                    .total_downloaded
-                    .store(*contiguous_offset, Ordering::Release);
+                state.sync_downloaded_bytes(*contiguous_offset);
             }
             return Ok(ParallelGvsOutcome::Cancelled);
         }
@@ -3337,7 +3574,7 @@ impl SegmentEngine {
 
         if contig_chunks >= num_chunks {
             *contiguous_offset = total_bytes;
-            state.total_downloaded.store(total_bytes, Ordering::Release);
+            state.sync_downloaded_bytes(total_bytes);
             return Ok(ParallelGvsOutcome::Done);
         }
 
@@ -3366,11 +3603,18 @@ impl SegmentEngine {
         }
 
         let base_url = strip_gvs_transient_params(active_url);
-        let chunk_size = if is_youtube_audio_stream_url(&base_url) {
-            YT_AUDIO_CHUNK_BYTES
+        let is_audio_stream = is_youtube_audio_stream_url(&base_url);
+        let url_has_spc = base_url.contains("spc=");
+        let chunk_size = if is_audio_stream {
+            if url_has_spc {
+                YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES
+            } else {
+                YT_AUDIO_CHUNK_BYTES
+            }
         } else {
             YT_VIDEO_CHUNK_BYTES
         };
+        let mut active_sub_chunk_bytes = chunk_size;
 
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         let mut completed_map: Vec<bool> = match precompleted_chunks {
@@ -3405,7 +3649,7 @@ impl SegmentEngine {
 
         if total_done_bytes >= total_bytes && completed_map.iter().all(|&b| b) {
             *contiguous_offset = total_bytes;
-            state.total_downloaded.store(total_bytes, Ordering::Release);
+            state.sync_downloaded_bytes(total_bytes);
             return Ok(GvsAttemptOutcome::Done);
         }
 
@@ -3420,12 +3664,14 @@ impl SegmentEngine {
             .cumulative_written_bytes
             .store(total_done_bytes, Ordering::Release);
         single_slot
+            .live_received_bytes
+            .store(total_done_bytes, Ordering::Release);
+        single_slot
             .last_sample_bytes
             .store(total_done_bytes, Ordering::Release);
+        single_slot.speed_estimator.lock().reset(total_done_bytes);
         single_slot.reset_crc32c_tracking(false);
-        state
-            .total_downloaded
-            .store(total_done_bytes, Ordering::Release);
+        state.sync_downloaded_bytes(total_done_bytes);
         *state.slots.write() = vec![Arc::clone(&single_slot)];
         {
             let mut task = state.task.write();
@@ -3467,12 +3713,13 @@ impl SegmentEngine {
                     single_slot.set_status(SegmentStatus::Idle);
                     return Ok(GvsAttemptOutcome::Cancelled);
                 }
+                let req_end = chunk_end.min(offset.saturating_add(active_sub_chunk_bytes).saturating_sub(1));
                 single_slot.cursor_byte.store(offset, Ordering::Release);
-                single_slot.end_byte.store(chunk_end, Ordering::Release);
+                single_slot.end_byte.store(req_end, Ordering::Release);
                 single_slot.set_status(SegmentStatus::Connecting);
 
                 req_num = req_num.saturating_add(1);
-                let req_url = set_gvs_range_rn_query(&base_url, offset, chunk_end, req_num);
+                let req_url = set_gvs_range_rn_query(&base_url, offset, req_end, req_num);
                 let headers =
                     self.build_effective_headers(&req_url, settings, active_headers, None);
 
@@ -3486,9 +3733,21 @@ impl SegmentEngine {
                         Ok(resp) => {
                             let code = resp.status();
                             if code == StatusCode::FORBIDDEN {
+                                // On YouTube audio 403 at 2 MiB chunk size, try 512 KiB fallback chunk
+                                // before escalating to client rotation (keeps full 2 MiB on healthy VR!).
+                                if is_audio_stream
+                                    && active_sub_chunk_bytes > YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES
+                                {
+                                    warn!(
+                                        "GVS audio 2 MiB chunk returned HTTP 403 at offset={}/{}; falling back to 512 KiB chunks",
+                                        offset, total_bytes
+                                    );
+                                    active_sub_chunk_bytes = YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES;
+                                    break;
+                                }
                                 warn!(
                                     "GVS sequential &range={}-{}&rn={}&rbuf=0 returned HTTP 403 (offset={}/{})",
-                                    offset, chunk_end, req_num, offset, total_bytes
+                                    offset, req_end, req_num, offset, total_bytes
                                 );
                                 return Ok(GvsAttemptOutcome::Forbidden403);
                             }
@@ -3502,7 +3761,7 @@ impl SegmentEngine {
                                 loop {
                                     if self.is_task_cancelled_or_terminal(state, &local_cancel) {
                                         if !write_buf.is_empty() {
-                                            let remain = (chunk_end + 1).saturating_sub(offset);
+                                            let remain = (req_end + 1).saturating_sub(offset);
                                             let allowed = (write_buf.len() as u64).min(remain) as usize;
                                             if allowed > 0
                                                 && file.pwrite_all(offset, &write_buf[..allowed]).is_ok()
@@ -3541,7 +3800,7 @@ impl SegmentEngine {
                                             if bytes.is_empty() {
                                                 continue;
                                             }
-                                            let max_can_accept = (chunk_end + 1)
+                                            let max_can_accept = (req_end + 1)
                                                 .saturating_sub(offset)
                                                 .saturating_sub(write_buf.len() as u64);
                                             if max_can_accept == 0 {
@@ -3549,6 +3808,11 @@ impl SegmentEngine {
                                             }
                                             let take = (bytes.len() as u64).min(max_can_accept) as usize;
                                             write_buf.extend_from_slice(&bytes[..take]);
+                                            state.add_live_packet_bytes(
+                                                &single_slot,
+                                                take as u64,
+                                                total_bytes,
+                                            );
                                             if write_buf.len() >= WRITE_COALESCE_BYTES {
                                                 let wlen = write_buf.len() as u64;
                                                 file.pwrite_all(offset, &write_buf)?;
@@ -3577,7 +3841,7 @@ impl SegmentEngine {
                                                 write_buf.clear();
                                             }
                                             if offset.saturating_add(write_buf.len() as u64)
-                                                > chunk_end
+                                                > req_end
                                             {
                                                 break;
                                             }
@@ -3598,7 +3862,7 @@ impl SegmentEngine {
 
                                 // Flush remaining coalesced bytes strictly at `offset`
                                 if !write_buf.is_empty() {
-                                    let remain = (chunk_end + 1).saturating_sub(offset);
+                                    let remain = (req_end + 1).saturating_sub(offset);
                                     let allowed = (write_buf.len() as u64).min(remain) as usize;
                                     if allowed > 0 {
                                         file.pwrite_all(offset, &write_buf[..allowed])?;
@@ -3727,7 +3991,7 @@ impl SegmentEngine {
         }
 
         *contiguous_offset = total_bytes;
-        state.total_downloaded.store(total_bytes, Ordering::Release);
+        state.sync_downloaded_bytes(total_bytes);
         single_slot.cursor_byte.store(total_bytes, Ordering::Release);
         single_slot
             .downloaded_bytes
@@ -4519,10 +4783,8 @@ impl SegmentEngine {
         }
     }
 
-    fn record_telemetry_tick(&self, state: &TaskState, elapsed_ms: u64, persist_to_sqlite: bool) {
-        let clamped_ms = elapsed_ms.max(1);
+    fn record_telemetry_tick(&self, state: &TaskState, _elapsed_ms: u64, persist_to_sqlite: bool) {
         let slots = state.slots.read();
-        let mut total_speed = 0u64;
         let mut any_delta = false;
         let mut snapshots = if persist_to_sqlite {
             Vec::with_capacity(slots.len())
@@ -4531,36 +4793,51 @@ impl SegmentEngine {
         };
 
         for slot in slots.iter() {
-            let now_written = slot.cumulative_written_bytes.load(Ordering::Relaxed);
-            let prev = slot.last_sample_bytes.swap(now_written, Ordering::Relaxed);
-            let delta = now_written.saturating_sub(prev);
-            if delta > 0 {
+            let now_live = slot
+                .live_received_bytes
+                .load(Ordering::Relaxed)
+                .max(slot.cumulative_written_bytes.load(Ordering::Relaxed));
+            let prev = slot.last_sample_bytes.swap(now_live, Ordering::Relaxed);
+            if now_live != prev {
                 any_delta = true;
             }
-            let seg_bps = delta.saturating_mul(1000) / clamped_ms;
+            let seg_bps = slot.speed_estimator.lock().sample(now_live);
             slot.speed_bps.store(seg_bps, Ordering::Relaxed);
-            total_speed = total_speed.saturating_add(seg_bps);
             if persist_to_sqlite {
                 snapshots.push(slot.snapshot());
             }
         }
         drop(slots);
 
+        let durable_downloaded = state.total_downloaded.load(Ordering::Relaxed);
+        let live_bytes = state
+            .live_downloaded_bytes
+            .load(Ordering::Relaxed)
+            .max(durable_downloaded);
+        let total_speed = state.speed_estimator.lock().sample(live_bytes);
+
+        let est_total = state.estimated_total_bytes.load(Ordering::Relaxed);
+        let new_eta = if total_speed > 0 && est_total > live_bytes {
+            (est_total - live_bytes).div_ceil(total_speed)
+        } else {
+            ETA_NONE_SENTINEL
+        };
+
         let prev_agg = state
             .aggregate_speed_bps
             .swap(total_speed, Ordering::Relaxed);
-        if any_delta || total_speed != prev_agg {
+        let prev_eta = state.eta_seconds.swap(new_eta, Ordering::Relaxed);
+        if any_delta || total_speed != prev_agg || new_eta != prev_eta {
             crate::bump_state_version();
         }
 
         if persist_to_sqlite {
-            let downloaded = state.total_downloaded.load(Ordering::Relaxed);
             let duration = state.current_duration_secs();
             let task_id = state.task.read().id.clone();
 
             match self.storage.save_segments_checkpoint(
                 &task_id,
-                downloaded,
+                durable_downloaded,
                 total_speed,
                 duration,
                 &snapshots,
@@ -4721,6 +4998,11 @@ impl<'a> CoalescedSegmentWriter<'a> {
     }
 
     fn push(&mut self, mut data: &[u8]) -> Result<(), EngineError> {
+        if !data.is_empty() {
+            let cap_total = self.state.estimated_total_bytes.load(Ordering::Relaxed);
+            self.state
+                .add_live_packet_bytes(self.slot, data.len() as u64, cap_total);
+        }
         while !data.is_empty() {
             if self.buf.is_empty() && data.len() >= WRITE_COALESCE_BYTES {
                 let offset = self.buf_start_offset;
@@ -5040,10 +5322,15 @@ impl HlsProgressSink for SegmentHlsSink {
         // Strictly lock-free Relaxed atomic updates on the hot HLS packet path (zero task.write() lock)
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
+            slot.live_received_bytes
+                .fetch_add(delta_bytes, Ordering::Relaxed);
             slot.cumulative_written_bytes
                 .fetch_add(delta_bytes, Ordering::Relaxed);
         }
         drop(slots);
+        self.state
+            .live_downloaded_bytes
+            .fetch_add(delta_bytes, Ordering::Relaxed);
         let new_total = self
             .state
             .total_downloaded
@@ -5072,10 +5359,20 @@ impl HlsProgressSink for SegmentHlsSink {
                     Some(new_val)
                 },
             );
+            let _ = slot.live_received_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(rollback_bytes)),
+            );
             slot.last_sample_bytes
                 .fetch_min(new_val, Ordering::Relaxed);
         }
         drop(slots);
+        let _ = self.state.live_downloaded_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(rollback_bytes)),
+        );
         let _ = self.state.total_downloaded.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,

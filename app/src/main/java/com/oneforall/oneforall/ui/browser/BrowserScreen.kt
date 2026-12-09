@@ -876,13 +876,14 @@ fun BrowserScreen(
       isLoading = isFetchingMedia,
       onDismiss = { showMediaSheet = false },
       onRefresh = { requestMediaFetch(force = true) },
-      onDownloadFormat = { suggestedFilename, fmt: MediaStreamFormatDto ->
+      onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
         onRequestNotificationPermission()
         viewModel.enqueueMediaDownload(
           format = fmt,
           suggestedFilename = suggestedFilename,
           maxConnections = snapshot.settings.defaultConnections,
           videoId = mediaResult?.videoId,
+          originalExt = originalExt,
         )
       },
     )

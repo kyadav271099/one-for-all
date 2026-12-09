@@ -39,13 +39,27 @@
     <string name="field_checksum_placeholder">MD5 / SHA-1 / SHA-256 / BLAKE3 / SHA-512 / CRC32C or algo:hash</string>
     <string name="field_checksum_helper">Parsed &amp; verified natively in Rust after download completes</string>
     <string name="action_start_download">Start</string>
+    <string name="action_download">Download</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_save">Save</string>
     <string name="action_confirm">Confirm</string>
+    <string name="sheet_download_link_title">Download Link</string>
+    <string name="probe_fetching_info">Fetching file info…</string>
+    <string name="probe_failed_manual_hint">Could not fetch metadata automatically. You can still download manually.</string>
+    <string name="field_filename_label">File name</string>
+    <string name="label_save_path">Save to</string>
+    <string name="label_select_quality">Select Quality (%1$d)</string>
+    <string name="badge_range_supported">Multi-conn</string>
+    <string name="status_merging_tracks">Merging video &amp; audio…</string>
 
-    <!-- Context Menu & Multi-Select (All 6 Required Actions) -->
+    <!-- Context Menu & Multi-Select (All Required Actions) -->
     <string name="action_select_all">Select All</string>
     <string name="action_select">Select</string>
+    <string name="action_rename">Rename</string>
+    <string name="dialog_rename_title">Rename File</string>
+    <string name="label_locked_extension">Extension is locked to preserve file format</string>
     <string name="action_delete">Delete</string>
     <string name="action_update_url">Update URL</string>
     <string name="action_details">Details</string>
@@ -237,6 +251,7 @@
     <string name="notif_channel_downloads_desc">Progress, speed, and pause/resume controls for native downloads</string>
     <string name="notif_downloading_title">%1$d active • %2$s</string>
     <string name="notif_downloading_subtitle_eta">%1$s • ETA %2$s</string>
+    <string name="notif_muxing_title">Merging video &amp; audio (%1$d)…</string>
     <string name="notif_paused_title">Downloads paused</string>
     <string name="notif_pause_all">Pause</string>
     <string name="notif_resume_all">Resume</string>

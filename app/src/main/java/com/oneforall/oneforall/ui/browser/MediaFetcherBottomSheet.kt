@@ -1,5 +1,6 @@
 package com.oneforall.oneforall.ui.browser
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,12 +30,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -49,32 +56,40 @@ import java.util.Locale
 
 private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
 
+fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String {
+  val rawExt =
+    format.container.trim().lowercase(Locale.US).ifBlank {
+      if (format.hasVideo) "mp4" else "m4a"
+    }
+  val ext = if (rawExt == "m3u8" || rawExt == "m3u") "mp4" else rawExt.trimStart('.')
+  return ".$ext"
+}
+
 /**
  * Builds a clean suggested filename from the extracted page title and stream format while
  * leaving all protocol, URL, and header routing strictly to Rust's [MediaStreamFormatDto].
  */
 fun buildSuggestedMediaFilename(title: String, format: MediaStreamFormatDto): String {
-  val rawExt =
-    format.container.trim().lowercase(Locale.US).ifBlank {
-      if (format.hasVideo) "mp4" else "m4a"
-    }
-  val ext = if (rawExt == "m3u8" || rawExt == "m3u") "mp4" else rawExt
+  val lockedExt = resolveLockedExtensionForFormat(format)
   val safeBase =
     title.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
   val safeQuality =
     format.qualityLabel.replace(INVALID_FILENAME_CHARS, "_").trim().take(24)
   return if (safeQuality.isNotEmpty()) {
-    "${safeBase}_${safeQuality}.$ext"
+    "${safeBase}_${safeQuality}$lockedExt"
   } else {
-    "$safeBase.$ext"
+    "$safeBase$lockedExt"
   }
 }
 
+private fun formatIdentityKey(format: MediaStreamFormatDto): String =
+  "${format.itag}_${format.protocol}_${format.qualityLabel}_${format.container}_${format.url.hashCode()}"
+
 /**
- * Material 3 Expressive bottom sheet displaying resolved Video qualities (2160p..360p)
- * and Audio qualities (Opus/M4A bitrates) with exact file sizes in MB, launching
- * one-tap 16-connection Rust downloads with the exact `format.protocol` (`"hls"`, `"youtube"`,
- * or `"http"`), `pairedAudioUrl`, `suggestedFilename`, and `requiredHeaders` returned by Rust.
+ * Material 3 Expressive bottom sheet displaying ALL resolved Video qualities (2160p down to 144p)
+ * and Audio qualities (Opus/M4A bitrates) with exact file sizes in MB/GB, an extension-locked
+ * editable filename field (automatically updating the locked extension suffix when switching
+ * between `.mp4`, `.webm`, `.m4a`, etc.), and one-tap Rust downloads.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -83,7 +98,11 @@ fun MediaFetcherBottomSheet(
   isLoading: Boolean,
   onDismiss: () -> Unit,
   onRefresh: () -> Unit,
-  onDownloadFormat: (suggestedFilename: String, format: MediaStreamFormatDto) -> Unit,
+  onDownloadFormat: (
+    suggestedFilename: String,
+    originalExt: String?,
+    format: MediaStreamFormatDto,
+  ) -> Unit,
 ) {
   val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
@@ -92,7 +111,7 @@ fun MediaFetcherBottomSheet(
       if (mediaResult == null) emptyList()
       else {
         (mediaResult.adaptiveVideoStreams + mediaResult.progressiveStreams)
-          .distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}" }
+          .distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}_${it.itag}" }
           .sortedWith(
             compareByDescending<MediaStreamFormatDto> { it.height ?: 0 }
               .thenByDescending { it.fps ?: 0 }
@@ -104,10 +123,49 @@ fun MediaFetcherBottomSheet(
   val audioFormats =
     remember(mediaResult) {
       mediaResult?.adaptiveAudioStreams
-        ?.distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}" }
+        ?.distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}_${it.itag}" }
         ?.sortedByDescending { it.bitrateBps }
         .orEmpty()
     }
+
+  val allFormats = remember(videoFormats, audioFormats) { videoFormats + audioFormats }
+  val mediaTitle = mediaResult?.title?.takeIf { it.isNotBlank() } ?: "media"
+
+  var selectedFormatKey by remember(mediaResult?.videoId, mediaTitle) {
+    mutableStateOf(allFormats.firstOrNull()?.let(::formatIdentityKey))
+  }
+  val selectedFormat =
+    remember(allFormats, selectedFormatKey) {
+      allFormats.firstOrNull { formatIdentityKey(it) == selectedFormatKey }
+        ?: allFormats.firstOrNull()
+    }
+
+  var editableBaseName by remember(mediaResult?.videoId, mediaTitle) {
+    mutableStateOf(
+      mediaTitle.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
+    )
+  }
+
+  LaunchedEffect(allFormats) {
+    if (selectedFormatKey == null || allFormats.none { formatIdentityKey(it) == selectedFormatKey }) {
+      selectedFormatKey = allFormats.firstOrNull()?.let(::formatIdentityKey)
+    }
+  }
+
+  val lockedExt =
+    remember(selectedFormat) {
+      selectedFormat?.let(::resolveLockedExtensionForFormat) ?: ".mp4"
+    }
+
+  fun dispatchFormatDownload(format: MediaStreamFormatDto) {
+    val fmtExt = resolveLockedExtensionForFormat(format)
+    val cleanBase = editableBaseName.trim().ifEmpty {
+      mediaTitle.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
+    }
+    val finalName = Formatters.combineFilenameWithLockedExtension(cleanBase, fmtExt)
+    onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
+    onDismiss()
+  }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -177,19 +235,48 @@ fun MediaFetcherBottomSheet(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(vertical = 20.dp),
         )
-      } else {
-        val mediaTitle = mediaResult?.title?.takeIf { it.isNotBlank() } ?: "media"
+      } else if (allFormats.isNotEmpty()) {
+        // Extension-locked editable filename box: user edits ONLY baseName; locked extension
+        // updates automatically when switching between MP4 / WebM / M4A / Opus formats.
+        OutlinedTextField(
+          value = editableBaseName,
+          onValueChange = { editableBaseName = it },
+          label = { Text(stringResource(R.string.field_filename_label)) },
+          singleLine = true,
+          suffix = {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+              modifier = Modifier.testTag("media_fetcher_locked_ext_pill"),
+            ) {
+              Text(
+                text = lockedExt,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              )
+            }
+          },
+          modifier = Modifier.fillMaxWidth().testTag("media_fetcher_filename_input"),
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
         LazyColumn(
-          contentPadding = PaddingValues(bottom = 28.dp),
+          contentPadding = PaddingValues(bottom = 12.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
-          modifier = Modifier.fillMaxWidth(),
+          modifier =
+            Modifier.fillMaxWidth()
+              .heightIn(max = 360.dp)
+              .testTag("media_fetcher_formats_list"),
         ) {
           if (videoFormats.isNotEmpty()) {
             item(key = "hdr_video") {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 4.dp),
+                modifier = Modifier.padding(top = 2.dp),
               ) {
                 Icon(
                   imageVector = Icons.Filled.Movie,
@@ -198,7 +285,7 @@ fun MediaFetcherBottomSheet(
                   modifier = Modifier.size(18.dp),
                 )
                 Text(
-                  text = stringResource(R.string.media_fetcher_video_section),
+                  text = "${stringResource(R.string.media_fetcher_video_section)} (${videoFormats.size})",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                 )
@@ -207,16 +294,15 @@ fun MediaFetcherBottomSheet(
 
             items(
               items = videoFormats,
-              key = { "v_${it.itag}_${it.protocol}_${it.qualityLabel}_${it.url.hashCode()}" },
+              key = { "v_${formatIdentityKey(it)}" },
             ) { fmt ->
+              val key = formatIdentityKey(fmt)
               MediaFormatRow(
                 format = fmt,
                 isAudio = false,
-                onClick = {
-                  val suggestedFilename = buildSuggestedMediaFilename(mediaTitle, fmt)
-                  onDownloadFormat(suggestedFilename, fmt)
-                  onDismiss()
-                },
+                isSelected = key == selectedFormatKey,
+                onSelect = { selectedFormatKey = key },
+                onQuickDownload = { dispatchFormatDownload(fmt) },
               )
             }
           }
@@ -235,7 +321,7 @@ fun MediaFetcherBottomSheet(
                   modifier = Modifier.size(18.dp),
                 )
                 Text(
-                  text = stringResource(R.string.media_fetcher_audio_section),
+                  text = "${stringResource(R.string.media_fetcher_audio_section)} (${audioFormats.size})",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                 )
@@ -244,18 +330,42 @@ fun MediaFetcherBottomSheet(
 
             items(
               items = audioFormats,
-              key = { "a_${it.itag}_${it.protocol}_${it.qualityLabel}_${it.url.hashCode()}" },
+              key = { "a_${formatIdentityKey(it)}" },
             ) { fmt ->
+              val key = formatIdentityKey(fmt)
               MediaFormatRow(
                 format = fmt,
                 isAudio = true,
-                onClick = {
-                  val suggestedFilename = buildSuggestedMediaFilename(mediaTitle, fmt)
-                  onDownloadFormat(suggestedFilename, fmt)
-                  onDismiss()
-                },
+                isSelected = key == selectedFormatKey,
+                onSelect = { selectedFormatKey = key },
+                onQuickDownload = { dispatchFormatDownload(fmt) },
               )
             }
+          }
+        }
+
+        if (selectedFormat != null) {
+          Spacer(modifier = Modifier.height(6.dp))
+          Button(
+            onClick = { dispatchFormatDownload(selectedFormat) },
+            modifier =
+              Modifier.fillMaxWidth()
+                .padding(bottom = 24.dp)
+                .heightIn(min = 48.dp)
+                .testTag("media_fetcher_download_selected_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Download,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text =
+                "${stringResource(R.string.action_download)} ${selectedFormat.qualityLabel.ifBlank { lockedExt.trimStart('.').uppercase(Locale.US) }}",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
         }
       }
@@ -267,7 +377,9 @@ fun MediaFetcherBottomSheet(
 private fun MediaFormatRow(
   format: MediaStreamFormatDto,
   isAudio: Boolean,
-  onClick: () -> Unit,
+  isSelected: Boolean,
+  onSelect: () -> Unit,
+  onQuickDownload: () -> Unit,
 ) {
   val totalBytes =
     if (!isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L) {
@@ -293,17 +405,23 @@ private fun MediaFormatRow(
 
   Card(
     shape = MaterialTheme.shapes.small,
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    colors =
+      CardDefaults.cardColors(
+        containerColor =
+          if (isSelected) MaterialTheme.colorScheme.primaryContainer
+          else MaterialTheme.colorScheme.surfaceContainerLow,
+      ),
+    border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
     modifier =
       Modifier.fillMaxWidth()
         .testTag("media_format_${format.qualityLabel}_${format.container}")
-        .clickable(onClick = onClick),
+        .clickable(onClick = onSelect),
   ) {
     Row(
       modifier =
         Modifier.fillMaxWidth()
           .heightIn(min = 52.dp)
-          .padding(horizontal = 12.dp, vertical = 10.dp),
+          .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Column(modifier = Modifier.weight(1f)) {
@@ -357,13 +475,18 @@ private fun MediaFormatRow(
         fontWeight = FontWeight.SemiBold,
         color = MaterialTheme.colorScheme.primary,
       )
-      Spacer(modifier = Modifier.width(8.dp))
-      Icon(
-        imageVector = Icons.Filled.Download,
-        contentDescription = stringResource(R.string.action_start_download),
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(20.dp),
-      )
+      Spacer(modifier = Modifier.width(2.dp))
+      IconButton(
+        onClick = onQuickDownload,
+        modifier = Modifier.testTag("media_format_download_${format.qualityLabel}_${format.container}"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Download,
+          contentDescription = stringResource(R.string.action_start_download),
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(20.dp),
+        )
+      }
     }
   }
 }

@@ -20,7 +20,8 @@
 
 # ------------------------------------------------------------------------------
 # 1. Surgical JNI Safety (Exact Native Bridge Classes & Native Methods Only)
-#    Preserves nativeOnNetworkAvailable, nativeUpdateWebViewYouTubeSession, etc.
+#    Preserves nativeOnNetworkAvailable, nativeUpdateWebViewYouTubeSession,
+#    nativeProbeDownloadUrl, nativeRenameTask, etc.
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
@@ -41,12 +42,13 @@
     public void onUrlChanged(java.lang.String);
     public void onVisitorData(java.lang.String);
     public void onYouTubeSessionCaptured(java.lang.String);
+    public void onYouTubeSession(java.lang.String);
     public void onMediaSniffed(java.lang.String, java.lang.String);
     public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
 }
 -keep class android.webkit.JavascriptInterface
 
-# Surgical androidx.webkit boundary interface safety (WebViewCompat.addDocumentStartJavaScript & ProxyController)
+# Surgical androidx.webkit boundary interface safety (WebViewCompat, ServiceWorkerControllerCompat, ProxyController)
 -keep interface org.chromium.support_lib_boundary.** { *; }
 -dontwarn org.chromium.support_lib_boundary.**
 

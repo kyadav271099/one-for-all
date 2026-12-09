@@ -129,6 +129,12 @@ object NativeRustBridge {
   external fun nativeFetchMediaFormats(pageUrl: String, sniffedUrlsJson: String): ByteArray?
 
   @JvmStatic
+  external fun nativeProbeDownloadUrl(url: String, headersJson: String): String
+
+  @JvmStatic
+  external fun nativeRenameTask(taskId: String, newName: String): Int
+
+  @JvmStatic
   external fun nativeUpdateWebViewYouTubeSession(sessionJson: String): Int
 
   @JvmStatic external fun nativeRefreshTrackers(): ByteArray?
@@ -350,6 +356,40 @@ object NativeRustBridge {
       val bytes = nativeFetchMediaFormats(pageUrl, sniffedJson) ?: return null
       json.decodeFromString<MediaFetchResultDto>(bytes.decodeToString())
     }.getOrNull()
+  }
+
+  fun safeProbeDownloadUrl(
+    url: String,
+    headers: Map<String, String> = emptyMap(),
+  ): UrlProbeResultDto {
+    if (!isLoaded) {
+      return UrlProbeResultDto(
+        ok = false,
+        resolvedUrl = url,
+        error = "Native Rust core not yet initialized",
+      )
+    }
+    return runCatching {
+      val headersJson = if (headers.isEmpty()) "" else json.encodeToString(headers)
+      val raw = nativeProbeDownloadUrl(url, headersJson)
+      if (raw.isBlank()) {
+        UrlProbeResultDto(ok = false, resolvedUrl = url, error = "Empty probe response")
+      } else {
+        json.decodeFromString<UrlProbeResultDto>(raw)
+      }
+    }.getOrElse { err ->
+      Log.w(TAG, "nativeProbeDownloadUrl bridge exception: ${err.message}")
+      UrlProbeResultDto(
+        ok = false,
+        resolvedUrl = url,
+        error = err.message ?: "Unable to probe download link",
+      )
+    }
+  }
+
+  fun safeRenameTask(taskId: String, newName: String): Int {
+    if (!isLoaded) return -100
+    return runCatching { nativeRenameTask(taskId, newName) }.getOrDefault(-101)
   }
 
   fun safeUpdateWebViewYouTubeSession(sessionJson: String): Int {

@@ -884,7 +884,7 @@ fn split_part_suffix(name: &str) -> (&str, &str) {
 
 fn split_file_stem_ext(name: &str) -> (&str, &str) {
     let lower = name.to_ascii_lowercase();
-    for compound in [".tar.gz", ".tar.xz", ".tar.bz2"] {
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
         if lower.ends_with(compound) && name.len() > compound.len() {
             let idx = name.len() - compound.len();
             if name.is_char_boundary(idx) {
@@ -903,6 +903,114 @@ fn split_file_stem_ext(name: &str) -> (&str, &str) {
         }
     }
     (name, "")
+}
+
+/// Extracts the normalized lowercase extension (with leading dot, e.g. `.mp4`, `.tar.gz`, `.apk`)
+/// from a filename or path, ignoring temporary `.part` / `.video.part` / `.audio.part` suffixes.
+pub fn extract_preserved_extension(name_or_path: &str) -> String {
+    let trimmed = name_or_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let file_only = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let (without_part, _) = split_part_suffix(file_only);
+    let (_, ext) = split_file_stem_ext(without_part);
+    normalize_extension(ext)
+}
+
+/// Normalizes an extension string to lowercase with a leading dot (e.g. `"MP4"` -> `".mp4"`,
+/// `".tar.gz"` -> `".tar.gz"`), rejecting empty or invalid values.
+pub fn normalize_extension(raw_ext: &str) -> String {
+    let cleaned = raw_ext.trim().trim_start_matches('.');
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    for compound in ["tar.gz", "tar.xz", "tar.bz2", "tar.zst"] {
+        if lower == compound {
+            return format!(".{compound}");
+        }
+    }
+    if lower.len() <= 10 && lower.chars().all(|c| c.is_ascii_alphanumeric()) {
+        format!(".{lower}")
+    } else {
+        String::new()
+    }
+}
+
+/// Sanitizes a user-requested filename and strictly preserves `original_ext` so renaming
+/// cannot corrupt or accidentally drop the file format extension (and never doubles `.mp4.mp4`).
+pub fn enforce_preserved_extension(requested_name: &str, original_ext: &str) -> String {
+    let norm_ext = normalize_extension(original_ext);
+
+    let mut sanitized = String::with_capacity(requested_name.len());
+    let mut prev_space = false;
+    for ch in requested_name.chars() {
+        if ch == '\0' || ch.is_control() {
+            continue;
+        }
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                sanitized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            sanitized.push(mapped);
+            prev_space = false;
+        }
+    }
+
+    let trimmed = sanitized
+        .trim()
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+
+    let safe_name = if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        // Cap filename length safely under Android 255-byte filesystem limit while keeping UTF-8 boundaries.
+        let max_bytes = 220usize.saturating_sub(norm_ext.len());
+        if trimmed.len() <= max_bytes {
+            trimmed
+        } else {
+            let mut end = max_bytes.min(trimmed.len());
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            let cut = trimmed[..end]
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_string();
+            if cut.is_empty() {
+                "download".to_string()
+            } else {
+                cut
+            }
+        }
+    };
+
+    if norm_ext.is_empty() {
+        return safe_name;
+    }
+
+    if safe_name.to_ascii_lowercase().ends_with(&norm_ext) && safe_name.len() > norm_ext.len() {
+        return safe_name;
+    }
+
+    let stem = safe_name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() {
+        format!("download{norm_ext}")
+    } else {
+        format!("{stem}{norm_ext}")
+    }
 }
 
 // ============================================================================
@@ -1595,6 +1703,7 @@ impl StorageDb {
                 total_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                 downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
                 speed_bps: 0,
+                eta_seconds: None,
                 duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
                 created_at_epoch: r.get::<_, i64>(10)?.max(0) as u64,
                 completed_at_epoch: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),

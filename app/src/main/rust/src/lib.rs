@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{error, info, warn, LevelFilter};
 use parking_lot::RwLock;
@@ -27,8 +27,9 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::IntegrityHints;
 use crate::media_fetcher::{
-    extract_youtube_video_id, is_googlevideo_url, sanitize_youtube_stream_headers, MediaFetcher,
-    SniffedMediaEntry, SniffedMediaInput,
+    extract_youtube_video_id, infer_extension_from_mime, is_googlevideo_url,
+    sanitize_youtube_stream_headers, MediaFetcher, SniffedMediaEntry, SniffedMediaInput,
+    UrlProbeResult,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
@@ -43,7 +44,10 @@ use crate::protocols::{
 use crate::segment_engine::{
     gvs_connection_cap, normalize_download_protocol, CreateTaskRequest, SegmentEngine,
 };
-use crate::storage::{resolve_non_colliding_public_path, StorageDb};
+use crate::storage::{
+    enforce_preserved_extension, extract_preserved_extension, normalize_extension,
+    resolve_non_colliding_public_path, StorageDb,
+};
 use crate::torrent_trackers::TrackerManager;
 
 pub struct AppEngine {
@@ -90,6 +94,42 @@ fn vec_to_jbyte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
     }
 }
 
+fn str_to_jstring(env: &JNIEnv, text: &str) -> jstring {
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn resolve_enqueue_original_ext(
+    explicit_ext: Option<&str>,
+    mime_type: Option<&str>,
+    url: &str,
+    default_ext: &str,
+) -> String {
+    if let Some(ext) = explicit_ext.map(normalize_extension).filter(|e| !e.is_empty()) {
+        return ext;
+    }
+    if let Some(mime) = mime_type {
+        let inferred = infer_extension_from_mime(mime);
+        if !inferred.is_empty() {
+            return inferred.to_string();
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(url.trim()) {
+        if let Some(seg) = parsed
+            .path_segments()
+            .and_then(|mut s| s.rfind(|part| !part.is_empty()))
+        {
+            let url_ext = extract_preserved_extension(seg);
+            if !url_ext.is_empty() {
+                return url_ext;
+            }
+        }
+    }
+    normalize_extension(default_ext)
+}
+
 fn encode_enqueue_response(env: &JNIEnv, resp: EnqueueResponse) -> jbyteArray {
     match serde_json::to_vec(&resp) {
         Ok(bytes) => vec_to_jbyte_array(env, &bytes),
@@ -113,6 +153,8 @@ struct EnqueueDownloadPayload {
     pub protocol: DownloadProtocol,
     #[serde(default, alias = "mimeType")]
     pub mime_type: Option<String>,
+    #[serde(default, alias = "originalExtension", alias = "extension")]
+    pub original_ext: Option<String>,
     pub max_connections: Option<u8>,
     #[serde(default)]
     pub custom_headers: HashMap<String, String>,
@@ -650,11 +692,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("media_{}.mp4", now_epoch_secs()));
-            let base_name = sanitize_download_filename(&raw_base, DEFAULT_MAX_FILENAME_STEM_CHARS);
-            let base_name = if base_name.is_empty() {
-                format!("media_{}.mp4", now_epoch_secs())
+            let adaptive_ext = resolve_enqueue_original_ext(
+                payload.original_ext.as_deref(),
+                payload.mime_type.as_deref(),
+                url_trimmed,
+                ".mp4",
+            );
+            let sanitized_base =
+                sanitize_download_filename(&raw_base, DEFAULT_MAX_FILENAME_STEM_CHARS);
+            let base_name = if sanitized_base.is_empty() {
+                format!("media_{}{}", now_epoch_secs(), adaptive_ext)
             } else {
-                base_name
+                enforce_preserved_extension(&sanitized_base, &adaptive_ext)
             };
             let raw_final_out = format!("{}/{}", resolved_dir.trim_end_matches('/'), base_name);
             let final_out = resolve_non_colliding_public_path(&raw_final_out);
@@ -1153,17 +1202,25 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         }
 
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
+        let single_orig_ext = resolve_enqueue_original_ext(
+            payload.original_ext.as_deref(),
+            payload.mime_type.as_deref(),
+            url_trimmed,
+            "",
+        );
         let dedup_single_name = payload
             .file_name
             .clone()
             .filter(|s| !s.trim().is_empty())
             .map(|raw_name| {
                 let sanitized = sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
-                if sanitized.is_empty() {
-                    return raw_name;
-                }
+                let enforced = if sanitized.is_empty() {
+                    enforce_preserved_extension(&raw_name, &single_orig_ext)
+                } else {
+                    enforce_preserved_extension(&sanitized, &single_orig_ext)
+                };
                 if let Ok((resolved_dir, _)) = app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
-                    let candidate = format!("{}/{}", resolved_dir.trim_end_matches('/'), sanitized);
+                    let candidate = format!("{}/{}", resolved_dir.trim_end_matches('/'), enforced);
                     let non_colliding = resolve_non_colliding_public_path(&candidate);
                     if let Some(fname) = std::path::Path::new(&non_colliding)
                         .file_name()
@@ -1173,7 +1230,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                         return fname.to_string();
                     }
                 }
-                sanitized
+                enforced
             });
 
         let hints = IntegrityHints {
@@ -1701,6 +1758,75 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeProbeDownloadUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    headers_json: JString,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let Some(app) = ENGINE.get() else {
+            let err_json = r#"{"ok":false,"is_media_page":false,"title":"","filename":"","base_name":"","extension":"","mime_type":"","total_bytes":0,"supports_range":false,"resolved_url":"","formats":[],"error":"Engine not initialized"}"#;
+            return str_to_jstring(&env, err_json);
+        };
+        let Some(url_str) = read_jstring(&mut env, &url) else {
+            let err_json = r#"{"ok":false,"is_media_page":false,"title":"","filename":"","base_name":"","extension":"","mime_type":"","total_bytes":0,"supports_range":false,"resolved_url":"","formats":[],"error":"Invalid URL string"}"#;
+            return str_to_jstring(&env, err_json);
+        };
+        let headers_opt = read_jstring(&mut env, &headers_json).filter(|s| !s.trim().is_empty());
+        let settings_snap = app.settings.read().clone();
+
+        let probe_res: UrlProbeResult = app.runtime.block_on(async {
+            app.media_fetcher
+                .probe_download_url(&url_str, headers_opt.as_deref(), &settings_snap)
+                .await
+        });
+
+        match serde_json::to_string(&probe_res) {
+            Ok(json_str) => str_to_jstring(&env, &json_str),
+            Err(_) => str_to_jstring(
+                &env,
+                r#"{"ok":false,"is_media_page":false,"title":"","filename":"","base_name":"","extension":"","mime_type":"","total_bytes":0,"supports_range":false,"resolved_url":"","formats":[],"error":"Serialization failed"}"#,
+            ),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRenameTask(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    new_name: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return -1;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return -2;
+        };
+        let Some(requested_name) = read_jstring(&mut env, &new_name) else {
+            return -3;
+        };
+        match app.segment_engine.rename_task(&id, &requested_name) {
+            Ok(final_name) => {
+                info!("nativeRenameTask updated task_id={id} -> '{final_name}'");
+                0
+            }
+            Err(err) => {
+                warn!("nativeRenameTask failed for {id}: {err}");
+                -4
+            }
+        }
+    }));
+
+    result.unwrap_or(-99)
 }
 
 #[no_mangle]

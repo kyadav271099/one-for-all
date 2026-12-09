@@ -587,6 +587,8 @@ pub struct DownloadTask {
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub speed_bps: u64,
+    #[serde(default)]
+    pub eta_seconds: Option<u64>,
     pub duration_secs: u64,
     pub created_at_epoch: u64,
     pub completed_at_epoch: Option<u64>,

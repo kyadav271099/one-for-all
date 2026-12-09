@@ -84,6 +84,7 @@ data class DownloadTaskDto(
   @SerialName("total_bytes") val totalBytes: Long = 0L,
   @SerialName("downloaded_bytes") val downloadedBytes: Long = 0L,
   @SerialName("speed_bps") val speedBps: Long = 0L,
+  @SerialName("eta_seconds") val etaSeconds: Long? = null,
   @SerialName("duration_secs") val durationSecs: Long = 0L,
   @SerialName("created_at_epoch") val createdAtEpoch: Long = 0L,
   @SerialName("completed_at_epoch") val completedAtEpoch: Long? = null,
@@ -113,10 +114,13 @@ data class DownloadTaskDto(
       }
 
   val isMuxing: Boolean
-    get() = status == "muxing" || pendingMux?.status == "pending"
+    get() =
+      status.equals("muxing", ignoreCase = true) ||
+        status.equals("muxing_ready", ignoreCase = true) ||
+        pendingMux?.status.equals("pending", ignoreCase = true)
 
   val isActive: Boolean
-    get() = status == "downloading" || status == "verifying" || status == "muxing"
+    get() = status == "downloading" || status == "verifying" || isMuxing
 
   val isPaused: Boolean
     get() = status == "paused"
@@ -301,6 +305,7 @@ data class EnqueueDownloadRequestDto(
   @SerialName("dest_dir") val destDir: String? = null,
   val protocol: String = "http",
   @SerialName("mime_type") val mimeType: String? = null,
+  @SerialName("original_ext") val originalExt: String? = null,
   @SerialName("video_id") val videoId: String? = null,
   @SerialName("max_connections") val maxConnections: Int? = null,
   @SerialName("custom_headers") val customHeaders: Map<String, String> = emptyMap(),
@@ -382,6 +387,24 @@ data class MediaFetchResultDto(
   val adaptiveVideoStreams: List<MediaStreamFormatDto> = emptyList(),
   @SerialName("adaptive_audio_streams")
   val adaptiveAudioStreams: List<MediaStreamFormatDto> = emptyList(),
+  val error: String? = null,
+)
+
+@Keep
+@Immutable
+@Serializable
+data class UrlProbeResultDto(
+  val ok: Boolean = false,
+  @SerialName("is_media_page") val isMediaPage: Boolean = false,
+  val title: String = "",
+  val filename: String = "",
+  @SerialName("base_name") val baseName: String = "",
+  val extension: String = "",
+  @SerialName("mime_type") val mimeType: String = "",
+  @SerialName("total_bytes") val totalBytes: Long = 0L,
+  @SerialName("supports_range") val supportsRange: Boolean = false,
+  @SerialName("resolved_url") val resolvedUrl: String = "",
+  val formats: List<MediaStreamFormatDto> = emptyList(),
   val error: String? = null,
 )
 

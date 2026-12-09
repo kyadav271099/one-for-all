@@ -754,6 +754,7 @@ pub fn build_ed2k_task(uri: &Ed2kUri, download_dir: &str, max_connections: u8) -
         total_bytes: uri.file_size,
         downloaded_bytes: 0,
         speed_bps: 0,
+        eta_seconds: None,
         duration_secs: 0,
         created_at_epoch: now_epoch_secs(),
         completed_at_epoch: None,

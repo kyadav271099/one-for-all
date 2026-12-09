@@ -41,7 +41,15 @@ object Formatters {
 
   fun formatSpeed(bytesPerSec: Long): String {
     if (bytesPerSec <= 0L) return "0 B/s"
-    return "${formatBytes(bytesPerSec)}/s"
+    return when {
+      bytesPerSec >= 1_073_741_824L ->
+        String.format(Locale.US, "%.2f GB/s", bytesPerSec.toDouble() / GB)
+      bytesPerSec >= 1_048_576L ->
+        String.format(Locale.US, "%.2f MB/s", bytesPerSec.toDouble() / MB)
+      bytesPerSec >= 1_024L ->
+        String.format(Locale.US, "%.1f KB/s", bytesPerSec.toDouble() / KB)
+      else -> "$bytesPerSec B/s"
+    }
   }
 
   fun formatDuration(seconds: Long): String {
@@ -82,6 +90,7 @@ object Formatters {
       "completed" -> "Completed"
       "failed" -> "Failed"
       "verifying" -> "Verifying"
+      "muxing", "muxing_ready" -> "Merging"
       "active" -> "Active"
       "connecting" -> "Connecting"
       "stolen" -> "Work-Stolen"
@@ -200,4 +209,52 @@ object Formatters {
       else -> "Auto-detect in Rust"
     }
   }
+
+  private val COMPOUND_EXTENSIONS = listOf(".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")
+
+  /**
+   * Splits a filename into `(baseName, lockedExtension)` while preserving compound archive
+   * extensions (`.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`) and standard extensions
+   * (`.mp4`, `.webm`, `.m4a`, `.apk`, `.zip`, `.pdf`, etc.) with a leading dot.
+   */
+  fun splitFilenameAndExtension(name: String): Pair<String, String> {
+    val fileOnly = name.trim().substringAfterLast('/').substringAfterLast('\\').trim()
+    if (fileOnly.isEmpty()) return "" to ""
+    val lower = fileOnly.lowercase(Locale.US)
+    for (compound in COMPOUND_EXTENSIONS) {
+      if (lower.endsWith(compound) && fileOnly.length > compound.length) {
+        val base = fileOnly.substring(0, fileOnly.length - compound.length)
+        return base to compound
+      }
+    }
+    val dotIdx = fileOnly.lastIndexOf('.')
+    if (dotIdx > 0 && dotIdx < fileOnly.length - 1) {
+      val rawExt = fileOnly.substring(dotIdx + 1)
+      if (rawExt.length in 1..10 && rawExt.all { it.isLetterOrDigit() }) {
+        return fileOnly.substring(0, dotIdx) to ".${rawExt.lowercase(Locale.US)}"
+      }
+    }
+    return fileOnly to ""
+  }
+
+  fun combineFilenameWithLockedExtension(baseName: String, lockedExtension: String): String {
+    val cleanExt =
+      lockedExtension.trim().let { ext ->
+        when {
+          ext.isEmpty() -> ""
+          ext.startsWith('.') -> ext.lowercase(Locale.US)
+          else -> ".${ext.lowercase(Locale.US)}"
+        }
+      }
+    val cleanBase = baseName.trim().trimEnd('.')
+    if (cleanExt.isEmpty()) return cleanBase
+    if (cleanBase.isEmpty()) return "download$cleanExt"
+    if (cleanBase.endsWith(cleanExt, ignoreCase = true) && cleanBase.length > cleanExt.length) {
+      return cleanBase
+    }
+    return "$cleanBase$cleanExt"
+  }
 }
+
+fun splitFilenameAndExtension(name: String): Pair<String, String> =
+  Formatters.splitFilenameAndExtension(name)

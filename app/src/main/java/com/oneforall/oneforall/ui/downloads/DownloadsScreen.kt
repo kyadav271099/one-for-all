@@ -1,7 +1,10 @@
 package com.oneforall.oneforall.ui.downloads
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -25,21 +28,28 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SelectAll
@@ -61,16 +71,21 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -92,9 +107,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
+import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.UrlProbeUiState
+import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
@@ -116,6 +135,7 @@ fun DownloadsScreen(
   onPauseResumeTasks: (Collection<String>) -> Unit,
   onDeleteTasks: (Collection<String>, Boolean) -> Unit,
   onUpdateTaskUrl: (String, String, String?, String?) -> Unit,
+  onRenameTask: (taskId: String, newBaseName: String, lockedExt: String) -> Unit,
   modifier: Modifier = Modifier,
   continueDownloadsScreenOff: Boolean = true,
 ) {
@@ -160,6 +180,7 @@ fun DownloadsScreen(
 
   var pendingDeleteIds by remember { mutableStateOf<List<String>?>(null) }
   var pendingUpdateUrlTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
+  var pendingRenameTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
 
   val currentTabTasks by remember {
     derivedStateOf {
@@ -251,6 +272,15 @@ fun DownloadsScreen(
           }
           val single = singleSelected
           if (single != null) {
+            IconButton(
+              onClick = { pendingRenameTask = single },
+              modifier = Modifier.testTag("multi_select_rename_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Edit,
+                contentDescription = stringResource(R.string.action_rename),
+              )
+            }
             IconButton(
               onClick = { pendingUpdateUrlTask = single },
               modifier = Modifier.testTag("multi_select_update_url_button"),
@@ -455,6 +485,7 @@ fun DownloadsScreen(
                   }
                 }
               val onDelete = remember(task.id) { { pendingDeleteIds = listOf(task.id) } }
+              val onRename = remember(task) { { pendingRenameTask = task } }
               val onUpdateUrl = remember(task) { { pendingUpdateUrlTask = task } }
               val onDetails = remember(task.id, onOpenTaskDetails) { { onOpenTaskDetails(task.id) } }
               val onPauseResume =
@@ -467,6 +498,7 @@ fun DownloadsScreen(
                 onClick = onCardClick,
                 onSelectAll = onSelectAll,
                 onSelectSingle = onSelectSingle,
+                onRename = onRename,
                 onDelete = onDelete,
                 onUpdateUrl = onUpdateUrl,
                 onDetails = onDetails,
@@ -504,6 +536,19 @@ fun DownloadsScreen(
       },
     )
   }
+
+  pendingRenameTask?.let { taskToRename ->
+    RenameTaskDialog(
+      task = taskToRename,
+      onDismiss = { pendingRenameTask = null },
+      onConfirm = { newBaseName, lockedExt ->
+        onRenameTask(taskToRename.id, newBaseName, lockedExt)
+        pendingRenameTask = null
+        selectionMode = false
+        selectedIds = emptySet()
+      },
+    )
+  }
 }
 
 @OptIn(
@@ -519,6 +564,7 @@ private fun DownloadTaskCard(
   onClick: () -> Unit,
   onSelectAll: () -> Unit,
   onSelectSingle: () -> Unit,
+  onRename: () -> Unit,
   onDelete: () -> Unit,
   onUpdateUrl: () -> Unit,
   onDetails: () -> Unit,
@@ -528,10 +574,14 @@ private fun DownloadTaskCard(
   var showContextMenu by remember { mutableStateOf(false) }
 
   val protocolLabel = remember(task.protocol) { Formatters.formatProtocolLabel(task.protocol) }
-  val statusLabel = remember(task.status) { Formatters.formatStatusLabel(task.status) }
+  val statusLabel =
+    remember(task.status, task.isMuxing) {
+      if (task.isMuxing) "Merging" else Formatters.formatStatusLabel(task.status)
+    }
+  val mergingLabel = stringResource(R.string.status_merging_tracks)
   val activeSegmentCount =
-    remember(task.isActive, task.segments) {
-      if (task.isActive && task.segments.isNotEmpty()) {
+    remember(task.isActive, task.isMuxing, task.segments) {
+      if (task.isActive && !task.isMuxing && task.segments.isNotEmpty()) {
         task.segments.count { it.status == "active" || it.status == "connecting" }
       } else {
         -1
@@ -548,16 +598,36 @@ private fun DownloadTaskCard(
   val rightLabel =
     remember(
       task.status,
+      task.isMuxing,
       task.speedBps,
+      task.etaSeconds,
       task.downloadedBytes,
       task.totalBytes,
       task.durationSecs,
       task.errorMessage,
+      mergingLabel,
     ) {
       when {
+        task.isMuxing -> mergingLabel
         task.isActive -> {
           val pct = (task.progressFraction * 100f).roundToInt()
-          "${Formatters.formatSpeed(task.speedBps)} • $pct%"
+          val etaSecs =
+            task.etaSeconds?.takeIf { it > 0L }
+              ?: if (task.speedBps > 0L && task.totalBytes > task.downloadedBytes) {
+                (task.totalBytes - task.downloadedBytes) / task.speedBps
+              } else {
+                null
+              }
+          buildString {
+            append(Formatters.formatSpeed(task.speedBps))
+            append(" • ")
+            append(pct)
+            append("%")
+            if (etaSecs != null && etaSecs in 1L..86_400L) {
+              append(" • ")
+              append(Formatters.formatDuration(etaSecs))
+            }
+          }
         }
         task.isCompleted -> Formatters.formatDuration(task.durationSecs)
         task.isFailed -> task.errorMessage?.take(36) ?: statusLabel
@@ -722,7 +792,17 @@ private fun DownloadTaskCard(
                 modifier = Modifier.testTag("ctx_pause_resume"),
               )
             }
-            // 4. Update URL
+            // 4. Rename (extension locked)
+            DropdownMenuItem(
+              text = { Text(stringResource(R.string.action_rename)) },
+              leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+              onClick = {
+                showContextMenu = false
+                onRename()
+              },
+              modifier = Modifier.testTag("ctx_rename"),
+            )
+            // 5. Update URL
             DropdownMenuItem(
               text = { Text(stringResource(R.string.action_update_url)) },
               leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
@@ -732,7 +812,7 @@ private fun DownloadTaskCard(
               },
               modifier = Modifier.testTag("ctx_update_url"),
             )
-            // 5. Details
+            // 6. Details
             DropdownMenuItem(
               text = { Text(stringResource(R.string.action_details)) },
               leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
@@ -743,7 +823,7 @@ private fun DownloadTaskCard(
               modifier = Modifier.testTag("ctx_details"),
             )
             HorizontalDivider()
-            // 6. Delete
+            // 7. Delete
             DropdownMenuItem(
               text = {
                 Text(
@@ -770,8 +850,12 @@ private fun DownloadTaskCard(
 
       Spacer(modifier = Modifier.height(8.dp))
 
-      // Material 3 Expressive wavy indicator for active downloads
-      if (task.isActive) {
+      // Material 3 Expressive wavy indicator for active downloads & background muxing
+      if (task.isMuxing) {
+        LinearWavyProgressIndicator(
+          modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
+        )
+      } else if (task.isActive) {
         if (task.totalBytes > 0L) {
           LinearWavyProgressIndicator(
             progress = { task.progressFraction },
@@ -973,17 +1057,75 @@ private fun EmptyDownloadsState(tab: DownloadsTab) {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun readClipboardUrlCandidate(context: Context): String? {
+  return runCatching {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+    val clip = cm.primaryClip ?: return null
+    if (clip.itemCount <= 0) return null
+    val text = clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+    val lower = text.lowercase(Locale.US)
+    if (
+      lower.startsWith("http://") ||
+        lower.startsWith("https://") ||
+        lower.startsWith("magnet:") ||
+        lower.startsWith("ed2k://")
+    ) {
+      text
+    } else {
+      null
+    }
+  }.getOrNull()
+}
+
+private fun formatContainerLockedExt(format: MediaStreamFormatDto): String {
+  val raw = format.container.trim().lowercase(Locale.US)
+  val ext =
+    when {
+      raw.isEmpty() || raw == "m3u8" || raw == "m3u" -> if (format.hasVideo) "mp4" else "m4a"
+      else -> raw.trimStart('.')
+    }
+  return ".$ext"
+}
+
+@OptIn(
+  ExperimentalMaterial3Api::class,
+  ExperimentalMaterial3ExpressiveApi::class,
+  ExperimentalLayoutApi::class,
+)
 @Composable
-fun AddDownloadDialog(
+fun AddDownloadBottomSheet(
+  probeState: UrlProbeUiState,
   defaultConnections: Int,
+  savePath: String,
+  onProbeUrl: (String) -> Unit,
+  onClearProbe: () -> Unit,
   onDismiss: () -> Unit,
-  onConfirm: (url: String, fileName: String?, maxConnections: Int, expectedChecksum: String?) -> Unit,
+  onConfirmDirect: (
+    url: String,
+    fileName: String?,
+    originalExt: String?,
+    maxConnections: Int,
+    expectedChecksum: String?,
+  ) -> Unit,
+  onConfirmMedia: (
+    format: MediaStreamFormatDto,
+    fileName: String,
+    originalExt: String?,
+    maxConnections: Int,
+    videoId: String?,
+  ) -> Unit,
 ) {
+  val context = LocalContext.current
+  val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+
   var url by remember { mutableStateOf("") }
-  var fileName by remember { mutableStateOf("") }
+  var baseName by remember { mutableStateOf("") }
+  var lockedExt by remember { mutableStateOf("") }
+  var userEditedName by remember { mutableStateOf(false) }
+  var selectedFormatIndex by remember { mutableStateOf(0) }
   var checksum by remember { mutableStateOf("") }
   var checksumExpanded by remember { mutableStateOf(false) }
+
   val connectionsSliderState =
     remember(defaultConnections) {
       SliderState(
@@ -994,29 +1136,412 @@ fun AddDownloadDialog(
     }
   val detectedHint = remember(checksum) { Formatters.hintChecksumFormatLabel(checksum) }
 
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(stringResource(R.string.dialog_add_title)) },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedTextField(
-          value = url,
-          onValueChange = { url = it },
-          label = { Text(stringResource(R.string.field_url_label)) },
-          placeholder = { Text(stringResource(R.string.field_url_placeholder)) },
-          singleLine = false,
-          maxLines = 3,
-          modifier = Modifier.fillMaxWidth().testTag("add_download_url_input"),
-        )
-        OutlinedTextField(
-          value = fileName,
-          onValueChange = { fileName = it },
-          label = { Text(stringResource(R.string.field_filename_optional)) },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("add_download_filename_input"),
-        )
+  // Auto-detect valid URL on clipboard when sheet opens and trigger native Rust probe
+  LaunchedEffect(Unit) {
+    val clipUrl = readClipboardUrlCandidate(context)
+    if (clipUrl != null && url.isBlank()) {
+      url = clipUrl
+      onProbeUrl(clipUrl)
+    }
+  }
 
-        // Collapsible Expected Checksum (Optional) section — parsing/validation delegated to Rust
+  val probeResult = probeState.result
+  val mediaFormats =
+    remember(probeResult) {
+      if (probeResult != null && probeResult.isMediaPage && probeResult.formats.isNotEmpty()) {
+        probeResult.formats
+      } else {
+        emptyList()
+      }
+    }
+  val selectedFormat = mediaFormats.getOrNull(selectedFormatIndex) ?: mediaFormats.firstOrNull()
+
+  // Populate extension-locked baseName & lockedExt whenever Rust probe completes
+  LaunchedEffect(probeResult) {
+    val res = probeResult ?: return@LaunchedEffect
+    if (!res.ok) return@LaunchedEffect
+    selectedFormatIndex = 0
+    val probedExt =
+      when {
+        res.isMediaPage && res.formats.isNotEmpty() -> formatContainerLockedExt(res.formats.first())
+        !res.extension.isNullOrBlank() -> ".${res.extension.trim().trimStart('.')}"
+        !res.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res.filename).second
+        else -> ""
+      }
+    val probedBase =
+      when {
+        !res.baseName.isNullOrBlank() -> res.baseName.trim()
+        !res.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res.filename).first
+        !res.title.isNullOrBlank() -> res.title.trim()
+        else -> ""
+      }
+    lockedExt = probedExt
+    if (!userEditedName && probedBase.isNotEmpty()) {
+      baseName = probedBase
+    }
+  }
+
+  // Keep lockedExt automatically synchronized when switching selected YouTube/media quality
+  LaunchedEffect(selectedFormat) {
+    val fmt = selectedFormat ?: return@LaunchedEffect
+    lockedExt = formatContainerLockedExt(fmt)
+  }
+
+  ModalBottomSheet(
+    onDismissRequest = {
+      onClearProbe()
+      onDismiss()
+    },
+    sheetState = sheetState,
+    modifier = Modifier.testTag("add_download_bottom_sheet"),
+  ) {
+    Column(
+      modifier =
+        Modifier.fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Text(
+        text = stringResource(R.string.sheet_download_link_title),
+        style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.Bold,
+      )
+
+      // 1. URL Input with Paste & Clear trailing buttons
+      OutlinedTextField(
+        value = url,
+        onValueChange = { next ->
+          url = next
+          userEditedName = false
+          onProbeUrl(next)
+        },
+        label = { Text(stringResource(R.string.field_url_label)) },
+        placeholder = { Text(stringResource(R.string.field_url_placeholder)) },
+        singleLine = false,
+        maxLines = 3,
+        trailingIcon = {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            if (url.isNotEmpty()) {
+              IconButton(
+                onClick = {
+                  url = ""
+                  baseName = ""
+                  lockedExt = ""
+                  userEditedName = false
+                  onClearProbe()
+                },
+                modifier = Modifier.testTag("add_download_clear_url_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.Close,
+                  contentDescription = stringResource(R.string.action_clear),
+                )
+              }
+            }
+            IconButton(
+              onClick = {
+                val pasted =
+                  runCatching {
+                    val cm =
+                      context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                      ?.coerceToText(context)?.toString()?.trim()
+                  }.getOrNull()
+                if (!pasted.isNullOrBlank()) {
+                  url = pasted
+                  userEditedName = false
+                  onProbeUrl(pasted)
+                }
+              },
+              modifier = Modifier.testTag("add_download_paste_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.ContentPaste,
+                contentDescription = stringResource(R.string.action_paste),
+              )
+            }
+          }
+        },
+        modifier = Modifier.fillMaxWidth().testTag("add_download_url_input"),
+      )
+
+      // 2. Inline Probing Loading Indicator
+      AnimatedVisibility(visible = probeState.isLoading) {
+        Column(
+          modifier = Modifier.fillMaxWidth().testTag("add_download_probe_loading"),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+          Text(
+            text = stringResource(R.string.probe_fetching_info),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      // 3. Probe Failure Hint (non-blocking — manual download still allowed)
+      if (!probeState.isLoading && probeResult != null && !probeResult.ok) {
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text =
+              probeResult.error?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.probe_failed_manual_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+          )
+        }
+      }
+
+      // 4. Detected Metadata Chips (MIME / Container, File Size, Multi-conn Range support)
+      if (!probeState.isLoading && probeResult != null && probeResult.ok) {
+        val displayBytes =
+          when {
+            selectedFormat != null -> {
+              val vidBytes = selectedFormat.contentLengthBytes
+              val audBytes = selectedFormat.pairedAudioBytes
+              if (selectedFormat.hasVideo && vidBytes > 0L && audBytes > 0L) vidBytes + audBytes
+              else vidBytes
+            }
+            else -> probeResult.totalBytes ?: 0L
+          }
+        val mimeOrContainer =
+          selectedFormat?.container?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+            ?: probeResult.mimeType?.substringAfter('/')?.substringBefore(';')?.uppercase(Locale.US)
+            ?: lockedExt.trimStart('.').uppercase(Locale.US).takeIf { it.isNotBlank() }
+
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.fillMaxWidth().testTag("add_download_probe_meta_chips"),
+        ) {
+          if (!mimeOrContainer.isNullOrBlank()) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.primaryContainer,
+            ) {
+              Text(
+                text = mimeOrContainer,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+          }
+          if (displayBytes > 0L) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+              Text(
+                text = Formatters.formatBytes(displayBytes),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+          }
+          if (probeResult.supportsRange) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+            ) {
+              Text(
+                text = stringResource(R.string.badge_range_supported),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+          }
+        }
+      }
+
+      // 5. Extension-Locked Editable Filename Box (editable baseName + locked extension suffix pill)
+      OutlinedTextField(
+        value = baseName,
+        onValueChange = { next ->
+          userEditedName = true
+          baseName = next
+        },
+        label = {
+          Text(
+            stringResource(
+              if (lockedExt.isNotEmpty()) R.string.field_filename_label
+              else R.string.field_filename_optional
+            )
+          )
+        },
+        singleLine = true,
+        suffix =
+          if (lockedExt.isNotEmpty()) {
+            {
+              Surface(
+                shape = MaterialTheme.shapes.extraSmall,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.testTag("add_download_locked_ext_pill"),
+              ) {
+                Text(
+                  text = lockedExt,
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+              }
+            }
+          } else {
+            null
+          },
+        supportingText =
+          if (lockedExt.isNotEmpty()) {
+            { Text(stringResource(R.string.label_locked_extension)) }
+          } else {
+            null
+          },
+        modifier = Modifier.fillMaxWidth().testTag("add_download_filename_input"),
+      )
+
+      // 6. Scrollable ALL-Qualities Selector when URL is a YouTube / Media page
+      if (mediaFormats.isNotEmpty()) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = stringResource(R.string.label_select_quality, mediaFormats.size),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+          )
+          LazyColumn(
+            modifier =
+              Modifier.fillMaxWidth()
+                .heightIn(max = 260.dp)
+                .testTag("add_download_quality_list"),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            items(
+              items = mediaFormats.withIndex().toList(),
+              key = { (idx, fmt) ->
+                "probe_fmt_${idx}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}"
+              },
+            ) { (idx, fmt) ->
+              val isSelected = idx == selectedFormatIndex
+              val isAudioOnly = !fmt.hasVideo && fmt.hasAudio
+              val totalBytes =
+                if (!isAudioOnly && fmt.pairedAudioBytes > 0L && fmt.contentLengthBytes > 0L) {
+                  fmt.contentLengthBytes + fmt.pairedAudioBytes
+                } else {
+                  fmt.contentLengthBytes
+                }
+              val sizeLabel =
+                when {
+                  totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
+                  fmt.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", fmt.sizeMb)
+                  else -> "Stream"
+                }
+              val detailLine =
+                buildList {
+                  if (fmt.container.isNotBlank()) add(fmt.container.uppercase(Locale.US))
+                  fmt.codec?.takeIf { it.isNotBlank() }?.let { add(it.substringBefore('.')) }
+                  if (!isAudioOnly && fmt.fps != null && fmt.fps > 30) add("${fmt.fps}fps")
+                  if (isAudioOnly && fmt.bitrateBps > 0L) add("${fmt.bitrateBps / 1000L} kbps")
+                }.joinToString(" • ")
+
+              Surface(
+                shape = MaterialTheme.shapes.small,
+                color =
+                  if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                  else MaterialTheme.colorScheme.surfaceContainerLow,
+                border =
+                  if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .clickable { selectedFormatIndex = idx }
+                    .testTag("probe_quality_item_$idx"),
+              ) {
+                Row(
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .heightIn(min = 48.dp)
+                      .padding(horizontal = 10.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  RadioButton(
+                    selected = isSelected,
+                    onClick = { selectedFormatIndex = idx },
+                  )
+                  Icon(
+                    imageVector = if (isAudioOnly) Icons.Filled.Audiotrack else Icons.Filled.Movie,
+                    contentDescription = null,
+                    tint =
+                      if (isAudioOnly) MaterialTheme.colorScheme.secondary
+                      else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = fmt.qualityLabel.ifBlank { if (isAudioOnly) "Audio" else "Video" },
+                      style = MaterialTheme.typography.bodyMedium,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    if (detailLine.isNotEmpty()) {
+                      Text(
+                        text = detailLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                  }
+                  Text(
+                    text = sizeLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 7. Save Path Summary Row
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Folder,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.size(16.dp),
+        )
+        Text(
+          text = "${stringResource(R.string.label_save_path)}: $savePath",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+
+      // 8. Collapsible Expected Checksum (Optional) section — parsing/validation delegated to Rust
+      if (mediaFormats.isEmpty()) {
         Surface(
           shape = MaterialTheme.shapes.small,
           color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1070,14 +1595,16 @@ fun AddDownloadDialog(
 
             AnimatedVisibility(visible = checksumExpanded) {
               Column(
-                modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                modifier =
+                  Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
               ) {
                 OutlinedTextField(
                   value = checksum,
                   onValueChange = { checksum = it },
                   placeholder = { Text(stringResource(R.string.field_checksum_placeholder)) },
-                  textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                  textStyle =
+                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                   singleLine = false,
                   maxLines = 2,
                   supportingText = {
@@ -1092,44 +1619,136 @@ fun AddDownloadDialog(
             }
           }
         }
+      }
 
-        Column {
-          Text(
-            text =
-              stringResource(
-                R.string.field_connections_label,
-                connectionsSliderState.value.roundToInt(),
-              ),
-            style = MaterialTheme.typography.labelLarge,
-          )
-          Slider(
-            state = connectionsSliderState,
-            onValueChange = { connectionsSliderState.value = it },
-            modifier = Modifier.testTag("add_download_connections_slider"),
-          )
-        }
+      // 9. Connections Slider (1..32)
+      Column {
+        Text(
+          text =
+            stringResource(
+              R.string.field_connections_label,
+              connectionsSliderState.value.roundToInt(),
+            ),
+          style = MaterialTheme.typography.labelLarge,
+        )
+        Slider(
+          state = connectionsSliderState,
+          onValueChange = { connectionsSliderState.value = it },
+          modifier = Modifier.testTag("add_download_connections_slider"),
+        )
+      }
+
+      // 10. Primary Download CTA
+      Button(
+        onClick = {
+          val conns = connectionsSliderState.value.roundToInt()
+          val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
+          if (selectedFormat != null) {
+            val combinedName =
+              Formatters.combineFilenameWithLockedExtension(
+                baseName.ifBlank { probeResult?.baseName ?: probeResult?.title ?: "media" },
+                lockedExt,
+              )
+            val ytId = BrowserTabManager.extractYouTubeVideoId(url)
+            onConfirmMedia(selectedFormat, combinedName, origExt, conns, ytId)
+          } else {
+            val targetUrl = probeResult?.resolvedUrl?.takeIf { it.isNotBlank() } ?: url
+            val combinedName =
+              if (baseName.isNotBlank()) {
+                Formatters.combineFilenameWithLockedExtension(baseName, lockedExt)
+              } else {
+                probeResult?.filename?.takeIf { it.isNotBlank() }
+              }
+            onConfirmDirect(
+              targetUrl,
+              combinedName,
+              origExt,
+              conns,
+              checksum.ifBlank { null },
+            )
+          }
+        },
+        enabled = url.isNotBlank() && !probeState.isLoading,
+        modifier =
+          Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("add_download_confirm_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Download,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(stringResource(R.string.action_download))
+      }
+    }
+  }
+}
+
+@Composable
+private fun RenameTaskDialog(
+  task: DownloadTaskDto,
+  onDismiss: () -> Unit,
+  onConfirm: (newBaseName: String, lockedExt: String) -> Unit,
+) {
+  val (initialBase, lockedExt) =
+    remember(task.id, task.name) { Formatters.splitFilenameAndExtension(task.name) }
+  var baseName by remember(task.id, task.name) { mutableStateOf(initialBase) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(stringResource(R.string.dialog_rename_title)) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+          value = baseName,
+          onValueChange = { baseName = it },
+          label = { Text(stringResource(R.string.field_filename_label)) },
+          singleLine = true,
+          suffix =
+            if (lockedExt.isNotEmpty()) {
+              {
+                Surface(
+                  shape = MaterialTheme.shapes.extraSmall,
+                  color = MaterialTheme.colorScheme.secondaryContainer,
+                  modifier = Modifier.testTag("rename_locked_ext_pill"),
+                ) {
+                  Text(
+                    text = lockedExt,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
+            } else {
+              null
+            },
+          supportingText =
+            if (lockedExt.isNotEmpty()) {
+              { Text(stringResource(R.string.label_locked_extension)) }
+            } else {
+              null
+            },
+          modifier = Modifier.fillMaxWidth().testTag("rename_task_input"),
+        )
       }
     },
     confirmButton = {
       Button(
-        onClick = {
-          onConfirm(
-            url,
-            fileName.ifBlank { null },
-            connectionsSliderState.value.roundToInt(),
-            checksum.ifBlank { null },
-          )
-        },
-        enabled = url.isNotBlank(),
-        modifier = Modifier.testTag("add_download_confirm_button"),
+        onClick = { onConfirm(baseName, lockedExt) },
+        enabled = baseName.isNotBlank(),
+        modifier = Modifier.testTag("rename_task_confirm_button"),
       ) {
-        Text(stringResource(R.string.action_start_download))
+        Text(stringResource(R.string.action_save))
       }
     },
     dismissButton = {
       TextButton(
         onClick = onDismiss,
-        modifier = Modifier.testTag("add_download_cancel_button"),
+        modifier = Modifier.testTag("rename_task_cancel_button"),
       ) {
         Text(stringResource(R.string.action_cancel))
       }
