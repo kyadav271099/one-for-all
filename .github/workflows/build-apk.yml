@@ -44,35 +44,74 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android 17 SDK, NDK 28.0.13004108 & CMake
+        shell: bash
         run: |
+          set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           SDKMANAGER="$(command -v sdkmanager)"
 
-          AVAILABLE="$("$SDKMANAGER" --list)"
-          PLATFORM_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^platforms;android-37(\.[0-9]+)?$' | sort -V | head -n 1)"
-          BUILD_TOOLS_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^build-tools;37\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E "^cmake;${CMAKE_VERSION}$" | head -n 1)"
+          # Free disk space by removing unused preinstalled NDKs (keep target NDK if present)
+          if [ -d "$SDK_ROOT/ndk" ]; then
+            find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 ! -name "${NDK_VERSION}" -exec rm -rf {} + || true
+          fi
+          df -h "$SDK_ROOT"
+
+          # Re-accept licenses safely across cmdline-tools versions
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          AVAILABLE="$("$SDKMANAGER" --list 2>/dev/null || true)"
+          PLATFORM_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^platforms;android-37(\.[0-9]+)?$' | sort -V | head -n 1 || true)"
+          BUILD_TOOLS_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^build-tools;37\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E "^cmake;${CMAKE_VERSION}$" | head -n 1 || true)"
           if [ -z "$CMAKE_PKG" ]; then
-            CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^cmake;[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            CMAKE_PKG="$(echo "$AVAILABLE" | awk '{print $1}' | grep -E '^cmake;[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
           fi
 
           PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37}"
           BUILD_TOOLS_PKG="${BUILD_TOOLS_PKG:-build-tools;37.0.0}"
+          CMAKE_PKG="${CMAKE_PKG:-cmake;${CMAKE_VERSION}}"
 
-          echo "Installing: platform-tools $BUILD_TOOLS_PKG $PLATFORM_PKG ndk;${NDK_VERSION} $CMAKE_PKG"
-          "$SDKMANAGER" \
-            "platform-tools" \
-            "$BUILD_TOOLS_PKG" \
-            "$PLATFORM_PKG" \
-            "ndk;${NDK_VERSION}" \
+          PACKAGES=(
+            "platform-tools"
+            "$BUILD_TOOLS_PKG"
+            "$PLATFORM_PKG"
+            "ndk;${NDK_VERSION}"
             "$CMAKE_PKG"
+          )
+
+          echo "Installing packages: ${PACKAGES[*]}"
+          for pkg in "${PACKAGES[@]}"; do
+            installed=false
+            for attempt in 1 2 3; do
+              echo "Installing $pkg (attempt $attempt/3)..."
+              rm -rf "$SDK_ROOT/.temp" "$SDK_ROOT/.downloadIntermediates"
+              if "$SDKMANAGER" --install "$pkg"; then
+                installed=true
+                break
+              fi
+              echo "Download/unzip failed for $pkg (attempt $attempt); retrying in 5s..."
+              sleep 5
+            done
+            if [ "$installed" != true ]; then
+              echo "ERROR: Failed to install $pkg after 3 attempts."
+              exit 1
+            fi
+          done
 
           if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
             ln -sfn "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
           fi
+
           NDK_PATH="$SDK_ROOT/ndk/${NDK_VERSION}"
+          CMAKE_DIR_VER="${CMAKE_PKG#cmake;}"
+          test -d "$NDK_PATH"
+          test -x "$SDK_ROOT/cmake/${CMAKE_DIR_VER}/bin/cmake"
+
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "Verified NDK ${NDK_VERSION} and CMake ${CMAKE_DIR_VER}."
 
       - name: Set up Rust toolchain (arm64-v8a & armeabi-v7a)
         uses: dtolnay/rust-toolchain@stable
