@@ -46,6 +46,10 @@
 }
 -keep class android.webkit.JavascriptInterface
 
+# Surgical androidx.webkit boundary interface safety (WebViewCompat.addDocumentStartJavaScript & ProxyController)
+-keep interface org.chromium.support_lib_boundary.** { *; }
+-dontwarn org.chromium.support_lib_boundary.**
+
 # ------------------------------------------------------------------------------
 # 3. Surgical Kotlinx Serialization Safety (R8 Full Mode)
 #    Keeps ONLY Companion, serializer(), and $$serializer on @Serializable DTOs

@@ -878,7 +878,9 @@ pub async fn probe_hls_playlist(
 
 /// Fast end-to-end verification of an HLS playlist URL (master or media variant):
 /// 1. Confirms the M3U8 playlist returns HTTP 200 and parses cleanly (no DRM).
-/// 2. Confirms the first media segment (or init segment) returns HTTP 200/206 with >= 1 payload byte.
+/// 2. Confirms BOTH the first media segment (or init segment) AND the last media segment
+///    (when multiple segments exist) return HTTP 200/206 with >= 1 payload byte so 60s-capped
+///    streams cannot pass as full-range playable.
 pub async fn verify_hls_variant_playable(
     network: &NetworkManager,
     playlist_url: &str,
@@ -894,11 +896,19 @@ pub async fn verify_hls_variant_playable(
         return false;
     };
 
-    let first_seg_url = match parsed {
-        ParsedHlsPlaylist::Media(media) => media
-            .init_segment
-            .map(|i| i.url)
-            .or_else(|| media.segments.into_iter().next().map(|s| s.url)),
+    let (first_seg_url, last_seg_url) = match parsed {
+        ParsedHlsPlaylist::Media(media) => {
+            let first = media
+                .init_segment
+                .map(|i| i.url)
+                .or_else(|| media.segments.first().map(|s| s.url.clone()));
+            let last = if media.segments.len() > 1 {
+                media.segments.last().map(|s| s.url.clone())
+            } else {
+                None
+            };
+            (first, last)
+        }
         ParsedHlsPlaylist::Master(master) => {
             let Some(var) = master.variants.first() else {
                 return false;
@@ -911,21 +921,46 @@ pub async fn verify_hls_variant_playable(
             let Ok(media) = parse_media_playlist(&var_url, &var_text) else {
                 return false;
             };
-            media
+            let first = media
                 .init_segment
                 .map(|i| i.url)
-                .or_else(|| media.segments.into_iter().next().map(|s| s.url))
+                .or_else(|| media.segments.first().map(|s| s.url.clone()));
+            let last = if media.segments.len() > 1 {
+                media.segments.last().map(|s| s.url.clone())
+            } else {
+                None
+            };
+            (first, last)
         }
     };
 
-    let Some(seg_url) = first_seg_url else {
+    let Some(first_url) = first_seg_url else {
         return false;
     };
 
-    let Ok(client) = network.client_for_url(&seg_url) else {
+    if !probe_hls_segment_bytes(network, &first_url, custom_headers, settings).await {
+        return false;
+    }
+    if let Some(last_url) = last_seg_url {
+        if last_url != first_url
+            && !probe_hls_segment_bytes(network, &last_url, custom_headers, settings).await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn probe_hls_segment_bytes(
+    network: &NetworkManager,
+    seg_url: &str,
+    custom_headers: &HashMap<String, String>,
+    settings: &AppSettings,
+) -> bool {
+    let Ok(client) = network.client_for_url(seg_url) else {
         return false;
     };
-    let is_googlevideo = Url::parse(&seg_url)
+    let is_googlevideo = Url::parse(seg_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .map(|h| h == "googlevideo.com" || h.ends_with(".googlevideo.com"))
@@ -952,14 +987,14 @@ pub async fn verify_hls_variant_playable(
         hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         hmap
     } else {
-        let mut hmap = network.build_request_headers(&seg_url, settings, custom_headers, None);
+        let mut hmap = network.build_request_headers(seg_url, settings, custom_headers, None);
         hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         hmap
     };
 
     let Ok(Ok(mut resp)) = tokio::time::timeout(
         Duration::from_secs(7),
-        client.get(&seg_url).headers(headers).send(),
+        client.get(seg_url).headers(headers).send(),
     )
     .await
     else {

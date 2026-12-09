@@ -560,27 +560,36 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     sniffedEntries: List<SniffedMediaInputDto>,
   ): MediaFetchResultDto? =
     withContext(Dispatchers.IO) {
+      val ytVideoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
       val enrichedEntries =
-        if (sniffedEntries.isEmpty() && BrowserTabManager.isYouTubeUrl(pageUrl)) {
+        if (ytVideoId != null) {
           val manager = browserTabManager
           val activeTabId = manager?.state?.value?.activeTabId
           val sessionHint = manager?.buildYouTubeSessionHint(tabId = activeTabId, pageUrl = pageUrl)
-          if (sessionHint != null) {
-            listOf(sessionHint)
-          } else {
-            val videoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
-            if (videoId != null) {
+          when {
+            sniffedEntries.isEmpty() && sessionHint != null -> listOf(sessionHint)
+            sniffedEntries.isEmpty() ->
               listOf(
                 SniffedMediaInputDto(
                   url = pageUrl,
                   referer = pageUrl,
                   origin = "https://www.youtube.com",
-                  videoId = videoId,
+                  videoId = ytVideoId,
                 )
               )
-            } else {
-              sniffedEntries
-            }
+            sessionHint != null ->
+              sniffedEntries.map { entry ->
+                entry.copy(
+                  pot = sessionHint.pot ?: entry.pot,
+                  visitorData = sessionHint.visitorData ?: entry.visitorData,
+                  videoId = entry.videoId ?: ytVideoId,
+                  sts = sessionHint.sts ?: entry.sts,
+                  clientVersion = sessionHint.clientVersion ?: entry.clientVersion,
+                  hlsManifestUrl = sessionHint.hlsManifestUrl ?: entry.hlsManifestUrl,
+                  cookie = sessionHint.cookie ?: entry.cookie,
+                )
+              }
+            else -> sniffedEntries
           }
         } else {
           sniffedEntries
