@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
@@ -825,31 +825,40 @@ pub fn deduplicate_filename_variant(path: &str, index: u32) -> String {
     }
 }
 
-/// Checks whether a target public output path collides with an unwritable file (e.g. owned by an
-/// earlier app install UID) and returns the first writable `<stem> (N)<ext>` variant in the same
-/// directory when needed.
+/// Resolves a guaranteed non-colliding public output path up front:
+/// - Returns `path` if it does not already exist on disk (and its parent does not return `EACCES`).
+/// - Otherwise iterates `<stem> (1)<ext>` .. `<stem> (99)<ext>` in the same directory and returns
+///   the first path that does not exist (avoiding both overwrites and Android Scoped Storage
+///   `EACCES` collisions with files owned by earlier app install UIDs).
 pub fn resolve_non_colliding_public_path(path: &str) -> String {
-    let check_writable = |candidate: &str| -> bool {
+    let is_available = |candidate: &str| -> bool {
         let cp = Path::new(candidate);
-        if !cp.exists() {
-            return true;
+        if cp.exists() {
+            return false;
         }
-        match OpenOptions::new().write(true).open(cp) {
-            Ok(_) => true,
-            Err(err) => {
-                !(err.kind() == io::ErrorKind::PermissionDenied
-                    || err.raw_os_error() == Some(libc::EACCES)
-                    || err.raw_os_error() == Some(libc::EPERM))
+        // Double-check symlink metadata in case of dangling/unreadable Scoped Storage entries
+        if let Err(err) = fs::symlink_metadata(cp) {
+            if err.kind() == io::ErrorKind::NotFound {
+                return true;
             }
+            if err.kind() == io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(libc::EACCES)
+                || err.raw_os_error() == Some(libc::EPERM)
+            {
+                return false;
+            }
+        } else {
+            return false;
         }
+        true
     };
 
-    if check_writable(path) {
+    if is_available(path) {
         return path.to_string();
     }
     for idx in 1..=99u32 {
         let candidate = deduplicate_filename_variant(path, idx);
-        if check_writable(&candidate) {
+        if is_available(&candidate) {
             info!(
                 "Resolved non-colliding public output path: '{}' -> '{}'",
                 path, candidate
@@ -1402,6 +1411,30 @@ impl StorageDb {
         Self::write_task_and_segments_in_tx(&tx, task)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Returns `true` if the task row is missing from SQLite OR its persisted status is already
+    /// terminal (`Failed`, `Completed`, or `Paused`). Used to prevent cancelled/failed tasks from
+    /// ever resurrecting after async sleep/retry boundaries.
+    pub fn is_task_terminal_or_missing(&self, task_id: &str) -> bool {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare_cached("SELECT status FROM download_tasks WHERE id = ?1")
+        else {
+            return false;
+        };
+        let status_res: Result<Option<String>, _> = stmt
+            .query_row(params![task_id], |row| row.get::<_, String>(0))
+            .optional();
+        match status_res {
+            Ok(None) => true,
+            Ok(Some(raw)) => match serde_json::from_str::<DownloadStatus>(&raw) {
+                Ok(DownloadStatus::Failed | DownloadStatus::Completed | DownloadStatus::Paused) => {
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        }
     }
 
     /// Batched 1.5-second transactional checkpoint persisting exact segment byte offsets in a

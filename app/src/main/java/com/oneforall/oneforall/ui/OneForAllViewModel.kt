@@ -304,6 +304,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     val cleanFileName = suggestedFilename.trim().takeIf { it.isNotEmpty() }
     val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
 
+    val sanitizedRequiredHeaders = sanitizeMediaHeadersForUrl(trimmedUrl, format.requiredHeaders)
+
     val request =
       EnqueueDownloadRequestDto(
         url = trimmedUrl,
@@ -314,9 +316,33 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         videoId = cleanVideoId,
         maxConnections = maxConnections,
-        requiredHeaders = format.requiredHeaders,
+        requiredHeaders = sanitizedRequiredHeaders,
       )
     dispatchEnqueue(request, displayName = cleanFileName ?: trimmedUrl.take(48))
+  }
+
+  /**
+   * Preserves Rust-emitted `User-Agent` and protocol headers verbatim, while ensuring mobile
+   * YouTube GVS stream URLs (`c=IOS`, `c=ANDROID_VR`, `c=ANDROID`) never carry conflicting WebView
+   * `Referer`, `Origin`, or `Cookie` headers.
+   */
+  private fun sanitizeMediaHeadersForUrl(
+    streamUrl: String,
+    headers: Map<String, String>,
+  ): Map<String, String> {
+    if (headers.isEmpty()) return emptyMap()
+    val lowerUrl = streamUrl.lowercase(Locale.US)
+    val isMobileGvsClient =
+      lowerUrl.contains("googlevideo.com") &&
+        (lowerUrl.contains("c=ios") ||
+          lowerUrl.contains("c=android_vr") ||
+          lowerUrl.contains("c=android"))
+    if (!isMobileGvsClient) return headers
+    return headers.filterKeys { key ->
+      !key.equals("Referer", ignoreCase = true) &&
+        !key.equals("Origin", ignoreCase = true) &&
+        !key.equals("Cookie", ignoreCase = true)
+    }
   }
 
   private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {
@@ -537,22 +563,24 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       val enrichedEntries =
         if (sniffedEntries.isEmpty() && BrowserTabManager.isYouTubeUrl(pageUrl)) {
           val manager = browserTabManager
-          val liveCookie = manager?.readLiveCookies(pageUrl)
-          val liveUa = manager?.resolveUserAgentForUrl(pageUrl)
-          val videoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
-          if (!liveCookie.isNullOrBlank() || !liveUa.isNullOrBlank() || videoId != null) {
-            listOf(
-              SniffedMediaInputDto(
-                url = pageUrl,
-                referer = pageUrl,
-                origin = "https://www.youtube.com",
-                cookie = liveCookie,
-                userAgent = liveUa,
-                videoId = videoId,
-              )
-            )
+          val activeTabId = manager?.state?.value?.activeTabId
+          val sessionHint = manager?.buildYouTubeSessionHint(tabId = activeTabId, pageUrl = pageUrl)
+          if (sessionHint != null) {
+            listOf(sessionHint)
           } else {
-            sniffedEntries
+            val videoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
+            if (videoId != null) {
+              listOf(
+                SniffedMediaInputDto(
+                  url = pageUrl,
+                  referer = pageUrl,
+                  origin = "https://www.youtube.com",
+                  videoId = videoId,
+                )
+              )
+            } else {
+              sniffedEntries
+            }
           }
         } else {
           sniffedEntries

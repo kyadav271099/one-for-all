@@ -250,13 +250,17 @@ fun BrowserScreen(
   var activeFetchJob by remember { mutableStateOf<Job?>(null) }
   var inFlightFetchKey by remember { mutableStateOf<String?>(null) }
   var lastCompletedFetchKey by remember { mutableStateOf<String?>(null) }
+  var lastFetchedYtVideoId by remember { mutableStateOf<String?>(null) }
+  var lastFetchedYtSessionRev by remember { mutableStateOf(-1) }
 
-  // Immediately wipe stale qualities on SPA video switches (e.g. Mmw-PpWhKFg -> 6v_LVsOl-uo)
+  // Immediately wipe stale qualities on SPA video switches (e.g. Mmw-PpWhKFg -> UOxkGD8qRB4)
   LaunchedEffect(currentTabId, currentLogicalPageKey) {
     activeFetchJob?.cancel()
     activeFetchJob = null
     inFlightFetchKey = null
     lastCompletedFetchKey = null
+    lastFetchedYtVideoId = null
+    lastFetchedYtSessionRev = -1
     mediaResult = null
     isFetchingMedia = false
   }
@@ -265,8 +269,18 @@ fun BrowserScreen(
     tabId: String,
     logicalKey: String,
     sessionRev: Int,
+    isYouTubeVideo: Boolean,
     sniffed: List<com.oneforall.oneforall.nativebridge.SniffedMediaInputDto>,
   ): String {
+    if (isYouTubeVideo) {
+      // Key YouTube fetches by logical video + WebView session revision + latest token/cookie state
+      // so incremental googlevideo playback chunk URLs do not re-trigger duplicate InnerTube fetches.
+      val latestPot = sniffed.firstNotNullOfOrNull { it.pot?.takeIf(String::isNotBlank) }.orEmpty()
+      val latestVisitor =
+        sniffed.firstNotNullOfOrNull { it.visitorData?.takeIf(String::isNotBlank) }.orEmpty()
+      val latestSts = sniffed.firstNotNullOfOrNull { it.sts } ?: 0L
+      return "$tabId|$logicalKey|yt:$sessionRev|pot:$latestPot|vd:$latestVisitor|sts:$latestSts"
+    }
     val sniffedSignature =
       sniffed
         .map {
@@ -281,12 +295,15 @@ fun BrowserScreen(
     val tabId = currentTabId ?: return
     val url = currentUrl
     val logicalKey = currentLogicalPageKey
+    val ytVideoId = currentYtVideoId
     val sessionRev = tabManager.state.value.activeTab?.ytSessionRevision ?: ytSessionRevision
     if (url.isBlank() || activeTab?.isHomePage == true) {
       activeFetchJob?.cancel()
       activeFetchJob = null
       inFlightFetchKey = null
       lastCompletedFetchKey = null
+      lastFetchedYtVideoId = null
+      lastFetchedYtSessionRev = -1
       mediaResult = null
       isFetchingMedia = false
       return
@@ -297,14 +314,29 @@ fun BrowserScreen(
       return
     }
 
-    val fetchKey = computeFetchKey(tabId, logicalKey, sessionRev, sniffed)
+    val fetchKey = computeFetchKey(tabId, logicalKey, sessionRev, ytVideoId != null, sniffed)
 
-    // Never fire a redundant concurrent probe for the exact same logical page + session + sniffed set
+    // Never fire a redundant concurrent probe for the exact same logical page + session state
     if (!force && inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
       return
     }
     // Skip redundant re-fetch when a fresh result for this exact key already exists
     if (!force && lastCompletedFetchKey == fetchKey && mediaResult != null) {
+      return
+    }
+    // On YouTube, if we already have verified qualities for this video & session revision,
+    // ignore incremental sniffed-chunk ticks unless a newer session revision arrives or forced.
+    val existingQualityCount =
+      mediaResult?.let {
+        it.adaptiveVideoStreams.size + it.progressiveStreams.size + it.adaptiveAudioStreams.size
+      } ?: 0
+    if (
+      !force &&
+        ytVideoId != null &&
+        lastFetchedYtVideoId == ytVideoId &&
+        lastFetchedYtSessionRev == sessionRev &&
+        existingQualityCount >= 3
+    ) {
       return
     }
 
@@ -319,6 +351,10 @@ fun BrowserScreen(
           if (BrowserTabManager.isSameLogicalPage(activeUrl, url)) {
             mediaResult = fetched
             lastCompletedFetchKey = fetchKey
+            if (ytVideoId != null) {
+              lastFetchedYtVideoId = ytVideoId
+              lastFetchedYtSessionRev = sessionRev
+            }
           }
         } finally {
           if (inFlightFetchKey == fetchKey) {
@@ -335,6 +371,8 @@ fun BrowserScreen(
       activeFetchJob = null
       inFlightFetchKey = null
       lastCompletedFetchKey = null
+      lastFetchedYtVideoId = null
+      lastFetchedYtSessionRev = -1
       mediaResult = null
       isFetchingMedia = false
       return@LaunchedEffect
@@ -342,8 +380,16 @@ fun BrowserScreen(
     val tabId = currentTabId ?: return@LaunchedEffect
     val sniffed = tabManager.getSniffedEntries(tabId)
     if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty() || ytSessionRevision > 0) {
-      // Debounce briefly so simultaneous player/googlevideo events coalesce into a single Rust fetch
-      delay(if (ytSessionRevision > 0) 180L else 280L)
+      // On YouTube, wait slightly longer than BrowserTabManager's 500ms session debounce before
+      // triggering the fallback fetch so initial page load / SPA switch fires at most 1 InnerTube
+      // request once the WebView session arrives.
+      val debounceMs =
+        when {
+          currentYtVideoId != null && ytSessionRevision == 0 -> 650L
+          currentYtVideoId != null -> 120L
+          else -> 250L
+        }
+      delay(debounceMs)
       requestMediaFetch(force = false)
     } else {
       mediaResult = null
@@ -615,6 +661,7 @@ fun BrowserScreen(
                   tabId = tabId,
                   logicalKey = currentLogicalPageKey,
                   sessionRev = latestSessionRev,
+                  isYouTubeVideo = currentYtVideoId != null,
                   sniffed = tabManager.getSniffedEntries(tabId),
                 )
               } else {

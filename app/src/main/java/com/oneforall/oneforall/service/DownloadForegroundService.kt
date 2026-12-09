@@ -76,6 +76,8 @@ class DownloadForegroundService : Service() {
   private var connectivityManager: ConnectivityManager? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var screenOffReceiver: BroadcastReceiver? = null
+  @Volatile private var lastNetworkHandle: Long = -1L
+  @Volatile private var lastTransportKey: String = ""
 
   private val contentPendingIntent: PendingIntent by lazy {
     val openIntent =
@@ -289,22 +291,89 @@ class DownloadForegroundService : Service() {
       }
   }
 
+  private fun buildTransportKey(network: Network, caps: NetworkCapabilities): String =
+    "${network.networkHandle}:${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}:" +
+      "${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}:" +
+      "${caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}:" +
+      "${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}"
+
   private fun registerNetworkCallbackIfNeeded() {
     synchronized(resourceGuard) {
       if (networkCallback != null) return
       val cm = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
+
+      // Seed current active validated network so initial callback delivery upon service bind
+      // never forces an unnecessary mid-download QUIC connection migration rebind.
+      val activeNet = runCatching { cm.activeNetwork }.getOrNull()
+      val activeCaps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+      if (
+        activeNet != null &&
+          activeCaps != null &&
+          activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+      ) {
+        lastNetworkHandle = activeNet.networkHandle
+        lastTransportKey = buildTransportKey(activeNet, activeCaps)
+      } else {
+        lastNetworkHandle = -1L
+        lastTransportKey = ""
+      }
+
       val callback =
         object : ConnectivityManager.NetworkCallback() {
           override fun onAvailable(network: Network) {
-            notifyRustNetworkAvailable("onAvailable")
+            val handle = network.networkHandle
+            val shouldNotify =
+              synchronized(resourceGuard) {
+                if (handle == lastNetworkHandle) {
+                  false
+                } else {
+                  lastNetworkHandle = handle
+                  val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                  if (
+                    caps != null &&
+                      caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                  ) {
+                    lastTransportKey = buildTransportKey(network, caps)
+                    true
+                  } else {
+                    lastTransportKey = ""
+                    caps == null
+                  }
+                }
+              }
+            if (shouldNotify) {
+              notifyRustNetworkAvailable("onAvailable")
+            }
           }
 
           override fun onCapabilitiesChanged(
             network: Network,
             networkCapabilities: NetworkCapabilities,
           ) {
-            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            val validated =
+              networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val transportKey = buildTransportKey(network, networkCapabilities)
+            val shouldNotify =
+              synchronized(resourceGuard) {
+                if (transportKey != lastTransportKey && validated) {
+                  lastNetworkHandle = network.networkHandle
+                  lastTransportKey = transportKey
+                  true
+                } else {
+                  false
+                }
+              }
+            if (shouldNotify) {
               notifyRustNetworkAvailable("onCapabilitiesChanged")
+            }
+          }
+
+          override fun onLost(network: Network) {
+            synchronized(resourceGuard) {
+              if (lastNetworkHandle == -1L || network.networkHandle == lastNetworkHandle) {
+                lastNetworkHandle = -1L
+                lastTransportKey = ""
+              }
             }
           }
         }
@@ -313,6 +382,8 @@ class DownloadForegroundService : Service() {
         connectivityManager = cm
         networkCallback = callback
       }.onFailure { err ->
+        lastNetworkHandle = -1L
+        lastTransportKey = ""
         Log.w(TAG, "registerDefaultNetworkCallback failed: ${err.message}")
       }
     }
@@ -338,6 +409,8 @@ class DownloadForegroundService : Service() {
       val cm = connectivityManager
       networkCallback = null
       connectivityManager = null
+      lastNetworkHandle = -1L
+      lastTransportKey = ""
       if (cb != null && cm != null) {
         runCatching { cm.unregisterNetworkCallback(cb) }
           .onFailure { err -> Log.w(TAG, "unregisterNetworkCallback warning: ${err.message}") }

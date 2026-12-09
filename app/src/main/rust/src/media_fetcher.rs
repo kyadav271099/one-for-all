@@ -32,11 +32,14 @@ const INNERTUBE_VISITOR_ENDPOINT: &str =
 const SW_JS_DATA_ENDPOINT: &str = "https://www.youtube.com/sw.js_data";
 const DEFAULT_YT_SIGNATURE_TIMESTAMP: u64 = 20145;
 const MEDIA_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(20 * 60);
 const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
 const MAX_FALLBACK_ENTRIES: usize = 64;
-const VERIFY_PROBE_RANGE_END: u64 = 16_383; // 16 KiB real payload verification
-const MAX_VALID_VISITOR_DATA_BYTES: usize = 160;
+const VERIFY_PROBE_RANGE_END: u64 = 1_023; // Lightweight 1 KiB payload verification (avoids burning large GVS windows)
+const MAX_VALID_VISITOR_DATA_BYTES: usize = 512;
+const MAX_SHORT_VISITOR_DATA_BYTES: usize = 120;
+const MIN_VALID_YT_STS: u64 = 18_000;
+const MAX_VALID_YT_STS: u64 = 39_999;
 
 pub const ANDROID_VR_YT_USER_AGENT: &str =
     "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -52,24 +55,41 @@ pub const MWEB_YT_USER_AGENT: &str =
 pub const WEB_YT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-/// Strictly validates YouTube `visitorData` tokens so corrupt/oversized strings (e.g. 452-char
-/// blobs or HTML/JSON fragments) can NEVER break `IOS` with HTTP 400 or poison other clients.
+fn is_valid_visitor_data_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '%' | '=')
+}
+
+/// Validates a YouTube `visitorData` token (URL-safe base64 / percent-encoded protobuf, 16..=512 bytes)
+/// so HTML/JSON fragments or malformed strings can NEVER poison InnerTube requests.
 pub fn sanitize_visitor_data(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_VALID_VISITOR_DATA_BYTES {
+    if trimmed.len() < 16 || trimmed.len() > MAX_VALID_VISITOR_DATA_BYTES {
         return None;
     }
-    if trimmed.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '{' | '}' | '<' | '>' | '"' | '\'' | '\\')
-    }) {
+    if !trimmed.chars().all(is_valid_visitor_data_char) {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+/// Validates a short (~48-char, 16..=120 byte) clean YouTube `visitorData` token suitable for
+/// sharing across `ANDROID_VR`, `IOS`, `ANDROID`, and `TVHTML5` without tripping HTTP 400.
+pub fn sanitize_short_visitor_data(raw: &str) -> Option<String> {
+    let clean = sanitize_visitor_data(raw)?;
+    if clean.len() <= MAX_SHORT_VISITOR_DATA_BYTES {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// Strictly validates YouTube `signatureTimestamp` (`sts`) to the 5-digit range `18_000..=39_999`,
+/// rejecting bogus 8-digit WebView numbers (e.g. `20789001`).
+pub fn sanitize_youtube_sts(raw: Option<u64>) -> Option<u64> {
+    raw.filter(|&v| (MIN_VALID_YT_STS..=MAX_VALID_YT_STS).contains(&v))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -304,6 +324,29 @@ struct InnerTubeClientProfile {
 /// 7. `WEB` (Desktop Web client with `sts` + `poToken` + WebView Cookie/UA)
 const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
     InnerTubeClientProfile {
+        profile_id: "ANDROID_VR",
+        name: "ANDROID_VR",
+        version: "1.61.48",
+        client_header_id: "28",
+        user_agent: ANDROID_VR_YT_USER_AGENT,
+        is_mobile: true,
+        include_third_party_embed: false,
+        include_sts: false,
+        allow_webview_client_version: false,
+        allow_webview_user_agent: false,
+        extra_client_fields: || {
+            json!({
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
         profile_id: "IOS",
         name: "IOS",
         version: "20.10.4",
@@ -345,11 +388,11 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
-        profile_id: "ANDROID_VR",
-        name: "ANDROID_VR",
-        version: "1.61.48",
-        client_header_id: "28",
-        user_agent: ANDROID_VR_YT_USER_AGENT,
+        profile_id: "ANDROID",
+        name: "ANDROID",
+        version: "20.10.38",
+        client_header_id: "3",
+        user_agent: ANDROID_YT_USER_AGENT,
         is_mobile: true,
         include_third_party_embed: false,
         include_sts: false,
@@ -357,11 +400,11 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         allow_webview_user_agent: false,
         extra_client_fields: || {
             json!({
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
+                "deviceMake": "Google",
+                "deviceModel": "Pixel 9 Pro",
                 "osName": "Android",
-                "osVersion": "12L",
-                "androidSdkVersion": 32,
+                "osVersion": "15",
+                "androidSdkVersion": 35,
                 "hl": "en",
                 "gl": "US"
             })
@@ -1147,7 +1190,8 @@ impl MediaFetcher {
                 base_visitor.as_deref(),
                 session_opt.as_ref(),
                 &excluded_list,
-                true, // Always allow IOS & WEB_SAFARI hlsManifestUrl even if c=IOS direct failed
+                true,  // Always allow IOS & WEB_SAFARI hlsManifestUrl even if c=IOS direct failed
+                false, // NEVER return unverified (e.g. mweb_unverified) as a Level 3 fallback
                 settings,
             )
             .await?;
@@ -1241,6 +1285,199 @@ impl MediaFetcher {
         None
     }
 
+    /// Requests a brand-new, unburned `googlevideo.com` URL (fresh `ei=`/`sig=`/`spc=`) for the
+    /// EXACT same `itag` so mid-stream or initial HTTP 403 can resume seamlessly from byte `offset`
+    /// without downgrading resolution (never downgrades 2160p to 360p, never returns `*_unverified`,
+    /// and never permanently excludes `IOS` when `IOS` works).
+    pub async fn refresh_youtube_same_itag_stream(
+        &self,
+        failed_url: &str,
+        known_video_id: Option<&str>,
+        target_itag: Option<u32>,
+        attempt_index: u32,
+        _settings: &AppSettings,
+    ) -> Option<YouTubeFallbackStream> {
+        let video_id = known_video_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.lookup_video_id_for_url(failed_url))?;
+        let desired_itag = target_itag
+            .or_else(|| extract_query_param_u64(failed_url, "itag").map(|v| v as u32))?;
+        let failed_key = canonical_googlevideo_lookup_key(failed_url);
+        let client = self.network.client_for_url(INNERTUBE_PLAYER_ENDPOINT).ok()?;
+
+        let session_opt = self.lookup_webview_session(Some(&video_id), Some(failed_url));
+        let webview_sts = sanitize_youtube_sts(session_opt.as_ref().and_then(|s| s.sts))
+            .unwrap_or(DEFAULT_YT_SIGNATURE_TIMESTAMP);
+        let webview_cookie = session_opt.as_ref().and_then(|s| s.cookie.as_deref());
+        let base_visitor = self
+            .fetch_base_visitor_data(
+                session_opt
+                    .as_ref()
+                    .and_then(|s| s.visitor_data.as_deref()),
+                attempt_index >= 2,
+            )
+            .await;
+
+        let rotation = ["ANDROID_VR", "IOS", "ANDROID", "TVHTML5"];
+        let start_idx = (attempt_index as usize) % rotation.len();
+
+        for step in 0..rotation.len() {
+            let profile_id = rotation[(start_idx + step) % rotation.len()];
+            let Some(profile) = INNERTUBE_PROFILES
+                .iter()
+                .find(|p| p.profile_id == profile_id)
+            else {
+                continue;
+            };
+
+            let effective_version = profile.version;
+            let effective_ua = profile.user_agent;
+            let client_vd = self
+                .fetch_client_visitor_data(
+                    profile,
+                    effective_version,
+                    effective_ua,
+                    base_visitor.as_deref(),
+                    false,
+                )
+                .await;
+
+            let mut client_obj = (profile.extra_client_fields)();
+            if let Some(map) = client_obj.as_object_mut() {
+                map.insert("clientName".into(), json!(profile.name));
+                map.insert("clientVersion".into(), json!(effective_version));
+                if let Some(ref vd) = client_vd {
+                    map.insert("visitorData".into(), json!(vd));
+                }
+            }
+
+            let mut payload = json!({
+                "videoId": video_id,
+                "context": {
+                    "client": client_obj
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            if profile.include_sts {
+                if let Some(root_map) = payload.as_object_mut() {
+                    root_map.insert(
+                        "playbackContext".into(),
+                        json!({
+                            "contentPlaybackContext": {
+                                "signatureTimestamp": webview_sts
+                            }
+                        }),
+                    );
+                }
+            }
+
+            let mut req = client
+                .post(INNERTUBE_PLAYER_ENDPOINT)
+                .header(USER_AGENT, effective_ua)
+                .header("X-YouTube-Client-Name", profile.client_header_id)
+                .header("X-YouTube-Client-Version", effective_version)
+                .header("Content-Type", "application/json");
+            if let Some(ref vd) = client_vd {
+                req = req.header("X-Goog-Visitor-Id", vd.as_str());
+            }
+            if !profile.is_mobile {
+                if !profile.name.starts_with("TVHTML5") {
+                    req = req
+                        .header("Origin", "https://www.youtube.com")
+                        .header("Referer", "https://www.youtube.com/");
+                }
+                if let Some(cookie) = webview_cookie.filter(|c| !c.trim().is_empty()) {
+                    req = req.header("Cookie", cookie);
+                }
+            }
+
+            let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_secs(10), req.json(&payload).send()).await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(root) = resp.json::<Value>().await else {
+                continue;
+            };
+            let playability = root
+                .pointer("/playabilityStatus/status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if playability != "OK" {
+                continue;
+            }
+
+            let mut stream_headers = HashMap::new();
+            stream_headers.insert("User-Agent".to_string(), effective_ua.to_string());
+            stream_headers.insert("Accept".to_string(), "*/*".to_string());
+            stream_headers.insert("Accept-Encoding".to_string(), "identity".to_string());
+            if !profile.is_mobile {
+                if !profile.name.starts_with("TVHTML5") {
+                    stream_headers
+                        .insert("Origin".to_string(), "https://www.youtube.com".to_string());
+                    stream_headers
+                        .insert("Referer".to_string(), "https://www.youtube.com/".to_string());
+                }
+                if let Some(cookie) = webview_cookie.filter(|c| !c.trim().is_empty()) {
+                    stream_headers.insert("Cookie".to_string(), cookie.to_string());
+                }
+            }
+
+            let adaptive_iter = root
+                .pointer("/streamingData/adaptiveFormats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|item| (item, false));
+            let prog_iter = root
+                .pointer("/streamingData/formats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|item| (item, true));
+
+            for (item, is_prog) in adaptive_iter.chain(prog_iter) {
+                let Some(stream) = parse_innertube_format(item, is_prog, &stream_headers, None)
+                else {
+                    continue;
+                };
+                if stream.itag == Some(desired_itag)
+                    && canonical_googlevideo_lookup_key(&stream.url) != failed_key
+                {
+                    let clean_url = strip_gvs_transient_params(&stream.url);
+                    let clean_hdrs =
+                        sanitize_youtube_stream_headers(&clean_url, &stream.required_headers);
+                    self.stream_to_video_id.insert(
+                        canonical_googlevideo_lookup_key(&clean_url),
+                        video_id.clone(),
+                    );
+                    info!(
+                        "Refreshed fresh YouTube same-itag stream via {} (itag={}, vid={}, attempt={})",
+                        profile.profile_id, desired_itag, video_id, attempt_index + 1
+                    );
+                    return Some(YouTubeFallbackStream {
+                        url: clean_url,
+                        protocol: DownloadProtocol::YouTube,
+                        headers: clean_hdrs,
+                        is_hls: false,
+                        description: format!(
+                            "Fresh {} same-itag stream (itag={})",
+                            profile.profile_id, desired_itag
+                        ),
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_youtube_fallback_bundle(
         &self,
@@ -1306,16 +1543,20 @@ impl MediaFetcher {
             });
     }
 
-    /// Priority 1 & 2 clean `visitorData` resolver:
-    /// 1. Live WebView `visitor_data` hint (strictly validated by `sanitize_visitor_data`).
-    /// 2. `GET https://www.youtube.com/sw.js_data` (strips `)]}'\n`, parses JSON, extracts short
-    ///    valid `Cg...` visitorData token `<= 120` chars validated by `sanitize_visitor_data`).
+    /// Shared clean ~48-char `visitorData` resolver (cached for 20 minutes):
+    /// 1. Live WebView `visitor_data` hint (strictly validated `16..=120` chars).
+    /// 2. Cached `sw_visitor_data` (20-minute TTL).
+    /// 3. `GET https://www.youtube.com/sw.js_data` (strips `)]}'`, recursively locates first
+    ///    `"Cg..."` token of length `16..=120` matching `[A-Za-z0-9_\-%=]+`).
+    /// 4. Fallback `POST https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false` with
+    ///    `WEB` client to mint a clean ~48-char token shared across `ANDROID_VR`, `IOS`, `ANDROID`,
+    ///    and `TVHTML5`.
     async fn fetch_base_visitor_data(
         &self,
         webview_hint: Option<&str>,
         force_refresh: bool,
     ) -> Option<String> {
-        if let Some(valid_hint) = webview_hint.and_then(sanitize_visitor_data) {
+        if let Some(valid_hint) = webview_hint.and_then(sanitize_short_visitor_data) {
             info!(
                 "Using validated WebView YouTube visitorData ({} chars)",
                 valid_hint.len()
@@ -1327,65 +1568,108 @@ impl MediaFetcher {
             let guard = self.sw_visitor_data.read();
             if let Some((ref vd, ts)) = *guard {
                 if ts.elapsed() < VISITOR_DATA_TTL {
-                    if let Some(valid) = sanitize_visitor_data(vd) {
+                    if let Some(valid) = sanitize_short_visitor_data(vd) {
                         return Some(valid);
                     }
                 }
             }
         }
 
-        let client = self.network.client_for_url(SW_JS_DATA_ENDPOINT).ok()?;
-        let Ok(Ok(resp)) = tokio::time::timeout(
-            Duration::from_secs(6),
-            client
-                .get(SW_JS_DATA_ENDPOINT)
-                .header(USER_AGENT, WEB_YT_USER_AGENT)
-                .header("Accept", "*/*")
-                .send(),
-        )
-        .await
-        else {
-            warn!("GET /sw.js_data failed; will fall back to per-client visitor_id");
-            return None;
-        };
-
-        if !resp.status().is_success() {
-            warn!(
-                "GET /sw.js_data returned HTTP {}; will fall back to per-client visitor_id",
-                resp.status().as_u16()
-            );
-            return None;
-        }
-
-        let Ok(raw_text) = resp.text().await else {
-            return None;
-        };
-        let stripped = raw_text
-            .trim_start()
-            .strip_prefix(")]}'")
-            .unwrap_or(&raw_text)
-            .trim_start();
-
-        if let Ok(parsed_json) = serde_json::from_str::<Value>(stripped) {
-            if let Some(vd) = find_valid_sw_visitor_data(&parsed_json) {
-                *self.sw_visitor_data.write() = Some((vd.clone(), Instant::now()));
-                info!(
-                    "Fetched clean YouTube visitorData via sw.js_data ({} chars)",
-                    vd.len()
-                );
-                return Some(vd);
+        if let Ok(client) = self.network.client_for_url(SW_JS_DATA_ENDPOINT) {
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_secs(6),
+                client
+                    .get(SW_JS_DATA_ENDPOINT)
+                    .header(USER_AGENT, WEB_YT_USER_AGENT)
+                    .header("Accept", "*/*")
+                    .send(),
+            )
+            .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(raw_text) = resp.text().await {
+                        let stripped = raw_text
+                            .trim_start()
+                            .strip_prefix(")]}'")
+                            .unwrap_or(&raw_text)
+                            .trim_start();
+                        if let Ok(parsed_json) = serde_json::from_str::<Value>(stripped) {
+                            if let Some(vd) = find_valid_sw_visitor_data(&parsed_json) {
+                                *self.sw_visitor_data.write() = Some((vd.clone(), Instant::now()));
+                                info!(
+                                    "Fetched clean YouTube visitorData via sw.js_data ({} chars)",
+                                    vd.len()
+                                );
+                                return Some(vd);
+                            }
+                        }
+                    }
+                } else {
+                    warn!(
+                        "GET /sw.js_data returned HTTP {}; falling back to WEB /youtubei/v1/visitor_id",
+                        resp.status().as_u16()
+                    );
+                }
+            } else {
+                warn!("GET /sw.js_data failed; falling back to WEB /youtubei/v1/visitor_id");
             }
         }
 
-        warn!("Could not extract clean visitorData from sw.js_data");
+        // Fallback: mint clean ~48-char visitorData via WEB /youtubei/v1/visitor_id
+        if let Ok(client) = self.network.client_for_url(INNERTUBE_VISITOR_ENDPOINT) {
+            let web_body = json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250312.04.00",
+                        "platform": "DESKTOP",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            });
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_secs(6),
+                client
+                    .post(INNERTUBE_VISITOR_ENDPOINT)
+                    .header(USER_AGENT, WEB_YT_USER_AGENT)
+                    .header("X-YouTube-Client-Name", "1")
+                    .header("X-YouTube-Client-Version", "2.20250312.04.00")
+                    .header("Content-Type", "application/json")
+                    .json(&web_body)
+                    .send(),
+            )
+            .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(root) = resp.json::<Value>().await {
+                        if let Some(clean_vd) = root
+                            .pointer("/responseContext/visitorData")
+                            .and_then(Value::as_str)
+                            .and_then(sanitize_short_visitor_data)
+                        {
+                            *self.sw_visitor_data.write() =
+                                Some((clean_vd.clone(), Instant::now()));
+                            info!(
+                                "Fetched clean shared YouTube visitorData via WEB visitor_id ({} chars)",
+                                clean_vd.len()
+                            );
+                            return Some(clean_vd);
+                        }
+                    }
+                }
+            }
+        }
+
+        warn!("Could not extract clean shared visitorData from sw.js_data or WEB visitor_id");
         None
     }
 
     /// Priority 3 client-specific `visitorData` resolver:
-    /// Uses `base_vd` (from WebView or `sw.js_data`) when available; otherwise fetches from
-    /// `POST /youtubei/v1/visitor_id?prettyPrint=false` using THAT EXACT client's `context.client`,
-    /// reading ONLY `responseContext.visitorData` and strictly validating with `sanitize_visitor_data`.
-    /// Never reuses an oversized (>160 char) or cross-client poisoned `visitorData` string!
+    /// Uses shared `base_vd` (from WebView, `sw.js_data`, or `WEB` `visitor_id`) when available;
+    /// otherwise fetches from `POST /youtubei/v1/visitor_id?prettyPrint=false` using THAT EXACT
+    /// client's `context.client`, reading ONLY `responseContext.visitorData` and validating via
+    /// `sanitize_visitor_data` (allowing pure URL-safe base64 mobile tokens up to 512 bytes).
     async fn fetch_client_visitor_data(
         &self,
         profile: &InnerTubeClientProfile,
@@ -1394,7 +1678,7 @@ impl MediaFetcher {
         base_vd: Option<&str>,
         force_refresh: bool,
     ) -> Option<String> {
-        if let Some(valid) = base_vd.and_then(sanitize_visitor_data) {
+        if let Some(valid) = base_vd.and_then(sanitize_short_visitor_data) {
             return Some(valid);
         }
 
@@ -1722,6 +2006,7 @@ impl MediaFetcher {
                     active_wv_session,
                     &[],
                     true,
+                    true,
                     settings,
                 )
                 .await
@@ -1903,12 +2188,12 @@ impl MediaFetcher {
         webview_session: Option<&WebViewYouTubeSession>,
         excluded_clients: &[&str],
         hls_only_for_excluded: bool,
+        allow_unverified_fallback: bool,
         settings: &AppSettings,
     ) -> Option<MediaFetchResult> {
         let client = self.network.client_for_url(INNERTUBE_PLAYER_ENDPOINT).ok()?;
         let webview_cookie = webview_session.and_then(|s| s.cookie.as_deref());
-        let webview_sts = webview_session
-            .and_then(|s| s.sts)
+        let webview_sts = sanitize_youtube_sts(webview_session.and_then(|s| s.sts))
             .unwrap_or(DEFAULT_YT_SIGNATURE_TIMESTAMP);
         let webview_client_ver = webview_session
             .and_then(|s| s.client_version.as_deref())
@@ -2291,9 +2576,12 @@ impl MediaFetcher {
                     .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
             });
 
-            // Fast parallel verification:
-            // - HLS video & audio: M3U8 HTTP 200 + first media segment HTTP 200/206 >= 1 byte
-            // - Direct adaptive & progressive: 16 KiB byte-verify with exact client UA + HTTP/2
+            // Fast, non-burning verification:
+            // - HLS video & audio: M3U8 HTTP 200 + first media segment HTTP 200/206 >= 1 byte.
+            // - Direct mobile (IOS/ANDROID_VR/ANDROID) with playabilityStatus == "OK" and direct
+            //   `url` fields: verify ONLY ONE small audio or lowest-resolution format with a tiny
+            //   1 KiB GET (`&range=0-1023`) so we NEVER burn the user's selected 2160p (`itag=401`)
+            //   URL during extraction!
             let hls_vid_check = async {
                 if let Some(top) = hls_progressive.first() {
                     verify_hls_variant_playable(
@@ -2320,38 +2608,55 @@ impl MediaFetcher {
                     false
                 }
             };
-            let vid_check = async {
-                if let Some(top) = adaptive_video.first() {
-                    self.verify_stream_16kb(&top.url, &top.required_headers, settings)
-                        .await
-                } else {
-                    false
-                }
+            let (hls_vid_ok, hls_aud_ok, vid_ok, aud_ok, prog_ok) = if profile.is_mobile {
+                let canary = adaptive_audio
+                    .last()
+                    .or_else(|| adaptive_video.last())
+                    .or_else(|| non_hls_progressive.last());
+                let canary_check = async {
+                    if let Some(sample) = canary {
+                        self.verify_stream_16kb(&sample.url, &sample.required_headers, settings)
+                            .await
+                    } else {
+                        false
+                    }
+                };
+                let (hv, ha, canary_ok) = tokio::join!(hls_vid_check, hls_aud_check, canary_check);
+                (
+                    hv,
+                    ha,
+                    canary_ok && !adaptive_video.is_empty(),
+                    canary_ok && !adaptive_audio.is_empty(),
+                    canary_ok && !non_hls_progressive.is_empty(),
+                )
+            } else {
+                // Non-mobile clients: verify smallest/lowest-res canary per class (1 KiB GET)
+                let vid_check = async {
+                    if let Some(sample) = adaptive_video.last() {
+                        self.verify_stream_16kb(&sample.url, &sample.required_headers, settings)
+                            .await
+                    } else {
+                        false
+                    }
+                };
+                let aud_check = async {
+                    if let Some(sample) = adaptive_audio.last() {
+                        self.verify_stream_16kb(&sample.url, &sample.required_headers, settings)
+                            .await
+                    } else {
+                        false
+                    }
+                };
+                let prog_check = async {
+                    if let Some(sample) = non_hls_progressive.last() {
+                        self.verify_stream_16kb(&sample.url, &sample.required_headers, settings)
+                            .await
+                    } else {
+                        false
+                    }
+                };
+                tokio::join!(hls_vid_check, hls_aud_check, vid_check, aud_check, prog_check)
             };
-            let aud_check = async {
-                if let Some(top) = adaptive_audio.first() {
-                    self.verify_stream_16kb(&top.url, &top.required_headers, settings)
-                        .await
-                } else {
-                    false
-                }
-            };
-            let prog_check = async {
-                if let Some(top) = non_hls_progressive.first() {
-                    self.verify_stream_16kb(&top.url, &top.required_headers, settings)
-                        .await
-                } else {
-                    false
-                }
-            };
-
-            let (hls_vid_ok, hls_aud_ok, vid_ok, aud_ok, prog_ok) = tokio::join!(
-                hls_vid_check,
-                hls_aud_check,
-                vid_check,
-                aud_check,
-                prog_check
-            );
 
             let any_verified = hls_vid_ok || hls_aud_ok || vid_ok || aud_ok || prog_ok;
             if !any_verified {
@@ -2432,9 +2737,10 @@ impl MediaFetcher {
                     verified_adaptive_audio,
                     format!("innertube:{}", verified_sources.join("+")),
                 )
-            } else if !unverified_progressive.is_empty()
-                || !unverified_adaptive_video.is_empty()
-                || !unverified_adaptive_audio.is_empty()
+            } else if allow_unverified_fallback
+                && (!unverified_progressive.is_empty()
+                    || !unverified_adaptive_video.is_empty()
+                    || !unverified_adaptive_audio.is_empty())
             {
                 (
                     unverified_progressive,
@@ -2481,10 +2787,24 @@ impl MediaFetcher {
         duration_secs: u64,
         settings: &AppSettings,
     ) {
+        for stream in streams.iter_mut() {
+            if stream.content_length_bytes == 0 && is_googlevideo_url(&stream.url) {
+                if let Some(clen) = extract_query_param_u64(&stream.url, "clen").filter(|&c| c > 0) {
+                    stream.content_length_bytes = clen;
+                    stream.size_mb = bytes_to_mb(clen);
+                }
+            }
+        }
+
         let indices_to_probe: Vec<usize> = streams
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.is_hls && s.content_length_bytes == 0 && !s.url.is_empty())
+            .filter(|(_, s)| {
+                !s.is_hls
+                    && !is_googlevideo_url(&s.url)
+                    && s.content_length_bytes == 0
+                    && !s.url.is_empty()
+            })
             .take(8)
             .map(|(i, _)| i)
             .collect();
@@ -3608,7 +3928,7 @@ fn extract_sniffed_youtube_context(
                 });
         }
         if sts.is_none() {
-            sts = input.sts.filter(|&v| v > 10_000);
+            sts = sanitize_youtube_sts(input.sts);
         }
         if client_version.is_none() {
             client_version = input
@@ -3929,8 +4249,8 @@ fn merge_webview_session(
     if incoming.visitor_data.is_some() {
         existing.visitor_data = incoming.visitor_data.clone();
     }
-    if incoming.sts.is_some() {
-        existing.sts = incoming.sts;
+    if let Some(valid_sts) = sanitize_youtube_sts(incoming.sts) {
+        existing.sts = Some(valid_sts);
     }
     if incoming.client_version.is_some() {
         existing.client_version = incoming.client_version.clone();
@@ -4134,6 +4454,33 @@ pub fn set_gvs_range_query(url_str: &str, start: u64, end_inclusive: u64) -> Str
     parsed.to_string()
 }
 
+/// Sets sequential GVS range query parameters `&range={start}-{end_inclusive}&rn={rn}&rbuf=0`
+/// (stripping any previous `range`, `rn`, and `rbuf` parameters) without sending an HTTP `Range:` header.
+pub fn set_gvs_range_rn_query(url_str: &str, start: u64, end_inclusive: u64, rn: u32) -> String {
+    let Ok(mut parsed) = Url::parse(url_str.trim()) else {
+        let sep = if url_str.contains('?') { '&' } else { '?' };
+        return format!("{url_str}{sep}range={start}-{end_inclusive}&rn={rn}&rbuf=0");
+    };
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(k.to_ascii_lowercase().as_str(), "range" | "rn" | "rbuf")
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("range", &format!("{start}-{end_inclusive}"));
+        qp.append_pair("rn", &rn.to_string());
+        qp.append_pair("rbuf", "0");
+    }
+    parsed.to_string()
+}
+
 pub fn append_pot_if_missing(url_str: &str, pot: Option<&str>) -> String {
     let Some(token) = pot.map(str::trim).filter(|s| !s.is_empty()) else {
         return url_str.to_string();
@@ -4240,14 +4587,14 @@ fn build_cache_key(
     format!("page:{page_url}|n:{}|{}", urls.len(), urls.join("|"))
 }
 
-/// Recursively locates a clean short YouTube `visitorData` token (typically starts with `Cg`,
-/// `<= 120` bytes, strictly validated via `sanitize_visitor_data`) inside `/sw.js_data` JSON.
+/// Recursively locates a clean short YouTube `visitorData` token (starting with `"Cg"`,
+/// `16..=120` bytes, matching `[A-Za-z0-9_\-%=]+`) inside `/sw.js_data` JSON.
 fn find_valid_sw_visitor_data(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.starts_with("Cg") && trimmed.len() >= 14 && trimmed.len() <= 120 {
-                return sanitize_visitor_data(trimmed);
+            if trimmed.starts_with("Cg") {
+                return sanitize_short_visitor_data(trimmed);
             }
             None
         }
@@ -4261,10 +4608,8 @@ fn find_valid_sw_visitor_data(val: &Value) -> Option<String> {
         }
         Value::Object(map) => {
             if let Some(v) = map.get("visitorData").and_then(Value::as_str) {
-                if v.len() <= 120 {
-                    if let Some(clean) = sanitize_visitor_data(v) {
-                        return Some(clean);
-                    }
+                if let Some(clean) = sanitize_short_visitor_data(v) {
+                    return Some(clean);
                 }
             }
             for item in map.values() {

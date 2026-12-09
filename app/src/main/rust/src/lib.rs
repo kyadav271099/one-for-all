@@ -58,6 +58,7 @@ pub struct AppEngine {
     settings: Arc<RwLock<AppSettings>>,
     cache_dir: PathBuf,
     tools_dir: PathBuf,
+    mux_staging_dir: PathBuf,
 }
 
 static ENGINE: OnceLock<AppEngine> = OnceLock::new();
@@ -239,12 +240,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             }
         };
 
-        let fallback_download_dir = db_pb
+        let app_base_dir = db_pb
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&cache_pb)
-            .join("downloads");
+            .unwrap_or(&cache_pb);
+        let fallback_download_dir = app_base_dir.join("downloads");
+        let mux_staging_dir = app_base_dir.join("mux_staging");
         let _ = std::fs::create_dir_all(&fallback_download_dir);
+        let _ = std::fs::create_dir_all(&mux_staging_dir);
 
         let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
         let media_fetcher = MediaFetcher::new(Arc::clone(&network), &tools_pb);
@@ -292,6 +295,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             settings: settings_lock,
             cache_dir: cache_pb,
             tools_dir: tools_pb,
+            mux_staging_dir,
         };
 
         let _ = ENGINE.set(app_engine);
@@ -660,20 +664,26 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| base_name.clone());
-            let video_part_path = resolve_non_colliding_public_path(&format!(
-                "{}/{clean_base_name}.video.part",
-                resolved_dir.trim_end_matches('/')
-            ));
-            let audio_part_path = resolve_non_colliding_public_path(&format!(
-                "{}/{clean_base_name}.audio.part",
-                resolved_dir.trim_end_matches('/')
-            ));
-            let audio_tmp = std::path::Path::new(&audio_part_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{clean_base_name}.audio.part"));
+
+            let v_id = payload
+                .id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| app.segment_engine.next_generated_task_id());
+            let a_id = app.segment_engine.next_generated_task_id();
+
+            // Write intermediate `.video.part` and `.audio.part` temp files into private app
+            // `mux_staging/` storage so Android Scoped Storage never hits EACCES and public
+            // `Download/One for all/` only ever receives the clean final muxed `.mp4`!
+            let _ = std::fs::create_dir_all(&app.mux_staging_dir);
+            let staging_dir_str = app
+                .mux_staging_dir
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_string();
+            let video_part_path = format!("{staging_dir_str}/{v_id}.video.part");
+            let audio_part_path = format!("{staging_dir_str}/{a_id}.audio.part");
+            let audio_tmp = format!("{a_id}.audio.part");
 
             let audio_trimmed = audio_url.trim();
             let audio_headers = if is_googlevideo_url(audio_trimmed) {
@@ -682,9 +692,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 merged_headers
             };
 
+            let is_gvs_pair = is_googlevideo_url(url_trimmed) || is_googlevideo_url(audio_trimmed);
             let video_max_conns = if is_googlevideo_url(url_trimmed) {
-                let cap = gvs_connection_cap(url_trimmed);
-                Some(payload.max_connections.map(|c| c.min(cap)).unwrap_or(cap))
+                Some(gvs_connection_cap(url_trimmed))
             } else {
                 payload.max_connections
             };
@@ -694,14 +704,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 Some(4)
             };
 
-            let v_id = payload
-                .id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| app.segment_engine.next_generated_task_id());
-            let a_id = app.segment_engine.next_generated_task_id();
-
-            // Parent visible task: shows clean final name/path in UI, writes raw video stream to `storage_path` (`.video.part`)
+            // Parent visible task: shows clean non-colliding public `final_path` in UI,
+            // writes raw video stream into private `mux_staging/<v_id>.video.part`
             let v_req = CreateTaskRequest {
                 id: Some(v_id.clone()),
                 url: url_trimmed.to_string(),
@@ -719,14 +723,14 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 internal_hidden: false,
                 parent_task_id: None,
                 child_task_id: Some(a_id.clone()),
-                storage_path: Some(video_part_path),
+                storage_path: Some(video_part_path.clone()),
             };
-            // Hidden audio child task: filtered out of UI snapshots; bytes/speed aggregated into parent
+            // Hidden audio child task: writes into private `mux_staging/<a_id>.audio.part`
             let a_req = CreateTaskRequest {
                 id: Some(a_id.clone()),
                 url: audio_trimmed.to_string(),
                 file_name: Some(audio_tmp),
-                dest_dir: Some(resolved_dir),
+                dest_dir: Some(staging_dir_str),
                 protocol: normalized_protocol,
                 mime_type: None,
                 max_connections: audio_max_conns,
@@ -739,19 +743,32 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 internal_hidden: true,
                 parent_task_id: Some(v_id.clone()),
                 child_task_id: None,
-                storage_path: None,
+                storage_path: Some(audio_part_path.clone()),
             };
 
-            let v_task = match app
-                .segment_engine
-                .create_and_start_task(app.runtime.handle(), v_req)
-            {
-                Ok(t) => t,
-                Err(err) => {
-                    error!("nativeEnqueueDownload failed creating adaptive video parent task: {err}");
-                    return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
+            // For YouTube `googlevideo.com` adaptive pairs: serialize audio (~3 MB, conns=1)
+            // BEFORE starting video (conns=1) so we never burst parallel GVS sockets!
+            let v_task = if is_gvs_pair {
+                match app.segment_engine.create_task_deferred(v_req) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        error!("nativeEnqueueDownload failed creating deferred adaptive video parent task: {err}");
+                        return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
+                    }
+                }
+            } else {
+                match app
+                    .segment_engine
+                    .create_and_start_task(app.runtime.handle(), v_req)
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        error!("nativeEnqueueDownload failed creating adaptive video parent task: {err}");
+                        return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
+                    }
                 }
             };
+
             let a_task = match app
                 .segment_engine
                 .create_and_start_task(app.runtime.handle(), a_req)
@@ -760,24 +777,40 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 Err(err) => {
                     error!("nativeEnqueueDownload failed creating hidden adaptive audio child: {err}");
                     let _ = app.segment_engine.delete_task(&v_task.id, true);
+                    let _ = std::fs::remove_file(&video_part_path);
+                    let _ = std::fs::remove_file(&audio_part_path);
                     return encode_enqueue_response(&env, EnqueueResponse::failure(err.to_string()));
                 }
             };
 
             info!(
-                "nativeEnqueueDownload enqueued single logical adaptive task: parent_id={} (conns={}) hidden_audio_child={} (conns={}) protocol={:?} final_path='{}' url='{}' (fallback_dir={})",
-                v_task.id, v_task.max_connections, a_task.id, a_task.max_connections, v_task.protocol, final_out, url_trimmed, used_fallback
+                "nativeEnqueueDownload enqueued single logical adaptive task: parent_id={} (conns={}, serialized_gvs={}) hidden_audio_child={} (conns={}) protocol={:?} final_path='{}' staging_v='{}' staging_a='{}' (fallback_dir={})",
+                v_task.id,
+                v_task.max_connections,
+                is_gvs_pair,
+                a_task.id,
+                a_task.max_connections,
+                v_task.protocol,
+                final_out,
+                video_part_path,
+                audio_part_path,
+                used_fallback
             );
 
             let engine_ref = Arc::clone(&app.segment_engine);
             let fetcher_ref = Arc::clone(&app.media_fetcher);
             let settings_ref = Arc::clone(&app.settings);
+            let rt_handle = app.runtime.handle().clone();
             let v_id = v_task.id.clone();
             let a_id = a_task.id.clone();
+            let v_part_cleanup = video_part_path;
+            let a_part_cleanup = audio_part_path;
+            let mut video_started = !is_gvs_pair;
 
             app.runtime.spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let poll_ms = if video_started { 1000 } else { 250 };
+                    tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
                     let v_snap = engine_ref.snapshot_task_raw(&v_id);
                     let a_snap = engine_ref.snapshot_task_raw(&a_id);
 
@@ -789,6 +822,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                         .unwrap_or(false)
                     {
                         let _ = engine_ref.delete_task(&a_id, true);
+                        let _ = std::fs::remove_file(&v_part_cleanup);
+                        let _ = std::fs::remove_file(&a_part_cleanup);
                         engine_ref.clear_child_linkage(&v_id);
                         info!(
                             "Adaptive parent task {} self-healed to combined HLS; removed hidden audio child {}",
@@ -804,6 +839,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                 v_id, a_id
                             );
                             let _ = engine_ref.delete_task(&a_id, true);
+                            let _ = std::fs::remove_file(&v_part_cleanup);
+                            let _ = std::fs::remove_file(&a_part_cleanup);
                             break;
                         }
                         (Some(v), None) => {
@@ -814,14 +851,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                 "Hidden audio child {} disappeared while parent {} was active; failing parent cleanly",
                                 a_id, v_id
                             );
-                            let _ = engine_ref.fail_adaptive_parent_and_cleanup_child(
+                            engine_ref.fail_adaptive_parent_and_cleanup_child(
                                 &v_id,
                                 &a_id,
                                 "Adaptive audio track was cancelled",
                             );
+                            let _ = std::fs::remove_file(&v_part_cleanup);
+                            let _ = std::fs::remove_file(&a_part_cleanup);
                             break;
                         }
                         (None, None) => {
+                            let _ = std::fs::remove_file(&v_part_cleanup);
+                            let _ = std::fs::remove_file(&a_part_cleanup);
                             break;
                         }
                         (Some(v), Some(a)) => {
@@ -852,15 +893,30 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                         .to_string()
                                 };
                                 warn!(
-                                    "Adaptive pair failed (parent={} {:?}, hidden_child={} {:?}); failing single parent and cleaning up temp files: {}",
+                                    "Adaptive pair failed (parent={} {:?}, hidden_child={} {:?}); aborting both and cleaning up staging files: {}",
                                     v_id, v.status, a_id, a.status, root_error
                                 );
-                                let _ = engine_ref.fail_adaptive_parent_and_cleanup_child(
+                                engine_ref.fail_adaptive_parent_and_cleanup_child(
                                     &v_id,
                                     &a_id,
                                     &root_error,
                                 );
+                                let _ = std::fs::remove_file(&v_part_cleanup);
+                                let _ = std::fs::remove_file(&a_part_cleanup);
                                 break;
+                            }
+
+                            // Serialized YouTube GVS handoff: start video stream immediately once
+                            // the small audio track finishes (zero concurrent GVS sockets!).
+                            if !video_started && a.status == DownloadStatus::Completed {
+                                if v.status == DownloadStatus::Downloading {
+                                    info!(
+                                        "Serialized YouTube audio child {} completed ({} bytes); starting video parent {} (conns=1)",
+                                        a_id, a.downloaded_bytes, v_id
+                                    );
+                                    engine_ref.start_deferred_task(&rt_handle, &v_id);
+                                    video_started = true;
+                                }
                             }
 
                             let v_done = v.status == DownloadStatus::Completed;
@@ -929,6 +985,29 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         }
 
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
+        let dedup_single_name = payload
+            .file_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw_name| {
+                let sanitized = sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
+                if sanitized.is_empty() {
+                    return raw_name;
+                }
+                if let Ok((resolved_dir, _)) = app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
+                    let candidate = format!("{}/{}", resolved_dir.trim_end_matches('/'), sanitized);
+                    let non_colliding = resolve_non_colliding_public_path(&candidate);
+                    if let Some(fname) = std::path::Path::new(&non_colliding)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        return fname.to_string();
+                    }
+                }
+                sanitized
+            });
+
         let hints = IntegrityHints {
             blake3_root_hex: payload.blake3_root_hex,
             bao_outboard_base64: payload.bao_outboard_base64,
@@ -943,7 +1022,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let req = CreateTaskRequest {
             id: payload.id,
             url: url_trimmed.to_string(),
-            file_name: payload.file_name,
+            file_name: dedup_single_name,
             dest_dir: Some(preferred_dest_dir),
             protocol: normalized_protocol,
             mime_type: payload.mime_type,
