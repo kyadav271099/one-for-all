@@ -869,6 +869,20 @@ pub fn resolve_non_colliding_public_path(path: &str) -> String {
     path.to_string()
 }
 
+/// Joins `dir` and `filename`, sanitizing the filename and preserving its extension, then
+/// resolves a guaranteed non-colliding output path (`video.mp4` -> `video (1).mp4` -> ...).
+pub fn resolve_unique_output_path(dir: &str, filename: &str) -> String {
+    let trimmed_dir = dir.trim().trim_end_matches('/');
+    let ext = extract_preserved_extension(filename);
+    let safe_name = enforce_preserved_extension(filename, &ext);
+    let candidate = if trimmed_dir.is_empty() {
+        safe_name
+    } else {
+        format!("{trimmed_dir}/{safe_name}")
+    };
+    resolve_non_colliding_public_path(&candidate)
+}
+
 fn split_part_suffix(name: &str) -> (&str, &str) {
     let lower = name.to_ascii_lowercase();
     for suffix in [".video.part", ".audio.part", ".part"] {

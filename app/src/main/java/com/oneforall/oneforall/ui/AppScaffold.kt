@@ -264,7 +264,16 @@ fun AppScaffold(
         viewModel.clearUrlProbe()
         showAddDownloadDialog = false
       },
-      onConfirmDirect = { url, fileName, originalExt, maxConnections, checksum ->
+      onConfirmDirect = {
+        url,
+        fileName,
+        originalExt,
+        maxConnections,
+        checksum,
+        mimeType,
+        knownTotalBytes,
+        knownSupportsRange,
+        ->
         onRequestNotificationPermission()
         viewModel.enqueueDownload(
           url = url,
@@ -272,6 +281,9 @@ fun AppScaffold(
           maxConnections = maxConnections,
           expectedChecksum = checksum,
           originalExt = originalExt,
+          mimeType = mimeType,
+          knownTotalBytes = knownTotalBytes,
+          knownSupportsRange = knownSupportsRange,
         )
         viewModel.clearUrlProbe()
         showAddDownloadDialog = false

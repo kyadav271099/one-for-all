@@ -129,6 +129,9 @@ object NativeRustBridge {
   external fun nativeFetchMediaFormats(pageUrl: String, sniffedUrlsJson: String): ByteArray?
 
   @JvmStatic
+  external fun nativeCancelActiveMediaFetch(tabId: String): Int
+
+  @JvmStatic
   external fun nativeProbeDownloadUrl(url: String, headersJson: String): String
 
   @JvmStatic
@@ -358,6 +361,11 @@ object NativeRustBridge {
     }.getOrNull()
   }
 
+  fun safeCancelActiveMediaFetch(tabId: String): Int {
+    if (!isLoaded) return 0
+    return runCatching { nativeCancelActiveMediaFetch(tabId) }.getOrDefault(-101)
+  }
+
   fun safeProbeDownloadUrl(
     url: String,
     headers: Map<String, String> = emptyMap(),
@@ -410,5 +418,52 @@ object NativeRustBridge {
   fun safeShutdown(): Int {
     if (!isLoaded) return 0
     return runCatching { nativeShutdown() }.getOrDefault(-101)
+  }
+
+  @Volatile
+  private var ytDecipherDelegate: ((playerJsUrl: String, payloadJson: String) -> String)? = null
+
+  @Volatile
+  private var ytWebViewSessionDelegate: ((videoId: String) -> Boolean)? = null
+
+  fun registerYouTubeNativeCallbacks(
+    onDecipherUrls: ((playerJsUrl: String, payloadJson: String) -> String)?,
+    onRequestWebViewSession: ((videoId: String) -> Boolean)?,
+  ) {
+    ytDecipherDelegate = onDecipherUrls
+    ytWebViewSessionDelegate = onRequestWebViewSession
+  }
+
+  /**
+   * Batched native -> Kotlin JNI callback invoked by Rust when a YouTube `MWEB`/`TVHTML5`
+   * stream requires `n=` or `signatureCipher` evaluation inside Android WebView's V8 engine.
+   * Always returns valid JSON (`"{}"` if WebView is uninitialized or unavailable).
+   */
+  @Keep
+  @JvmStatic
+  fun decipherYouTubeUrlsFromNative(playerJsUrl: String, payloadJson: String): String {
+    val handler = ytDecipherDelegate ?: return "{}"
+    return runCatching {
+      handler(playerJsUrl, payloadJson).takeIf { it.isNotBlank() } ?: "{}"
+    }.getOrElse { err ->
+      Log.w(TAG, "decipherYouTubeUrlsFromNative failed: ${err.message}")
+      "{}"
+    }
+  }
+
+  /**
+   * On-demand native -> Kotlin JNI callback invoked by Rust Stage 5 fallback when all direct
+   * InnerTube clients are 60s-capped and no live WebView `poToken` is cached for `videoId`.
+   */
+  @Keep
+  @JvmStatic
+  fun requestYouTubeWebViewSessionFromNative(videoId: String): Boolean {
+    val handler = ytWebViewSessionDelegate ?: return false
+    return runCatching {
+      handler(videoId)
+    }.getOrElse { err ->
+      Log.w(TAG, "requestYouTubeWebViewSessionFromNative failed: ${err.message}")
+      false
+    }
   }
 }

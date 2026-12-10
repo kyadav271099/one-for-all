@@ -255,10 +255,11 @@ fun BrowserScreen(
   var lastFetchedYtSessionRev by remember { mutableStateOf(-1) }
   var lastFetchedYtHasPot by remember { mutableStateOf(false) }
 
-  // Immediately wipe stale qualities on SPA video switches (e.g. Mmw-PpWhKFg -> UOxkGD8qRB4)
+  // Immediately wipe stale qualities and abort in-flight Rust fetches on SPA video switches
   LaunchedEffect(currentTabId, currentLogicalPageKey) {
     activeFetchJob?.cancel()
     activeFetchJob = null
+    currentTabId?.let { viewModel.cancelActiveMediaFetch(it) }
     inFlightFetchKey = null
     lastCompletedFetchKey = null
     lastFetchedYtVideoId = null

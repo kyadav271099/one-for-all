@@ -16,9 +16,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use jni::objects::{JClass, JString};
+use jni::objects::{GlobalRef, JClass, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{JNIEnv, JavaVM};
 use log::{error, info, warn, LevelFilter};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -46,7 +46,7 @@ use crate::segment_engine::{
 };
 use crate::storage::{
     enforce_preserved_extension, extract_preserved_extension, normalize_extension,
-    resolve_non_colliding_public_path, StorageDb,
+    resolve_non_colliding_public_path, resolve_unique_output_path, StorageDb,
 };
 use crate::torrent_trackers::TrackerManager;
 
@@ -66,7 +66,116 @@ pub struct AppEngine {
 }
 
 static ENGINE: OnceLock<AppEngine> = OnceLock::new();
+static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 static STATE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Calls `NativeRustBridge.decipherYouTubeUrlsFromNative(playerJsUrl, urlsAndCiphersJson)`
+/// in a single coarse-grained batched JNI round-trip using RAII thread attach and local-frame
+/// cleanup. Never panics and always clears any pending Java exception before returning.
+pub fn decipher_youtube_urls_via_webview(
+    player_js_url: &str,
+    urls_and_ciphers_json: &str,
+) -> Result<String, String> {
+    let Some(vm) = JAVA_VM.get() else {
+        return Err("JavaVM unavailable".to_string());
+    };
+    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
+        return Err("NativeRustBridge GlobalRef unavailable".to_string());
+    };
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI attach failed: {e}"))?;
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_player_js = env.new_string(player_js_url)?;
+        let j_payload = env.new_string(urls_and_ciphers_json)?;
+        let call_res = env.call_static_method(
+            &bridge_class,
+            "decipherYouTubeUrlsFromNative",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&j_player_js), JValue::Object(&j_payload)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(Err("Java exception in decipherYouTubeUrlsFromNative".to_string()));
+        }
+        let val = match call_res {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
+        };
+        let obj = match val.l() {
+            Ok(o) => o,
+            Err(err) => return Ok(Err(format!("JNI result cast failed: {err}"))),
+        };
+        if obj.is_null() {
+            return Ok(Ok("{}".to_string()));
+        }
+        let jstr = JString::from(obj);
+        let out: String = env
+            .get_string(&jstr)
+            .map(|s| s.into())
+            .unwrap_or_else(|_| "{}".to_string());
+        Ok(Ok(out))
+    });
+
+    match outcome {
+        Ok(inner) => inner,
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Err(format!("JNI local frame failed: {err}"))
+        }
+    }
+}
+
+/// Calls `NativeRustBridge.requestYouTubeWebViewSessionFromNative(videoId)` as Stage 5
+/// fallback when all direct InnerTube clients are 60s-capped and no live WebView `poToken`
+/// exists yet. Uses RAII thread attach + `with_local_frame` + exception clearing.
+pub fn request_youtube_webview_session_from_native(video_id: &str) -> bool {
+    let Some(vm) = JAVA_VM.get() else {
+        return false;
+    };
+    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_vid = env.new_string(video_id)?;
+        let call_res = env.call_static_method(
+            &bridge_class,
+            "requestYouTubeWebViewSessionFromNative",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&j_vid)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(false);
+        }
+        match call_res.and_then(|v| v.z()) {
+            Ok(flag) => Ok(flag),
+            Err(_) => Ok(false),
+        }
+    });
+
+    match outcome {
+        Ok(flag) => flag,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            false
+        }
+    }
+}
 
 /// Monotonically increments the lock-free snapshot version counter whenever downloads,
 /// progress, settings, trackers, favorites, or AdBlock rules change.
@@ -175,6 +284,14 @@ struct EnqueueDownloadPayload {
     pub mirrors: Vec<String>,
     #[serde(default)]
     pub video_id: Option<String>,
+    #[serde(default, alias = "knownTotalBytes", alias = "total_bytes", alias = "totalBytes")]
+    pub known_total_bytes: Option<u64>,
+    #[serde(default, alias = "knownSupportsRange", alias = "supports_range", alias = "supportsRange")]
+    pub known_supports_range: Option<bool>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default, alias = "lastModified")]
+    pub last_modified: Option<String>,
 }
 
 fn deserialize_protocol_or_default<'de, D>(
@@ -216,7 +333,7 @@ fn default_algo_none() -> ChecksumAlgorithm {
 #[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeInit(
     mut env: JNIEnv,
-    _class: JClass,
+    class: JClass,
     db_path: JString,
     cache_dir: JString,
     tools_dir: JString,
@@ -227,6 +344,17 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .with_max_level(LevelFilter::Info)
                 .with_tag("OneForAllRust"),
         );
+
+        if JAVA_VM.get().is_none() {
+            if let Ok(vm) = env.get_java_vm() {
+                let _ = JAVA_VM.set(vm);
+            }
+        }
+        if BRIDGE_CLASS.get().is_none() && !class.is_null() {
+            if let Ok(gref) = env.new_global_ref(&class) {
+                let _ = BRIDGE_CLASS.set(gref);
+            }
+        }
 
         if ENGINE.get().is_some() {
             return 0;
@@ -568,6 +696,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     parent_task_id: None,
                     child_task_id: None,
                     storage_path: None,
+                    known_total_bytes: Some(parsed_ed2k.file_size).filter(|&b| b > 0),
+                    known_supports_range: Some(true),
+                    known_etag: None,
+                    known_last_modified: None,
                 };
                 return match app
                     .segment_engine
@@ -773,6 +905,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 parent_task_id: None,
                 child_task_id: Some(a_id.clone()),
                 storage_path: Some(video_part_path.clone()),
+                known_total_bytes: payload.known_total_bytes.filter(|&b| b > 0),
+                known_supports_range: payload.known_supports_range,
+                known_etag: payload.etag.clone(),
+                known_last_modified: payload.last_modified.clone(),
             };
             // Hidden audio child task: writes into private `mux_staging/<a_id>.audio.part`
             let a_req = CreateTaskRequest {
@@ -793,6 +929,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 parent_task_id: Some(v_id.clone()),
                 child_task_id: None,
                 storage_path: Some(audio_part_path.clone()),
+                known_total_bytes: None,
+                known_supports_range: None,
+                known_etag: None,
+                known_last_modified: None,
             };
 
             // For YouTube `googlevideo.com` adaptive pairs: serialize audio (~3 MB, conns=1)
@@ -1202,36 +1342,78 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         }
 
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
-        let single_orig_ext = resolve_enqueue_original_ext(
-            payload.original_ext.as_deref(),
-            payload.mime_type.as_deref(),
-            url_trimmed,
-            "",
-        );
-        let dedup_single_name = payload
+        // Consult 5-minute TTL probed_metadata_cache so paste-link downloads NEVER probe twice!
+        let cached_probe = app.media_fetcher.lookup_probed_metadata(url_trimmed);
+        let effective_single_url = cached_probe
+            .as_ref()
+            .map(|p| p.resolved_url.trim())
+            .filter(|u| !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")))
+            .unwrap_or(url_trimmed)
+            .to_string();
+        let effective_mime = payload
+            .mime_type
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| {
+                cached_probe
+                    .as_ref()
+                    .map(|p| p.mime_type.clone())
+                    .filter(|m| !m.trim().is_empty())
+            });
+        let known_total_bytes = payload
+            .known_total_bytes
+            .filter(|&b| b > 0)
+            .or_else(|| cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0));
+        let known_supports_range = payload
+            .known_supports_range
+            .or_else(|| cached_probe.as_ref().map(|p| p.supports_range));
+        let known_etag = payload
+            .etag
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cached_probe.as_ref().and_then(|p| p.etag.clone()));
+        let known_last_modified = payload
+            .last_modified
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cached_probe.as_ref().and_then(|p| p.last_modified.clone()));
+
+        let effective_requested_name = payload
             .file_name
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .map(|raw_name| {
-                let sanitized = sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
-                let enforced = if sanitized.is_empty() {
-                    enforce_preserved_extension(&raw_name, &single_orig_ext)
-                } else {
-                    enforce_preserved_extension(&sanitized, &single_orig_ext)
-                };
-                if let Ok((resolved_dir, _)) = app.segment_engine.resolve_writable_dir(&preferred_dest_dir) {
-                    let candidate = format!("{}/{}", resolved_dir.trim_end_matches('/'), enforced);
-                    let non_colliding = resolve_non_colliding_public_path(&candidate);
-                    if let Some(fname) = std::path::Path::new(&non_colliding)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        return fname.to_string();
-                    }
-                }
-                enforced
+            .or_else(|| {
+                cached_probe
+                    .as_ref()
+                    .map(|p| p.filename.clone())
+                    .filter(|s| !s.trim().is_empty())
             });
+        let single_orig_ext = resolve_enqueue_original_ext(
+            payload.original_ext.as_deref(),
+            effective_mime.as_deref(),
+            &effective_single_url,
+            "",
+        );
+        let dedup_single_name = effective_requested_name.map(|raw_name| {
+            let sanitized = sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
+            let enforced = if sanitized.is_empty() {
+                enforce_preserved_extension(&raw_name, &single_orig_ext)
+            } else {
+                enforce_preserved_extension(&sanitized, &single_orig_ext)
+            };
+            if let Ok((resolved_dir, _)) = app.segment_engine.resolve_writable_dir(&preferred_dest_dir)
+            {
+                let non_colliding = resolve_unique_output_path(&resolved_dir, &enforced);
+                if let Some(fname) = std::path::Path::new(&non_colliding)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return fname.to_string();
+                }
+            }
+            enforced
+        });
 
         let hints = IntegrityHints {
             blake3_root_hex: payload.blake3_root_hex,
@@ -1246,11 +1428,11 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         };
         let req = CreateTaskRequest {
             id: payload.id,
-            url: url_trimmed.to_string(),
+            url: effective_single_url,
             file_name: dedup_single_name,
             dest_dir: Some(preferred_dest_dir),
             protocol: normalized_protocol,
-            mime_type: payload.mime_type,
+            mime_type: effective_mime,
             max_connections: payload.max_connections,
             custom_headers: primary_headers,
             expected_checksum: payload.expected_checksum,
@@ -1262,6 +1444,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             parent_task_id: None,
             child_task_id: None,
             storage_path: None,
+            known_total_bytes,
+            known_supports_range,
+            known_etag,
+            known_last_modified,
         };
 
         match app
@@ -1758,6 +1944,25 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCancelActiveMediaFetch(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return 0;
+        };
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        app.media_fetcher.cancel_active_youtube_fetch();
+        info!("nativeCancelActiveMediaFetch aborted active YouTube fetch (tab='{tab}')");
+        0
+    }));
+
+    result.unwrap_or(-99)
 }
 
 #[no_mangle]

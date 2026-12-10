@@ -314,6 +314,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     expectedChecksum: String? = null,
     customHeaders: Map<String, String> = emptyMap(),
     originalExt: String? = null,
+    mimeType: String? = null,
+    knownTotalBytes: Long? = null,
+    knownSupportsRange: Boolean? = null,
+    etag: String? = null,
+    lastModified: String? = null,
   ) {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return
@@ -336,10 +341,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         fileName = cleanName,
         originalExt = resolvedOriginalExt,
         protocol = protocol,
+        mimeType = mimeType?.trim()?.takeIf { it.isNotEmpty() },
         maxConnections = maxConnections,
         customHeaders = customHeaders,
         expectedChecksum = cleanChecksum,
         expectedChecksumAlgo = if (cleanChecksum != null) "auto" else "none",
+        knownTotalBytes = knownTotalBytes?.takeIf { it > 0L },
+        knownSupportsRange = knownSupportsRange,
+        etag = etag?.trim()?.takeIf { it.isNotEmpty() },
+        lastModified = lastModified?.trim()?.takeIf { it.isNotEmpty() },
       )
     dispatchEnqueue(request, displayName = cleanName ?: trimmed.take(48))
   }
@@ -388,6 +398,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         videoId = cleanVideoId,
         maxConnections = maxConnections,
         requiredHeaders = sanitizedRequiredHeaders,
+        knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L },
+        knownSupportsRange = if (format.isHls || resolvedProtocol.equals("hls", ignoreCase = true)) null else true,
       )
     dispatchEnqueue(request, displayName = cleanFileName ?: trimmedUrl.take(48))
   }
@@ -661,6 +673,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   sts = sessionHint.sts ?: entry.sts,
                   clientVersion = sessionHint.clientVersion ?: entry.clientVersion,
                   hlsManifestUrl = sessionHint.hlsManifestUrl ?: entry.hlsManifestUrl,
+                  playerJsUrl = sessionHint.playerJsUrl ?: entry.playerJsUrl,
                   cookie = sessionHint.cookie ?: entry.cookie,
                 )
               }
@@ -671,6 +684,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         }
       NativeRustBridge.safeFetchMediaFormats(pageUrl, enrichedEntries)
     }
+
+  fun cancelActiveMediaFetch(tabId: String) {
+    if (tabId.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      NativeRustBridge.safeCancelActiveMediaFetch(tabId)
+    }
+  }
 
   fun addFavorite(title: String, url: String) {
     val cleanUrl = url.trim()

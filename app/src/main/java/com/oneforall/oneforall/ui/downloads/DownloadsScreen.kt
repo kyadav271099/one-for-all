@@ -115,7 +115,9 @@ import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class DownloadsTab(val titleRes: Int) {
   DOWNLOADING(R.string.tab_downloading),
@@ -146,15 +148,23 @@ fun DownloadsScreen(
   val pagerState = rememberPagerState(pageCount = { tabs.size })
   val coroutineScope = rememberCoroutineScope()
 
-  var isBatteryExempt by remember {
-    mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
-  }
+  var isBatteryExempt by remember { mutableStateOf(true) }
   var batteryBannerDismissed by remember { mutableStateOf(false) }
+
+  LaunchedEffect(context) {
+    isBatteryExempt =
+      withContext(Dispatchers.IO) {
+        BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+      }
+  }
 
   DisposableEffect(lifecycleOwner, context) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
-        isBatteryExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+        coroutineScope.launch(Dispatchers.IO) {
+          val exempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+          withContext(Dispatchers.Main.immediate) { isBatteryExempt = exempt }
+        }
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -1106,6 +1116,9 @@ fun AddDownloadBottomSheet(
     originalExt: String?,
     maxConnections: Int,
     expectedChecksum: String?,
+    mimeType: String?,
+    knownTotalBytes: Long?,
+    knownSupportsRange: Boolean?,
   ) -> Unit,
   onConfirmMedia: (
     format: MediaStreamFormatDto,
@@ -1177,14 +1190,44 @@ fun AddDownloadBottomSheet(
       }
     lockedExt = probedExt
     if (!userEditedName && probedBase.isNotEmpty()) {
-      baseName = probedBase
+      val initialQuality =
+        if (res.isMediaPage && res.formats.isNotEmpty()) {
+          res.formats.first().qualityLabel.trim()
+        } else {
+          ""
+        }
+      baseName =
+        if (initialQuality.isNotEmpty() && !probedBase.endsWith("_$initialQuality", ignoreCase = true)) {
+          "${probedBase}_$initialQuality"
+        } else {
+          probedBase
+        }
     }
   }
 
-  // Keep lockedExt automatically synchronized when switching selected YouTube/media quality
+  // Keep lockedExt and quality suffix automatically synchronized when switching selected media quality
   LaunchedEffect(selectedFormat) {
     val fmt = selectedFormat ?: return@LaunchedEffect
     lockedExt = formatContainerLockedExt(fmt)
+    if (!userEditedName) {
+      val res = probeResult
+      val rawBase =
+        when {
+          !res?.baseName.isNullOrBlank() -> res?.baseName?.trim().orEmpty()
+          !res?.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res?.filename.orEmpty()).first
+          !res?.title.isNullOrBlank() -> res?.title?.trim().orEmpty()
+          else -> ""
+        }
+      if (rawBase.isNotEmpty()) {
+        val quality = fmt.qualityLabel.trim()
+        baseName =
+          if (quality.isNotEmpty() && !rawBase.endsWith("_$quality", ignoreCase = true)) {
+            "${rawBase}_$quality"
+          } else {
+            rawBase
+          }
+      }
+    }
   }
 
   ModalBottomSheet(
@@ -1659,12 +1702,16 @@ fun AddDownloadBottomSheet(
               } else {
                 probeResult?.filename?.takeIf { it.isNotBlank() }
               }
+            val okProbe = probeResult?.takeIf { it.ok }
             onConfirmDirect(
               targetUrl,
               combinedName,
               origExt,
               conns,
               checksum.ifBlank { null },
+              okProbe?.mimeType?.takeIf { it.isNotBlank() },
+              okProbe?.totalBytes?.takeIf { it > 0L },
+              okProbe?.supportsRange,
             )
           }
         },

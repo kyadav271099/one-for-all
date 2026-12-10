@@ -36,15 +36,15 @@ use crate::models::{
     PieceHashManifest, PostChecksumStatus, SegmentProgress, SegmentStatus, TaskFileEntry,
     DEFAULT_MAX_FILENAME_STEM_CHARS, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
-use crate::network::{NetworkError, NetworkManager};
+use crate::network::{is_onion_url, NetworkError, NetworkManager};
 use crate::post_checksum_repair::{
     parse_expected_checksum_input, ChecksumAlgo, PostChecksumContext, PostChecksumRepairEngine,
     SegmentRiskProfile, SegmentRiskSnapshot,
 };
 use crate::storage::{
     crc32c_buffer_fast, enforce_preserved_extension, extract_preserved_extension,
-    resolve_non_colliding_public_path, resolve_writable_download_dir, NativeFileHandle, StorageDb,
-    StorageError,
+    resolve_non_colliding_public_path, resolve_unique_output_path, resolve_writable_download_dir,
+    NativeFileHandle, StorageDb, StorageError,
 };
 
 /// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
@@ -79,6 +79,11 @@ const YT_ANDROID_VR_PARALLEL_CONNS: u8 = 3;
 const YT_ANDROID_VR_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const YT_VIDEO_MAX_CONNECTIONS: u8 = 1;
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
+/// Tor `.onion` hidden services route over 3-hop Onion circuits; capping parallel sockets at 4
+/// avoids circuit congestion and prevents 503/reset storms while still saturating Tor throughput.
+const TOR_ONION_MAX_CONNECTIONS: u8 = 4;
+/// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
+const YT_HLS_MAX_CONNECTIONS: u8 = 4;
 
 /// Returns `true` when `url` is a YouTube `c=ANDROID_VR` video stream eligible for safe 3-way
 /// parallel 8 MiB `&range=` acceleration (with instant downgrade to `conns = 1` on any 403).
@@ -161,6 +166,10 @@ pub struct CreateTaskRequest {
     pub parent_task_id: Option<String>,
     pub child_task_id: Option<String>,
     pub storage_path: Option<String>,
+    pub known_total_bytes: Option<u64>,
+    pub known_supports_range: Option<bool>,
+    pub known_etag: Option<String>,
+    pub known_last_modified: Option<String>,
 }
 
 /// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
@@ -656,9 +665,38 @@ impl SegmentEngine {
         } else {
             url_trimmed.to_string()
         };
+
+        // Consult 5-minute TTL probed metadata cache to eliminate duplicate initial HTTP probes
+        let cached_probe = if !is_gvs {
+            self.media_fetcher.lookup_probed_metadata(&clean_url)
+        } else {
+            None
+        };
+        let preknown_total_bytes = req
+            .known_total_bytes
+            .filter(|&b| b > 0)
+            .or_else(|| cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0))
+            .or_else(|| if is_gvs { parse_gvs_clen(&clean_url) } else { None })
+            .unwrap_or(0);
+        let preknown_supports_range = req
+            .known_supports_range
+            .or_else(|| cached_probe.as_ref().map(|p| p.supports_range))
+            .unwrap_or(is_gvs);
+        let preknown_etag = req
+            .known_etag
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cached_probe.as_ref().and_then(|p| p.etag.clone()));
+
         let mut file_name = req
             .file_name
             .filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                cached_probe
+                    .as_ref()
+                    .map(|p| p.filename.clone())
+                    .filter(|n| !n.trim().is_empty())
+            })
             .map(|n| sanitize_filename(&n))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| derive_filename_from_url(&parsed));
@@ -673,7 +711,22 @@ impl SegmentEngine {
             .unwrap_or_else(|| settings_snap.default_download_dir.clone());
 
         let (resolved_dir, used_fallback) = self.resolve_writable_dir(&preferred_dir)?;
-        let final_path = join_download_path(&resolved_dir, &file_name);
+        let is_public_direct = req.storage_path.is_none()
+            && req.child_task_id.is_none()
+            && !req.internal_hidden;
+        let final_path = if is_public_direct {
+            let unique_path = resolve_unique_output_path(&resolved_dir, &file_name);
+            if let Some(unique_name) = Path::new(&unique_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+            {
+                file_name = unique_name.to_string();
+            }
+            unique_path
+        } else {
+            join_download_path(&resolved_dir, &file_name)
+        };
 
         let mut max_conns = req
             .max_connections
@@ -681,6 +734,10 @@ impl SegmentEngine {
             .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
         if is_gvs {
             max_conns = max_conns.min(gvs_connection_cap(&clean_url)).max(1);
+        } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
+            max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
+        } else if is_onion_url(&clean_url) {
+            max_conns = max_conns.min(TOR_ONION_MAX_CONNECTIONS).max(1);
         }
 
         let sanitized_headers = if is_gvs {
@@ -706,10 +763,12 @@ impl SegmentEngine {
         }
 
         info!(
-            "Enqueuing download task_id={} protocol={:?} conns={} fallback_dir={} final_path='{}' url='{}'",
+            "Enqueuing download task_id={} protocol={:?} conns={} known_bytes={} range={} fallback_dir={} final_path='{}' url='{}'",
             id,
             effective_protocol,
             max_conns,
+            preknown_total_bytes,
+            preknown_supports_range,
             used_fallback,
             final_path,
             clean_url
@@ -728,7 +787,7 @@ impl SegmentEngine {
             final_path,
             protocol: effective_protocol,
             status: DownloadStatus::Downloading,
-            total_bytes: 0,
+            total_bytes: preknown_total_bytes,
             downloaded_bytes: 0,
             speed_bps: 0,
             eta_seconds: None,
@@ -736,7 +795,7 @@ impl SegmentEngine {
             created_at_epoch: now_epoch_secs(),
             completed_at_epoch: None,
             max_connections: max_conns,
-            supports_range: false,
+            supports_range: preknown_supports_range,
             custom_headers: sanitized_headers,
             expected_checksum: req.expected_checksum,
             expected_checksum_algo: expected_algo,
@@ -748,7 +807,7 @@ impl SegmentEngine {
             files: vec![TaskFileEntry {
                 index: 0,
                 relative_path: file_name,
-                size_bytes: 0,
+                size_bytes: preknown_total_bytes,
                 downloaded_bytes: 0,
                 selected: true,
             }],
@@ -764,6 +823,12 @@ impl SegmentEngine {
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
         let state = TaskState::new(task.clone(), hints, resolved_video_id);
+        if preknown_etag.is_some() {
+            *state.probe_headers.write() = Some(ProbeIntegrityHeaders {
+                etag: preknown_etag,
+                ..ProbeIntegrityHeaders::default()
+            });
+        }
         self.tasks.insert(id, Arc::clone(&state));
         crate::bump_state_version();
         Ok((task, state))
@@ -2040,105 +2105,182 @@ impl SegmentEngine {
                 effective_conns,
             )
         } else {
-            // Non-YouTube HTTP/HTTPS path: keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
-            let resp = self
-                .send_initial_probe(&active_url, &settings, &active_headers, false)
-                .await?;
+            // Non-YouTube HTTP/HTTPS path:
+            // Eliminate double-fetching! When `total_bytes > 0` is ALREADY known from either the
+            // 5-minute TTL `probed_metadata_cache` (populated by `probe_download_url`) or caller
+            // metadata on enqueue, SKIP `send_initial_probe` completely and launch pre-allocation +
+            // parallel workers at t = 0ms!
+            let cached_probe = self.media_fetcher.lookup_probed_metadata(&active_url);
+            let known_total = if initial_task.total_bytes > 0 {
+                initial_task.total_bytes
+            } else {
+                cached_probe.as_ref().map(|p| p.total_bytes).unwrap_or(0)
+            };
+            let known_supports_range = if initial_task.total_bytes > 0 {
+                initial_task.supports_range
+            } else {
+                cached_probe
+                    .as_ref()
+                    .map(|p| p.supports_range)
+                    .unwrap_or(initial_task.supports_range)
+            };
+            let is_onion = is_onion_url(&active_url);
+            let protocol_cap = if is_onion {
+                TOR_ONION_MAX_CONNECTIONS
+            } else {
+                MAX_CONNECTIONS
+            };
 
-            let status = resp.status();
-            info!(
-                "Task {} initial probe HTTP {} for {}",
-                initial_task.id,
-                status.as_u16(),
-                active_url
-            );
-            if !status.is_success() {
-                error!(
-                    "Task {} rejected by server with HTTP {} for {}",
+            if known_total > 0 {
+                if let Some(existing_hdrs) = state.probe_headers.read().clone() {
+                    probe_integrity = existing_hdrs;
+                } else if let Some(etag) = cached_probe.as_ref().and_then(|p| p.etag.clone()) {
+                    probe_integrity = ProbeIntegrityHeaders {
+                        etag: Some(etag),
+                        ..ProbeIntegrityHeaders::default()
+                    };
+                    *state.probe_headers.write() = Some(probe_integrity.clone());
+                }
+
+                let configured = initial_task
+                    .max_connections
+                    .clamp(MIN_CONNECTIONS, protocol_cap);
+                let effective_conns = if known_supports_range {
+                    let max_by_size = (known_total / MIN_WORK_STEAL_BYTES).max(1);
+                    configured.min(max_by_size.min(protocol_cap as u64) as u8)
+                } else {
+                    1
+                };
+                info!(
+                    "Task {} skipping duplicate initial probe (cached total_bytes={}, supports_range={}, conns={}, onion={})",
+                    initial_task.id, known_total, known_supports_range, effective_conns, is_onion
+                );
+                {
+                    let mut task = state.task.write();
+                    task.total_bytes = known_total;
+                    task.supports_range = known_supports_range;
+                    task.max_connections = effective_conns;
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.size_bytes = known_total;
+                    }
+                }
+                state
+                    .estimated_total_bytes
+                    .store(known_total, Ordering::Relaxed);
+                crate::bump_state_version();
+
+                (
+                    known_total,
+                    known_supports_range,
+                    initial_task.active_disk_path().to_string(),
+                    effective_conns,
+                )
+            } else {
+                let resp = self
+                    .send_initial_probe(&active_url, &settings, &active_headers, false)
+                    .await?;
+
+                let status = resp.status();
+                info!(
+                    "Task {} initial probe HTTP {} for {}",
                     initial_task.id,
                     status.as_u16(),
                     active_url
                 );
-                return Err(EngineError::InvalidState(format!(
-                    "Server returned HTTP {}",
-                    status.as_u16()
-                )));
-            }
+                if !status.is_success() {
+                    error!(
+                        "Task {} rejected by server with HTTP {} for {}",
+                        initial_task.id,
+                        status.as_u16(),
+                        active_url
+                    );
+                    return Err(EngineError::InvalidState(format!(
+                        "Server returned HTTP {}",
+                        status.as_u16()
+                    )));
+                }
 
-            // Auto-promote extensionless HLS URLs discovered via Content-Type header
-            let resp_ct = resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if is_hls_mime(resp_ct) {
-                info!(
-                    "Task {} detected HLS Content-Type '{}'; switching to native Rust HLS downloader",
-                    initial_task.id, resp_ct
-                );
-                let cur_url = active_url.clone();
-                let cur_hdrs = active_headers.clone();
-                self.promote_task_to_hls(&state, cur_url, cur_hdrs);
-                drop(resp);
-                return self.run_hls_task(state, cancel_rx).await;
-            }
+                // Auto-promote extensionless HLS URLs discovered via Content-Type header
+                let resp_ct = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if is_hls_mime(resp_ct) {
+                    info!(
+                        "Task {} detected HLS Content-Type '{}'; switching to native Rust HLS downloader",
+                        initial_task.id, resp_ct
+                    );
+                    let cur_url = active_url.clone();
+                    let cur_hdrs = active_headers.clone();
+                    self.promote_task_to_hls(&state, cur_url, cur_hdrs);
+                    drop(resp);
+                    return self.run_hls_task(state, cancel_rx).await;
+                }
 
-            let probe = inspect_probe_response(&resp);
-            probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
-            *state.probe_headers.write() = Some(probe_integrity.clone());
+                let probe = inspect_probe_response(&resp);
+                probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
+                *state.probe_headers.write() = Some(probe_integrity.clone());
 
-            let mut updated_final_path = initial_task.final_path.clone();
-            let mut updated_name = initial_task.name.clone();
-            let mut updated_disk_path = initial_task.active_disk_path().to_string();
+                let mut updated_final_path = initial_task.final_path.clone();
+                let mut updated_name = initial_task.name.clone();
+                let mut updated_disk_path = initial_task.active_disk_path().to_string();
 
-            let allow_disp_rename = initial_task.storage_path.is_none()
-                && initial_task.child_task_id.is_none()
-                && !initial_task.internal_hidden;
-            if allow_disp_rename {
-                if let Some(disp_name) = probe.suggested_filename {
-                    if let Some(parent) = Path::new(&updated_final_path).parent() {
-                        updated_name = disp_name.clone();
-                        updated_final_path =
-                            join_download_path(&parent.to_string_lossy(), &disp_name);
-                        updated_disk_path = updated_final_path.clone();
+                let allow_disp_rename = initial_task.storage_path.is_none()
+                    && initial_task.child_task_id.is_none()
+                    && !initial_task.internal_hidden;
+                if allow_disp_rename {
+                    if let Some(disp_name) = probe.suggested_filename {
+                        if let Some(parent) = Path::new(&updated_final_path).parent() {
+                            let unique_path =
+                                resolve_unique_output_path(&parent.to_string_lossy(), &disp_name);
+                            updated_name = Path::new(&unique_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&disp_name)
+                                .to_string();
+                            updated_final_path = unique_path;
+                            updated_disk_path = updated_final_path.clone();
+                        }
                     }
                 }
-            }
 
-            let configured = initial_task
-                .max_connections
-                .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
-            let effective_conns = if probe.supports_range && probe.total_bytes > 0 {
-                let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
-                configured.min(max_by_size.min(MAX_CONNECTIONS as u64) as u8)
-            } else {
-                1
-            };
+                let configured = initial_task
+                    .max_connections
+                    .clamp(MIN_CONNECTIONS, protocol_cap);
+                let effective_conns = if probe.supports_range && probe.total_bytes > 0 {
+                    let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
+                    configured.min(max_by_size.min(protocol_cap as u64) as u8)
+                } else {
+                    1
+                };
 
-            {
-                let mut task = state.task.write();
-                task.name = updated_name.clone();
-                task.final_path = updated_final_path;
-                task.total_bytes = probe.total_bytes;
-                task.supports_range = probe.supports_range;
-                task.max_connections = effective_conns;
-                if let Some(first_file) = task.files.first_mut() {
-                    first_file.relative_path = updated_name;
-                    first_file.size_bytes = probe.total_bytes;
+                {
+                    let mut task = state.task.write();
+                    task.name = updated_name.clone();
+                    task.final_path = updated_final_path;
+                    task.total_bytes = probe.total_bytes;
+                    task.supports_range = probe.supports_range;
+                    task.max_connections = effective_conns;
+                    if let Some(first_file) = task.files.first_mut() {
+                        first_file.relative_path = updated_name;
+                        first_file.size_bytes = probe.total_bytes;
+                    }
                 }
-            }
-            state
-                .estimated_total_bytes
-                .store(probe.total_bytes, Ordering::Relaxed);
-            crate::bump_state_version();
+                state
+                    .estimated_total_bytes
+                    .store(probe.total_bytes, Ordering::Relaxed);
+                crate::bump_state_version();
 
-            initial_response_for_seg0 = Some(resp);
-            (
-                probe.total_bytes,
-                probe.supports_range,
-                updated_disk_path,
-                effective_conns,
-            )
+                initial_response_for_seg0 = Some(resp);
+                (
+                    probe.total_bytes,
+                    probe.supports_range,
+                    updated_disk_path,
+                    effective_conns,
+                )
+            }
         };
 
         if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
@@ -2614,13 +2756,29 @@ impl SegmentEngine {
             }
         });
 
+        let hls_conns = if is_googlevideo_url(&initial_task.url) {
+            initial_task
+                .max_connections
+                .min(YT_HLS_MAX_CONNECTIONS)
+                .max(1)
+        } else if is_onion_url(&initial_task.url) {
+            initial_task
+                .max_connections
+                .min(TOR_ONION_MAX_CONNECTIONS)
+                .max(1)
+        } else {
+            initial_task
+                .max_connections
+                .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
+        };
+
         let hls_res = run_hls_download(
             Arc::clone(&self.network),
             settings,
             &initial_task.url,
             initial_task.custom_headers.clone(),
             Arc::clone(&file_handle),
-            initial_task.max_connections,
+            hls_conns,
             cancel_rx.clone(),
             sink,
         )

@@ -69,6 +69,7 @@ data class SniffedMediaInputDto(
   val sts: Long? = null,
   @SerialName("client_version") val clientVersion: String? = null,
   @SerialName("hls_manifest_url") val hlsManifestUrl: String? = null,
+  @SerialName("player_js_url") val playerJsUrl: String? = null,
 )
 
 @Keep
@@ -319,6 +320,10 @@ data class EnqueueDownloadRequestDto(
   @SerialName("bt_v2_leaf_hashes_hex") val btV2LeafHashesHex: List<String> = emptyList(),
   @SerialName("aich_root_hash") val aichRootHash: String? = null,
   val mirrors: List<String> = emptyList(),
+  @SerialName("known_total_bytes") val knownTotalBytes: Long? = null,
+  @SerialName("known_supports_range") val knownSupportsRange: Boolean? = null,
+  val etag: String? = null,
+  @SerialName("last_modified") val lastModified: String? = null,
 )
 
 @Keep
@@ -369,6 +374,7 @@ data class MediaStreamFormatDto(
   val protocol: String = "http",
   val codec: String? = null,
   @SerialName("required_headers") val requiredHeaders: Map<String, String> = emptyMap(),
+  @SerialName("is_capped_fallback") val isCappedFallback: Boolean = false,
 )
 
 @Keep

@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Process
 import android.util.Log
+import com.oneforall.oneforall.bridge.YouTubeWebViewBridge
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,6 +54,7 @@ class OneForAllApp : Application() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
         loaded = NativeRustBridge.ensureLoaded()
         if (loaded) {
+          YouTubeWebViewBridge.init(applicationContext)
           val dbFile = File(filesDir, "oneforall_state.sqlite")
           val cacheRoot = File(cacheDir, "oneforall_rust").apply { mkdirs() }
           val toolsRoot = File(applicationInfo.nativeLibraryDir)

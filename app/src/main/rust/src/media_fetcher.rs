@@ -8,9 +8,10 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use futures_util::future::join_all;
 use log::{info, warn};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED, USER_AGENT,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -36,9 +37,13 @@ const INNERTUBE_VISITOR_ENDPOINT: &str =
 const SW_JS_DATA_ENDPOINT: &str = "https://www.youtube.com/sw.js_data";
 const DEFAULT_YT_SIGNATURE_TIMESTAMP: u64 = 20793;
 const MEDIA_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const PROBED_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(20 * 60);
+const TV_STS_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
+const MAX_PROBED_METADATA_ENTRIES: usize = 128;
 const MAX_FALLBACK_ENTRIES: usize = 64;
+const ANDROID_VR_MAX_SPC_ROLLS: usize = 3;
 const VERIFY_PROBE_WINDOW_BYTES: u64 = 4_095; // 4 KiB HTTP range probe window (0-4095)
 const VERIFY_TAIL_MIN_CLEN_BYTES: u64 = 131_072; // Probe 75% tail whenever clen > 128 KiB
 const MAX_VALID_VISITOR_DATA_BYTES: usize = 512;
@@ -55,9 +60,12 @@ fn web_visitor_cache() -> &'static RwLock<Option<(String, Instant)>> {
 
 pub const ANDROID_VR_YT_USER_AGENT: &str =
     "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-pub const ANDROID_VR_V2_VERSION: &str = "1.71.26";
-pub const ANDROID_VR_V2_USER_AGENT: &str =
-    "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 14; eureka-user Build/UP1A.231005.007.A1) gzip";
+pub const ANDROID_VR_Q2_VERSION: &str = "1.62.27";
+pub const ANDROID_VR_Q2_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+pub const ANDROID_VR_LEGACY_VERSION: &str = "1.56.21";
+pub const ANDROID_VR_LEGACY_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 pub const IOS_YT_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)";
 pub const ANDROID_YT_USER_AGENT: &str =
@@ -65,6 +73,8 @@ pub const ANDROID_YT_USER_AGENT: &str =
 pub const TV_YT_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 pub const MWEB_YT_USER_AGENT: &str =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
+pub const WEB_SAFARI_YT_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
 pub const WEB_YT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
@@ -183,6 +193,8 @@ pub struct SniffedMediaInput {
     pub client_version: Option<String>,
     #[serde(default)]
     pub hls_manifest_url: Option<String>,
+    #[serde(default, alias = "playerJsUrl")]
+    pub player_js_url: Option<String>,
     #[serde(default)]
     pub formats: Vec<Value>,
     #[serde(default)]
@@ -242,6 +254,8 @@ pub struct MediaStreamFormat {
     pub codec: Option<String>,
     #[serde(default)]
     pub required_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub is_capped_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +300,22 @@ pub struct UrlProbeResult {
     pub error: Option<String>,
 }
 
+/// 5-minute TTL cached HTTP/HTTPS/Tor probe metadata populated by `nativeProbeDownloadUrl`
+/// and indexed under BOTH `original_url` and `resolved_url` so `SegmentEngine` skips
+/// redundant initial `HTTP 206` probing completely at `t = 0ms`.
+#[derive(Debug, Clone)]
+pub struct ProbedDownloadInfo {
+    pub original_url: String,
+    pub resolved_url: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub supports_range: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub probed_at: Instant,
+}
+
 /// Resolved fallback target returned to `SegmentEngine` when a `googlevideo.com` stream hits 403.
 #[derive(Debug, Clone)]
 pub struct YouTubeFallbackStream {
@@ -325,6 +355,7 @@ pub struct WebViewYouTubeSession {
     pub sts: Option<u64>,
     pub client_version: Option<String>,
     pub hls_manifest_url: Option<String>,
+    pub player_js_url: Option<String>,
     pub progressive: Vec<MediaStreamFormat>,
     pub adaptive_video: Vec<MediaStreamFormat>,
     pub adaptive_audio: Vec<MediaStreamFormat>,
@@ -338,6 +369,7 @@ impl WebViewYouTubeSession {
             || self.hls_manifest_url.is_some()
             || self.visitor_data.is_some()
             || self.sts.is_some()
+            || self.player_js_url.is_some()
             || !self.progressive.is_empty()
             || !self.adaptive_video.is_empty()
             || !self.adaptive_audio.is_empty()
@@ -390,15 +422,14 @@ struct InnerTubeClientProfile {
     extra_client_fields: fn() -> Value,
 }
 
-/// Full-range-verified InnerTube extraction ladder (stops at FIRST `FullRangeVerified`
-/// source or first+last segment-verified HLS manifest; NEVER stops early on `HeadOnlyCapped60s`):
-/// 1. `MWEB` (`2.20260201.01.00`, ONLY when live WebView `poToken` or `Cookie` is present)
-/// 2. `ANDROID_VR` (`1.65.10`, Quest 3 / Android 12L — primary fast path; dead `1.60.19` removed)
-/// 3. `ANDROID_VR_V2` (`1.71.26`, Quest 3 / Android 14 — fresh zero-cookie client + brand-new `visitorData` on `LOGIN_REQUIRED` or `&spc=` 60s cap)
-/// 4. `IOS` (`20.10.4` — ALWAYS checks `hlsManifestUrl` first with first+last segment verification + adaptive)
-/// 5. `ANDROID` (`20.10.38`)
-/// 6. `TVHTML5` (`7.20260215.16.00`, `clientScreen: "WATCH"`, live 5-digit `sts`)
-/// 7. `WEB_EMBEDDED_PLAYER` (`1.20260215.01.00`, cookieless, `thirdParty.embedUrl`, live 5-digit `sts`)
+/// Bulletproof 5-Stage YouTube InnerTube Extraction Ladder (stops immediately at FIRST
+/// `FullRangeVerified` direct stream OR first+last segment-verified HLS manifest; NEVER stops
+/// early on `HeadOnlyCapped60s`):
+/// - Stage 1: `MWEB` (`2.20260201.01.00`, live WebView `poToken` + `visitorData` + `sts` + `Cookie` + batched V8 decipher)
+/// - Stage 2: `ANDROID_VR` multi-roll `&spc=` escape (`1.65.10` Quest 3, `1.62.27` Quest 2, `1.56.21` Quest 3, up to 3 isolated `visitorData` rolls per profile)
+/// - Stage 3: `IOS` (`20.10.4`) & `WEB_SAFARI` (`WEB` `2.20260201.01.00`, macOS Safari UA) — parses `hlsManifestUrl` master `.m3u8` + verifies first & last segment
+/// - Stage 4: `TVHTML5` (`7.20250923.13.00`, `WATCH`) & `TVHTML5_SIMPLY_EMBEDDED_PLAYER` (`2.0`) with live 5-digit `sts` + batched V8 decipher
+/// - Stage 5 (orchestrated after loop): On-demand WebView `poToken` mint fallback -> Stage 1 retry once.
 const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
     InnerTubeClientProfile {
         profile_id: "MWEB",
@@ -442,11 +473,34 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
-        profile_id: "ANDROID_VR_V2",
+        profile_id: "ANDROID_VR_Q2",
         name: "ANDROID_VR",
-        version: ANDROID_VR_V2_VERSION,
+        version: ANDROID_VR_Q2_VERSION,
         client_header_id: "28",
-        user_agent: ANDROID_VR_V2_USER_AGENT,
+        user_agent: ANDROID_VR_Q2_USER_AGENT,
+        is_mobile: true,
+        include_third_party_embed: false,
+        include_sts: false,
+        allow_webview_client_version: false,
+        allow_webview_user_agent: false,
+        extra_client_fields: || {
+            json!({
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 2",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
+        profile_id: "ANDROID_VR_LEGACY",
+        name: "ANDROID_VR",
+        version: ANDROID_VR_LEGACY_VERSION,
+        client_header_id: "28",
+        user_agent: ANDROID_VR_LEGACY_USER_AGENT,
         is_mobile: true,
         include_third_party_embed: false,
         include_sts: false,
@@ -457,8 +511,8 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
                 "deviceMake": "Oculus",
                 "deviceModel": "Quest 3",
                 "osName": "Android",
-                "osVersion": "14",
-                "androidSdkVersion": 34,
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
                 "hl": "en",
                 "gl": "US"
             })
@@ -487,6 +541,67 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
         },
     },
     InnerTubeClientProfile {
+        profile_id: "WEB_SAFARI",
+        name: "WEB",
+        version: "2.20260201.01.00",
+        client_header_id: "1",
+        user_agent: WEB_SAFARI_YT_USER_AGENT,
+        is_mobile: false,
+        include_third_party_embed: false,
+        include_sts: true,
+        allow_webview_client_version: false,
+        allow_webview_user_agent: false,
+        extra_client_fields: || {
+            json!({
+                "browserName": "Safari",
+                "browserVersion": "17.6",
+                "osName": "Macintosh",
+                "osVersion": "10_15_7",
+                "platform": "DESKTOP",
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
+        profile_id: "TVHTML5",
+        name: "TVHTML5",
+        version: "7.20250923.13.00",
+        client_header_id: "7",
+        user_agent: TV_YT_USER_AGENT,
+        is_mobile: false,
+        include_third_party_embed: false,
+        include_sts: true,
+        allow_webview_client_version: false,
+        allow_webview_user_agent: false,
+        extra_client_fields: || {
+            json!({
+                "clientScreen": "WATCH",
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
+        profile_id: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version: "2.0",
+        client_header_id: "85",
+        user_agent: TV_YT_USER_AGENT,
+        is_mobile: false,
+        include_third_party_embed: true,
+        include_sts: true,
+        allow_webview_client_version: false,
+        allow_webview_user_agent: false,
+        extra_client_fields: || {
+            json!({
+                "clientScreen": "EMBED",
+                "hl": "en",
+                "gl": "US"
+            })
+        },
+    },
+    InnerTubeClientProfile {
         profile_id: "ANDROID",
         name: "ANDROID",
         version: "20.10.38",
@@ -504,43 +619,6 @@ const INNERTUBE_PROFILES: &[InnerTubeClientProfile] = &[
                 "osName": "Android",
                 "osVersion": "15",
                 "androidSdkVersion": 35,
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "TVHTML5",
-        name: "TVHTML5",
-        version: "7.20260215.16.00",
-        client_header_id: "7",
-        user_agent: TV_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: false,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
-                "clientScreen": "WATCH",
-                "hl": "en",
-                "gl": "US"
-            })
-        },
-    },
-    InnerTubeClientProfile {
-        profile_id: "WEB_EMBEDDED_PLAYER",
-        name: "WEB_EMBEDDED_PLAYER",
-        version: "1.20260215.01.00",
-        client_header_id: "56",
-        user_agent: WEB_YT_USER_AGENT,
-        is_mobile: false,
-        include_third_party_embed: true,
-        include_sts: true,
-        allow_webview_client_version: false,
-        allow_webview_user_agent: false,
-        extra_client_fields: || {
-            json!({
                 "hl": "en",
                 "gl": "US"
             })
@@ -721,6 +799,11 @@ pub struct MediaFetcher {
     webview_sessions: DashMap<String, WebViewYouTubeSession>,
     latest_webview_session: RwLock<Option<WebViewYouTubeSession>>,
     stream_to_video_id: DashMap<String, String>,
+    probed_metadata_cache: DashMap<String, ProbedDownloadInfo>,
+    n_sig_cache: DashMap<(String, String), String>,
+    tv_sts_cache: RwLock<Option<(u64, Instant)>>,
+    active_fetch_epoch: AtomicU64,
+    active_fetch_cancel: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl MediaFetcher {
@@ -739,7 +822,71 @@ impl MediaFetcher {
             webview_sessions: DashMap::new(),
             latest_webview_session: RwLock::new(None),
             stream_to_video_id: DashMap::new(),
+            probed_metadata_cache: DashMap::new(),
+            n_sig_cache: DashMap::new(),
+            tv_sts_cache: RwLock::new(None),
+            active_fetch_epoch: AtomicU64::new(0),
+            active_fetch_cancel: Mutex::new(None),
         })
+    }
+
+    /// Looks up valid (5-minute TTL) probed HTTP/HTTPS/Tor metadata by either `original_url` or
+    /// `resolved_url` so `SegmentEngine` can skip initial `HTTP 206` probing completely.
+    pub fn lookup_probed_metadata(&self, url: &str) -> Option<ProbedDownloadInfo> {
+        let key = url.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.probed_metadata_cache.get(key) {
+            if entry.probed_at.elapsed() < PROBED_METADATA_TTL {
+                return Some(entry.value().clone());
+            }
+        }
+        self.probed_metadata_cache.remove(key);
+        None
+    }
+
+    fn store_probed_metadata(&self, info: ProbedDownloadInfo) {
+        if self.probed_metadata_cache.len() >= MAX_PROBED_METADATA_ENTRIES {
+            let expired: Vec<String> = self
+                .probed_metadata_cache
+                .iter()
+                .filter(|e| e.value().probed_at.elapsed() >= PROBED_METADATA_TTL)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in expired {
+                self.probed_metadata_cache.remove(&k);
+            }
+        }
+        let orig = info.original_url.clone();
+        let resolved = info.resolved_url.clone();
+        self.probed_metadata_cache.insert(orig.clone(), info.clone());
+        if !resolved.is_empty() && resolved != orig {
+            self.probed_metadata_cache.insert(resolved, info);
+        }
+    }
+
+    /// Starts a new YouTube extraction epoch and immediately signals any stale in-flight
+    /// YouTube client ladder (e.g. from a previous SPA video) to abort cleanly.
+    fn begin_youtube_fetch_epoch(&self) -> (u64, watch::Receiver<bool>) {
+        let epoch = self.active_fetch_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let (tx, rx) = watch::channel(false);
+        let mut guard = self.active_fetch_cancel.lock();
+        if let Some(prev_tx) = guard.replace(tx) {
+            let _ = prev_tx.send(true);
+        }
+        (epoch, rx)
+    }
+
+    /// Cancels any active YouTube extraction ladder immediately when the user switches videos
+    /// or tabs (invoked via JNI `nativeCancelActiveMediaFetch`).
+    pub fn cancel_active_youtube_fetch(&self) {
+        let _ = self.begin_youtube_fetch_epoch();
+    }
+
+    #[inline]
+    fn is_youtube_fetch_cancelled(&self, epoch: u64, cancel_rx: &watch::Receiver<bool>) -> bool {
+        *cancel_rx.borrow() || self.active_fetch_epoch.load(Ordering::Acquire) != epoch
     }
 
     pub fn has_ffmpeg_binary(&self) -> bool {
@@ -909,6 +1056,7 @@ impl MediaFetcher {
             || ctx.sts.is_some()
             || ctx.client_version.is_some()
             || ctx.hls_manifest_url.is_some()
+            || ctx.player_js_url.is_some()
             || !ctx.progressive.is_empty()
             || !ctx.adaptive_video.is_empty()
             || !ctx.adaptive_audio.is_empty();
@@ -943,6 +1091,7 @@ impl MediaFetcher {
             sts: ctx.sts,
             client_version: ctx.client_version.clone(),
             hls_manifest_url: ctx.hls_manifest_url.clone(),
+            player_js_url: ctx.player_js_url.clone(),
             progressive: ctx.progressive.clone(),
             adaptive_video: ctx.adaptive_video.clone(),
             adaptive_audio: ctx.adaptive_audio.clone(),
@@ -1377,11 +1526,12 @@ impl MediaFetcher {
             .as_ref()
             .and_then(|s| s.visitor_data.as_deref());
 
-        // NEVER exclude ANDROID_VR when a fresh visitorData / v1.71.26 / poToken retry can succeed!
+        // NEVER exclude ANDROID_VR when a fresh visitorData / Quest 2 / Legacy / poToken retry can succeed!
         let excluded_list: Vec<&str> = match failed_client.as_deref() {
             Some(c) if c.eq_ignore_ascii_case("ANDROID_VR") => {
                 self.client_visitor_data.remove("ANDROID_VR");
-                self.client_visitor_data.remove("ANDROID_VR_V2");
+                self.client_visitor_data.remove("ANDROID_VR_Q2");
+                self.client_visitor_data.remove("ANDROID_VR_LEGACY");
                 Vec::new()
             }
             Some(c) => vec![c],
@@ -1396,8 +1546,10 @@ impl MediaFetcher {
                 webview_visitor_hint,
                 session_opt.as_ref(),
                 &excluded_list,
-                true,  // Still allow IOS hlsManifestUrl even if c=IOS direct failed
+                true,  // Still allow IOS / WEB_SAFARI hlsManifestUrl even if direct failed
                 false, // NEVER return unverified or HeadOnlyCapped60s for 403 fallback!
+                true,  // Allow Stage 5 WebView poToken mint fallback if all direct clients are capped
+                None,
                 settings,
             )
             .await?;
@@ -1580,8 +1732,15 @@ impl MediaFetcher {
         let client = self.network.client_for_url(INNERTUBE_PLAYER_ENDPOINT).ok()?;
 
         let session_opt = self.lookup_webview_session(Some(&video_id), Some(failed_url));
-        let webview_sts = sanitize_youtube_sts(session_opt.as_ref().and_then(|s| s.sts))
-            .unwrap_or(DEFAULT_YT_SIGNATURE_TIMESTAMP);
+        let webview_sts = self
+            .fetch_live_tv_sts(
+                session_opt.as_ref().and_then(|s| s.sts),
+                session_opt.as_ref().and_then(|s| s.player_js_url.as_deref()),
+            )
+            .await;
+        let webview_player_js = session_opt
+            .as_ref()
+            .and_then(|s| s.player_js_url.as_deref());
         let webview_cookie = session_opt.as_ref().and_then(|s| s.cookie.as_deref());
         let cached_pot = session_opt.as_ref().and_then(|s| s.pot.as_deref());
         let webview_visitor_hint = session_opt
@@ -1589,27 +1748,34 @@ impl MediaFetcher {
             .and_then(|s| s.visitor_data.as_deref());
         let mut lazy_web_visitor: Option<Option<String>> = None;
 
-        // Full-range fallback ladder for same-itag refresh. NEVER skip ANDROID_VR/ANDROID_VR_V2
-        // on failure — invalidate cached visitorData so v1.65.10 / v1.71.26 + fresh visitorData + poToken can succeed.
+        // Full-range fallback ladder for same-itag refresh. Track tried_clients so no client
+        // is ever re-run in the same 403 recovery pass.
         if failed_client
             .as_deref()
             .map(|c| c.eq_ignore_ascii_case("ANDROID_VR"))
             .unwrap_or(false)
         {
             self.client_visitor_data.remove("ANDROID_VR");
-            self.client_visitor_data.remove("ANDROID_VR_V2");
+            self.client_visitor_data.remove("ANDROID_VR_Q2");
+            self.client_visitor_data.remove("ANDROID_VR_LEGACY");
         }
         let candidate_profiles = [
             "MWEB",
             "ANDROID_VR",
-            "ANDROID_VR_V2",
+            "ANDROID_VR_Q2",
+            "ANDROID_VR_LEGACY",
             "IOS",
-            "ANDROID",
+            "WEB_SAFARI",
             "TVHTML5",
-            "WEB_EMBEDDED_PLAYER",
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            "ANDROID",
         ];
+        let mut tried_clients: HashSet<&'static str> = HashSet::new();
 
         for profile_id in candidate_profiles {
+            if !tried_clients.insert(profile_id) {
+                continue;
+            }
             let Some(profile) = INNERTUBE_PROFILES
                 .iter()
                 .find(|p| p.profile_id == profile_id)
@@ -1666,6 +1832,7 @@ impl MediaFetcher {
                     webview_sts,
                     cached_pot,
                     webview_cookie,
+                    false,
                 )
                 .await;
             let Some((root, used_cookie, used_ua, used_pot)) = root_opt else {
@@ -1683,25 +1850,29 @@ impl MediaFetcher {
                 None
             };
 
-            let adaptive_iter = root
+            let mut raw_items: Vec<(&Value, bool)> = Vec::new();
+            if let Some(arr) = root
                 .pointer("/streamingData/adaptiveFormats")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|item| (item, false));
-            let prog_iter = root
+            {
+                raw_items.extend(arr.iter().map(|item| (item, false)));
+            }
+            if let Some(arr) = root
                 .pointer("/streamingData/formats")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|item| (item, true));
+            {
+                raw_items.extend(arr.iter().map(|item| (item, true)));
+            }
+            let parsed_streams = self
+                .decipher_innertube_formats_batch(
+                    &raw_items,
+                    webview_player_js,
+                    &stream_headers,
+                    stream_pot,
+                )
+                .await;
 
-            for (item, is_prog) in adaptive_iter.chain(prog_iter) {
-                let Some(stream) =
-                    parse_innertube_format(item, is_prog, &stream_headers, stream_pot)
-                else {
-                    continue;
-                };
+            for stream in parsed_streams {
                 if stream.itag == Some(desired_itag)
                     && canonical_googlevideo_lookup_key(&stream.url) != failed_key
                 {
@@ -2027,19 +2198,244 @@ impl MediaFetcher {
         Some(clean_vd)
     }
 
-    /// Executes `/youtubei/v1/player` with clean client-isolated `visitorData`, `poToken`, and cookie policy:
-    /// - **`ANDROID_VR` (`1.65.10`)**:
-    ///   - Starts with `1.65.10` + cached/fresh native `visitorData` (testing WebView `poToken` if present,
-    ///     falling back to omitting `poToken` so web-bound tokens never break cookieless mobile clients).
-    ///   - On `LOGIN_REQUIRED` / `UNPLAYABLE` / HTTP error: immediately invalidates cached `visitorData`,
-    ///     builds a fresh zero-cookie HTTP client, mints brand-new native `visitorData` with randomized `cpn`.
-    /// - **`ANDROID_VR_V2` (`1.71.26`, Android 14 / SDK 34)**:
-    ///   - Always uses a fresh zero-cookie HTTP client + brand-new native `visitorData` (trying with `poToken`
-    ///     if present, then cookieless without `poToken`, then omitting `visitorData`).
-    /// - **`IOS` / `ANDROID`**: Tries with `poToken` when available (for `IOS`) then falls back cleanly to
-    ///   omitting `poToken` + omitting/native `visitorData`. NEVER sends `WEB` `visitorData` or cookies.
-    /// - **`TVHTML5`**: Tries cookieless first; retries once WITH WebView cookies if signed in.
-    /// - **`WEB_EMBEDDED_PLAYER`**: Always cookieless (`send_cookie = false`) with `thirdParty.embedUrl` & live `sts`.
+    /// Resolves a live 5-digit YouTube `signatureTimestamp` (`sts`) with 6-hour caching:
+    /// 1. Live WebView `sts` if valid 5-digit (`18000..=39999`)
+    /// 2. Cached 6-hour `tv_sts_cache`
+    /// 3. Live scrape from `player_js_url` (if known) or `https://www.youtube.com/tv` -> `base.js`
+    /// 4. Safe fallback to `DEFAULT_YT_SIGNATURE_TIMESTAMP`
+    async fn fetch_live_tv_sts(
+        &self,
+        webview_sts: Option<u64>,
+        player_js_url: Option<&str>,
+    ) -> u64 {
+        if let Some(valid) = sanitize_youtube_sts(webview_sts) {
+            *self.tv_sts_cache.write() = Some((valid, Instant::now()));
+            return valid;
+        }
+        {
+            let guard = self.tv_sts_cache.read();
+            if let Some((sts, ts)) = *guard {
+                if ts.elapsed() < TV_STS_CACHE_TTL {
+                    return sts;
+                }
+            }
+        }
+
+        let extract_sts_from_text = |body: &str| -> Option<u64> {
+            for needle in ["\"signatureTimestamp\":", "signatureTimestamp:", "\"sts\":", "sts:"] {
+                if let Some(idx) = body.find(needle) {
+                    let tail = &body[idx + needle.len()..];
+                    let digits: String = tail
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(parsed) = digits.parse::<u64>() {
+                        if let Some(valid) = sanitize_youtube_sts(Some(parsed)) {
+                            return Some(valid);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        if let Ok(client) = self.network.client_for_url("https://www.youtube.com/tv") {
+            let mut candidate_js_url = player_js_url
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(ToString::to_string);
+
+            if candidate_js_url.is_none() {
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    client
+                        .get("https://www.youtube.com/tv")
+                        .header(USER_AGENT, TV_YT_USER_AGENT)
+                        .send(),
+                )
+                .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(html) = resp.text().await {
+                            if let Some(found) = extract_sts_from_text(&html) {
+                                *self.tv_sts_cache.write() = Some((found, Instant::now()));
+                                info!("Fetched & cached live YouTube TV sts={found} from /tv (ttl=6h)");
+                                return found;
+                            }
+                            if let Some(pos) = html.find("/s/player/") {
+                                let rest = &html[pos..];
+                                if let Some(end) = rest.find("base.js") {
+                                    let rel = &rest[..end + "base.js".len()];
+                                    if !rel.contains('"') && !rel.contains('\'') && rel.len() < 180 {
+                                        candidate_js_url = Some(format!("https://www.youtube.com{rel}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(js_url) = candidate_js_url {
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    client
+                        .get(&js_url)
+                        .header(USER_AGENT, TV_YT_USER_AGENT)
+                        .send(),
+                )
+                .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(js_text) = resp.text().await {
+                            if let Some(found) = extract_sts_from_text(&js_text) {
+                                *self.tv_sts_cache.write() = Some((found, Instant::now()));
+                                info!("Fetched & cached live YouTube sts={found} from base.js (ttl=6h)");
+                                return found;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        DEFAULT_YT_SIGNATURE_TIMESTAMP
+    }
+
+    /// Parses InnerTube `formats`/`adaptiveFormats` items and resolves any `signatureCipher` or
+    /// uncached `n=` throttle parameter in ONE single batched coarse-grained JNI call to
+    /// `NativeRustBridge.decipherYouTubeUrlsFromNative(playerJsUrl, payloadJson)` (caching solved
+    /// `(player_js_url, n) -> solved_n` in memory so repeat videos require zero JNI round-trips).
+    async fn decipher_innertube_formats_batch(
+        &self,
+        raw_items: &[(&Value, bool)],
+        player_js_url: Option<&str>,
+        stream_headers: &HashMap<String, String>,
+        pot: Option<&str>,
+    ) -> Vec<MediaStreamFormat> {
+        let mut resolved_urls: Vec<Option<String>> = Vec::with_capacity(raw_items.len());
+        let mut batch_entries: Vec<Value> = Vec::new();
+        let js_key = player_js_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        for (idx, (item, _)) in raw_items.iter().enumerate() {
+            let direct_url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sig_cipher = item
+                .get("signatureCipher")
+                .or_else(|| item.get("cipher"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(url) = direct_url {
+                let mut current_url = url.to_string();
+                if let (Some(ref pjs), Some(n_val)) = (&js_key, extract_query_param_str(url, "n")) {
+                    if let Some(cached_n) = self.n_sig_cache.get(&(pjs.clone(), n_val.clone())) {
+                        current_url = replace_query_param(&current_url, "n", cached_n.value());
+                    } else {
+                        batch_entries.push(json!({
+                            "idx": idx,
+                            "url": url,
+                            "n": n_val,
+                        }));
+                    }
+                }
+                resolved_urls.push(Some(current_url));
+            } else if let Some(cipher) = sig_cipher {
+                if js_key.is_some() {
+                    batch_entries.push(json!({
+                        "idx": idx,
+                        "signatureCipher": cipher,
+                    }));
+                }
+                resolved_urls.push(None);
+            } else {
+                resolved_urls.push(None);
+            }
+        }
+
+        if !batch_entries.is_empty() {
+            if let Some(ref pjs) = js_key {
+                let payload_json = json!({ "items": batch_entries }).to_string();
+                let pjs_owned = pjs.clone();
+                let call_res = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    tokio::task::spawn_blocking(move || {
+                        crate::decipher_youtube_urls_via_webview(&pjs_owned, &payload_json)
+                    }),
+                )
+                .await;
+
+                if let Ok(Ok(Ok(raw_reply))) = call_res {
+                    if let Ok(reply_val) = serde_json::from_str::<Value>(&raw_reply) {
+                        // Cache any solved n-parameter mappings `(player_js_url, orig_n) -> solved_n`
+                        if let Some(n_map) = reply_val.get("solved_n").and_then(Value::as_object) {
+                            for (orig_n, solved_v) in n_map {
+                                if let Some(solved_n) =
+                                    solved_v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    self.n_sig_cache
+                                        .insert((pjs.clone(), orig_n.clone()), solved_n.to_string());
+                                }
+                            }
+                        }
+                        // Apply explicitly deciphered URLs by index (`solved_urls: {"0": "https://..."}`)
+                        if let Some(url_map) =
+                            reply_val.get("solved_urls").and_then(Value::as_object)
+                        {
+                            for (idx_key, solved_u) in url_map {
+                                if let (Ok(idx), Some(url_s)) = (
+                                    idx_key.parse::<usize>(),
+                                    solved_u.as_str().map(str::trim).filter(|s| !s.is_empty()),
+                                ) {
+                                    if idx < resolved_urls.len() {
+                                        resolved_urls[idx] = Some(url_s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        // Also apply newly cached n-values to all remaining direct URLs
+                        for slot in resolved_urls.iter_mut().flatten() {
+                            if let Some(n_val) = extract_query_param_str(slot, "n") {
+                                if let Some(cached_n) = self.n_sig_cache.get(&(pjs.clone(), n_val)) {
+                                    *slot = replace_query_param(slot, "n", cached_n.value());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(raw_items.len());
+        for ((item, is_prog), url_opt) in raw_items.iter().zip(resolved_urls.into_iter()) {
+            let Some(final_url) = url_opt else {
+                continue;
+            };
+            if let Some(stream) = parse_innertube_format_with_url(
+                item,
+                &final_url,
+                *is_prog,
+                stream_headers,
+                pot,
+            ) {
+                out.push(stream);
+            }
+        }
+        out
+    }
+
+    /// Executes `/youtubei/v1/player` with clean client-isolated `visitorData`, `poToken`, and cookie policy.
+    /// When `force_fresh_roll == true` (used by Stage 2 `ANDROID_VR*` `&spc=` multi-roll escape),
+    /// always spins up a brand-new isolated zero-cookie `reqwest::Client`, invalidates cached
+    /// `visitorData`, mints a brand-new native `visitorData` + randomized `cpn`, and tries once.
     /// Returns `(response_json, used_cookie, effective_ua_used, used_pot)`.
     #[allow(clippy::too_many_arguments)]
     async fn post_innertube_player_with_retries(
@@ -2053,6 +2449,7 @@ impl MediaFetcher {
         webview_sts: u64,
         effective_profile_pot: Option<&str>,
         webview_cookie: Option<&str>,
+        force_fresh_roll: bool,
     ) -> Option<(Value, bool, String, bool)> {
         #[derive(Clone, Copy)]
         enum VdPolicy {
@@ -2077,72 +2474,55 @@ impl MediaFetcher {
             .map(|p| !p.trim().is_empty())
             .unwrap_or(false);
 
-        let attempts: Vec<PlayerAttempt<'_>> = if profile.profile_id == "ANDROID_VR" {
-            let mut v = Vec::new();
-            if has_pot {
+        let attempts: Vec<PlayerAttempt<'_>> = if profile.profile_id.starts_with("ANDROID_VR") {
+            if force_fresh_roll {
+                // Multi-roll &spc= escape: fresh zero-cookie client + brand-new native visitorData
+                vec![PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::NativeForceFresh,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                    send_pot: false,
+                }]
+            } else {
+                let mut v = Vec::new();
+                if has_pot {
+                    v.push(PlayerAttempt {
+                        version: effective_version,
+                        ua: effective_ua,
+                        vd_policy: VdPolicy::NativeCachedOrFresh,
+                        use_fresh_client: false,
+                        send_cookie: false,
+                        send_pot: true,
+                    });
+                }
                 v.push(PlayerAttempt {
                     version: effective_version,
                     ua: effective_ua,
                     vd_policy: VdPolicy::NativeCachedOrFresh,
                     use_fresh_client: false,
                     send_cookie: false,
-                    send_pot: true,
+                    send_pot: false,
                 });
-            }
-            v.push(PlayerAttempt {
-                version: effective_version,
-                ua: effective_ua,
-                vd_policy: VdPolicy::NativeCachedOrFresh,
-                use_fresh_client: false,
-                send_cookie: false,
-                send_pot: false,
-            });
-            v.push(PlayerAttempt {
-                version: effective_version,
-                ua: effective_ua,
-                vd_policy: VdPolicy::NativeForceFresh,
-                use_fresh_client: true,
-                send_cookie: false,
-                send_pot: false,
-            });
-            v.push(PlayerAttempt {
-                version: effective_version,
-                ua: effective_ua,
-                vd_policy: VdPolicy::Omit,
-                use_fresh_client: true,
-                send_cookie: false,
-                send_pot: false,
-            });
-            v
-        } else if profile.profile_id == "ANDROID_VR_V2" {
-            let mut v = Vec::new();
-            if has_pot {
                 v.push(PlayerAttempt {
                     version: effective_version,
                     ua: effective_ua,
                     vd_policy: VdPolicy::NativeForceFresh,
                     use_fresh_client: true,
                     send_cookie: false,
-                    send_pot: true,
+                    send_pot: false,
                 });
+                v.push(PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::Omit,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                    send_pot: false,
+                });
+                v
             }
-            v.push(PlayerAttempt {
-                version: effective_version,
-                ua: effective_ua,
-                vd_policy: VdPolicy::NativeForceFresh,
-                use_fresh_client: true,
-                send_cookie: false,
-                send_pot: false,
-            });
-            v.push(PlayerAttempt {
-                version: effective_version,
-                ua: effective_ua,
-                vd_policy: VdPolicy::Omit,
-                use_fresh_client: true,
-                send_cookie: false,
-                send_pot: false,
-            });
-            v
         } else if profile.profile_id == "IOS" {
             let mut v = Vec::new();
             if has_pot {
@@ -2171,6 +2551,26 @@ impl MediaFetcher {
                 send_cookie: false,
                 send_pot: false,
             });
+            v
+        } else if profile.profile_id == "WEB_SAFARI" {
+            let mut v = vec![PlayerAttempt {
+                version: effective_version,
+                ua: effective_ua,
+                vd_policy: VdPolicy::WebVisitor,
+                use_fresh_client: true,
+                send_cookie: false,
+                send_pot: has_pot,
+            }];
+            if has_pot {
+                v.push(PlayerAttempt {
+                    version: effective_version,
+                    ua: effective_ua,
+                    vd_policy: VdPolicy::WebVisitor,
+                    use_fresh_client: true,
+                    send_cookie: false,
+                    send_pot: false,
+                });
+            }
             v
         } else if profile.is_mobile {
             vec![
@@ -2211,7 +2611,7 @@ impl MediaFetcher {
                 });
             }
             v
-        } else if profile.profile_id == "WEB_EMBEDDED_PLAYER" {
+        } else if profile.profile_id == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" {
             let mut v = vec![PlayerAttempt {
                 version: effective_version,
                 ua: effective_ua,
@@ -2232,7 +2632,7 @@ impl MediaFetcher {
             }
             v
         } else {
-            // MWEB: always send WebView poToken + visitorData + sts + Cookie + UA when present
+            // MWEB: always send WebView poToken + visitorData + sts + Cookie + UA + m.youtube.com Origin
             vec![PlayerAttempt {
                 version: effective_version,
                 ua: effective_ua,
@@ -2278,8 +2678,6 @@ impl MediaFetcher {
                 VdPolicy::WebVisitor => web_visitor_data.and_then(sanitize_short_visitor_data),
             };
 
-            // If a non-ANDROID_VR mobile retry specifically required native visitorData and
-            // minting returned None, skip duplicate omit request.
             if profile.is_mobile
                 && !profile.profile_id.starts_with("ANDROID_VR")
                 && matches!(attempt.vd_policy, VdPolicy::NativeCachedOrFresh)
@@ -2355,7 +2753,11 @@ impl MediaFetcher {
                 req = req.header("X-Goog-Visitor-Id", vd.as_str());
             }
             if !profile.is_mobile {
-                if !profile.name.starts_with("TVHTML5") {
+                if profile.profile_id == "MWEB" {
+                    req = req
+                        .header("Origin", "https://m.youtube.com")
+                        .header("Referer", "https://m.youtube.com/");
+                } else if !profile.name.starts_with("TVHTML5") {
                     req = req
                         .header("Origin", "https://www.youtube.com")
                         .header("Referer", "https://www.youtube.com/");
@@ -2431,7 +2833,6 @@ impl MediaFetcher {
                     actually_sent_pot
                 );
                 if profile.is_mobile {
-                    // Immediately invalidate stale native visitorData (e.g. ANDROID_VR LOGIN_REQUIRED)
                     self.client_visitor_data.remove(profile.profile_id);
                 }
                 continue;
@@ -2705,6 +3106,8 @@ impl MediaFetcher {
         let mut content_disp_name: Option<String> = None;
         let mut total_bytes: u64 = 0;
         let mut supports_range = false;
+        let mut etag: Option<String> = None;
+        let mut last_modified: Option<String> = None;
         let mut need_range_get = true;
         let mut last_http_err: Option<String> = None;
 
@@ -2747,7 +3150,18 @@ impl MediaFetcher {
                 {
                     supports_range = ar.to_ascii_lowercase().contains("bytes");
                 }
-                // Only skip GET Range fallback if HEAD gave us both useful length/disposition or clean info
+                if let Some(et) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+                    let t = et.trim();
+                    if !t.is_empty() {
+                        etag = Some(t.to_string());
+                    }
+                }
+                if let Some(lm) = resp.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
+                    let t = lm.trim();
+                    if !t.is_empty() {
+                        last_modified = Some(t.to_string());
+                    }
+                }
                 if total_bytes > 0 || content_disp_name.is_some() {
                     need_range_get = false;
                 }
@@ -2802,6 +3216,26 @@ impl MediaFetcher {
                                 .and_then(|v| v.to_str().ok())
                             {
                                 content_disp_name = parse_content_disposition_filename(cd);
+                            }
+                        }
+                        if etag.is_none() {
+                            if let Some(et) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+                                let t = et.trim();
+                                if !t.is_empty() {
+                                    etag = Some(t.to_string());
+                                }
+                            }
+                        }
+                        if last_modified.is_none() {
+                            if let Some(lm) = resp
+                                .headers()
+                                .get(LAST_MODIFIED)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                let t = lm.trim();
+                                if !t.is_empty() {
+                                    last_modified = Some(t.to_string());
+                                }
                             }
                         }
                         if let Some(cr) = resp
@@ -2863,6 +3297,24 @@ impl MediaFetcher {
         } else {
             mime_type
         };
+
+        // Store 5-minute TTL probed metadata under BOTH original_url and resolved_url so
+        // clicking Download in the bottom sheet jumps straight to workers with ZERO second probe!
+        self.store_probed_metadata(ProbedDownloadInfo {
+            original_url: trimmed.to_string(),
+            resolved_url: final_url.clone(),
+            filename: filename.clone(),
+            mime_type: effective_mime.clone(),
+            total_bytes,
+            supports_range,
+            etag,
+            last_modified,
+            probed_at: Instant::now(),
+        });
+        info!(
+            "Cached probed metadata (total_bytes={}, supports_range={}, filename='{}', resolved='{}')",
+            total_bytes, supports_range, filename, final_url
+        );
 
         UrlProbeResult {
             ok: true,
@@ -2979,18 +3431,32 @@ impl MediaFetcher {
                     tx,
                     final_value: Some(true),
                 };
+                let yt_cancel_ctx = if effective_vid.is_some() {
+                    Some(self.begin_youtube_fetch_epoch())
+                } else {
+                    None
+                };
                 let result = self
                     .fetch_media_formats_uncached(
                         trimmed,
                         effective_vid.as_deref(),
                         sniffed_entries,
                         active_wv_session.as_ref(),
+                        yt_cancel_ctx.as_ref().map(|(e, rx)| (*e, rx)),
                         settings,
                     )
                     .await;
-                self.put_cached(cache_key.clone(), result.clone());
-                if inflight_key != cache_key {
-                    self.put_cached(inflight_key, result.clone());
+                let was_cancelled = yt_cancel_ctx
+                    .as_ref()
+                    .map(|(e, rx)| self.is_youtube_fetch_cancelled(*e, rx))
+                    .unwrap_or(false);
+                if !was_cancelled {
+                    self.put_cached(cache_key.clone(), result.clone());
+                    if inflight_key != cache_key {
+                        self.put_cached(inflight_key, result.clone());
+                    }
+                } else {
+                    info!("MediaFetcher skipped caching cancelled YouTube extraction for {cache_key}");
                 }
                 guard.finish(true);
                 return result;
@@ -3004,6 +3470,7 @@ impl MediaFetcher {
         yt_video_id: Option<&str>,
         sniffed_entries: &[SniffedMediaEntry],
         active_wv_session: Option<&WebViewYouTubeSession>,
+        cancel_ctx: Option<(u64, &watch::Receiver<bool>)>,
         settings: &AppSettings,
     ) -> MediaFetchResult {
         if let Some(video_id) = yt_video_id {
@@ -3155,7 +3622,7 @@ impl MediaFetcher {
                 unverified_wv_session = Some(session.clone());
             }
 
-            // Step 2: Run full-range-verified lean InnerTube ladder
+            // Step 2: Run 5-stage full-range-verified InnerTube ladder
             // (stops ONLY on FullRangeVerified or first+last verified HLS; never stops early on HeadOnlyCapped60s)
             let mut yt_res = self
                 .fetch_youtube_innertube(
@@ -3167,6 +3634,8 @@ impl MediaFetcher {
                     &[],
                     true,
                     true,
+                    true,
+                    cancel_ctx,
                     settings,
                 )
                 .await
@@ -3349,12 +3818,32 @@ impl MediaFetcher {
         excluded_clients: &[&str],
         hls_only_for_excluded: bool,
         allow_unverified_fallback: bool,
+        allow_stage5_webview_mint: bool,
+        cancel_ctx: Option<(u64, &watch::Receiver<bool>)>,
         settings: &AppSettings,
     ) -> Option<MediaFetchResult> {
+        let is_cancelled = || -> bool {
+            cancel_ctx
+                .map(|(epoch, rx)| self.is_youtube_fetch_cancelled(epoch, rx))
+                .unwrap_or(false)
+        };
+        if is_cancelled() {
+            info!("InnerTube ladder cancelled before start for {video_id}");
+            return None;
+        }
+
         let client = self.network.client_for_url(INNERTUBE_PLAYER_ENDPOINT).ok()?;
         let webview_cookie = webview_session.and_then(|s| s.cookie.as_deref());
-        let webview_sts = sanitize_youtube_sts(webview_session.and_then(|s| s.sts))
-            .unwrap_or(DEFAULT_YT_SIGNATURE_TIMESTAMP);
+        let webview_player_js = webview_session
+            .and_then(|s| s.player_js_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_sts = self
+            .fetch_live_tv_sts(
+                webview_session.and_then(|s| s.sts),
+                webview_player_js,
+            )
+            .await;
         let webview_client_ver = webview_session
             .and_then(|s| s.client_version.as_deref())
             .map(str::trim)
@@ -3393,7 +3882,15 @@ impl MediaFetcher {
         let mut best_thumbnail_url: Option<String> = None;
 
         for profile in INNERTUBE_PROFILES {
-            // Skip MWEB at top of ladder unless live WebView poToken or Cookie is available
+            if is_cancelled() {
+                info!(
+                    "InnerTube ladder cancelled mid-extraction before {} for {}",
+                    profile.profile_id, video_id
+                );
+                return None;
+            }
+
+            // Stage 1 (MWEB): only run at top of ladder when live WebView poToken or Cookie is available
             if profile.profile_id == "MWEB" && !has_pot && !has_cookie {
                 continue;
             }
@@ -3403,7 +3900,7 @@ impl MediaFetcher {
             });
             let hls_only_mode = is_excluded
                 && hls_only_for_excluded
-                && matches!(profile.profile_id, "IOS");
+                && matches!(profile.profile_id, "IOS" | "WEB_SAFARI");
             if is_excluded && !hls_only_mode {
                 info!(
                     "InnerTube ladder skipping excluded failing client '{}' for {}",
@@ -3443,356 +3940,596 @@ impl MediaFetcher {
                 lazy_web_visitor.as_ref().and_then(|v| v.as_deref())
             };
 
-            let Some((root, used_cookie, used_ua, used_pot)) = self
-                .post_innertube_player_with_retries(
-                    &client,
-                    profile,
-                    video_id,
-                    effective_version,
-                    effective_ua,
-                    web_visitor_for_profile,
-                    webview_sts,
-                    pot,
-                    webview_cookie,
-                )
-                .await
-            else {
-                continue;
-            };
-            let effective_profile_pot = if used_pot || profile.profile_id == "MWEB" {
-                pot
+            let is_vr_profile = profile.profile_id.starts_with("ANDROID_VR");
+            let max_rolls = if is_vr_profile {
+                ANDROID_VR_MAX_SPC_ROLLS
             } else {
-                None
+                1
             };
 
-            if best_title.is_none() {
-                best_title = root
-                    .pointer("/videoDetails/title")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-            }
-            if best_author.is_none() {
-                best_author = root
-                    .pointer("/videoDetails/author")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-            }
-            let dur = root
-                .pointer("/videoDetails/lengthSeconds")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            if dur > best_duration_secs {
-                best_duration_secs = dur;
-            }
-            if best_thumbnail_url.is_none() {
-                best_thumbnail_url = root
-                    .pointer("/videoDetails/thumbnail/thumbnails")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.last())
-                    .and_then(|t| t.get("url"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-            }
-
-            let stream_headers = build_innertube_stream_headers(
-                profile,
-                &used_ua,
-                if used_cookie { webview_cookie } else { None },
-            );
-
-            let mut hls_progressive = Vec::new();
-            let mut hls_audio = Vec::new();
-            let mut non_hls_progressive = Vec::new();
-            let mut adaptive_video = Vec::new();
-            let mut adaptive_audio = Vec::new();
-            let mut discovered_hls_manifest: Option<String> = None;
-
-            // 1. ALWAYS parse streamingData.hlsManifestUrl FIRST (IOS)
-            if let Some(hls_manifest_url) = root
-                .pointer("/streamingData/hlsManifestUrl")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-            {
-                discovered_hls_manifest = Some(hls_manifest_url.to_string());
-                let clean_hls_headers =
-                    sanitize_youtube_stream_headers(hls_manifest_url, &stream_headers);
-                let hls_outcome = self
-                    .probe_as_hls(hls_manifest_url, &clean_hls_headers, settings)
-                    .await;
-                if !hls_outcome.streams.is_empty() || !hls_outcome.audio_streams.is_empty() {
+            for roll_idx in 0..max_rolls {
+                if is_cancelled() {
                     info!(
-                        "InnerTube {} expanded {} HLS video variant(s) + {} HLS audio track(s) for {}",
-                        profile.profile_id,
-                        hls_outcome.streams.len(),
-                        hls_outcome.audio_streams.len(),
-                        video_id
+                        "InnerTube ladder cancelled during {} roll {} for {}",
+                        profile.profile_id, roll_idx, video_id
                     );
-                    for mut stream in hls_outcome.streams {
-                        if stream.content_length_bytes == 0
-                            && stream.bitrate_bps > 0
-                            && best_duration_secs > 0
-                        {
-                            let est = (stream.bitrate_bps / 8).saturating_mul(best_duration_secs);
-                            stream.content_length_bytes = est;
-                            stream.size_mb = bytes_to_mb(est);
-                        }
-                        stream.protocol = DownloadProtocol::Hls;
-                        stream.is_hls = true;
-                        stream.is_progressive = true;
-                        stream.has_video = true;
-                        stream.has_audio = true;
-                        stream.needs_ffmpeg_mux = false;
-                        stream.required_headers =
-                            sanitize_youtube_stream_headers(&stream.url, &clean_hls_headers);
-                        hls_progressive.push(stream);
-                    }
-                    for mut aud in hls_outcome.audio_streams {
-                        if aud.content_length_bytes == 0
-                            && aud.bitrate_bps > 0
-                            && best_duration_secs > 0
-                        {
-                            let est = (aud.bitrate_bps / 8).saturating_mul(best_duration_secs);
-                            aud.content_length_bytes = est;
-                            aud.size_mb = bytes_to_mb(est);
-                        }
-                        aud.protocol = DownloadProtocol::Hls;
-                        aud.is_hls = true;
-                        aud.is_progressive = false;
-                        aud.has_video = false;
-                        aud.has_audio = true;
-                        aud.needs_ffmpeg_mux = false;
-                        aud.required_headers =
-                            sanitize_youtube_stream_headers(&aud.url, &clean_hls_headers);
-                        hls_audio.push(aud);
-                    }
-                }
-            }
-
-            if !hls_only_mode {
-                if let Some(formats) = root
-                    .pointer("/streamingData/formats")
-                    .and_then(Value::as_array)
-                {
-                    for item in formats {
-                        if let Some(stream) = parse_innertube_format(
-                            item,
-                            true,
-                            &stream_headers,
-                            effective_profile_pot,
-                        ) {
-                            non_hls_progressive.push(stream);
-                        }
-                    }
+                    return None;
                 }
 
-                if let Some(adaptive) = root
-                    .pointer("/streamingData/adaptiveFormats")
-                    .and_then(Value::as_array)
-                {
-                    for item in adaptive {
-                        if let Some(stream) = parse_innertube_format(
-                            item,
-                            false,
-                            &stream_headers,
-                            effective_profile_pot,
-                        ) {
-                            if stream.has_video {
-                                adaptive_video.push(stream);
-                            } else if stream.has_audio {
-                                adaptive_audio.push(stream);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if hls_progressive.is_empty()
-                && hls_audio.is_empty()
-                && non_hls_progressive.is_empty()
-                && adaptive_video.is_empty()
-                && adaptive_audio.is_empty()
-            {
-                continue;
-            }
-
-            // Sort streams BEFORE dual-point verification
-            adaptive_audio.sort_by(|a, b| b.bitrate_bps.cmp(&a.bitrate_bps));
-            adaptive_video.sort_by(|a, b| {
-                b.height
-                    .unwrap_or(0)
-                    .cmp(&a.height.unwrap_or(0))
-                    .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
-                    .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
-            });
-            hls_progressive.sort_by(|a, b| {
-                b.height
-                    .unwrap_or(0)
-                    .cmp(&a.height.unwrap_or(0))
-                    .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
-                    .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
-            });
-            non_hls_progressive.sort_by(|a, b| {
-                b.height
-                    .unwrap_or(0)
-                    .cmp(&a.height.unwrap_or(0))
-                    .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
-            });
-
-            // Dual-Point Full-Range Verification:
-            // - HLS: verifies BOTH first AND last media segment return HTTP 200/206 >= 1 byte.
-            // - Direct: verifies head (0-4095) AND 75% tail (clen > 128 KiB) on a low-bitrate
-            //   canary (avoiding burning high-res URLs while still detecting 60s GVS 403 caps!).
-            let hls_vid_check = async {
-                if let Some(top) = hls_progressive.first() {
-                    verify_hls_variant_playable(
-                        &self.network,
-                        &top.url,
-                        &top.required_headers,
-                        settings,
-                    )
-                    .await
-                } else {
-                    false
-                }
-            };
-            let hls_aud_check = async {
-                if let Some(top) = hls_audio.first() {
-                    verify_hls_variant_playable(
-                        &self.network,
-                        &top.url,
-                        &top.required_headers,
-                        settings,
-                    )
-                    .await
-                } else {
-                    false
-                }
-            };
-            let direct_canary = adaptive_video
-                .last()
-                .or_else(|| adaptive_audio.last())
-                .or_else(|| non_hls_progressive.last());
-            let direct_check = async {
-                if let Some(sample) = direct_canary {
-                    self.verify_youtube_stream_full_range(
-                        &sample.url,
-                        &sample.required_headers,
-                        sample.content_length_bytes,
-                        settings,
-                    )
-                    .await
-                } else {
-                    (VerifyTier::Rejected, 0, None)
-                }
-            };
-
-            let (hls_vid_ok, hls_aud_ok, (direct_tier, head_code, tail_code)) =
-                tokio::join!(hls_vid_check, hls_aud_check, direct_check);
-
-            let effective_tier = if hls_vid_ok || direct_tier == VerifyTier::FullRangeVerified {
-                VerifyTier::FullRangeVerified
-            } else {
-                direct_tier
-            };
-            info!(
-                "InnerTube {} verify (vid={}, head={}, tail75={:?}, hls_ok={}, tier={})",
-                profile.profile_id,
-                video_id,
-                head_code,
-                tail_code,
-                hls_vid_ok,
-                effective_tier.as_str()
-            );
-
-            if hls_vid_ok {
-                if let Some(ref hls_url) = discovered_hls_manifest {
-                    self.record_youtube_fallback_bundle(
+                let force_fresh_roll = roll_idx > 0;
+                let Some((root, used_cookie, used_ua, used_pot)) = self
+                    .post_innertube_player_with_retries(
+                        &client,
+                        profile,
                         video_id,
-                        Some(hls_url.clone()),
-                        sanitize_youtube_stream_headers(hls_url, &stream_headers),
-                        hls_progressive.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        pot.map(ToString::to_string),
-                        &[],
-                    );
-                }
-                merge_youtube_streams_dedup(&mut verified_progressive, hls_progressive, true);
-                if hls_aud_ok {
-                    merge_youtube_streams_dedup(&mut verified_adaptive_audio, hls_audio, true);
-                }
-                if !verified_sources
-                    .iter()
-                    .any(|s| s == &profile.profile_id.to_ascii_lowercase())
-                {
-                    verified_sources.push(profile.profile_id.to_ascii_lowercase());
-                }
-            }
+                        effective_version,
+                        effective_ua,
+                        web_visitor_for_profile,
+                        effective_sts,
+                        pot,
+                        webview_cookie,
+                        force_fresh_roll,
+                    )
+                    .await
+                else {
+                    break;
+                };
+                let effective_profile_pot = if used_pot || profile.profile_id == "MWEB" {
+                    pot
+                } else {
+                    None
+                };
 
-            match direct_tier {
-                VerifyTier::FullRangeVerified => {
+                if best_title.is_none() {
+                    best_title = root
+                        .pointer("/videoDetails/title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+                if best_author.is_none() {
+                    best_author = root
+                        .pointer("/videoDetails/author")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+                let dur = root
+                    .pointer("/videoDetails/lengthSeconds")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if dur > best_duration_secs {
+                    best_duration_secs = dur;
+                }
+                if best_thumbnail_url.is_none() {
+                    best_thumbnail_url = root
+                        .pointer("/videoDetails/thumbnail/thumbnails")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                }
+
+                let stream_headers = build_innertube_stream_headers(
+                    profile,
+                    &used_ua,
+                    if used_cookie { webview_cookie } else { None },
+                );
+
+                let mut hls_progressive = Vec::new();
+                let mut hls_audio = Vec::new();
+                let mut non_hls_progressive = Vec::new();
+                let mut adaptive_video = Vec::new();
+                let mut adaptive_audio = Vec::new();
+                let mut discovered_hls_manifest: Option<String> = None;
+
+                // 1. ALWAYS parse streamingData.hlsManifestUrl FIRST (Stage 3: IOS & WEB_SAFARI)
+                if let Some(hls_manifest_url) = root
+                    .pointer("/streamingData/hlsManifestUrl")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    discovered_hls_manifest = Some(hls_manifest_url.to_string());
+                    let clean_hls_headers =
+                        sanitize_youtube_stream_headers(hls_manifest_url, &stream_headers);
+                    let hls_outcome = self
+                        .probe_as_hls(hls_manifest_url, &clean_hls_headers, settings)
+                        .await;
+                    if !hls_outcome.streams.is_empty() || !hls_outcome.audio_streams.is_empty() {
+                        info!(
+                            "InnerTube {} expanded {} HLS video variant(s) + {} HLS audio track(s) for {}",
+                            profile.profile_id,
+                            hls_outcome.streams.len(),
+                            hls_outcome.audio_streams.len(),
+                            video_id
+                        );
+                        for mut stream in hls_outcome.streams {
+                            if stream.content_length_bytes == 0
+                                && stream.bitrate_bps > 0
+                                && best_duration_secs > 0
+                            {
+                                let est = (stream.bitrate_bps / 8).saturating_mul(best_duration_secs);
+                                stream.content_length_bytes = est;
+                                stream.size_mb = bytes_to_mb(est);
+                            }
+                            stream.protocol = DownloadProtocol::Hls;
+                            stream.is_hls = true;
+                            stream.is_progressive = true;
+                            stream.has_video = true;
+                            stream.has_audio = true;
+                            stream.needs_ffmpeg_mux = false;
+                            stream.required_headers =
+                                sanitize_youtube_stream_headers(&stream.url, &clean_hls_headers);
+                            hls_progressive.push(stream);
+                        }
+                        for mut aud in hls_outcome.audio_streams {
+                            if aud.content_length_bytes == 0
+                                && aud.bitrate_bps > 0
+                                && best_duration_secs > 0
+                            {
+                                let est = (aud.bitrate_bps / 8).saturating_mul(best_duration_secs);
+                                aud.content_length_bytes = est;
+                                aud.size_mb = bytes_to_mb(est);
+                            }
+                            aud.protocol = DownloadProtocol::Hls;
+                            aud.is_hls = true;
+                            aud.is_progressive = false;
+                            aud.has_video = false;
+                            aud.has_audio = true;
+                            aud.needs_ffmpeg_mux = false;
+                            aud.required_headers =
+                                sanitize_youtube_stream_headers(&aud.url, &clean_hls_headers);
+                            hls_audio.push(aud);
+                        }
+                    }
+                }
+
+                if !hls_only_mode {
+                    let mut raw_items: Vec<(&Value, bool)> = Vec::new();
+                    if let Some(formats) = root
+                        .pointer("/streamingData/formats")
+                        .and_then(Value::as_array)
+                    {
+                        for item in formats {
+                            raw_items.push((item, true));
+                        }
+                    }
+                    if let Some(adaptive) = root
+                        .pointer("/streamingData/adaptiveFormats")
+                        .and_then(Value::as_array)
+                    {
+                        for item in adaptive {
+                            raw_items.push((item, false));
+                        }
+                    }
+
+                    let parsed_streams = self
+                        .decipher_innertube_formats_batch(
+                            &raw_items,
+                            webview_player_js,
+                            &stream_headers,
+                            effective_profile_pot,
+                        )
+                        .await;
+                    for stream in parsed_streams {
+                        if stream.is_progressive {
+                            non_hls_progressive.push(stream);
+                        } else if stream.has_video {
+                            adaptive_video.push(stream);
+                        } else if stream.has_audio {
+                            adaptive_audio.push(stream);
+                        }
+                    }
+                }
+
+                if hls_progressive.is_empty()
+                    && hls_audio.is_empty()
+                    && non_hls_progressive.is_empty()
+                    && adaptive_video.is_empty()
+                    && adaptive_audio.is_empty()
+                {
+                    if is_vr_profile && roll_idx + 1 < max_rolls {
+                        self.client_visitor_data.remove(profile.profile_id);
+                        continue;
+                    }
+                    break;
+                }
+
+                // Sort streams BEFORE dual-point verification
+                adaptive_audio.sort_by(|a, b| b.bitrate_bps.cmp(&a.bitrate_bps));
+                adaptive_video.sort_by(|a, b| {
+                    b.height
+                        .unwrap_or(0)
+                        .cmp(&a.height.unwrap_or(0))
+                        .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+                        .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                });
+                hls_progressive.sort_by(|a, b| {
+                    b.height
+                        .unwrap_or(0)
+                        .cmp(&a.height.unwrap_or(0))
+                        .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+                        .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                });
+                non_hls_progressive.sort_by(|a, b| {
+                    b.height
+                        .unwrap_or(0)
+                        .cmp(&a.height.unwrap_or(0))
+                        .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                });
+
+                let has_spc_url = adaptive_video
+                    .iter()
+                    .chain(adaptive_audio.iter())
+                    .chain(non_hls_progressive.iter())
+                    .any(|s| s.url.contains("&spc=") || s.url.contains("?spc="));
+
+                // Dual-Point Full-Range Verification:
+                // - HLS: verifies BOTH first AND last media segment return HTTP 200/206 >= 1 byte.
+                // - Direct: verifies head (0-4095) AND 75% tail (clen > 128 KiB) on a low-bitrate
+                //   canary (avoiding burning high-res URLs while still detecting 60s GVS 403 caps!).
+                let hls_vid_check = async {
+                    if let Some(top) = hls_progressive.first() {
+                        verify_hls_variant_playable(
+                            &self.network,
+                            &top.url,
+                            &top.required_headers,
+                            settings,
+                        )
+                        .await
+                    } else {
+                        false
+                    }
+                };
+                let hls_aud_check = async {
+                    if let Some(top) = hls_audio.first() {
+                        verify_hls_variant_playable(
+                            &self.network,
+                            &top.url,
+                            &top.required_headers,
+                            settings,
+                        )
+                        .await
+                    } else {
+                        false
+                    }
+                };
+                let direct_canary = adaptive_video
+                    .last()
+                    .or_else(|| adaptive_audio.last())
+                    .or_else(|| non_hls_progressive.last());
+                let direct_check = async {
+                    if let Some(sample) = direct_canary {
+                        self.verify_youtube_stream_full_range(
+                            &sample.url,
+                            &sample.required_headers,
+                            sample.content_length_bytes,
+                            settings,
+                        )
+                        .await
+                    } else {
+                        (VerifyTier::Rejected, 0, None)
+                    }
+                };
+
+                let (hls_vid_ok, hls_aud_ok, (direct_tier, head_code, tail_code)) =
+                    tokio::join!(hls_vid_check, hls_aud_check, direct_check);
+
+                let effective_tier = if hls_vid_ok || direct_tier == VerifyTier::FullRangeVerified {
+                    VerifyTier::FullRangeVerified
+                } else {
+                    direct_tier
+                };
+                info!(
+                    "InnerTube {} roll {}/{} verify (vid={}, head={}, tail75={:?}, spc={}, hls_ok={}, tier={})",
+                    profile.profile_id,
+                    roll_idx + 1,
+                    max_rolls,
+                    video_id,
+                    head_code,
+                    tail_code,
+                    has_spc_url,
+                    hls_vid_ok,
+                    effective_tier.as_str()
+                );
+
+                if hls_vid_ok {
+                    if let Some(ref hls_url) = discovered_hls_manifest {
+                        self.record_youtube_fallback_bundle(
+                            video_id,
+                            Some(hls_url.clone()),
+                            sanitize_youtube_stream_headers(hls_url, &stream_headers),
+                            hls_progressive.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            pot.map(ToString::to_string),
+                            &[],
+                        );
+                    }
+                    merge_youtube_streams_dedup(&mut verified_progressive, hls_progressive, true);
+                    if hls_aud_ok {
+                        merge_youtube_streams_dedup(&mut verified_adaptive_audio, hls_audio, true);
+                    }
                     if !verified_sources
                         .iter()
                         .any(|s| s == &profile.profile_id.to_ascii_lowercase())
                     {
                         verified_sources.push(profile.profile_id.to_ascii_lowercase());
                     }
-                    merge_youtube_streams_dedup(
-                        &mut verified_progressive,
-                        non_hls_progressive,
-                        true,
-                    );
-                    merge_youtube_streams_dedup(&mut verified_adaptive_video, adaptive_video, true);
-                    merge_youtube_streams_dedup(&mut verified_adaptive_audio, adaptive_audio, true);
                 }
-                VerifyTier::HeadOnlyCapped60s => {
-                    // NEVER stop ladder early on HeadOnlyCapped60s! Store only in capped60s tier and keep trying clients.
-                    warn!(
-                        "InnerTube {} detected 60s GVS cap (head={}, tail75={:?}) for {}; continuing client ladder for FullRangeVerified",
-                        profile.profile_id, head_code, tail_code, video_id
-                    );
-                    capped60s_sources.push(profile.profile_id.to_ascii_lowercase());
-                    merge_youtube_streams_dedup(
-                        &mut capped60s_progressive,
-                        non_hls_progressive,
-                        false,
-                    );
-                    merge_youtube_streams_dedup(
-                        &mut capped60s_adaptive_video,
-                        adaptive_video,
-                        false,
-                    );
-                    merge_youtube_streams_dedup(
-                        &mut capped60s_adaptive_audio,
-                        adaptive_audio,
-                        false,
-                    );
-                }
-                VerifyTier::Rejected => {
-                    if !hls_vid_ok {
-                        if unverified_source_name.is_none() {
-                            unverified_source_name = Some(profile.profile_id.to_ascii_lowercase());
+
+                match direct_tier {
+                    VerifyTier::FullRangeVerified => {
+                        if !verified_sources
+                            .iter()
+                            .any(|s| s == &profile.profile_id.to_ascii_lowercase())
+                        {
+                            verified_sources.push(profile.profile_id.to_ascii_lowercase());
                         }
                         merge_youtube_streams_dedup(
-                            &mut unverified_progressive,
+                            &mut verified_progressive,
+                            non_hls_progressive,
+                            true,
+                        );
+                        merge_youtube_streams_dedup(
+                            &mut verified_adaptive_video,
+                            adaptive_video,
+                            true,
+                        );
+                        merge_youtube_streams_dedup(
+                            &mut verified_adaptive_audio,
+                            adaptive_audio,
+                            true,
+                        );
+                        break;
+                    }
+                    VerifyTier::HeadOnlyCapped60s => {
+                        // NEVER stop ladder early on HeadOnlyCapped60s!
+                        if !capped60s_sources
+                            .iter()
+                            .any(|s| s == &profile.profile_id.to_ascii_lowercase())
+                        {
+                            capped60s_sources.push(profile.profile_id.to_ascii_lowercase());
+                        }
+                        merge_youtube_streams_dedup(
+                            &mut capped60s_progressive,
                             non_hls_progressive,
                             false,
                         );
                         merge_youtube_streams_dedup(
-                            &mut unverified_adaptive_video,
+                            &mut capped60s_adaptive_video,
                             adaptive_video,
                             false,
                         );
                         merge_youtube_streams_dedup(
-                            &mut unverified_adaptive_audio,
+                            &mut capped60s_adaptive_audio,
                             adaptive_audio,
                             false,
                         );
+                        if is_vr_profile && roll_idx + 1 < max_rolls {
+                            warn!(
+                                "InnerTube {} roll {}/{} hit &spc=/60s cap (head={}, tail75={:?}, spc={}) for {}; invalidating visitorData & rolling fresh zero-cookie session",
+                                profile.profile_id,
+                                roll_idx + 1,
+                                max_rolls,
+                                head_code,
+                                tail_code,
+                                has_spc_url,
+                                video_id
+                            );
+                            self.client_visitor_data.remove(profile.profile_id);
+                            continue;
+                        }
+                        warn!(
+                            "InnerTube {} detected 60s GVS cap (head={}, tail75={:?}) for {}; continuing client ladder for FullRangeVerified",
+                            profile.profile_id, head_code, tail_code, video_id
+                        );
+                        break;
+                    }
+                    VerifyTier::Rejected => {
+                        if !hls_vid_ok {
+                            if unverified_source_name.is_none() {
+                                unverified_source_name =
+                                    Some(profile.profile_id.to_ascii_lowercase());
+                            }
+                            merge_youtube_streams_dedup(
+                                &mut unverified_progressive,
+                                non_hls_progressive,
+                                false,
+                            );
+                            merge_youtube_streams_dedup(
+                                &mut unverified_adaptive_video,
+                                adaptive_video,
+                                false,
+                            );
+                            merge_youtube_streams_dedup(
+                                &mut unverified_adaptive_audio,
+                                adaptive_audio,
+                                false,
+                            );
+                        }
+                        if is_vr_profile && has_spc_url && roll_idx + 1 < max_rolls {
+                            self.client_visitor_data.remove(profile.profile_id);
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
+        }
+
+        // Stage 5: On-Demand WebView poToken Mint Fallback
+        // If Stages 1-4 yielded ZERO FullRangeVerified streams and no live poToken was present yet,
+        // ask Kotlin's headless WebView bridge to mint a Play-Integrity-backed session (12s timeout),
+        // then re-run Stage 1 (MWEB) ONCE with the freshly minted poToken + visitorData + sts.
+        let have_any_verified = !verified_progressive.is_empty()
+            || !verified_adaptive_video.is_empty()
+            || !verified_adaptive_audio.is_empty();
+        if !have_any_verified && allow_stage5_webview_mint && !has_pot && !is_cancelled() {
+            info!(
+                "InnerTube Stages 1-4 produced no FullRangeVerified streams for {} (has_pot=false); requesting Stage 5 on-demand WebView poToken mint",
+                video_id
+            );
+            let vid_owned = video_id.to_string();
+            let minted = tokio::time::timeout(
+                Duration::from_secs(12),
+                tokio::task::spawn_blocking(move || {
+                    crate::request_youtube_webview_session_from_native(&vid_owned)
+                }),
+            )
+            .await;
+
+            if matches!(minted, Ok(Ok(true))) && !is_cancelled() {
+                if let Some(fresh_session) = self.lookup_webview_session(Some(video_id), None) {
+                    let fresh_pot = fresh_session
+                        .pot
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(mweb_profile) = INNERTUBE_PROFILES
+                        .iter()
+                        .find(|p| p.profile_id == "MWEB")
+                    {
+                        if fresh_pot.is_some() || fresh_session.cookie.is_some() {
+                            let s5_ver = fresh_session
+                                .client_version
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(mweb_profile.version);
+                            let s5_ua = fresh_session
+                                .user_agent
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(mweb_profile.user_agent);
+                            let s5_pjs = fresh_session
+                                .player_js_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or(webview_player_js);
+                            let s5_sts = self
+                                .fetch_live_tv_sts(fresh_session.sts, s5_pjs)
+                                .await;
+                            let s5_vd = fresh_session.visitor_data.as_deref();
+                            let s5_cookie = fresh_session.cookie.as_deref();
+
+                            info!(
+                                "Stage 5 WebView mint succeeded for {} (has_pot={}, has_vd={}, sts={}); running MWEB pass",
+                                video_id,
+                                fresh_pot.is_some(),
+                                s5_vd.is_some(),
+                                s5_sts
+                            );
+
+                            if let Some((root, used_cookie, used_ua, _used_pot)) = self
+                                .post_innertube_player_with_retries(
+                                    &client,
+                                    mweb_profile,
+                                    video_id,
+                                    s5_ver,
+                                    s5_ua,
+                                    s5_vd,
+                                    s5_sts,
+                                    fresh_pot,
+                                    s5_cookie,
+                                    false,
+                                )
+                                .await
+                            {
+                                let stream_headers = build_innertube_stream_headers(
+                                    mweb_profile,
+                                    &used_ua,
+                                    if used_cookie { s5_cookie } else { None },
+                                );
+                                let mut raw_items: Vec<(&Value, bool)> = Vec::new();
+                                if let Some(formats) = root
+                                    .pointer("/streamingData/formats")
+                                    .and_then(Value::as_array)
+                                {
+                                    for item in formats {
+                                        raw_items.push((item, true));
+                                    }
+                                }
+                                if let Some(adaptive) = root
+                                    .pointer("/streamingData/adaptiveFormats")
+                                    .and_then(Value::as_array)
+                                {
+                                    for item in adaptive {
+                                        raw_items.push((item, false));
+                                    }
+                                }
+                                let parsed = self
+                                    .decipher_innertube_formats_batch(
+                                        &raw_items,
+                                        s5_pjs,
+                                        &stream_headers,
+                                        fresh_pot,
+                                    )
+                                    .await;
+                                let mut s5_prog = Vec::new();
+                                let mut s5_vid = Vec::new();
+                                let mut s5_aud = Vec::new();
+                                for s in parsed {
+                                    if s.is_progressive {
+                                        s5_prog.push(s);
+                                    } else if s.has_video {
+                                        s5_vid.push(s);
+                                    } else if s.has_audio {
+                                        s5_aud.push(s);
+                                    }
+                                }
+                                let canary = s5_vid
+                                    .last()
+                                    .or_else(|| s5_aud.last())
+                                    .or_else(|| s5_prog.last());
+                                if let Some(sample) = canary {
+                                    let (tier, h, t) = self
+                                        .verify_youtube_stream_full_range(
+                                            &sample.url,
+                                            &sample.required_headers,
+                                            sample.content_length_bytes,
+                                            settings,
+                                        )
+                                        .await;
+                                    info!(
+                                        "Stage 5 MWEB verify (vid={}, head={}, tail75={:?}, tier={})",
+                                        video_id,
+                                        h,
+                                        t,
+                                        tier.as_str()
+                                    );
+                                    if tier == VerifyTier::FullRangeVerified {
+                                        verified_sources.push("mweb_stage5".to_string());
+                                        merge_youtube_streams_dedup(
+                                            &mut verified_progressive,
+                                            s5_prog,
+                                            true,
+                                        );
+                                        merge_youtube_streams_dedup(
+                                            &mut verified_adaptive_video,
+                                            s5_vid,
+                                            true,
+                                        );
+                                        merge_youtube_streams_dedup(
+                                            &mut verified_adaptive_audio,
+                                            s5_aud,
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_cancelled() {
+            info!("InnerTube ladder cancelled before finalizing result for {video_id}");
+            return None;
         }
 
         let (mut progressive, mut adaptive_video, mut adaptive_audio, extractor) =
@@ -3816,6 +4553,13 @@ impl MediaFetcher {
                     video_id,
                     capped60s_sources.join("+")
                 );
+                for s in capped60s_progressive
+                    .iter_mut()
+                    .chain(capped60s_adaptive_video.iter_mut())
+                    .chain(capped60s_adaptive_audio.iter_mut())
+                {
+                    s.is_capped_fallback = true;
+                }
                 (
                     capped60s_progressive,
                     capped60s_adaptive_video,
@@ -4338,6 +5082,7 @@ impl MediaFetcher {
                 is_hls: false,
                 protocol: DownloadProtocol::Http,
                 codec: None,
+                is_capped_fallback: false,
                 required_headers: req_headers,
             }],
             audio_streams: Vec::new(),
@@ -4489,6 +5234,7 @@ impl MediaFetcher {
                             is_hls: true,
                             protocol: DownloadProtocol::Hls,
                             codec: v.codecs,
+                            is_capped_fallback: false,
                             required_headers: req_headers.clone(),
                         }
                     })
@@ -4545,6 +5291,7 @@ impl MediaFetcher {
                             is_hls: true,
                             protocol: DownloadProtocol::Hls,
                             codec: Some("mp4a.40.2".to_string()),
+                            is_capped_fallback: false,
                             required_headers: req_headers.clone(),
                         }
                     })
@@ -4765,6 +5512,7 @@ impl MediaFetcher {
                     } else {
                         acodec.to_string()
                     }),
+                    is_capped_fallback: false,
                     required_headers: req_headers,
                 };
 
@@ -4865,6 +5613,7 @@ struct SniffedYouTubeContext {
     cookie: Option<String>,
     user_agent: Option<String>,
     hls_manifest_url: Option<String>,
+    player_js_url: Option<String>,
     max_duration_secs: u64,
     progressive: Vec<MediaStreamFormat>,
     adaptive_video: Vec<MediaStreamFormat>,
@@ -4952,6 +5701,7 @@ fn extract_sniffed_youtube_context(
     let mut cookie: Option<String> = None;
     let mut user_agent: Option<String> = None;
     let mut hls_manifest_url: Option<String> = None;
+    let mut player_js_url: Option<String> = None;
     let mut max_duration_secs: u64 = 0;
 
     let mut inputs: Vec<SniffedMediaInput> = Vec::with_capacity(sniffed_entries.len());
@@ -5054,6 +5804,14 @@ fn extract_sniffed_youtube_context(
                         None
                     }
                 });
+        }
+        if player_js_url.is_none() {
+            player_js_url = input
+                .player_js_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(ToString::to_string);
         }
         inputs.push(input);
     }
@@ -5241,6 +5999,7 @@ fn extract_sniffed_youtube_context(
             is_hls: false,
             protocol: DownloadProtocol::YouTube,
             codec,
+            is_capped_fallback: false,
             required_headers: req_headers,
         };
 
@@ -5299,6 +6058,7 @@ fn extract_sniffed_youtube_context(
         cookie,
         user_agent,
         hls_manifest_url,
+        player_js_url,
         max_duration_secs: max_duration_secs.max(duration_secs),
         progressive,
         adaptive_video,
@@ -5310,38 +6070,41 @@ fn merge_webview_session(
     existing: &mut WebViewYouTubeSession,
     incoming: &WebViewYouTubeSession,
 ) {
-    if incoming.title.is_some() {
+    if incoming.title.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.title = incoming.title.clone();
     }
-    if incoming.author.is_some() {
+    if incoming.author.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.author = incoming.author.clone();
     }
     if incoming.duration_secs > existing.duration_secs {
         existing.duration_secs = incoming.duration_secs;
     }
-    if incoming.thumbnail_url.is_some() {
+    if incoming.thumbnail_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.thumbnail_url = incoming.thumbnail_url.clone();
     }
-    if incoming.pot.is_some() {
+    if incoming.pot.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.pot = incoming.pot.clone();
     }
-    if incoming.cookie.is_some() {
+    if incoming.cookie.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.cookie = incoming.cookie.clone();
     }
-    if incoming.user_agent.is_some() {
+    if incoming.user_agent.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.user_agent = incoming.user_agent.clone();
     }
-    if incoming.visitor_data.is_some() {
+    if incoming.visitor_data.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.visitor_data = incoming.visitor_data.clone();
     }
     if let Some(valid_sts) = sanitize_youtube_sts(incoming.sts) {
         existing.sts = Some(valid_sts);
     }
-    if incoming.client_version.is_some() {
+    if incoming.client_version.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.client_version = incoming.client_version.clone();
     }
-    if incoming.hls_manifest_url.is_some() {
+    if incoming.hls_manifest_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         existing.hls_manifest_url = incoming.hls_manifest_url.clone();
+    }
+    if incoming.player_js_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        existing.player_js_url = incoming.player_js_url.clone();
     }
     if incoming.max_duration_secs > existing.max_duration_secs {
         existing.max_duration_secs = incoming.max_duration_secs;
@@ -5620,7 +6383,10 @@ fn build_innertube_stream_headers(
     stream_headers.insert("Accept".to_string(), "*/*".to_string());
     stream_headers.insert("Accept-Encoding".to_string(), "identity".to_string());
     if !profile.is_mobile {
-        if !profile.name.starts_with("TVHTML5") {
+        if profile.profile_id == "MWEB" {
+            stream_headers.insert("Origin".to_string(), "https://m.youtube.com".to_string());
+            stream_headers.insert("Referer".to_string(), "https://m.youtube.com/".to_string());
+        } else if !profile.name.starts_with("TVHTML5") {
             stream_headers.insert("Origin".to_string(), "https://www.youtube.com".to_string());
             stream_headers.insert("Referer".to_string(), "https://www.youtube.com/".to_string());
         }
@@ -6153,6 +6919,35 @@ fn validate_yt_id(candidate: &str) -> Option<String> {
     }
 }
 
+fn replace_query_param(url_str: &str, key: &str, new_val: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url_str.trim()) else {
+        return url_str.to_string();
+    };
+    let mut replaced = false;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if k.eq_ignore_ascii_case(key) {
+                replaced = true;
+                (k.into_owned(), new_val.to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+        if !replaced {
+            qp.append_pair(key, new_val);
+        }
+    }
+    parsed.to_string()
+}
+
 fn parse_innertube_format(
     item: &Value,
     is_progressive: bool,
@@ -6160,10 +6955,20 @@ fn parse_innertube_format(
     pot: Option<&str>,
 ) -> Option<MediaStreamFormat> {
     let raw_url = item.get("url").and_then(Value::as_str)?;
-    if raw_url.is_empty() {
+    parse_innertube_format_with_url(item, raw_url, is_progressive, stream_headers, pot)
+}
+
+fn parse_innertube_format_with_url(
+    item: &Value,
+    raw_url: &str,
+    is_progressive: bool,
+    stream_headers: &HashMap<String, String>,
+    pot: Option<&str>,
+) -> Option<MediaStreamFormat> {
+    if raw_url.trim().is_empty() {
         return None;
     }
-    let url = append_pot_if_missing(raw_url, pot);
+    let url = append_pot_if_missing(raw_url.trim(), pot);
 
     let raw_mime = item
         .get("mimeType")
@@ -6286,6 +7091,7 @@ fn parse_innertube_format(
         is_hls: false,
         protocol: DownloadProtocol::YouTube,
         codec,
+        is_capped_fallback: false,
         required_headers: clean_headers,
     })
 }

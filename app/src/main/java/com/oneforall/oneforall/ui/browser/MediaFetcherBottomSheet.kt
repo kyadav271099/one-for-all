@@ -65,21 +65,26 @@ fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String {
   return ".$ext"
 }
 
+fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): String {
+  val safeBase =
+    title.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
+  val safeQuality =
+    format?.qualityLabel?.replace(INVALID_FILENAME_CHARS, "_")?.trim()?.take(24).orEmpty()
+  return if (safeQuality.isNotEmpty() && !safeBase.endsWith("_$safeQuality", ignoreCase = true)) {
+    "${safeBase}_$safeQuality"
+  } else {
+    safeBase
+  }
+}
+
 /**
  * Builds a clean suggested filename from the extracted page title and stream format while
  * leaving all protocol, URL, and header routing strictly to Rust's [MediaStreamFormatDto].
  */
 fun buildSuggestedMediaFilename(title: String, format: MediaStreamFormatDto): String {
   val lockedExt = resolveLockedExtensionForFormat(format)
-  val safeBase =
-    title.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
-  val safeQuality =
-    format.qualityLabel.replace(INVALID_FILENAME_CHARS, "_").trim().take(24)
-  return if (safeQuality.isNotEmpty()) {
-    "${safeBase}_${safeQuality}$lockedExt"
-  } else {
-    "$safeBase$lockedExt"
-  }
+  val baseWithQuality = buildDefaultMediaBaseName(title, format)
+  return "$baseWithQuality$lockedExt"
 }
 
 private fun formatIdentityKey(format: MediaStreamFormatDto): String =
@@ -140,15 +145,21 @@ fun MediaFetcherBottomSheet(
         ?: allFormats.firstOrNull()
     }
 
+  var userEditedName by remember(mediaResult?.videoId, mediaTitle) { mutableStateOf(false) }
   var editableBaseName by remember(mediaResult?.videoId, mediaTitle) {
-    mutableStateOf(
-      mediaTitle.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
-    )
+    mutableStateOf(buildDefaultMediaBaseName(mediaTitle, allFormats.firstOrNull()))
   }
 
   LaunchedEffect(allFormats) {
     if (selectedFormatKey == null || allFormats.none { formatIdentityKey(it) == selectedFormatKey }) {
       selectedFormatKey = allFormats.firstOrNull()?.let(::formatIdentityKey)
+    }
+  }
+
+  LaunchedEffect(selectedFormat, userEditedName) {
+    val fmt = selectedFormat ?: return@LaunchedEffect
+    if (!userEditedName) {
+      editableBaseName = buildDefaultMediaBaseName(mediaTitle, fmt)
     }
   }
 
@@ -159,9 +170,12 @@ fun MediaFetcherBottomSheet(
 
   fun dispatchFormatDownload(format: MediaStreamFormatDto) {
     val fmtExt = resolveLockedExtensionForFormat(format)
-    val cleanBase = editableBaseName.trim().ifEmpty {
-      mediaTitle.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
-    }
+    val cleanBase =
+      if (userEditedName) {
+        editableBaseName.trim().ifEmpty { buildDefaultMediaBaseName(mediaTitle, format) }
+      } else {
+        buildDefaultMediaBaseName(mediaTitle, format)
+      }
     val finalName = Formatters.combineFilenameWithLockedExtension(cleanBase, fmtExt)
     onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
     onDismiss()
@@ -240,7 +254,10 @@ fun MediaFetcherBottomSheet(
         // updates automatically when switching between MP4 / WebM / M4A / Opus formats.
         OutlinedTextField(
           value = editableBaseName,
-          onValueChange = { editableBaseName = it },
+          onValueChange = {
+            editableBaseName = it
+            userEditedName = true
+          },
           label = { Text(stringResource(R.string.field_filename_label)) },
           singleLine = true,
           suffix = {
@@ -455,6 +472,19 @@ private fun MediaFormatRow(
                 text = stringResource(R.string.media_fetcher_mux_badge),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+              )
+            }
+          }
+          if (format.isCappedFallback) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.errorContainer,
+            ) {
+              Text(
+                text = stringResource(R.string.media_fetcher_capped_fallback_badge),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
               )
             }

@@ -25,6 +25,8 @@
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
+    public static java.lang.String decipherYouTubeUrlsFromNative(java.lang.String, java.lang.String);
+    public static boolean requestYouTubeWebViewSessionFromNative(java.lang.String);
 }
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
@@ -39,6 +41,14 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$BrowserJsBridge {
+    public void onUrlChanged(java.lang.String);
+    public void onVisitorData(java.lang.String);
+    public void onYouTubeSessionCaptured(java.lang.String);
+    public void onYouTubeSession(java.lang.String);
+    public void onMediaSniffed(java.lang.String, java.lang.String);
+    public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
+}
+-keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.bridge.YouTubeWebViewBridge$OffscreenSessionJsBridge {
     public void onUrlChanged(java.lang.String);
     public void onVisitorData(java.lang.String);
     public void onYouTubeSessionCaptured(java.lang.String);
