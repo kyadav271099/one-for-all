@@ -170,19 +170,22 @@ pub fn build_multisocket_http1_client(
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(45))
+        .pool_idle_timeout(Duration::from_secs(60))
         .no_gzip()
         .no_brotli()
         .redirect(reqwest::redirect::Policy::limited(12));
 
     if let Some((socks_host, socks_port)) = orbot_proxy {
         // socks5h:// guarantees remote DNS resolution via Tor (zero DNS leaks + .onion support).
+        // Dedicated HTTP/1.1 pool (32 idle sockets) ensures all 16 parallel .onion workers keep
+        // independent TCP streams across work-stealing segments instead of collapsing onto one H2 stream.
         let proxy_uri = format!("socks5h://{socks_host}:{socks_port}");
         let proxy = Proxy::all(&proxy_uri)
             .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
         builder = builder
             .proxy(proxy)
-            .connect_timeout(Duration::from_secs(40));
+            .connect_timeout(Duration::from_secs(45))
+            .read_timeout(Duration::from_secs(60));
     } else {
         builder = builder.connect_timeout(Duration::from_secs(12));
     }
@@ -212,7 +215,8 @@ pub fn build_fresh_single_socket_client(
             .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
         builder = builder
             .proxy(proxy)
-            .connect_timeout(Duration::from_secs(40));
+            .connect_timeout(Duration::from_secs(45))
+            .read_timeout(Duration::from_secs(60));
     } else {
         builder = builder.connect_timeout(Duration::from_secs(12));
     }
@@ -233,7 +237,9 @@ fn build_orbot_socks5h_client(socks_host: &str, socks_port: u16) -> Result<Clien
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(120))
         .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(45))
+        .read_timeout(Duration::from_secs(60))
         .gzip(true)
         .brotli(true)
         .redirect(reqwest::redirect::Policy::limited(12))

@@ -324,6 +324,10 @@ data class EnqueueDownloadRequestDto(
   @SerialName("known_supports_range") val knownSupportsRange: Boolean? = null,
   val etag: String? = null,
   @SerialName("last_modified") val lastModified: String? = null,
+  @SerialName("yt_video_format_id") val ytVideoFormatId: String? = null,
+  @SerialName("yt_audio_format_id") val ytAudioFormatId: String? = null,
+  @SerialName("yt_webpage_url") val ytWebpageUrl: String? = null,
+  @SerialName("http_headers_json") val httpHeadersJson: String? = null,
 )
 
 @Keep
@@ -352,19 +356,25 @@ data class CosmeticPayloadDto(
 @Serializable
 data class MediaStreamFormatDto(
   val itag: Int? = null,
+  @SerialName("video_format_id") val videoFormatId: String? = null,
+  @SerialName("audio_format_id") val audioFormatId: String? = null,
   val url: String = "",
+  @SerialName("video_url") val videoUrl: String? = null,
   @SerialName("audio_url") val audioUrl: String? = null,
   @SerialName("paired_audio_url") val pairedAudioUrl: String? = null,
   @SerialName("paired_audio_mime") val pairedAudioMime: String? = null,
   @SerialName("paired_audio_bytes") val pairedAudioBytes: Long = 0L,
   @SerialName("mime_type") val mimeType: String = "",
   val container: String = "",
+  @SerialName("container_ext") val containerExt: String = "",
+  val extension: String = "",
   @SerialName("quality_label") val qualityLabel: String = "",
   val width: Int? = null,
   val height: Int? = null,
   val fps: Int? = null,
   @SerialName("bitrate_bps") val bitrateBps: Long = 0L,
   @SerialName("content_length_bytes") val contentLengthBytes: Long = 0L,
+  @SerialName("total_bytes") val totalBytes: Long = 0L,
   @SerialName("size_mb") val sizeMb: Double = 0.0,
   @SerialName("is_progressive") val isProgressive: Boolean = false,
   @SerialName("has_video") val hasVideo: Boolean = false,
@@ -374,6 +384,8 @@ data class MediaStreamFormatDto(
   val protocol: String = "http",
   val codec: String? = null,
   @SerialName("required_headers") val requiredHeaders: Map<String, String> = emptyMap(),
+  @SerialName("http_headers_json") val httpHeadersJson: String = "",
+  @SerialName("webpage_url") val webpageUrl: String? = null,
   @SerialName("is_capped_fallback") val isCappedFallback: Boolean = false,
 )
 
@@ -388,12 +400,22 @@ data class MediaFetchResultDto(
   val author: String? = null,
   @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
   @SerialName("duration_secs") val durationSecs: Long = 0L,
+  val extension: String = "",
+  @SerialName("total_bytes") val totalBytes: Long = 0L,
   @SerialName("progressive_streams") val progressiveStreams: List<MediaStreamFormatDto> = emptyList(),
   @SerialName("adaptive_video_streams")
   val adaptiveVideoStreams: List<MediaStreamFormatDto> = emptyList(),
   @SerialName("adaptive_audio_streams")
   val adaptiveAudioStreams: List<MediaStreamFormatDto> = emptyList(),
   val error: String? = null,
+)
+
+@Keep
+@Immutable
+@Serializable
+data class FileBadgeClassificationDto(
+  val extension: String = "",
+  @SerialName("is_downloadable") val isDownloadable: Boolean = false,
 )
 
 @Keep

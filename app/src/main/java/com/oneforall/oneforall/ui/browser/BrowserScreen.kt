@@ -11,6 +11,7 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -70,14 +71,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -97,8 +104,8 @@ import kotlinx.coroutines.launch
 /**
  * On-demand Private Browser screen powered by Chromium Blink + V8 System WebView,
  * Brave `adblock-rust` per-site filtering, Orbot `.onion` proxy override, SPA real-time
- * address bar updates, scroll-at-top Pull-to-Refresh, swipe-to-remove tabs, and an
- * instant bottom-right circular Video/Audio Fetcher FAB.
+ * address bar updates, scroll-at-top Pull-to-Refresh, swipe-to-remove tabs, and automatic
+ * YouTube quality detection via Rust + embedded `yt-dlp` (`QuickJS`).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,14 +122,16 @@ fun BrowserScreen(
   val coroutineScope = rememberCoroutineScope()
 
   val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val browserYouTubeState by viewModel.browserYouTubeState.collectAsStateWithLifecycle()
+  val fabBadgeState by viewModel.browserFabBadgeState.collectAsStateWithLifecycle()
   val tabManager = remember { viewModel.getOrCreateBrowserTabManager() }
   val tabsState by tabManager.state.collectAsStateWithLifecycle()
   val activeTab = tabsState.activeTab
 
   var showTabSwitcher by remember { mutableStateOf(false) }
   var showMediaSheet by remember { mutableStateOf(false) }
-  var mediaResult by remember { mutableStateOf<MediaFetchResultDto?>(null) }
-  var isFetchingMedia by remember { mutableStateOf(false) }
+  var genericMediaResult by remember { mutableStateOf<MediaFetchResultDto?>(null) }
+  var isFetchingGenericMedia by remember { mutableStateOf(false) }
   var isPullRefreshing by remember { mutableStateOf(false) }
 
   // File upload callback bridge (`WebChromeClient.onShowFileChooser`)
@@ -218,12 +227,25 @@ fun BrowserScreen(
     }
   }
 
-  // Real-time Address Bar synced with active tab URL (redirects, history API, SPA mutations)
-  var addressInput by remember { mutableStateOf("") }
-  var isAddressFocused by remember { mutableStateOf(false) }
-  LaunchedEffect(activeTab?.id, activeTab?.url, isAddressFocused) {
-    if (!isAddressFocused) {
-      addressInput = activeTab?.url.orEmpty()
+  // Chrome / Brave Select-All-On-Focus Address Bar synced with active tab URL
+  val activeTabUrl = activeTab?.url.orEmpty()
+  var addressFieldValue by remember {
+    mutableStateOf(TextFieldValue(text = activeTabUrl))
+  }
+  var isAddressBarFocused by remember { mutableStateOf(false) }
+  var pendingSelectAllOnTapUp by remember { mutableStateOf(false) }
+  val addressFocusRequester = remember { FocusRequester() }
+
+  LaunchedEffect(activeTab?.id, activeTabUrl, isAddressBarFocused) {
+    if (!isAddressBarFocused && activeTabUrl != addressFieldValue.text) {
+      addressFieldValue = TextFieldValue(text = activeTabUrl, selection = TextRange.Zero)
+    }
+  }
+
+  LaunchedEffect(pendingSelectAllOnTapUp) {
+    if (pendingSelectAllOnTapUp) {
+      delay(180L)
+      pendingSelectAllOnTapUp = false
     }
   }
 
@@ -235,189 +257,87 @@ fun BrowserScreen(
     }
   }
 
-  // Auto background media format pre-fetcher watching logical page/video changes,
-  // sniffed media entries, and YouTube WebView player session revisions.
   val currentTabId = activeTab?.id
   val currentUrl = activeTab?.url.orEmpty()
   val currentYtVideoId = remember(currentUrl) { BrowserTabManager.extractYouTubeVideoId(currentUrl) }
-  val currentLogicalPageKey =
-    remember(currentUrl, currentYtVideoId) {
-      currentYtVideoId?.let { "yt:$it" } ?: currentUrl.substringBefore('#')
-    }
+  val isYouTubeVideoPage = currentYtVideoId != null && activeTab?.isHomePage != true
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
   val sniffedRevision = activeTab?.sniffedRevision ?: 0
-  val ytSessionRevision = activeTab?.ytSessionRevision ?: 0
-  val ytHasPot = activeTab?.ytHasPot == true
-  var activeFetchJob by remember { mutableStateOf<Job?>(null) }
-  var inFlightFetchKey by remember { mutableStateOf<String?>(null) }
-  var lastCompletedFetchKey by remember { mutableStateOf<String?>(null) }
-  var lastFetchedYtVideoId by remember { mutableStateOf<String?>(null) }
-  var lastFetchedYtSessionRev by remember { mutableStateOf(-1) }
-  var lastFetchedYtHasPot by remember { mutableStateOf(false) }
+  var genericFetchJob by remember { mutableStateOf<Job?>(null) }
 
-  // Immediately wipe stale qualities and abort in-flight Rust fetches on SPA video switches
-  LaunchedEffect(currentTabId, currentLogicalPageKey) {
-    activeFetchJob?.cancel()
-    activeFetchJob = null
-    currentTabId?.let { viewModel.cancelActiveMediaFetch(it) }
-    inFlightFetchKey = null
-    lastCompletedFetchKey = null
-    lastFetchedYtVideoId = null
-    lastFetchedYtSessionRev = -1
-    lastFetchedYtHasPot = false
-    mediaResult = null
-    isFetchingMedia = false
+  // Clear generic non-YouTube sniffed results when navigating to a new page
+  LaunchedEffect(currentTabId, currentUrl.substringBefore('#')) {
+    genericFetchJob?.cancel()
+    genericFetchJob = null
+    genericMediaResult = null
+    isFetchingGenericMedia = false
   }
 
-  fun computeFetchKey(
-    tabId: String,
-    logicalKey: String,
-    sessionRev: Int,
-    hasPot: Boolean,
-    isYouTubeVideo: Boolean,
-    sniffed: List<com.oneforall.oneforall.nativebridge.SniffedMediaInputDto>,
-  ): String {
-    if (isYouTubeVideo) {
-      // Key YouTube fetches by logical video + WebView session revision + latest token/cookie state
-      // so incremental googlevideo playback chunk URLs do not re-trigger duplicate InnerTube fetches,
-      // while a Play Integrity pot= transition (false -> true) always yields a fresh key.
-      val latestPot = sniffed.firstNotNullOfOrNull { it.pot?.takeIf(String::isNotBlank) }.orEmpty()
-      val latestVisitor =
-        sniffed.firstNotNullOfOrNull { it.visitorData?.takeIf(String::isNotBlank) }.orEmpty()
-      val latestSts = sniffed.firstNotNullOfOrNull { it.sts } ?: 0L
-      return "$tabId|$logicalKey|yt:$sessionRev|hasPot:$hasPot|pot:$latestPot|vd:$latestVisitor|sts:$latestSts"
-    }
-    val sniffedSignature =
-      sniffed
-        .map {
-          "${it.url}|${it.pot.orEmpty()}|${it.visitorData.orEmpty()}|${it.cookie?.hashCode() ?: 0}"
-        }
-        .sorted()
-        .joinToString(";")
-    return "$tabId|$logicalKey|yt:$sessionRev|$sniffedSignature"
-  }
-
-  fun requestMediaFetch(force: Boolean = false) {
+  fun requestGenericMediaFetch(force: Boolean = false) {
     val tabId = currentTabId ?: return
-    val url = currentUrl
-    val logicalKey = currentLogicalPageKey
-    val ytVideoId = currentYtVideoId
-    val liveTab = tabManager.state.value.activeTab
-    val sessionRev = liveTab?.ytSessionRevision ?: ytSessionRevision
-    val hasPotNow = liveTab?.ytHasPot ?: ytHasPot
-    if (url.isBlank() || activeTab?.isHomePage == true) {
-      activeFetchJob?.cancel()
-      activeFetchJob = null
-      inFlightFetchKey = null
-      lastCompletedFetchKey = null
-      lastFetchedYtVideoId = null
-      lastFetchedYtSessionRev = -1
-      lastFetchedYtHasPot = false
-      mediaResult = null
-      isFetchingMedia = false
-      return
-    }
-    // Never probe YouTube search (/results) or home feed pages as downloadable videos
-    if (!force && BrowserTabManager.isYouTubeUrl(url) && ytVideoId == null) {
-      mediaResult = null
-      return
-    }
+    if (currentUrl.isBlank() || activeTab?.isHomePage == true || isYouTubeVideoPage) return
     val sniffed = tabManager.getSniffedEntries(tabId)
-    if (!force && !BrowserTabManager.isMediaCandidatePage(url) && sniffed.isEmpty()) {
-      mediaResult = null
-      return
-    }
+    if (!force && sniffed.isEmpty()) return
 
-    val upgradedToPot = ytVideoId != null && hasPotNow && !lastFetchedYtHasPot
-    val effectiveForce = force || upgradedToPot
-    val fetchKey = computeFetchKey(tabId, logicalKey, sessionRev, hasPotNow, ytVideoId != null, sniffed)
-
-    // Never fire a redundant concurrent probe for the exact same logical page + session state
-    if (!effectiveForce && inFlightFetchKey == fetchKey && activeFetchJob?.isActive == true) {
-      return
-    }
-    // Skip redundant re-fetch when a fresh result for this exact key already exists
-    if (!effectiveForce && lastCompletedFetchKey == fetchKey && mediaResult != null) {
-      return
-    }
-    // On YouTube, if we already have verified qualities for this video & session revision
-    // (and did not just gain a Play Integrity poToken), ignore incremental sniffed-chunk ticks.
-    val existingQualityCount =
-      mediaResult?.let {
-        it.adaptiveVideoStreams.size + it.progressiveStreams.size + it.adaptiveAudioStreams.size
-      } ?: 0
-    if (
-      !effectiveForce &&
-        ytVideoId != null &&
-        lastFetchedYtVideoId == ytVideoId &&
-        lastFetchedYtSessionRev == sessionRev &&
-        existingQualityCount >= 3
-    ) {
-      return
-    }
-
-    activeFetchJob?.cancel()
-    inFlightFetchKey = fetchKey
-    isFetchingMedia = true
-    activeFetchJob =
+    genericFetchJob?.cancel()
+    isFetchingGenericMedia = true
+    genericFetchJob =
       coroutineScope.launch {
         try {
-          val fetched = viewModel.fetchMediaFormats(url, sniffed)
-          val activeUrl = tabManager.state.value.activeTab?.url.orEmpty()
-          if (BrowserTabManager.isSameLogicalPage(activeUrl, url)) {
-            mediaResult = fetched
-            lastCompletedFetchKey = fetchKey
-            if (ytVideoId != null) {
-              lastFetchedYtVideoId = ytVideoId
-              lastFetchedYtSessionRev = sessionRev
-              lastFetchedYtHasPot = hasPotNow
+          val fetched = viewModel.fetchMediaFormats(currentUrl, sniffed)
+          val liveUrl = tabManager.state.value.activeTab?.url.orEmpty()
+          if (BrowserTabManager.isSameLogicalPage(liveUrl, currentUrl)) {
+            genericMediaResult = fetched
+            if (fetched != null) {
+              viewModel.updateFabBadgeFromMediaResult(tabId, currentUrl, fetched)
             }
           }
         } finally {
-          if (inFlightFetchKey == fetchKey) {
-            inFlightFetchKey = null
-            isFetchingMedia = false
-          }
+          isFetchingGenericMedia = false
         }
       }
   }
 
-  LaunchedEffect(currentTabId, currentLogicalPageKey, sniffedCount, sniffedRevision, ytSessionRevision, ytHasPot) {
-    if (currentUrl.isBlank() || activeTab?.isHomePage == true) {
-      activeFetchJob?.cancel()
-      activeFetchJob = null
-      inFlightFetchKey = null
-      lastCompletedFetchKey = null
-      lastFetchedYtVideoId = null
-      lastFetchedYtSessionRev = -1
-      lastFetchedYtHasPot = false
-      mediaResult = null
-      isFetchingMedia = false
-      return@LaunchedEffect
-    }
-    if (BrowserTabManager.isYouTubeUrl(currentUrl) && currentYtVideoId == null) {
-      mediaResult = null
-      return@LaunchedEffect
-    }
-    val tabId = currentTabId ?: return@LaunchedEffect
-    val sniffed = tabManager.getSniffedEntries(tabId)
-    if (BrowserTabManager.isMediaCandidatePage(currentUrl) || sniffed.isNotEmpty() || ytSessionRevision > 0) {
-      val upgradedToPot = currentYtVideoId != null && ytHasPot && !lastFetchedYtHasPot
-      // On YouTube, wait slightly longer than BrowserTabManager's 400ms session debounce before
-      // triggering the fallback fetch; if Play Integrity pot= just arrived, refresh promptly.
-      val debounceMs =
-        when {
-          upgradedToPot -> 80L
-          currentYtVideoId != null && ytSessionRevision == 0 -> 520L
-          currentYtVideoId != null -> 120L
-          else -> 250L
-        }
-      delay(debounceMs)
-      requestMediaFetch(force = upgradedToPot)
-    } else {
-      mediaResult = null
+  // Auto-probe generic non-YouTube HLS/MP4 sniffed streams
+  LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
+    if (isYouTubeVideoPage || currentUrl.isBlank() || activeTab?.isHomePage == true) return@LaunchedEffect
+    if (sniffedCount > 0) {
+      delay(250L)
+      requestGenericMediaFetch(force = false)
     }
   }
+
+  val activeMediaResult: MediaFetchResultDto? =
+    if (isYouTubeVideoPage) {
+      browserYouTubeState.takeIf { it.videoId == currentYtVideoId }?.mediaResult
+    } else {
+      genericMediaResult
+    }
+
+  val isDetectingActiveMedia: Boolean =
+    if (isYouTubeVideoPage) {
+      browserYouTubeState.videoId == currentYtVideoId && browserYouTubeState.isDetecting
+    } else {
+      isFetchingGenericMedia
+    }
+
+  val totalDetectedQualities =
+    remember(activeMediaResult) {
+      val r = activeMediaResult ?: return@remember 0
+      r.adaptiveVideoStreams.size + r.progressiveStreams.size + r.adaptiveAudioStreams.size
+    }
+
+  val activeBadge =
+    fabBadgeState.takeIf { badge ->
+      activeTab != null &&
+        !activeTab.isHomePage &&
+        (badge.tabId == null || badge.tabId == currentTabId) &&
+        (badge.pageUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(badge.pageUrl, currentUrl))
+    }
+  val detectedFileExtension = activeBadge?.detectedFileExtension?.takeIf { it.isNotBlank() }
+  val detectedFileSizeText = activeBadge?.detectedFileSizeText?.takeIf { it.isNotBlank() }
+  val hasDetectedDownload =
+    totalDetectedQualities > 0 || detectedFileExtension != null || detectedFileSizeText != null
 
   val exitBrowser: () -> Unit = {
     tabManager.pauseAll()
@@ -441,12 +361,6 @@ fun BrowserScreen(
     remember(currentUrl, snapshot.settings.favorites) {
       currentUrl.isNotBlank() &&
         snapshot.settings.favorites.any { it.url.equals(currentUrl, ignoreCase = true) }
-    }
-
-  val totalDetectedQualities =
-    remember(mediaResult) {
-      val r = mediaResult ?: return@remember 0
-      r.adaptiveVideoStreams.size + r.progressiveStreams.size + r.adaptiveAudioStreams.size
     }
 
   Column(modifier = modifier.fillMaxSize()) {
@@ -473,11 +387,17 @@ fun BrowserScreen(
           )
         }
 
-        // Real-time Address Bar Pill
+        // Chrome / Brave Select-All Address Bar Pill
         Surface(
           shape = CircleShape,
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
-          modifier = Modifier.weight(1f).height(36.dp),
+          modifier =
+            Modifier.weight(1f)
+              .height(36.dp)
+              .clip(CircleShape)
+              .clickable(enabled = !isAddressBarFocused) {
+                addressFocusRequester.requestFocus()
+              },
         ) {
           Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
@@ -497,7 +417,7 @@ fun BrowserScreen(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-              if (addressInput.isEmpty()) {
+              if (addressFieldValue.text.isEmpty()) {
                 Text(
                   text = stringResource(R.string.browser_url_hint),
                   style = MaterialTheme.typography.bodySmall,
@@ -507,36 +427,71 @@ fun BrowserScreen(
                 )
               }
               BasicTextField(
-                value = addressInput,
-                onValueChange = { addressInput = it },
+                value = addressFieldValue,
+                onValueChange = { incoming ->
+                  if (pendingSelectAllOnTapUp && incoming.text == addressFieldValue.text) {
+                    pendingSelectAllOnTapUp = false
+                    addressFieldValue =
+                      incoming.copy(selection = TextRange(0, incoming.text.length))
+                  } else {
+                    pendingSelectAllOnTapUp = false
+                    addressFieldValue = incoming
+                  }
+                },
                 singleLine = true,
                 textStyle =
                   MaterialTheme.typography.bodySmall.copy(
                     color = MaterialTheme.colorScheme.onSurface
                   ),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardOptions =
+                  KeyboardOptions(
+                    imeAction = ImeAction.Go,
+                    keyboardType = KeyboardType.Uri,
+                  ),
                 keyboardActions =
                   KeyboardActions(
                     onGo = {
                       focusManager.clearFocus()
-                      tabManager.loadUrlOrSearch(addressInput)
+                      tabManager.loadUrlOrSearch(addressFieldValue.text)
                     }
                   ),
                 modifier =
                   Modifier.fillMaxWidth()
-                    .onFocusChanged { isAddressFocused = it.isFocused }
+                    .focusRequester(addressFocusRequester)
+                    .onFocusChanged { focusState ->
+                      if (focusState.isFocused && !isAddressBarFocused) {
+                        isAddressBarFocused = true
+                        pendingSelectAllOnTapUp = true
+                        addressFieldValue =
+                          TextFieldValue(
+                            text = activeTabUrl,
+                            selection = TextRange(0, activeTabUrl.length),
+                          )
+                      } else if (!focusState.isFocused && isAddressBarFocused) {
+                        isAddressBarFocused = false
+                        pendingSelectAllOnTapUp = false
+                        addressFieldValue =
+                          TextFieldValue(
+                            text = activeTabUrl,
+                            selection = TextRange.Zero,
+                          )
+                      }
+                    }
                     .testTag("browser_address_bar_input"),
               )
             }
-            if (isAddressFocused && addressInput.isNotEmpty()) {
+            if (isAddressBarFocused && addressFieldValue.text.isNotEmpty()) {
               IconButton(
-                onClick = { addressInput = "" },
-                modifier = Modifier.size(28.dp),
+                onClick = {
+                  pendingSelectAllOnTapUp = false
+                  addressFieldValue = TextFieldValue(text = "", selection = TextRange.Zero)
+                },
+                modifier = Modifier.size(28.dp).testTag("browser_address_bar_clear_button"),
               ) {
                 Icon(
                   imageVector = Icons.Filled.Close,
-                  contentDescription = stringResource(R.string.action_close),
+                  contentDescription = stringResource(R.string.action_clear),
                   modifier = Modifier.size(14.dp),
                 )
               }
@@ -670,71 +625,136 @@ fun BrowserScreen(
         }
       }
 
-      // 3. Instant Bottom-Right Circular Video/Audio Fetcher FAB
+      // 3. Instant Bottom-Right Download FAB with Paired File Format Card (.mkv/.mp4/.jpg/.zip) + Size Card (MB/GB)
       if (activeTab != null && !activeTab.isHomePage) {
-        FloatingActionButton(
-          onClick = {
-            showMediaSheet = true
-            tabManager.rescanActiveYouTubeStreams()
-            val tabId = currentTabId
-            val liveTab = tabManager.state.value.activeTab
-            val latestSessionRev = liveTab?.ytSessionRevision ?: ytSessionRevision
-            val latestHasPot = liveTab?.ytHasPot ?: ytHasPot
-            val latestKey =
-              if (tabId != null && currentUrl.isNotBlank()) {
-                computeFetchKey(
-                  tabId = tabId,
-                  logicalKey = currentLogicalPageKey,
-                  sessionRev = latestSessionRev,
-                  hasPot = latestHasPot,
-                  isYouTubeVideo = currentYtVideoId != null,
-                  sniffed = tabManager.getSniffedEntries(tabId),
-                )
-              } else {
-                null
-              }
-            val hasFresherSniffedEntries =
-              latestKey != null && latestKey != lastCompletedFetchKey && latestKey != inFlightFetchKey
-            val needsYouTubeRefresh =
-              currentYtVideoId != null &&
-                (mediaResult?.videoId != currentYtVideoId ||
-                  totalDetectedQualities <= 1 ||
-                  (latestHasPot && !lastFetchedYtHasPot))
-            if (mediaResult == null || needsYouTubeRefresh || hasFresherSniffedEntries) {
-              requestMediaFetch(force = true)
+        val openDownloadSheet: () -> Unit = {
+          showMediaSheet = true
+          if (isYouTubeVideoPage) {
+            // Instant zero-re-fetch open if cached; only trigger fetch if idle & missing result
+            if (activeMediaResult == null && !isDetectingActiveMedia && currentYtVideoId != null) {
+              viewModel.onBrowserYouTubeUrlChanged(
+                youtubeUrl = "https://www.youtube.com/watch?v=$currentYtVideoId",
+                videoId = currentYtVideoId,
+                forceRefresh = true,
+              )
             }
-          },
-          shape = CircleShape,
-          containerColor =
-            if (totalDetectedQualities > 0) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.secondaryContainer,
-          contentColor =
-            if (totalDetectedQualities > 0) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onSecondaryContainer,
-          modifier =
-            Modifier.align(Alignment.BottomEnd)
-              .padding(16.dp)
-              .size(56.dp)
-              .testTag("browser_media_fetcher_fab"),
+          } else if (
+            genericMediaResult == null &&
+              !isFetchingGenericMedia &&
+              activeBadge?.directProbeResult?.ok != true
+          ) {
+            requestGenericMediaFetch(force = true)
+          }
+        }
+
+        val showBadgeCluster = detectedFileSizeText != null || detectedFileExtension != null
+        val isProbingAny = isDetectingActiveMedia || activeBadge?.isProbingDirectFile == true
+
+        Row(
+          modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (isFetchingMedia) {
-            CircularProgressIndicator(
-              strokeWidth = 2.5.dp,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.size(22.dp),
-            )
-          } else {
-            BadgedBox(
-              badge = {
-                if (totalDetectedQualities > 0) {
-                  Badge { Text("$totalDetectedQualities") }
+          AnimatedVisibility(visible = showBadgeCluster) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.testTag("browser_fab_badge_cluster"),
+            ) {
+              if (!detectedFileExtension.isNullOrBlank()) {
+                Surface(
+                  onClick = openDownloadSheet,
+                  shape = RoundedCornerShape(10.dp),
+                  color = MaterialTheme.colorScheme.tertiaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  tonalElevation = 3.dp,
+                  shadowElevation = 2.dp,
+                  modifier = Modifier.testTag("browser_fab_format_card"),
+                ) {
+                  Text(
+                    text = detectedFileExtension,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  )
                 }
               }
+
+              if (!detectedFileSizeText.isNullOrBlank()) {
+                Surface(
+                  onClick = openDownloadSheet,
+                  shape = RoundedCornerShape(10.dp),
+                  color = MaterialTheme.colorScheme.secondaryContainer,
+                  contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  tonalElevation = 3.dp,
+                  shadowElevation = 2.dp,
+                  modifier = Modifier.testTag("browser_fab_size_card"),
+                ) {
+                  Text(
+                    text = detectedFileSizeText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  )
+                }
+              }
+            }
+          }
+
+          AnimatedVisibility(visible = isProbingAny && !showBadgeCluster && totalDetectedQualities == 0) {
+            Surface(
+              shape = CircleShape,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+              tonalElevation = 2.dp,
+              modifier = Modifier.testTag("browser_detecting_qualities_pill"),
             ) {
-              Icon(
-                imageVector = Icons.Filled.Download,
-                contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+              Text(
+                text = stringResource(R.string.media_fetcher_detecting_pill),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
               )
+            }
+          }
+
+          FloatingActionButton(
+            onClick = openDownloadSheet,
+            shape = CircleShape,
+            containerColor =
+              if (hasDetectedDownload) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.secondaryContainer,
+            contentColor =
+              if (hasDetectedDownload) MaterialTheme.colorScheme.onPrimary
+              else MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(56.dp).testTag("browser_media_fetcher_fab"),
+          ) {
+            if (isProbingAny && !hasDetectedDownload) {
+              CircularProgressIndicator(
+                strokeWidth = 2.5.dp,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(22.dp),
+              )
+            } else {
+              BadgedBox(
+                badge = {
+                  if (totalDetectedQualities > 0) {
+                    Badge { Text("$totalDetectedQualities") }
+                  }
+                }
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.Download,
+                  contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+                )
+              }
             }
           }
         }
@@ -873,18 +893,45 @@ fun BrowserScreen(
 
   if (showMediaSheet) {
     MediaFetcherBottomSheet(
-      mediaResult = mediaResult,
-      isLoading = isFetchingMedia,
+      mediaResult = activeMediaResult,
+      isLoading = isDetectingActiveMedia || activeBadge?.isProbingDirectFile == true,
       onDismiss = { showMediaSheet = false },
-      onRefresh = { requestMediaFetch(force = true) },
+      onRefresh = {
+        if (isYouTubeVideoPage && currentYtVideoId != null) {
+          viewModel.onBrowserYouTubeUrlChanged(
+            youtubeUrl = "https://www.youtube.com/watch?v=$currentYtVideoId",
+            videoId = currentYtVideoId,
+            forceRefresh = true,
+          )
+        } else {
+          requestGenericMediaFetch(force = true)
+        }
+      },
       onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
         onRequestNotificationPermission()
         viewModel.enqueueMediaDownload(
           format = fmt,
           suggestedFilename = suggestedFilename,
           maxConnections = snapshot.settings.defaultConnections,
-          videoId = mediaResult?.videoId,
+          videoId = activeMediaResult?.videoId ?: currentYtVideoId,
           originalExt = originalExt,
+        )
+      },
+      directFileProbe = activeBadge?.directProbeResult,
+      onFormatSelected = { fmt ->
+        viewModel.onBrowserMediaFormatSelected(currentTabId, currentUrl, fmt)
+      },
+      onDownloadDirectFile = { probe, finalName ->
+        onRequestNotificationPermission()
+        viewModel.enqueueDownload(
+          url = probe.resolvedUrl.ifBlank { currentUrl },
+          fileName = finalName,
+          maxConnections = snapshot.settings.defaultConnections,
+          customHeaders = activeBadge?.directDownloadHeaders.orEmpty(),
+          originalExt = probe.extension,
+          mimeType = probe.mimeType,
+          knownTotalBytes = probe.totalBytes.takeIf { it > 0L },
+          knownSupportsRange = probe.supportsRange,
         )
       },
     )

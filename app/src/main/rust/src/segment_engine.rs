@@ -25,10 +25,9 @@ use crate::integrity_engine::{
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::media_fetcher::{
-    append_pot_if_missing, detect_googlevideo_client, extract_youtube_video_id, is_googlevideo_url,
-    is_mobile_googlevideo_url, is_youtube_audio_stream_url, sanitize_youtube_stream_headers,
-    set_gvs_range_query, set_gvs_range_rn_query, strip_gvs_transient_params, MediaFetcher,
-    VerifyTier, YouTubeFallbackStream,
+    extract_gvs_itag, extract_youtube_video_id, is_googlevideo_url, is_sabr_or_youtube_hls_url,
+    is_youtube_audio_stream_url, sanitize_youtube_stream_headers, set_gvs_range_query,
+    set_gvs_range_rn_query, strip_gvs_transient_params, MediaFetcher,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, ChecksumAlgorithm, DownloadProtocol,
@@ -62,35 +61,90 @@ const ETA_NONE_SENTINEL: u64 = u64::MAX;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
-/// YouTube GVS tuning:
+/// YouTube dual-path tuning:
 /// - NEVER use un-ranged plain GET when `clen`/`total_bytes > 0` (YouTube throttles un-ranged
-///   plain GET to ~2x playback speed = 103s+ stalls!).
+///   plain GET to ~2x playback speed).
 /// - ALWAYS fetch explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks strictly under YouTube's
-///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), 8 MiB for video/*.
-/// - On `&spc=` audio or 403 on a 2 MiB audio chunk, test a 512 KiB fallback chunk before rotating.
-/// - Safe parallel acceleration (`conns=3`) on `c=ANDROID_VR` video streams (`>= 16 MiB`) with
-///   instant zero-loss graceful downgrade to `conns=1` sequential 8 MiB `&range=` on ANY HTTP 403.
+///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), 8 MiB for video/* (`conns=3`
+///   parallel on video >= 16 MiB with instant zero-loss graceful downgrade to `conns=1` on 403).
+/// - If direct Rust HTTP encounters HTTP 403/410 or the stream is HLS/SABR, seamlessly fall back
+///   to embedded `yt-dlp` (`run_ytdlp_track_download_from_native`) writing to exact staging path.
 /// - Non-YouTube HTTP/HTTPS downloads keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
 const GVS_PROBE_RANGE_END: u64 = 65_535;
-const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for FullRangeVerified audio/*
-const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback ONLY on &spc= / 403 audio
+const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
+const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
 const YT_VIDEO_CHUNK_BYTES: u64 = 8_388_608; // 8 MiB for video/* (strictly under 10 MiB GVS throttle)
-const YT_ANDROID_VR_PARALLEL_CONNS: u8 = 3;
-const YT_ANDROID_VR_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
-const YT_VIDEO_MAX_CONNECTIONS: u8 = 1;
+const YT_VIDEO_PARALLEL_CONNS: u8 = 3;
+const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
-/// Tor `.onion` hidden services route over 3-hop Onion circuits; capping parallel sockets at 4
-/// avoids circuit congestion and prevents 503/reset storms while still saturating Tor throughput.
-const TOR_ONION_MAX_CONNECTIONS: u8 = 4;
+/// Tor `.onion` hidden services support full 16 parallel HTTP/1.1 sockets over Orbot `socks5h://`
+/// whenever `supports_range == true` and `total_bytes >= MIN_PARALLEL_RANGE_BYTES` (256 KiB).
+const TOR_ONION_MAX_CONNECTIONS: u8 = 16;
+/// Minimum ranged file size (256 KiB) required to launch parallel multi-connection downloads.
+const MIN_PARALLEL_RANGE_BYTES: u64 = 262_144;
+/// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB uses all 16
+/// connections (and clearnet files >= 512 KiB can scale up to 32).
+const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
+/// Per-worker initial connect stagger for `.onion` URLs so Orbot's local SOCKS5 listener accepts
+/// all 16 handshakes cleanly without local socket backlog drops.
+const TOR_ONION_WORKER_STAGGER_MS: u64 = 60;
+/// Maximum per-worker transient Tor circuit retries before handing off the slice or failing.
+const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 5;
+/// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
+const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 16;
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
 const YT_HLS_MAX_CONNECTIONS: u8 = 4;
 
-/// Returns `true` when `url` is a YouTube `c=ANDROID_VR` video stream eligible for safe 3-way
-/// parallel 8 MiB `&range=` acceleration (with instant downgrade to `conns = 1` on any 403).
-pub fn is_android_vr_video_gvs_url(url: &str) -> bool {
-    is_googlevideo_url(url)
-        && !is_youtube_audio_stream_url(url)
-        && detect_googlevideo_client(url).as_deref() == Some("ANDROID_VR")
+/// Computes the effective parallel connection count for HTTP/HTTPS downloads (clearnet & `.onion`).
+/// - Ranged files >= 256 KiB (`262_144` bytes) run with the full requested connection count
+///   (up to `16` on `.onion`, up to `MAX_CONNECTIONS` on clearnet), never clamping `.onion` to 4.
+/// - Non-ranged files or files < 256 KiB use a single connection.
+pub fn resolve_effective_connections(
+    requested: u8,
+    total_bytes: u64,
+    supports_range: bool,
+    is_onion: bool,
+) -> u8 {
+    if !supports_range || total_bytes < MIN_PARALLEL_RANGE_BYTES {
+        return 1;
+    }
+    let protocol_cap = if is_onion {
+        TOR_ONION_MAX_CONNECTIONS
+    } else {
+        MAX_CONNECTIONS
+    };
+    let configured = requested.clamp(MIN_CONNECTIONS, protocol_cap);
+    let max_by_size = (total_bytes / MIN_INITIAL_SEGMENT_BYTES).max(1);
+    configured
+        .min(max_by_size.min(u64::from(protocol_cap)) as u8)
+        .max(1)
+}
+
+fn is_transient_tor_error(err: &EngineError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection reset")
+        || msg.contains("socks5")
+        || msg.contains("socks")
+        || msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("stalled")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("stream ended early")
+        || msg.contains("connection closed")
+        || msg.contains("transient http")
+        || msg.contains("502")
+        || msg.contains("503")
+        || msg.contains("504")
+        || msg.contains("429")
+        || msg.contains("408")
+        || msg.contains("error sending request")
+}
+
+/// Returns `true` when `url` is a YouTube video stream eligible for safe 3-way parallel 8 MiB
+/// `&range=` acceleration (with instant zero-loss downgrade to `conns = 1` on any HTTP 403).
+pub fn is_parallel_youtube_video_gvs_url(url: &str) -> bool {
+    is_googlevideo_url(url) && !is_youtube_audio_stream_url(url)
 }
 
 fn truncate_staging_file(path: &str) {
@@ -101,15 +155,12 @@ fn truncate_staging_file(path: &str) {
 
 /// Connection cap for YouTube `googlevideo.com` URLs:
 /// - `audio/*`: strictly `conns = 1`
-/// - `c=ANDROID_VR` video: `conns = 3` (parallel 8 MiB `&range=` with instant 403 downgrade to 1)
-/// - all other YouTube GVS clients: strictly `conns = 1`
+/// - `video/*`: `conns = 3` (parallel 8 MiB `&range=` with instant 403 downgrade to 1)
 pub fn gvs_connection_cap(url: &str) -> u8 {
     if is_youtube_audio_stream_url(url) {
         YT_AUDIO_MAX_CONNECTIONS
-    } else if is_android_vr_video_gvs_url(url) {
-        YT_ANDROID_VR_PARALLEL_CONNS
     } else {
-        YT_VIDEO_MAX_CONNECTIONS
+        YT_VIDEO_PARALLEL_CONNS
     }
 }
 
@@ -117,6 +168,7 @@ enum GvsFallbackOutcome {
     Completed,
     Cancelled,
     PromotedToHls,
+    FallbackToYtDlp,
 }
 
 enum GvsAttemptOutcome {
@@ -170,6 +222,9 @@ pub struct CreateTaskRequest {
     pub known_supports_range: Option<bool>,
     pub known_etag: Option<String>,
     pub known_last_modified: Option<String>,
+    pub yt_webpage_url: Option<String>,
+    pub yt_format_id: Option<String>,
+    pub is_audio_track: bool,
 }
 
 /// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
@@ -379,6 +434,9 @@ struct TaskState {
     probe_headers: RwLock<Option<ProbeIntegrityHeaders>>,
     integrity_engine: RwLock<Option<Arc<IntegrityEngine>>>,
     source_video_id: RwLock<Option<String>>,
+    yt_webpage_url: RwLock<Option<String>>,
+    yt_format_id: RwLock<Option<String>>,
+    is_audio_track: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
     /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
@@ -394,6 +452,7 @@ struct TaskState {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
     completion_waiters: Mutex<Vec<oneshot::Sender<Result<(), String>>>>,
+    onion_slice_handoffs: AtomicU32,
 }
 
 /// RAII guard guaranteeing `is_running`, speed, ETA, `started_at`, `cancel_tx`, and `abort_handle` are
@@ -427,6 +486,9 @@ impl TaskState {
         task: DownloadTask,
         hints: IntegrityHints,
         source_video_id: Option<String>,
+        yt_webpage_url: Option<String>,
+        yt_format_id: Option<String>,
+        is_audio_track: bool,
     ) -> Arc<Self> {
         let downloaded = task.downloaded_bytes;
         let total = task.total_bytes;
@@ -444,6 +506,9 @@ impl TaskState {
             probe_headers: RwLock::new(None),
             integrity_engine: RwLock::new(None),
             source_video_id: RwLock::new(source_video_id),
+            yt_webpage_url: RwLock::new(yt_webpage_url),
+            yt_format_id: RwLock::new(yt_format_id),
+            is_audio_track: AtomicBool::new(is_audio_track),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
@@ -457,6 +522,7 @@ impl TaskState {
             cancel_tx: Mutex::new(None),
             abort_handle: Mutex::new(None),
             completion_waiters: Mutex::new(Vec::new()),
+            onion_slice_handoffs: AtomicU32::new(0),
         })
     }
 
@@ -611,9 +677,22 @@ impl SegmentEngine {
                 expected_checksum_algo: Some(task.expected_checksum_algo),
                 ..IntegrityHints::default()
             };
-            engine
-                .tasks
-                .insert(task.id.clone(), TaskState::new(task, hints, restored_vid));
+            let restored_webpage = restored_vid
+                .as_deref()
+                .map(|vid| format!("https://www.youtube.com/watch?v={vid}"));
+            let restored_format_id = extract_gvs_itag(&task.url).map(|i| i.to_string());
+            let restored_is_audio = is_youtube_audio_stream_url(&task.url);
+            engine.tasks.insert(
+                task.id.clone(),
+                TaskState::new(
+                    task,
+                    hints,
+                    restored_vid,
+                    restored_webpage,
+                    restored_format_id,
+                    restored_is_audio,
+                ),
+            );
         }
         Ok(engine)
     }
@@ -666,15 +745,14 @@ impl SegmentEngine {
             url_trimmed.to_string()
         };
 
-        // Consult 5-minute TTL probed metadata cache to eliminate duplicate initial HTTP probes
-        let cached_probe = if !is_gvs {
-            self.media_fetcher.lookup_probed_metadata(&clean_url)
-        } else {
-            None
-        };
+        // Consult 5-minute/10-minute TTL probed metadata & yt-dlp stream caches to eliminate
+        // duplicate initial HTTP probes on Download click.
+        let cached_probe = self.media_fetcher.lookup_probed_metadata(&clean_url);
+        let ytdlp_ctx = self.media_fetcher.lookup_ytdlp_stream_context(&clean_url);
         let preknown_total_bytes = req
             .known_total_bytes
             .filter(|&b| b > 0)
+            .or_else(|| ytdlp_ctx.as_ref().map(|c| c.total_bytes).filter(|&b| b > 0))
             .or_else(|| cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0))
             .or_else(|| if is_gvs { parse_gvs_clen(&clean_url) } else { None })
             .unwrap_or(0);
@@ -778,7 +856,30 @@ impl SegmentEngine {
             .source_video_id
             .clone()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| ytdlp_ctx.as_ref().map(|c| c.video_id.clone()).filter(|s| !s.is_empty()))
             .or_else(|| extract_youtube_video_id(&clean_url));
+
+        let resolved_yt_webpage = req
+            .yt_webpage_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ytdlp_ctx.as_ref().map(|c| c.webpage_url.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                resolved_video_id
+                    .as_deref()
+                    .map(|vid| format!("https://www.youtube.com/watch?v={vid}"))
+            });
+
+        let resolved_yt_format_id = req
+            .yt_format_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ytdlp_ctx.as_ref().map(|c| c.format_id.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| extract_gvs_itag(&clean_url).map(|i| i.to_string()));
+
+        let resolved_is_audio = req.is_audio_track
+            || ytdlp_ctx.as_ref().map(|c| c.is_audio).unwrap_or(false)
+            || is_youtube_audio_stream_url(&clean_url);
 
         let task = DownloadTask {
             id: id.clone(),
@@ -822,7 +923,14 @@ impl SegmentEngine {
 
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
-        let state = TaskState::new(task.clone(), hints, resolved_video_id);
+        let state = TaskState::new(
+            task.clone(),
+            hints,
+            resolved_video_id,
+            resolved_yt_webpage,
+            resolved_yt_format_id,
+            resolved_is_audio,
+        );
         if preknown_etag.is_some() {
             *state.probe_headers.write() = Some(ProbeIntegrityHeaders {
                 etag: preknown_etag,
@@ -926,6 +1034,7 @@ impl SegmentEngine {
         };
 
         state.trigger_cancel_and_abort();
+        let _ = crate::cancel_ytdlp_download_from_native(task_id);
 
         let snap = {
             let mut task = state.task.write();
@@ -1120,6 +1229,7 @@ impl SegmentEngine {
         };
 
         state.trigger_cancel_and_abort();
+        let _ = crate::cancel_ytdlp_download_from_native(task_id);
 
         let snap = {
             let mut task = state.task.write();
@@ -1146,6 +1256,81 @@ impl SegmentEngine {
         state.notify_terminal(Err(reason.to_string()));
         crate::bump_state_version();
         Ok(())
+    }
+
+    /// Cancels an active task across both Rust workers and any active embedded `yt-dlp` fallback
+    /// subprocess (`YoutubeDL.getInstance().destroyProcessById(taskId)`).
+    pub fn cancel_task(&self, task_id: &str) -> Result<(), EngineError> {
+        let _ = crate::cancel_ytdlp_download_from_native(task_id);
+        self.pause_task(task_id)
+    }
+
+    /// Streams live byte progress from an external `yt-dlp` fallback subprocess directly into
+    /// Rust's 2.0-second sliding-window + EWMA (`alpha = 0.35`) speed estimator so UI cards show
+    /// smooth real-time speed, progress, and ETA identical to native Rust sockets.
+    pub fn update_external_task_progress(
+        &self,
+        task_id: &str,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    ) {
+        let Some(state) = self.tasks.get(task_id).map(|e| Arc::clone(e.value())) else {
+            return;
+        };
+        if state.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let effective_total = if total_bytes > 0 {
+            state
+                .estimated_total_bytes
+                .store(total_bytes, Ordering::Relaxed);
+            total_bytes
+        } else {
+            state.estimated_total_bytes.load(Ordering::Relaxed)
+        };
+        let clamped_dl = if effective_total > 0 {
+            downloaded_bytes.min(effective_total)
+        } else {
+            downloaded_bytes
+        };
+        state
+            .live_downloaded_bytes
+            .store(clamped_dl, Ordering::Release);
+        state.total_downloaded.store(clamped_dl, Ordering::Release);
+
+        let speed_bps = state.speed_estimator.lock().sample(clamped_dl);
+        state
+            .aggregate_speed_bps
+            .store(speed_bps, Ordering::Release);
+
+        let eta_opt = if effective_total > clamped_dl && speed_bps > 0 {
+            let eta = (effective_total - clamped_dl) / speed_bps;
+            state.eta_seconds.store(eta, Ordering::Release);
+            Some(eta)
+        } else {
+            state
+                .eta_seconds
+                .store(ETA_NONE_SENTINEL, Ordering::Release);
+            None
+        };
+
+        {
+            let mut task = state.task.write();
+            if effective_total > 0 {
+                task.total_bytes = effective_total;
+            }
+            task.downloaded_bytes = clamped_dl;
+            task.speed_bps = speed_bps;
+            task.eta_seconds = eta_opt;
+            task.duration_secs = state.current_duration_secs();
+            if let Some(first_file) = task.files.first_mut() {
+                if effective_total > 0 {
+                    first_file.size_bytes = effective_total;
+                }
+                first_file.downloaded_bytes = clamped_dl;
+            }
+        }
+        crate::bump_state_version();
     }
 
     /// Atomically cancels + `.abort()`s BOTH the visible adaptive parent and hidden child Tokio
@@ -1943,7 +2128,22 @@ impl SegmentEngine {
         }
         let initial_task = state.task.read().clone();
 
-        // Dispatch HLS playlists directly to the native Rust parallel HLS downloader
+        // If this is a YouTube HLS or SABR track, hand off directly to embedded `yt-dlp`
+        // so QuickJS challenge solving and fragment merging run natively to our staging path.
+        let has_yt_context = state.yt_webpage_url.read().is_some()
+            || state.source_video_id.read().is_some()
+            || initial_task.protocol == DownloadProtocol::YouTube;
+        if has_yt_context && is_sabr_or_youtube_hls_url(&initial_task.url, initial_task.protocol) {
+            return self
+                .run_ytdlp_native_track_fallback(
+                    &state,
+                    initial_task.active_disk_path(),
+                    &cancel_rx,
+                )
+                .await;
+        }
+
+        // Dispatch non-YouTube HLS playlists directly to the native Rust parallel HLS downloader
         if initial_task.protocol == DownloadProtocol::Hls
             || initial_task.url.to_ascii_lowercase().contains(".m3u8")
             || is_hls_url(&initial_task.url)
@@ -1996,23 +2196,6 @@ impl SegmentEngine {
             let mut known_clen = parse_gvs_clen(&active_url)
                 .unwrap_or(0)
                 .max(initial_task.total_bytes);
-            if !is_mobile_googlevideo_url(&active_url) && !active_url.contains("pot=") {
-                let known_vid_pre = state.source_video_id.read().clone();
-                if let Some((pot, session_hdrs)) = self
-                    .media_fetcher
-                    .get_webview_session_pot(known_vid_pre.as_deref(), Some(&active_url))
-                {
-                    active_url = append_pot_if_missing(&active_url, Some(&pot));
-                    for (k, v) in session_hdrs {
-                        active_headers.entry(k).or_insert(v);
-                    }
-                    active_headers = sanitize_youtube_stream_headers(&active_url, &active_headers);
-                    let mut task = state.task.write();
-                    task.url = active_url.clone();
-                    task.custom_headers = active_headers.clone();
-                    let _ = self.storage.update_existing_task(&task);
-                }
-            }
 
             if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
                 return Ok(());
@@ -2034,14 +2217,17 @@ impl SegmentEngine {
                             .unwrap_or("");
                         if is_hls_mime(resp_ct) {
                             info!(
-                                "Task {} detected HLS Content-Type '{}'; switching to native Rust HLS downloader",
+                                "Task {} detected YouTube HLS Content-Type '{}'; handing off to yt-dlp fallback",
                                 initial_task.id, resp_ct
                             );
-                            let cur_url = active_url.clone();
-                            let cur_hdrs = active_headers.clone();
-                            self.promote_task_to_hls(&state, cur_url, cur_hdrs);
                             drop(resp);
-                            return self.run_hls_task(state, cancel_rx).await;
+                            return self
+                                .run_ytdlp_native_track_fallback(
+                                    &state,
+                                    initial_task.active_disk_path(),
+                                    &cancel_rx,
+                                )
+                                .await;
                         }
                         let probe = inspect_probe_response(&resp);
                         probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
@@ -2051,7 +2237,7 @@ impl SegmentEngine {
                     }
                     Ok(resp) => {
                         warn!(
-                            "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + fallback ladder",
+                            "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + yt-dlp fallback",
                             initial_task.id,
                             resp.status().as_u16()
                         );
@@ -2059,7 +2245,7 @@ impl SegmentEngine {
                     }
                     Err(err) => {
                         warn!(
-                            "Task {} GVS ranged probe transport error ({}); escalating to GVS ranged + fallback ladder",
+                            "Task {} GVS ranged probe transport error ({}); escalating to GVS ranged + yt-dlp fallback",
                             initial_task.id, err
                         );
                     }
@@ -2067,21 +2253,20 @@ impl SegmentEngine {
             }
 
             let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
-            let effective_conns = if is_android_vr_video_gvs_url(&active_url)
-                && known_clen >= YT_ANDROID_VR_PARALLEL_MIN_BYTES
+            let effective_conns = if is_parallel_youtube_video_gvs_url(&active_url)
+                && known_clen >= YT_VIDEO_PARALLEL_MIN_BYTES
             {
-                YT_ANDROID_VR_PARALLEL_CONNS
+                YT_VIDEO_PARALLEL_CONNS
             } else {
                 1u8
             };
             info!(
-                "Task {} entering YouTube GVS explicit ranged downloader (clen={}, audio={}, conns={}, chunk={}B, client={:?})",
+                "Task {} entering YouTube GVS explicit ranged downloader (clen={}, audio={}, conns={}, chunk={}B)",
                 initial_task.id,
                 known_clen,
                 is_audio_gvs,
                 effective_conns,
-                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { YT_VIDEO_CHUNK_BYTES },
-                detect_googlevideo_client(&active_url)
+                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { YT_VIDEO_CHUNK_BYTES }
             );
             gvs_needs_immediate_ladder = true;
             gvs_plain_get_already_failed = true;
@@ -2125,11 +2310,6 @@ impl SegmentEngine {
                     .unwrap_or(initial_task.supports_range)
             };
             let is_onion = is_onion_url(&active_url);
-            let protocol_cap = if is_onion {
-                TOR_ONION_MAX_CONNECTIONS
-            } else {
-                MAX_CONNECTIONS
-            };
 
             if known_total > 0 {
                 if let Some(existing_hdrs) = state.probe_headers.read().clone() {
@@ -2142,15 +2322,12 @@ impl SegmentEngine {
                     *state.probe_headers.write() = Some(probe_integrity.clone());
                 }
 
-                let configured = initial_task
-                    .max_connections
-                    .clamp(MIN_CONNECTIONS, protocol_cap);
-                let effective_conns = if known_supports_range {
-                    let max_by_size = (known_total / MIN_WORK_STEAL_BYTES).max(1);
-                    configured.min(max_by_size.min(protocol_cap as u64) as u8)
-                } else {
-                    1
-                };
+                let effective_conns = resolve_effective_connections(
+                    initial_task.max_connections,
+                    known_total,
+                    known_supports_range,
+                    is_onion,
+                );
                 info!(
                     "Task {} skipping duplicate initial probe (cached total_bytes={}, supports_range={}, conns={}, onion={})",
                     initial_task.id, known_total, known_supports_range, effective_conns, is_onion
@@ -2246,15 +2423,16 @@ impl SegmentEngine {
                     }
                 }
 
-                let configured = initial_task
-                    .max_connections
-                    .clamp(MIN_CONNECTIONS, protocol_cap);
-                let effective_conns = if probe.supports_range && probe.total_bytes > 0 {
-                    let max_by_size = (probe.total_bytes / MIN_WORK_STEAL_BYTES).max(1);
-                    configured.min(max_by_size.min(protocol_cap as u64) as u8)
-                } else {
-                    1
-                };
+                let effective_conns = resolve_effective_connections(
+                    initial_task.max_connections,
+                    probe.total_bytes,
+                    probe.supports_range,
+                    is_onion,
+                );
+                info!(
+                    "Task {} resolved initial probe (total_bytes={}, supports_range={}, conns={}, onion={})",
+                    initial_task.id, probe.total_bytes, probe.supports_range, effective_conns, is_onion
+                );
 
                 {
                     let mut task = state.task.write();
@@ -2454,15 +2632,39 @@ impl SegmentEngine {
                 }
             }
             cancel_bridge.abort();
+
+            // Drain any remaining Tor circuit-handoff slices queued just before the last sibling exited
+            if first_error.is_none()
+                && !self.is_task_cancelled_or_terminal(&state, &cancel_rx)
+                && !state.repair_queue.lock().is_empty()
+            {
+                if let Some(drain_slot) = slots.first() {
+                    if let Err(err) = Arc::clone(&self)
+                        .run_worker(
+                            Arc::clone(&state),
+                            Arc::clone(&file_handle),
+                            Arc::clone(drain_slot),
+                            Arc::clone(&integrity_engine),
+                            cancel_rx.clone(),
+                            None,
+                            None,
+                            supports_range,
+                        )
+                        .await
+                    {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
 
-        // Non-fatal YouTube GVS HTTP 403 / mid-stream resume & fresh same-itag URL rotation ladder:
-        // Level 1: Sequential <= 8 MiB `&range={start}-{end}&rn={n}&rbuf=0` from saved offset
-        // Level 2: Plain continuous HTTP/2 GET (if 0 bytes written and not already tried on this URL)
-        // Level 3: Up to 4 fresh same-itag URL rotations (ANDROID_VR -> IOS -> ANDROID -> TVHTML5)
-        //          resuming cleanly from exact written byte offset without downgrading resolution
-        // Level 4: Last-resort verified HLS promotion (NEVER unverified mweb_unverified!)
+        // Dual-path YouTube GVS execution:
+        // Level 1: Fast Rust primary (`conns=3` 8 MiB parallel video with zero-loss downgrade to
+        //          `conns=1`; `conns=1` 2 MiB audio with 512 KiB sub-chunk fallback).
+        // Level 2: Automatic bulletproof embedded `yt-dlp` fallback writing directly to exact
+        //          `mux_staging/<task_id>.video.part` / `.audio.part` on any HTTP 403/410.
         let mut gvs_promoted_to_hls = false;
+        let mut gvs_fallback_to_ytdlp = false;
         if gvs_403_triggered.load(Ordering::Acquire)
             && !self.is_task_cancelled_or_terminal(&state, &cancel_rx)
         {
@@ -2486,6 +2688,9 @@ impl SegmentEngine {
                 Ok(GvsFallbackOutcome::PromotedToHls) => {
                     gvs_promoted_to_hls = true;
                 }
+                Ok(GvsFallbackOutcome::FallbackToYtDlp) => {
+                    gvs_fallback_to_ytdlp = true;
+                }
                 Err(err) => {
                     first_error = Some(err);
                 }
@@ -2497,6 +2702,17 @@ impl SegmentEngine {
 
         let _ = file_handle.fsync();
         self.record_telemetry_tick(&state, 1000, true);
+
+        if gvs_fallback_to_ytdlp {
+            let fallback_output_path = file_handle.path().to_string();
+            let _ = file_handle.close();
+            if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                return Ok(());
+            }
+            return self
+                .run_ytdlp_native_track_fallback(&state, &fallback_output_path, &cancel_rx)
+                .await;
+        }
 
         if gvs_promoted_to_hls {
             let _ = file_handle.close();
@@ -2890,89 +3106,134 @@ impl SegmentEngine {
         crate::bump_state_version();
     }
 
-    async fn resolve_gvs_level3_candidate(
+    /// Executes an automatic embedded `yt-dlp` track download directly to `output_part_path`
+    /// (`mux_staging/<task_id>.video.part` or `.audio.part` or final path for single-track
+    /// downloads). Live progress flows back into Rust's `SpeedEstimator` via
+    /// `nativeUpdateExternalTaskProgress`, and completion hands off cleanly to `AndroidMediaMuxerBridge`.
+    async fn run_ytdlp_native_track_fallback(
         &self,
-        active_url: &str,
-        active_headers: &HashMap<String, String>,
-        known_video_id: Option<&str>,
-        resume_offset: u64,
-        is_audio: bool,
-        preferred_height: Option<u32>,
-        settings: &AppSettings,
-    ) -> Vec<YouTubeFallbackStream> {
-        let mut candidates: Vec<YouTubeFallbackStream> = Vec::new();
-        let mut seen_urls: Vec<String> = Vec::new();
-
-        // 3a. Strictly FullRangeVerified (head/offset + 75% tail) or first+last segment-verified
-        //     HLS fallback via MediaFetcher::resolve_full_range_youtube_fallback.
-        let innertube_fb = self
-            .media_fetcher
-            .resolve_full_range_youtube_fallback(
-                active_url,
-                known_video_id,
-                resume_offset,
-                preferred_height,
-                settings,
-            )
-            .await;
-
-        let mut deferred_non_hls_fb: Option<YouTubeFallbackStream> = None;
-        if let Some(fb) = innertube_fb {
-            if fb.is_hls && !is_audio {
-                seen_urls.push(fb.url.clone());
-                candidates.push(fb);
-            } else {
-                deferred_non_hls_fb = Some(fb);
-            }
+        state: &Arc<TaskState>,
+        output_part_path: &str,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<(), EngineError> {
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            return Ok(());
         }
 
-        // 3b. Attach live WebView `pot=` token ONLY onto non-mobile (`c=WEB`/`c=MWEB`) URLs
-        //     and verify STRICTLY with FullRangeVerified (offset + 75% tail)
-        if !active_url.contains("pot=") && !is_mobile_googlevideo_url(active_url) {
-            if let Some((pot, session_hdrs)) = self
-                .media_fetcher
-                .get_webview_session_pot(known_video_id, Some(active_url))
-            {
-                let base_clean = strip_gvs_transient_params(active_url);
-                let pot_url = append_pot_if_missing(&base_clean, Some(&pot));
-                if !seen_urls.iter().any(|u| u == &pot_url) {
-                    let mut merged_hdrs = active_headers.clone();
-                    for (k, v) in session_hdrs {
-                        merged_hdrs.entry(k).or_insert(v);
-                    }
-                    let clean_hdrs = sanitize_youtube_stream_headers(&pot_url, &merged_hdrs);
-                    let (tier, _, _) = self
-                        .media_fetcher
-                        .verify_youtube_stream_from_offset(
-                            &pot_url,
-                            &clean_hdrs,
-                            resume_offset,
-                            0,
-                            settings,
-                        )
-                        .await;
-                    if tier == VerifyTier::FullRangeVerified {
-                        seen_urls.push(pot_url.clone());
-                        candidates.push(YouTubeFallbackStream {
-                            url: pot_url,
-                            protocol: DownloadProtocol::YouTube,
-                            headers: clean_hdrs,
-                            is_hls: false,
-                            description: "FullRangeVerified Live WebView pot= token attached"
-                                .to_string(),
-                        });
-                    }
+        let (task_id, task_url, initial_total) = {
+            let t = state.task.read();
+            (t.id.clone(), t.url.clone(), t.total_bytes)
+        };
+        let is_audio = state.is_audio_track.load(Ordering::Acquire)
+            || is_youtube_audio_stream_url(&task_url);
+        let webpage_url = state
+            .yt_webpage_url
+            .read()
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                state
+                    .source_video_id
+                    .read()
+                    .as_deref()
+                    .map(|vid| format!("https://www.youtube.com/watch?v={vid}"))
+            })
+            .ok_or_else(|| {
+                EngineError::InvalidState(
+                    "YouTube yt-dlp fallback unavailable: missing video webpage URL".into(),
+                )
+            })?;
+        let format_id = state
+            .yt_format_id
+            .read()
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| extract_gvs_itag(&task_url).map(|i| i.to_string()))
+            .unwrap_or_else(|| {
+                if is_audio {
+                    "bestaudio".to_string()
+                } else {
+                    "bestvideo".to_string()
                 }
-            }
+            });
+
+        // Remove any partial Rust staging bytes before `yt-dlp` writes a clean track file
+        let _ = std::fs::remove_file(output_part_path);
+        if let Some(parent) = Path::new(output_part_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        state.sync_downloaded_bytes(0);
+        {
+            let mut task = state.task.write();
+            task.downloaded_bytes = 0;
+            task.error_message = None;
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+
+        info!(
+            "Task {} activating automatic yt-dlp fallback (webpage='{}', format_id='{}', audio={}, out='{}')",
+            task_id, webpage_url, format_id, is_audio, output_part_path
+        );
+
+        let jni_task_id = task_id.clone();
+        let jni_webpage = webpage_url.clone();
+        let jni_format = format_id.clone();
+        let jni_out = output_part_path.to_string();
+
+        let fallback_res = tokio::task::spawn_blocking(move || {
+            crate::run_ytdlp_track_download_from_native(
+                &jni_task_id,
+                &jni_webpage,
+                &jni_format,
+                &jni_out,
+                is_audio,
+            )
+        })
+        .await
+        .map_err(|je| EngineError::InvalidState(format!("yt-dlp fallback task aborted: {je}")))?;
+
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            let _ = std::fs::remove_file(output_part_path);
+            return Ok(());
         }
 
-        if let Some(fb) = deferred_non_hls_fb {
-            if !seen_urls.iter().any(|u| u == &fb.url) {
-                candidates.push(fb);
-            }
+        fallback_res.map_err(|msg| EngineError::InvalidState(format!("yt-dlp fallback failed: {msg}")))?;
+
+        let disk_size = std::fs::metadata(output_part_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if disk_size == 0 {
+            return Err(EngineError::InvalidState(format!(
+                "yt-dlp fallback completed without producing output at '{output_part_path}'"
+            )));
         }
 
-        candidates
+        let final_size = disk_size.max(initial_total.min(disk_size));
+        state.estimated_total_bytes.store(final_size, Ordering::Relaxed);
+        state.sync_downloaded_bytes(final_size);
+        {
+            let mut task = state.task.write();
+            task.total_bytes = final_size;
+            task.downloaded_bytes = final_size;
+            task.speed_bps = 0;
+            task.eta_seconds = None;
+            task.duration_secs = state.current_duration_secs();
+            task.status = DownloadStatus::Completed;
+            task.completed_at_epoch = Some(now_epoch_secs());
+            task.error_message = None;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.size_bytes = final_size;
+                first_file.downloaded_bytes = final_size;
+            }
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+        info!(
+            "Task {} completed via automatic yt-dlp fallback ({} bytes, path='{}')",
+            task_id, final_size, output_part_path
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2993,7 +3254,7 @@ impl SegmentEngine {
         }
 
         let task_id = state.task.read().id.clone();
-        let mut current_total = initial_total_bytes;
+        let current_total = initial_total_bytes;
         let mut contiguous_resume_offset = std::fs::metadata(file.path())
             .map(|m| m.len())
             .unwrap_or(0);
@@ -3001,13 +3262,12 @@ impl SegmentEngine {
             contiguous_resume_offset = contiguous_resume_offset.min(current_total);
         }
 
-        // Level 1: Explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks (NEVER un-ranged plain GET!):
-        // - 2 MiB chunks for audio/* (`conns = 1`)
-        // - 8 MiB chunks for video/* (`conns = 3` parallel on `c=ANDROID_VR` >= 16 MiB with instant
-        //   zero-loss graceful downgrade to `conns = 1` sequential 8 MiB on any HTTP 403; `conns = 1`
-        //   sequential 8 MiB for all other clients).
+        // Level 1: Fast Rust primary explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks
+        // - Audio (`audio/*`): `conns = 1`, 2 MiB chunks (512 KiB sub-chunk fallback on 403)
+        // - Video (`video/*`): `conns = 3`, 8 MiB parallel chunks with instant zero-loss
+        //   graceful downgrade to `conns = 1` sequential 8 MiB on any HTTP 403/410
         match self
-            .run_gvs_ranged_with_parallel_vr(
+            .run_gvs_ranged_with_parallel(
                 state,
                 file,
                 integrity,
@@ -3030,222 +3290,33 @@ impl SegmentEngine {
             return Ok(GvsFallbackOutcome::Cancelled);
         }
 
-        let known_vid = state.source_video_id.read().clone();
-        let old_itag = parse_gvs_itag(active_url);
-        let resume_offset = if current_total > 0 {
-            contiguous_resume_offset.min(current_total)
-        } else {
-            contiguous_resume_offset
-        };
-
-        // Level 2: Single FullRangeVerified same-itag refresh (NO un-ranged plain GET, NO HeadOnlyCapped60s)
-        if let Some(refreshed) = self
-            .media_fetcher
-            .refresh_youtube_same_itag_stream(
-                active_url,
-                known_vid.as_deref(),
-                old_itag,
-                resume_offset,
-                settings,
-            )
-            .await
-        {
-            if self.is_task_cancelled_or_terminal(state, cancel_rx) {
-                return Ok(GvsFallbackOutcome::Cancelled);
-            }
-            let new_url = strip_gvs_transient_params(&refreshed.url);
-            let new_headers = sanitize_youtube_stream_headers(&new_url, &refreshed.headers);
-            let new_clen = parse_gvs_clen(&new_url).unwrap_or(0);
-            let restart_from_zero =
-                new_clen > 0 && current_total > 0 && new_clen != current_total;
-            if new_clen > 0 && (current_total == 0 || new_clen != current_total) {
-                current_total = new_clen;
-                state
-                    .estimated_total_bytes
-                    .store(new_clen, Ordering::Relaxed);
-            }
-            if restart_from_zero {
-                truncate_staging_file(file.path());
-                contiguous_resume_offset = 0;
-                state.sync_downloaded_bytes(0);
-            }
-
-            *active_url = new_url.clone();
-            *active_headers = new_headers.clone();
-            {
-                let mut task = state.task.write();
-                task.url = new_url;
-                task.custom_headers = new_headers;
-                if current_total > 0 {
-                    task.total_bytes = current_total;
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.size_bytes = current_total;
-                    }
-                }
-                if restart_from_zero {
-                    task.downloaded_bytes = 0;
-                }
-                task.error_message = None;
-                let _ = self.storage.update_existing_task(&task);
-            }
-            crate::bump_state_version();
-
-            info!(
-                "Task {} GVS Level 2 FullRangeVerified same-itag switch: '{}' (offset={}/{})",
-                task_id,
-                refreshed.description,
-                contiguous_resume_offset,
-                current_total
+        // Level 2: Automatic bulletproof embedded `yt-dlp` fallback (handles SABR, n-sig/PO-token
+        // challenges via QuickJS `libqjs.so`, and HTTP 403/410 seamlessly).
+        let can_use_ytdlp = state.yt_webpage_url.read().is_some()
+            || state.source_video_id.read().is_some();
+        if can_use_ytdlp {
+            warn!(
+                "Task {} direct Rust YouTube download hit HTTP 403/410 at offset={}/{}; handing off seamlessly to embedded yt-dlp fallback",
+                task_id, contiguous_resume_offset, current_total
             );
-            match self
-                .run_gvs_ranged_with_parallel_vr(
-                    state,
-                    file,
-                    integrity,
-                    active_url,
-                    active_headers,
-                    current_total,
-                    &mut contiguous_resume_offset,
-                    settings,
-                    cancel_rx,
-                    restart_from_zero,
-                )
-                .await?
-            {
-                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
-                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
-                GvsAttemptOutcome::Forbidden403 => {}
-            }
-        }
-
-        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
-            return Ok(GvsFallbackOutcome::Cancelled);
-        }
-
-        // Level 3: Immediately resolve FullRangeVerified fallback (verified HLS or FullRange direct)
-        let is_audio = is_youtube_audio_stream_url(active_url);
-        let task_name_snapshot = state.task.read().name.clone();
-        let preferred_height = if is_audio {
-            None
-        } else {
-            infer_target_height_from_task(active_url, &task_name_snapshot)
-        };
-        let resume_offset_now = if current_total > 0 {
-            contiguous_resume_offset.min(current_total)
-        } else {
-            contiguous_resume_offset
-        };
-
-        info!(
-            "Task {} GVS Level 3: resolving FullRangeVerified YouTube fallback (audio={}, offset={}, vid={:?})",
-            task_id, is_audio, resume_offset_now, known_vid
-        );
-
-        let candidates = self
-            .resolve_gvs_level3_candidate(
-                active_url,
-                active_headers,
-                known_vid.as_deref(),
-                resume_offset_now,
-                is_audio,
-                preferred_height,
-                settings,
-            )
-            .await;
-
-        for candidate in candidates {
-            if self.is_task_cancelled_or_terminal(state, cancel_rx) {
-                return Ok(GvsFallbackOutcome::Cancelled);
-            }
-            info!(
-                "Task {} GVS Level 3 trying '{}' (hls={})",
-                task_id, candidate.description, candidate.is_hls
-            );
-            if candidate.is_hls {
-                self.promote_task_to_hls(state, candidate.url, candidate.headers);
-                return Ok(GvsFallbackOutcome::PromotedToHls);
-            }
-
-            let new_url = strip_gvs_transient_params(&candidate.url);
-            let new_headers = sanitize_youtube_stream_headers(&new_url, &candidate.headers);
-            let new_itag = parse_gvs_itag(&new_url);
-            let new_clen = parse_gvs_clen(&new_url).unwrap_or(0);
-            let must_restart_from_zero = new_itag != old_itag
-                || (new_clen > 0 && current_total > 0 && new_clen != current_total);
-
-            if new_clen > 0 && (current_total == 0 || new_clen != current_total) {
-                current_total = new_clen;
-                state
-                    .estimated_total_bytes
-                    .store(new_clen, Ordering::Relaxed);
-            }
-            if must_restart_from_zero {
-                // Explicitly truncate staging file to 0 and reset counters on itag/codec/clen switch!
-                truncate_staging_file(file.path());
-                contiguous_resume_offset = 0;
-                state.sync_downloaded_bytes(0);
-            }
-
-            *active_url = new_url.clone();
-            *active_headers = new_headers.clone();
-            {
-                let mut task = state.task.write();
-                task.url = new_url;
-                task.custom_headers = new_headers;
-                if current_total > 0 {
-                    task.total_bytes = current_total;
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.size_bytes = current_total;
-                    }
-                }
-                if must_restart_from_zero {
-                    task.downloaded_bytes = 0;
-                    if let Some(first_file) = task.files.first_mut() {
-                        first_file.downloaded_bytes = 0;
-                    }
-                }
-                task.error_message = None;
-                let _ = self.storage.update_existing_task(&task);
-            }
-            crate::bump_state_version();
-
-            match self
-                .run_gvs_ranged_with_parallel_vr(
-                    state,
-                    file,
-                    integrity,
-                    active_url,
-                    active_headers,
-                    current_total,
-                    &mut contiguous_resume_offset,
-                    settings,
-                    cancel_rx,
-                    must_restart_from_zero,
-                )
-                .await?
-            {
-                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
-                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
-                GvsAttemptOutcome::Forbidden403 => {}
-            }
+            return Ok(GvsFallbackOutcome::FallbackToYtDlp);
         }
 
         Err(EngineError::InvalidState(
-            "YouTube GVS HTTP 403: no FullRangeVerified client or HLS fallback available for this stream"
+            "YouTube GVS HTTP 403/410: direct stream rejected and no webpage URL available for yt-dlp fallback"
                 .into(),
         ))
     }
 
     /// Dispatches YouTube `googlevideo.com` downloads strictly via explicit `&range={start}-{end}&rn={rn}&rbuf=0`
     /// chunks:
-    /// - `c=ANDROID_VR` video streams (`total_bytes >= 16 MiB`): runs **3 parallel HTTP/2 workers**
-    ///   pulling 8 MiB slices with independent incrementing `rn`; if ANY parallel slice hits HTTP 403,
-    ///   instantly downgrades to `conns = 1` sequential 8 MiB `&range=` over ONLY the remaining missing
-    ///   chunks (zero bytes lost, zero failure!).
-    /// - Audio streams (`audio/*`, 2 MiB) and non-`ANDROID_VR` video streams (8 MiB): runs `conns = 1`
-    ///   sequential ranged loop.
+    /// - Video streams (`total_bytes >= 16 MiB`): runs **3 parallel HTTP/2 workers** pulling 8 MiB
+    ///   slices with independent incrementing `rn`; if ANY parallel slice hits HTTP 403/410,
+    ///   instantly downgrades to `conns = 1` sequential 8 MiB `&range=` over ONLY the remaining
+    ///   missing chunks (zero bytes lost).
+    /// - Audio streams (`audio/*`, 2 MiB) and small video streams: runs `conns = 1` sequential ranged loop.
     #[allow(clippy::too_many_arguments)]
-    async fn run_gvs_ranged_with_parallel_vr(
+    async fn run_gvs_ranged_with_parallel(
         &self,
         state: &Arc<TaskState>,
         file: &Arc<NativeFileHandle>,
@@ -3271,11 +3342,11 @@ impl SegmentEngine {
             state.sync_downloaded_bytes(0);
         }
 
-        if is_android_vr_video_gvs_url(active_url)
-            && total_bytes >= YT_ANDROID_VR_PARALLEL_MIN_BYTES
+        if is_parallel_youtube_video_gvs_url(active_url)
+            && total_bytes >= YT_VIDEO_PARALLEL_MIN_BYTES
         {
             match self
-                .run_gvs_parallel_android_vr_ranged(
+                .run_gvs_parallel_ranged(
                     state,
                     file,
                     integrity,
@@ -3293,7 +3364,7 @@ impl SegmentEngine {
                 ParallelGvsOutcome::DowngradeToSequential(completed_chunks) => {
                     let done_cnt = completed_chunks.iter().filter(|&&b| b).count();
                     warn!(
-                        "Task {} ANDROID_VR parallel conns=3 hit HTTP 403; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
+                        "Task {} YouTube parallel conns=3 hit HTTP 403/410; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
                         state.task.read().id,
                         done_cnt,
                         completed_chunks.len()
@@ -3332,7 +3403,7 @@ impl SegmentEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_gvs_parallel_android_vr_ranged(
+    async fn run_gvs_parallel_ranged(
         &self,
         state: &Arc<TaskState>,
         file: &Arc<NativeFileHandle>,
@@ -3365,7 +3436,9 @@ impl SegmentEngine {
             *flag = true;
         }
 
-        let worker_count = (YT_ANDROID_VR_PARALLEL_CONNS as usize).min(num_chunks - precompleted_count).max(1);
+        let worker_count = (YT_VIDEO_PARALLEL_CONNS as usize)
+            .min(num_chunks - precompleted_count)
+            .max(1);
         let worker_slots: Vec<Arc<WorkerSlot>> = (0..worker_count)
             .map(|idx| {
                 let s = Arc::new(WorkerSlot::new(idx as u8, 0, total_bytes - 1));
@@ -3389,7 +3462,7 @@ impl SegmentEngine {
         crate::bump_state_version();
 
         info!(
-            "Task {} starting ANDROID_VR parallel ranged download (conns={}, chunks={}/{}, chunk=8MiB, total={})",
+            "Task {} starting YouTube parallel ranged download (conns={}, chunks={}/{}, chunk=8MiB, total={})",
             state.task.read().id,
             worker_count,
             precompleted_count,
@@ -3475,10 +3548,10 @@ impl SegmentEngine {
                         match w_client.get(&req_url).headers(w_headers.clone()).send().await {
                             Ok(resp) => {
                                 let code = resp.status();
-                                if code == StatusCode::FORBIDDEN {
+                                if code == StatusCode::FORBIDDEN || code == StatusCode::GONE {
                                     warn!(
-                                        "ANDROID_VR parallel worker {} hit HTTP 403 on chunk #{} [&range={}-{}&rn={}]",
-                                        w_slot.connection_index, chunk_idx, offset, chunk_end, rn
+                                        "YouTube parallel worker {} hit HTTP {} on chunk #{} [&range={}-{}&rn={}]",
+                                        w_slot.connection_index, code.as_u16(), chunk_idx, offset, chunk_end, rn
                                     );
                                     w_hit_403.store(true, Ordering::Release);
                                     let _ = w_phase_tx.send(true);
@@ -3566,7 +3639,7 @@ impl SegmentEngine {
                                             Ok(None) => break,
                                             Err(_) => {
                                                 stream_err = Some(EngineError::InvalidState(
-                                                    "ANDROID_VR parallel chunk stalled (>20s)".into(),
+                                                    "YouTube parallel chunk stalled (>20s)".into(),
                                                 ));
                                                 break;
                                             }
@@ -3642,7 +3715,7 @@ impl SegmentEngine {
                                     w_slot.set_status(SegmentStatus::Retrying);
                                     if retries > 4 {
                                         return Err(EngineError::InvalidState(format!(
-                                            "ANDROID_VR parallel chunk transient HTTP {}",
+                                            "YouTube parallel chunk transient HTTP {}",
                                             code.as_u16()
                                         )));
                                     }
@@ -3890,10 +3963,11 @@ impl SegmentEngine {
                     match client.get(&req_url).headers(headers.clone()).send().await {
                         Ok(resp) => {
                             let code = resp.status();
-                            if code == StatusCode::FORBIDDEN {
+                            if code == StatusCode::FORBIDDEN || code == StatusCode::GONE {
                                 // On YouTube audio 403 at 2 MiB chunk size, try 512 KiB fallback chunk
-                                // before escalating to client rotation (keeps full 2 MiB on healthy VR!).
-                                if is_audio_stream
+                                // before escalating to embedded yt-dlp fallback.
+                                if code == StatusCode::FORBIDDEN
+                                    && is_audio_stream
                                     && active_sub_chunk_bytes > YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES
                                 {
                                     warn!(
@@ -3904,8 +3978,8 @@ impl SegmentEngine {
                                     break;
                                 }
                                 warn!(
-                                    "GVS sequential &range={}-{}&rn={}&rbuf=0 returned HTTP 403 (offset={}/{})",
-                                    offset, req_end, req_num, offset, total_bytes
+                                    "GVS sequential &range={}-{}&rn={}&rbuf=0 returned HTTP {} (offset={}/{})",
+                                    offset, req_end, req_num, code.as_u16(), offset, total_bytes
                                 );
                                 return Ok(GvsAttemptOutcome::Forbidden403);
                             }
@@ -4330,11 +4404,26 @@ impl SegmentEngine {
         supports_range: bool,
     ) -> Result<(), EngineError> {
         let mut net_rx = self.network.subscribe_network_changes();
-        let is_gvs_task = is_googlevideo_url(&state.task.read().url);
+        let initial_url = state.task.read().url.clone();
+        let is_gvs_task = is_googlevideo_url(&initial_url);
+        let is_onion_task = is_onion_url(&initial_url);
         let mut fallback_http2 = false;
         let mut gvs_rn: u32 = 0;
         // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+
+        // Smooth 60ms/worker ramp stagger for `.onion` multi-connection downloads so Orbot's
+        // local SOCKS5 listener accepts all 16 handshakes cleanly without local backlog drops.
+        if is_onion_task && initial_response.is_none() && slot.connection_index > 0 {
+            let stagger_ms = u64::from(slot.connection_index) * TOR_ONION_WORKER_STAGGER_MS;
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    slot.set_status(SegmentStatus::Idle);
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+            }
+        }
 
         loop {
             if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
@@ -4577,10 +4666,13 @@ impl SegmentEngine {
                         }
                     };
 
+                let is_onion_active = is_onion_task || is_onion_url(&active_url);
+
                 match response_res {
                     Ok(resp) => {
                         slot.set_status(SegmentStatus::Active);
                         *slot.last_error.write() = None;
+                        let cursor_before_stream = slot.cursor_byte.load(Ordering::Acquire);
 
                         let stream_res = self
                             .pump_response_stream(
@@ -4644,7 +4736,13 @@ impl SegmentEngine {
                                 if flaky_end != u64::MAX && flaky_start <= flaky_end {
                                     integrity.record_flaky_range(flaky_start, flaky_end);
                                 }
-                                attempt += 1;
+                                // Forward progress resets consecutive retry count so a long `.onion`
+                                // transfer survives multiple Tor circuit rotations cleanly.
+                                if flaky_start > cursor_before_stream {
+                                    attempt = 1;
+                                } else {
+                                    attempt += 1;
+                                }
                                 slot.retry_count.fetch_add(1, Ordering::AcqRel);
                                 slot.risk_profile.record_retry();
                                 slot.risk_profile.record_socket_reset();
@@ -4661,10 +4759,27 @@ impl SegmentEngine {
                                     }
                                 }
 
-                                if attempt > MAX_SEGMENT_RETRIES {
+                                let max_retries = if is_onion_active {
+                                    TOR_ONION_MAX_TRANSIENT_RETRIES
+                                } else {
+                                    MAX_SEGMENT_RETRIES
+                                };
+                                if attempt > max_retries {
+                                    if is_onion_active
+                                        && supports_range
+                                        && self.try_handoff_onion_slice(&state, &slot, &err)
+                                    {
+                                        return Ok(());
+                                    }
                                     return Err(err);
                                 }
-                                let backoff_ms = (250u64 << attempt.min(6)).min(15_000);
+                                let backoff_ms = if is_onion_active && is_transient_tor_error(&err)
+                                {
+                                    // 500ms -> 1s -> 2s -> 4s
+                                    (500u64 << attempt.saturating_sub(1).min(3)).min(4_000)
+                                } else {
+                                    (250u64 << attempt.min(6)).min(15_000)
+                                };
                                 tokio::select! {
                                     _ = cancel_rx.changed() => {
                                         slot.set_status(SegmentStatus::Idle);
@@ -4712,10 +4827,26 @@ impl SegmentEngine {
                             }
                         }
 
-                        if attempt > MAX_SEGMENT_RETRIES {
+                        let max_retries = if is_onion_active {
+                            TOR_ONION_MAX_TRANSIENT_RETRIES
+                        } else {
+                            MAX_SEGMENT_RETRIES
+                        };
+                        if attempt > max_retries {
+                            if is_onion_active
+                                && supports_range
+                                && self.try_handoff_onion_slice(&state, &slot, &err)
+                            {
+                                return Ok(());
+                            }
                             return Err(err);
                         }
-                        let backoff_ms = (250u64 << attempt.min(6)).min(15_000);
+                        let backoff_ms = if is_onion_active && is_transient_tor_error(&err) {
+                            // 500ms -> 1s -> 2s -> 4s
+                            (500u64 << attempt.saturating_sub(1).min(3)).min(4_000)
+                        } else {
+                            (250u64 << attempt.min(6)).min(15_000)
+                        };
                         tokio::select! {
                             _ = cancel_rx.changed() => {
                                 slot.set_status(SegmentStatus::Idle);
@@ -4765,7 +4896,9 @@ impl SegmentEngine {
             write_buf,
         );
 
-        let stall_timeout = if is_googlevideo_url(active_url) || self.network.is_orbot_enabled() {
+        let stall_timeout = if is_onion_url(active_url) || self.network.is_orbot_enabled() {
+            Duration::from_secs(60)
+        } else if is_googlevideo_url(active_url) {
             Duration::from_secs(45)
         } else {
             Duration::from_secs(20)
@@ -4868,6 +5001,68 @@ impl SegmentEngine {
         }
     }
 
+    /// When a single `.onion` worker exhausts its 5 transient circuit retries while other sibling
+    /// workers are actively transferring over healthy Tor circuits, hands off its remaining byte
+    /// range to `repair_queue` so a faster sibling worker completes it seamlessly without aborting
+    /// the entire download.
+    fn try_handoff_onion_slice(
+        &self,
+        state: &TaskState,
+        slot: &WorkerSlot,
+        err: &EngineError,
+    ) -> bool {
+        if !is_transient_tor_error(err) {
+            return false;
+        }
+        let cur = slot.cursor_byte.load(Ordering::Acquire);
+        let end = slot.end_byte.load(Ordering::Acquire);
+        if end == u64::MAX || cur > end {
+            slot.speed_bps.store(0, Ordering::Release);
+            slot.set_status(SegmentStatus::Completed);
+            return true;
+        }
+
+        let has_healthy_sibling = {
+            let slots = state.slots.read();
+            slots.iter().any(|s| {
+                s.connection_index != slot.connection_index
+                    && matches!(
+                        s.status(),
+                        SegmentStatus::Active
+                            | SegmentStatus::Connecting
+                            | SegmentStatus::Stolen
+                    )
+            })
+        };
+        if !has_healthy_sibling {
+            return false;
+        }
+
+        let prev_handoffs = state.onion_slice_handoffs.fetch_add(1, Ordering::AcqRel);
+        if prev_handoffs >= TOR_ONION_MAX_SLICE_HANDOFFS {
+            return false;
+        }
+
+        state.repair_queue.lock().push_back(RepairOrder {
+            start_byte: cur,
+            end_byte: end,
+            reason: format!(
+                "Tor circuit handoff from worker {} ({err})",
+                slot.connection_index
+            ),
+            override_mirror_url: None,
+        });
+        slot.cursor_byte
+            .store(end.saturating_add(1), Ordering::Release);
+        slot.speed_bps.store(0, Ordering::Release);
+        slot.set_status(SegmentStatus::Idle);
+        warn!(
+            "Tor worker {} exhausted {} transient retries at [{}..{}]; handed remaining slice to healthy sibling workers",
+            slot.connection_index, TOR_ONION_MAX_TRANSIENT_RETRIES, cur, end
+        );
+        true
+    }
+
     /// Work-stealing dynamic splitter: finds the active worker with the largest remaining byte
     /// range (> 512 KB), atomically splits its tail in half, and assigns the upper half to `thief`.
     fn try_steal_work(&self, state: &TaskState, thief: &WorkerSlot) -> bool {
@@ -4879,7 +5074,10 @@ impl SegmentEngine {
                 continue;
             }
             let st = candidate.status();
-            if st != SegmentStatus::Active && st != SegmentStatus::Connecting {
+            if st != SegmentStatus::Active
+                && st != SegmentStatus::Connecting
+                && st != SegmentStatus::Retrying
+            {
                 continue;
             }
             let cur = candidate.cursor_byte.load(Ordering::Acquire);

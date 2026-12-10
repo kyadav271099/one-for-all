@@ -6,6 +6,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.oneforall.oneforall.OneForAllApp
+import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
@@ -20,6 +21,7 @@ import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,7 +48,7 @@ data class UiState(
 
 /**
  * UI state for the auto-fetch-on-paste download Bottom Sheet backed by Rust's
- * `nativeProbeDownloadUrl`.
+ * `nativeProbeDownloadUrl` (both pasted YouTube links and direct/Tor links).
  */
 @Immutable
 data class UrlProbeUiState(
@@ -56,10 +58,46 @@ data class UrlProbeUiState(
 )
 
 /**
+ * Automatic YouTube quality detection state for the active Browser tab, backed by Rust's
+ * 10-minute TTL `probed_metadata_cache` and `YtDlpEngineBridge` (`yt-dlp` + QuickJS).
+ */
+@Immutable
+data class BrowserYouTubeUiState(
+  val videoId: String? = null,
+  val url: String? = null,
+  val isDetecting: Boolean = false,
+  val mediaResult: MediaFetchResultDto? = null,
+) {
+  val detectedQualityCount: Int
+    get() {
+      val r = mediaResult ?: return 0
+      return r.adaptiveVideoStreams.size + r.progressiveStreams.size + r.adaptiveAudioStreams.size
+    }
+}
+
+/**
+ * Per-tab Download FAB badge metadata (file format pill e.g. `.mkv`, `.mp4`, `.jpg`, `.zip`
+ * paired with file size pill e.g. `153.1 MB`, `1.42 GB`), populated exclusively from Rust's
+ * `nativeFetchMediaFormats`, `nativeProbeDownloadUrl`, and `nativeClassifyFileBadge`.
+ */
+@Immutable
+data class BrowserFabBadgeUiState(
+  val tabId: String? = null,
+  val pageUrl: String = "",
+  val detectedFileSizeText: String? = null,
+  val detectedFileExtension: String? = null,
+  val detectedTotalBytes: Long = 0L,
+  val directProbeResult: UrlProbeResultDto? = null,
+  val directDownloadHeaders: Map<String, String> = emptyMap(),
+  val isProbingDirectFile: Boolean = false,
+)
+
+/**
  * Thin Compose state holder polling immutable coarse-grained snapshots from Rust (`liboneforall_rust.so`)
  * via zero-allocation `nativeGetStateVersion()` gating strictly on [Dispatchers.IO].
  *
- * Strictly zero download, networking, adblock, extraction, tracker, or storage logic lives here.
+ * Strictly zero download, networking, adblock, JSON parsing, format ranking, caching, speed math,
+ * tracker, or storage logic lives here.
  */
 class OneForAllViewModel(application: Application) : AndroidViewModel(application) {
   private val _uiState = MutableStateFlow(UiState())
@@ -80,7 +118,20 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _urlProbeState = MutableStateFlow(UrlProbeUiState())
   val urlProbeState: StateFlow<UrlProbeUiState> = _urlProbeState.asStateFlow()
 
+  private val _browserYouTubeState = MutableStateFlow(BrowserYouTubeUiState())
+  val browserYouTubeState: StateFlow<BrowserYouTubeUiState> = _browserYouTubeState.asStateFlow()
+
+  private val _browserFabBadgeState = MutableStateFlow(BrowserFabBadgeUiState())
+  val browserFabBadgeState: StateFlow<BrowserFabBadgeUiState> = _browserFabBadgeState.asStateFlow()
+
+  private val fabBadgeByTab = ConcurrentHashMap<String, BrowserFabBadgeUiState>()
+  private var lastDirectProbeKey: String = ""
+
   private var urlProbeJob: Job? = null
+  private var ytFetchJob: Job? = null
+  private var ytObserverJob: Job? = null
+  private var tabBadgeObserverJob: Job? = null
+  private var directFileProbeJob: Job? = null
 
   private val engineStarted = AtomicBoolean(false)
 
@@ -91,7 +142,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   /**
    * Called strictly after the first Compose frame draws (from `Dispatchers.IO`) so cold-start
-   * frame 0 runs with zero native `.so` loading, SQLite, or snapshot-polling contention.
+   * frame 0 runs with zero native `.so` loading, SQLite, `YoutubeDL.init`, or snapshot-polling
+   * contention.
    */
   fun startEngineAfterFirstFrame() {
     if (!engineStarted.compareAndSet(false, true)) return
@@ -100,7 +152,318 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun getOrCreateBrowserTabManager(): BrowserTabManager {
-    return browserTabManager ?: BrowserTabManager().also { browserTabManager = it }
+    val existing = browserTabManager
+    if (existing != null) return existing
+    val created = BrowserTabManager()
+    browserTabManager = created
+    startYouTubeBrowserObserver(created)
+    startBrowserTabBadgeObserver(created)
+    return created
+  }
+
+  private fun startYouTubeBrowserObserver(manager: BrowserTabManager) {
+    ytObserverJob?.cancel()
+    ytObserverJob =
+      viewModelScope.launch {
+        manager.currentYouTubeUrl.collect { ytUrl ->
+          val vid = ytUrl?.let(BrowserTabManager::extractYouTubeVideoId)
+          onBrowserYouTubeUrlChanged(youtubeUrl = ytUrl, videoId = vid, forceRefresh = false)
+        }
+      }
+  }
+
+  private fun startBrowserTabBadgeObserver(manager: BrowserTabManager) {
+    tabBadgeObserverJob?.cancel()
+    tabBadgeObserverJob =
+      viewModelScope.launch {
+        manager.state.collect { tabsState ->
+          val activeTab = tabsState.activeTab
+          if (activeTab == null || activeTab.isHomePage || activeTab.url.isBlank()) {
+            directFileProbeJob?.cancel()
+            lastDirectProbeKey = ""
+            if (activeTab != null) {
+              fabBadgeByTab.remove(activeTab.id)
+            }
+            _browserFabBadgeState.value = BrowserFabBadgeUiState(tabId = activeTab?.id)
+            return@collect
+          }
+
+          val tabId = activeTab.id
+          val pageUrl = activeTab.url
+          val cachedForTab = fabBadgeByTab[tabId]
+          val sameLogicalCached =
+            cachedForTab != null && BrowserTabManager.isSameLogicalPage(cachedForTab.pageUrl, pageUrl)
+
+          // Switching back to a tab that already has a valid badge for its current logical page
+          if (sameLogicalCached && _browserFabBadgeState.value.tabId != tabId) {
+            _browserFabBadgeState.value = cachedForTab
+          } else if (!sameLogicalCached) {
+            // Immediately clear stale file size/format pills upon navigating to a new page
+            val cleared = BrowserFabBadgeUiState(tabId = tabId, pageUrl = pageUrl)
+            fabBadgeByTab[tabId] = cleared
+            _browserFabBadgeState.value = cleared
+          }
+
+          // YouTube pages are populated exclusively by onBrowserYouTubeUrlChanged -> Rust yt-dlp
+          if (activeTab.youtubeVideoId != null) {
+            directFileProbeJob?.cancel()
+            lastDirectProbeKey = ""
+            val ytState = _browserYouTubeState.value
+            if (ytState.videoId == activeTab.youtubeVideoId && ytState.mediaResult != null) {
+              updateFabBadgeFromMediaResult(tabId, pageUrl, ytState.mediaResult)
+            }
+            return@collect
+          }
+
+          val candidateUrl = activeTab.detectedDownloadUrl?.takeIf { it.isNotBlank() } ?: pageUrl
+          val candidateFileName = activeTab.detectedDownloadFileName.orEmpty()
+          val candidateMime = activeTab.detectedDownloadMimeType.orEmpty()
+          val candidateLen = activeTab.detectedDownloadContentLength
+          val candidateHeaders = activeTab.detectedDownloadHeaders
+          val hasExplicitDownloadHit = !activeTab.detectedDownloadUrl.isNullOrBlank()
+          val probeKey = "$tabId|$pageUrl|$candidateUrl|$candidateFileName|$candidateMime|$candidateLen"
+          if (probeKey == lastDirectProbeKey) return@collect
+          lastDirectProbeKey = probeKey
+
+          directFileProbeJob?.cancel()
+          directFileProbeJob =
+            viewModelScope.launch(Dispatchers.IO) {
+              startEngineAfterFirstFrame()
+              (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+
+              val classified =
+                NativeRustBridge.safeClassifyFileBadge(
+                  filename = candidateFileName,
+                  url = candidateUrl,
+                  mimeType = candidateMime,
+                )
+              if (!classified.isDownloadable && !hasExplicitDownloadHit) {
+                return@launch
+              }
+
+              val initialExt = normalizeBadgeExtension(classified.extension)
+              val initialSize =
+                if (candidateLen > 0L) Formatters.formatMegabytesOrGigabytes(candidateLen) else null
+              publishTabFabBadge(
+                BrowserFabBadgeUiState(
+                  tabId = tabId,
+                  pageUrl = pageUrl,
+                  detectedFileSizeText = initialSize,
+                  detectedFileExtension = initialExt,
+                  detectedTotalBytes = candidateLen,
+                  directDownloadHeaders = candidateHeaders,
+                  isProbingDirectFile = true,
+                )
+              )
+
+              val probed = NativeRustBridge.safeProbeDownloadUrl(candidateUrl, candidateHeaders)
+              val liveTab = manager.state.value.activeTab
+              if (liveTab == null || liveTab.id != tabId || !BrowserTabManager.isSameLogicalPage(liveTab.url, pageUrl)) {
+                return@launch
+              }
+
+              val resolvedExt =
+                normalizeBadgeExtension(probed.extension)
+                  ?: initialExt
+              val resolvedBytes =
+                when {
+                  probed.ok && probed.totalBytes > 0L -> probed.totalBytes
+                  candidateLen > 0L -> candidateLen
+                  else -> 0L
+                }
+              val resolvedSize =
+                if (resolvedBytes > 0L) Formatters.formatMegabytesOrGigabytes(resolvedBytes) else null
+
+              publishTabFabBadge(
+                BrowserFabBadgeUiState(
+                  tabId = tabId,
+                  pageUrl = pageUrl,
+                  detectedFileSizeText = resolvedSize,
+                  detectedFileExtension = resolvedExt,
+                  detectedTotalBytes = resolvedBytes,
+                  directProbeResult = probed.takeIf { it.ok },
+                  directDownloadHeaders = candidateHeaders,
+                  isProbingDirectFile = false,
+                )
+              )
+            }
+        }
+      }
+  }
+
+  private fun publishTabFabBadge(badge: BrowserFabBadgeUiState) {
+    val tabId = badge.tabId
+    if (tabId != null) {
+      fabBadgeByTab[tabId] = badge
+    }
+    val activeTabId = browserTabManager?.state?.value?.activeTab?.id
+    if (tabId == null || activeTabId == null || activeTabId == tabId) {
+      _browserFabBadgeState.value = badge
+    }
+  }
+
+  fun updateFabBadgeFromMediaResult(
+    tabId: String?,
+    pageUrl: String,
+    result: MediaFetchResultDto?,
+  ) {
+    val resolvedTabId = tabId ?: browserTabManager?.state?.value?.activeTab?.id
+    if (result == null) {
+      publishTabFabBadge(BrowserFabBadgeUiState(tabId = resolvedTabId, pageUrl = pageUrl))
+      return
+    }
+    val topFormat =
+      (result.adaptiveVideoStreams + result.progressiveStreams)
+        .maxWithOrNull(
+          compareBy<MediaStreamFormatDto> { it.height ?: 0 }
+            .thenBy { it.fps ?: 0 }
+            .thenBy { it.bitrateBps }
+        ) ?: result.adaptiveAudioStreams.maxByOrNull { it.bitrateBps }
+
+    val resolvedExt =
+      normalizeBadgeExtension(result.extension)
+        ?: topFormat?.let { resolveFormatBadgeExtension(it) }
+    val resolvedBytes =
+      when {
+        result.totalBytes > 0L -> result.totalBytes
+        topFormat != null -> resolveFormatTotalBytes(topFormat)
+        else -> 0L
+      }
+    val sizeText =
+      when {
+        resolvedBytes > 0L -> Formatters.formatMegabytesOrGigabytes(resolvedBytes)
+        topFormat != null && topFormat.sizeMb > 0.0 ->
+          String.format(Locale.US, "%.2f MB", topFormat.sizeMb)
+        else -> null
+      }
+
+    publishTabFabBadge(
+      BrowserFabBadgeUiState(
+        tabId = resolvedTabId,
+        pageUrl = pageUrl,
+        detectedFileSizeText = sizeText,
+        detectedFileExtension = resolvedExt,
+        detectedTotalBytes = resolvedBytes,
+      )
+    )
+  }
+
+  /**
+   * Updates the active tab's Download FAB format card and size card immediately when the user
+   * selects a different quality row inside [MediaFetcherBottomSheet].
+   */
+  fun onBrowserMediaFormatSelected(
+    tabId: String?,
+    pageUrl: String,
+    format: MediaStreamFormatDto,
+  ) {
+    val resolvedTabId = tabId ?: browserTabManager?.state?.value?.activeTab?.id
+    val resolvedExt = resolveFormatBadgeExtension(format)
+    val resolvedBytes = resolveFormatTotalBytes(format)
+    val sizeText =
+      when {
+        resolvedBytes > 0L -> Formatters.formatMegabytesOrGigabytes(resolvedBytes)
+        format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
+        else -> null
+      }
+    publishTabFabBadge(
+      BrowserFabBadgeUiState(
+        tabId = resolvedTabId,
+        pageUrl = pageUrl,
+        detectedFileSizeText = sizeText,
+        detectedFileExtension = resolvedExt,
+        detectedTotalBytes = resolvedBytes,
+      )
+    )
+  }
+
+  private fun normalizeBadgeExtension(raw: String?): String? {
+    val trimmed = raw?.trim()?.lowercase(Locale.US).orEmpty()
+    if (trimmed.isEmpty()) return null
+    return if (trimmed.startsWith('.')) trimmed else ".$trimmed"
+  }
+
+  private fun resolveFormatBadgeExtension(format: MediaStreamFormatDto): String? =
+    normalizeBadgeExtension(format.extension)
+      ?: normalizeBadgeExtension(format.containerExt)
+      ?: normalizeBadgeExtension(
+        format.container.takeUnless {
+          it.equals("m3u8", ignoreCase = true) || it.equals("m3u", ignoreCase = true)
+        }
+      )
+
+  private fun resolveFormatTotalBytes(format: MediaStreamFormatDto): Long =
+    when {
+      format.totalBytes > 0L -> format.totalBytes
+      format.contentLengthBytes > 0L && format.pairedAudioBytes > 0L ->
+        format.contentLengthBytes + format.pairedAudioBytes
+      format.contentLengthBytes > 0L -> format.contentLengthBytes
+      else -> 0L
+    }
+
+  /**
+   * Automatically triggers Rust -> `YtDlpEngineBridge` (`yt-dlp --dump-single-json --js-runtimes quickjs`)
+   * whenever the Browser navigates to a new YouTube video, cancelling any stale fetch immediately.
+   * Rust caches the parsed formats for 10 minutes so tapping Download opens the sheet instantaneously
+   * with ZERO re-fetch.
+   */
+  fun onBrowserYouTubeUrlChanged(
+    youtubeUrl: String?,
+    videoId: String?,
+    forceRefresh: Boolean = false,
+  ) {
+    val cleanUrl = youtubeUrl?.trim().orEmpty()
+    val cleanVid = videoId?.trim().orEmpty()
+    if (cleanUrl.isEmpty() || cleanVid.isEmpty()) {
+      ytFetchJob?.cancel()
+      ytFetchJob = null
+      viewModelScope.launch(Dispatchers.IO) { YtDlpEngineBridge.cancelActiveFetch() }
+      _browserYouTubeState.value = BrowserYouTubeUiState()
+      return
+    }
+
+    val cur = _browserYouTubeState.value
+    if (!forceRefresh && cur.videoId == cleanVid && (cur.isDetecting || cur.mediaResult != null)) {
+      return
+    }
+
+    ytFetchJob?.cancel()
+    _browserYouTubeState.value =
+      BrowserYouTubeUiState(
+        videoId = cleanVid,
+        url = cleanUrl,
+        isDetecting = true,
+        mediaResult = if (cur.videoId == cleanVid) cur.mediaResult else null,
+      )
+
+    ytFetchJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        YtDlpEngineBridge.cancelActiveFetch()
+        startEngineAfterFirstFrame()
+        (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+
+        // Calls Rust `nativeFetchMediaFormats` -> 10-min cache hit OR `YtDlpEngineBridge.fetchInfoJson`
+        // -> Rust `parse_ytdlp_info_json` + cache
+        val result =
+          NativeRustBridge.safeFetchMediaFormats(
+            pageUrl = cleanUrl,
+            sniffedEntries = listOf(SniffedMediaInputDto(url = cleanUrl, videoId = cleanVid)),
+          )
+
+        if (_browserYouTubeState.value.videoId == cleanVid) {
+          _browserYouTubeState.value =
+            BrowserYouTubeUiState(
+              videoId = cleanVid,
+              url = cleanUrl,
+              isDetecting = false,
+              mediaResult = result,
+            )
+          val activeTab = browserTabManager?.state?.value?.activeTab
+          if (activeTab != null && activeTab.youtubeVideoId == cleanVid) {
+            updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, result)
+          }
+        }
+      }
   }
 
   /**
@@ -129,6 +492,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    ytObserverJob?.cancel()
+    tabBadgeObserverJob?.cancel()
+    directFileProbeJob?.cancel()
+    ytFetchJob?.cancel()
+    urlProbeJob?.cancel()
+    fabBadgeByTab.clear()
     browserTabManager?.destroyAll()
     browserTabManager = null
     super.onCleared()
@@ -174,11 +543,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun startSnapshotLoop() {
     viewModelScope.launch(Dispatchers.IO) {
-      // Wait off the main thread for OneForAllApp lazy .so load + nativeInit()
       val nativeReady =
         (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
       if (!nativeReady) {
-        // Still mark UI initialized so ReportDrawnWhen records first frame cleanly
         publishSnapshot(_snapshot.value, markInitialized = true)
       }
 
@@ -248,6 +615,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     publishToast(null)
   }
 
+  /**
+   * Auto-probes pasted YouTube OR direct/Tor links via Rust's `nativeProbeDownloadUrl`.
+   * Rust caches both YouTube `yt-dlp` metadata (10-min TTL) and direct HTTP/Tor probe metadata
+   * (5-min TTL) so tapping Download starts immediately with ZERO second fetch.
+   */
   fun probeDownloadUrl(
     url: String,
     headers: Map<String, String> = emptyMap(),
@@ -356,8 +728,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   /**
    * Enqueues a media stream selected from [MediaFetcherBottomSheet] or [AddDownloadBottomSheet],
-   * forwarding the exact `format.protocol` (`"hls"`, `"youtube"`, or `"http"`), `pairedAudioUrl`,
-   * `mimeType`, `suggestedFilename`, `originalExt`, and `requiredHeaders` produced by Rust verbatim.
+   * forwarding `format.protocol`, `pairedAudioUrl`, `videoFormatId`, `audioFormatId`, `webpageUrl`,
+   * `httpHeadersJson`, `suggestedFilename`, and `originalExt` verbatim to Rust.
    */
   fun enqueueMediaDownload(
     format: MediaStreamFormatDto,
@@ -381,10 +753,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     val resolvedOriginalExt =
       originalExt?.trim()?.trimStart('.')?.takeIf { it.isNotEmpty() }
         ?: cleanFileName?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
+        ?: format.containerExt.trim().trimStart('.').lowercase(Locale.US).takeIf { it.isNotEmpty() }
         ?: format.container.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() && it != "m3u8" && it != "m3u" }
         ?: if (format.hasVideo) "mp4" else "m4a"
-
-    val sanitizedRequiredHeaders = sanitizeMediaHeadersForUrl(trimmedUrl, format.requiredHeaders)
 
     val request =
       EnqueueDownloadRequestDto(
@@ -397,35 +768,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         videoId = cleanVideoId,
         maxConnections = maxConnections,
-        requiredHeaders = sanitizedRequiredHeaders,
-        knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L },
+        requiredHeaders = format.requiredHeaders,
+        knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L } ?: format.totalBytes.takeIf { it > 0L },
         knownSupportsRange = if (format.isHls || resolvedProtocol.equals("hls", ignoreCase = true)) null else true,
+        ytVideoFormatId = format.videoFormatId?.trim()?.takeIf { it.isNotEmpty() },
+        ytAudioFormatId = format.audioFormatId?.trim()?.takeIf { it.isNotEmpty() },
+        ytWebpageUrl = format.webpageUrl?.trim()?.takeIf { it.isNotEmpty() },
+        httpHeadersJson = format.httpHeadersJson.trim().takeIf { it.isNotEmpty() && it != "{}" },
       )
     dispatchEnqueue(request, displayName = cleanFileName ?: trimmedUrl.take(48))
-  }
-
-  /**
-   * Preserves Rust-emitted `User-Agent` and protocol headers verbatim, while ensuring mobile
-   * YouTube GVS stream URLs (`c=IOS`, `c=ANDROID_VR`, `c=ANDROID`) never carry conflicting WebView
-   * `Referer`, `Origin`, or `Cookie` headers.
-   */
-  private fun sanitizeMediaHeadersForUrl(
-    streamUrl: String,
-    headers: Map<String, String>,
-  ): Map<String, String> {
-    if (headers.isEmpty()) return emptyMap()
-    val lowerUrl = streamUrl.lowercase(Locale.US)
-    val isMobileGvsClient =
-      lowerUrl.contains("googlevideo.com") &&
-        (lowerUrl.contains("c=ios") ||
-          lowerUrl.contains("c=android_vr") ||
-          lowerUrl.contains("c=android"))
-    if (!isMobileGvsClient) return headers
-    return headers.filterKeys { key ->
-      !key.equals("Referer", ignoreCase = true) &&
-        !key.equals("Origin", ignoreCase = true) &&
-        !key.equals("Cookie", ignoreCase = true)
-    }
   }
 
   private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {
@@ -434,8 +785,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
-        // Always start/sync DownloadForegroundService immediately on ok == true so Android 17
-        // grants foreground dataSync priority + WakeLock + WifiLock before any app switch.
         DownloadForegroundService.startOrSync(getApplication<Application>())
         publishToast("Download started: $displayName")
       } else {
@@ -471,6 +820,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (taskIds.isEmpty()) return
     taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
+      taskIds.forEach { id -> YtDlpEngineBridge.cancelProcess("dl_$id") }
       NativeRustBridge.safeDeleteTasks(taskIds.toList(), deleteFiles)
       fetchAndPublishSnapshot(syncService = true)
     }
@@ -532,7 +882,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun setOrbotEnabled(enabled: Boolean) {
-    // Optimistically reflect in UI snapshot while Rust persists & rebuilds socks5h client
     val current = _snapshot.value
     publishSnapshot(
       current.copy(
@@ -647,47 +996,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     sniffedEntries: List<SniffedMediaInputDto>,
   ): MediaFetchResultDto? =
     withContext(Dispatchers.IO) {
-      val ytVideoId = BrowserTabManager.extractYouTubeVideoId(pageUrl)
-      val enrichedEntries =
-        if (ytVideoId != null) {
-          val manager = browserTabManager
-          val activeTabId = manager?.state?.value?.activeTabId
-          val sessionHint = manager?.buildYouTubeSessionHint(tabId = activeTabId, pageUrl = pageUrl)
-          when {
-            sniffedEntries.isEmpty() && sessionHint != null -> listOf(sessionHint)
-            sniffedEntries.isEmpty() ->
-              listOf(
-                SniffedMediaInputDto(
-                  url = pageUrl,
-                  referer = pageUrl,
-                  origin = "https://www.youtube.com",
-                  videoId = ytVideoId,
-                )
-              )
-            sessionHint != null ->
-              sniffedEntries.map { entry ->
-                entry.copy(
-                  pot = sessionHint.pot ?: entry.pot,
-                  visitorData = sessionHint.visitorData ?: entry.visitorData,
-                  videoId = entry.videoId ?: ytVideoId,
-                  sts = sessionHint.sts ?: entry.sts,
-                  clientVersion = sessionHint.clientVersion ?: entry.clientVersion,
-                  hlsManifestUrl = sessionHint.hlsManifestUrl ?: entry.hlsManifestUrl,
-                  playerJsUrl = sessionHint.playerJsUrl ?: entry.playerJsUrl,
-                  cookie = sessionHint.cookie ?: entry.cookie,
-                )
-              }
-            else -> sniffedEntries
-          }
-        } else {
-          sniffedEntries
-        }
-      NativeRustBridge.safeFetchMediaFormats(pageUrl, enrichedEntries)
+      startEngineAfterFirstFrame()
+      (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+      NativeRustBridge.safeFetchMediaFormats(pageUrl, sniffedEntries)
     }
 
   fun cancelActiveMediaFetch(tabId: String) {
     if (tabId.isBlank()) return
     viewModelScope.launch(Dispatchers.IO) {
+      YtDlpEngineBridge.cancelActiveFetch()
       NativeRustBridge.safeCancelActiveMediaFetch(tabId)
     }
   }

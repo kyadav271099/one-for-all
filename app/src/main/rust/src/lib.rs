@@ -27,9 +27,8 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::IntegrityHints;
 use crate::media_fetcher::{
-    extract_youtube_video_id, infer_extension_from_mime, is_googlevideo_url,
-    sanitize_youtube_stream_headers, MediaFetcher, SniffedMediaEntry, SniffedMediaInput,
-    UrlProbeResult,
+    extract_youtube_video_id, is_googlevideo_url, is_youtube_audio_stream_url,
+    sanitize_youtube_stream_headers, MediaFetcher, SniffedMediaInput, UrlProbeResult,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
@@ -45,8 +44,9 @@ use crate::segment_engine::{
     gvs_connection_cap, normalize_download_protocol, CreateTaskRequest, SegmentEngine,
 };
 use crate::storage::{
-    enforce_preserved_extension, extract_preserved_extension, normalize_extension,
-    resolve_non_colliding_public_path, resolve_unique_output_path, StorageDb,
+    enforce_preserved_extension, is_downloadable_file_badge, normalize_extension,
+    resolve_display_extension, resolve_non_colliding_public_path, resolve_unique_output_path,
+    StorageDb,
 };
 use crate::torrent_trackers::TrackerManager;
 
@@ -70,13 +70,10 @@ static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 static STATE_VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// Calls `NativeRustBridge.decipherYouTubeUrlsFromNative(playerJsUrl, urlsAndCiphersJson)`
-/// in a single coarse-grained batched JNI round-trip using RAII thread attach and local-frame
-/// cleanup. Never panics and always clears any pending Java exception before returning.
-pub fn decipher_youtube_urls_via_webview(
-    player_js_url: &str,
-    urls_and_ciphers_json: &str,
-) -> Result<String, String> {
+/// Calls `NativeRustBridge.fetchYtDlpInfoJsonFromNative(url, cookiesPath)` using RAII thread
+/// attach, `with_local_frame`, and pending-exception clearing to fetch full `yt-dlp --dump-single-json`
+/// output from the embedded CPython + `yt-dlp` + QuickJS (`libqjs.so`) engine.
+pub fn fetch_ytdlp_info_json_from_native(url: &str, cookies_path: &str) -> Result<String, String> {
     let Some(vm) = JAVA_VM.get() else {
         return Err("JavaVM unavailable".to_string());
     };
@@ -90,17 +87,17 @@ pub fn decipher_youtube_urls_via_webview(
     let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
         let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
         let bridge_class = JClass::from(local_obj);
-        let j_player_js = env.new_string(player_js_url)?;
-        let j_payload = env.new_string(urls_and_ciphers_json)?;
+        let j_url = env.new_string(url)?;
+        let j_cookies = env.new_string(cookies_path)?;
         let call_res = env.call_static_method(
             &bridge_class,
-            "decipherYouTubeUrlsFromNative",
+            "fetchYtDlpInfoJsonFromNative",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[JValue::Object(&j_player_js), JValue::Object(&j_payload)],
+            &[JValue::Object(&j_url), JValue::Object(&j_cookies)],
         );
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
-            return Ok(Err("Java exception in decipherYouTubeUrlsFromNative".to_string()));
+            return Ok(Err("Java exception in fetchYtDlpInfoJsonFromNative".to_string()));
         }
         let val = match call_res {
             Ok(v) => v,
@@ -111,13 +108,19 @@ pub fn decipher_youtube_urls_via_webview(
             Err(err) => return Ok(Err(format!("JNI result cast failed: {err}"))),
         };
         if obj.is_null() {
-            return Ok(Ok("{}".to_string()));
+            return Ok(Err("yt-dlp returned null JSON".to_string()));
         }
         let jstr = JString::from(obj);
         let out: String = env
             .get_string(&jstr)
             .map(|s| s.into())
-            .unwrap_or_else(|_| "{}".to_string());
+            .unwrap_or_default();
+        if let Some(err_detail) = out.strip_prefix("__ERR__:") {
+            return Ok(Err(err_detail.trim().to_string()));
+        }
+        if out.trim().is_empty() {
+            return Ok(Err("yt-dlp returned empty JSON output".to_string()));
+        }
         Ok(Ok(out))
     });
 
@@ -132,10 +135,76 @@ pub fn decipher_youtube_urls_via_webview(
     }
 }
 
-/// Calls `NativeRustBridge.requestYouTubeWebViewSessionFromNative(videoId)` as Stage 5
-/// fallback when all direct InnerTube clients are 60s-capped and no live WebView `poToken`
-/// exists yet. Uses RAII thread attach + `with_local_frame` + exception clearing.
-pub fn request_youtube_webview_session_from_native(video_id: &str) -> bool {
+/// Calls `NativeRustBridge.runYtDlpTrackDownloadFromNative(taskId, webpageUrl, formatId, outputPartPath, isAudio)`
+/// as automatic fallback when direct Rust HTTP encounters HTTP 403/410 or HLS/SABR on YouTube.
+pub fn run_ytdlp_track_download_from_native(
+    task_id: &str,
+    webpage_url: &str,
+    format_id: &str,
+    output_part_path: &str,
+    is_audio: bool,
+) -> Result<(), String> {
+    let Some(vm) = JAVA_VM.get() else {
+        return Err("JavaVM unavailable".to_string());
+    };
+    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
+        return Err("NativeRustBridge GlobalRef unavailable".to_string());
+    };
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI attach failed: {e}"))?;
+
+    let outcome = env.with_local_frame(24, |env| -> jni::errors::Result<Result<(), String>> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_task_id = env.new_string(task_id)?;
+        let j_webpage = env.new_string(webpage_url)?;
+        let j_format_id = env.new_string(format_id)?;
+        let j_out_path = env.new_string(output_part_path)?;
+        let j_is_audio: jboolean = if is_audio { JNI_TRUE } else { JNI_FALSE };
+        let call_res = env.call_static_method(
+            &bridge_class,
+            "runYtDlpTrackDownloadFromNative",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
+            &[
+                JValue::Object(&j_task_id),
+                JValue::Object(&j_webpage),
+                JValue::Object(&j_format_id),
+                JValue::Object(&j_out_path),
+                JValue::Bool(j_is_audio),
+            ],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(Err(
+                "Java exception in runYtDlpTrackDownloadFromNative".to_string(),
+            ));
+        }
+        let val = match call_res {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
+        };
+        match val.z() {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Ok(Err("yt-dlp track fallback returned false".to_string())),
+            Err(err) => Ok(Err(format!("JNI boolean cast failed: {err}"))),
+        }
+    });
+
+    match outcome {
+        Ok(inner) => inner,
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Err(format!("JNI local frame failed: {err}"))
+        }
+    }
+}
+
+/// Calls `NativeRustBridge.cancelYtDlpProcessFromNative(processId)` to immediately terminate
+/// any running embedded `yt-dlp` fallback process for `task_id`.
+pub fn cancel_ytdlp_download_from_native(task_id: &str) -> bool {
     let Some(vm) = JAVA_VM.get() else {
         return false;
     };
@@ -146,28 +215,31 @@ pub fn request_youtube_webview_session_from_native(video_id: &str) -> bool {
         return false;
     };
 
+    let process_id = if task_id.starts_with("dl_") {
+        task_id.to_string()
+    } else {
+        format!("dl_{task_id}")
+    };
+
     let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
         let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
         let bridge_class = JClass::from(local_obj);
-        let j_vid = env.new_string(video_id)?;
+        let j_proc_id = env.new_string(&process_id)?;
         let call_res = env.call_static_method(
             &bridge_class,
-            "requestYouTubeWebViewSessionFromNative",
-            "(Ljava/lang/String;)Z",
-            &[JValue::Object(&j_vid)],
+            "cancelYtDlpProcessFromNative",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&j_proc_id)],
         );
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return Ok(false);
         }
-        match call_res.and_then(|v| v.z()) {
-            Ok(flag) => Ok(flag),
-            Err(_) => Ok(false),
-        }
+        Ok(call_res.is_ok())
     });
 
     match outcome {
-        Ok(flag) => flag,
+        Ok(ok) => ok,
         Err(_) => {
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
@@ -219,22 +291,9 @@ fn resolve_enqueue_original_ext(
     if let Some(ext) = explicit_ext.map(normalize_extension).filter(|e| !e.is_empty()) {
         return ext;
     }
-    if let Some(mime) = mime_type {
-        let inferred = infer_extension_from_mime(mime);
-        if !inferred.is_empty() {
-            return inferred.to_string();
-        }
-    }
-    if let Ok(parsed) = url::Url::parse(url.trim()) {
-        if let Some(seg) = parsed
-            .path_segments()
-            .and_then(|mut s| s.rfind(|part| !part.is_empty()))
-        {
-            let url_ext = extract_preserved_extension(seg);
-            if !url_ext.is_empty() {
-                return url_ext;
-            }
-        }
+    let resolved = resolve_display_extension(None, url, mime_type);
+    if !resolved.is_empty() {
+        return resolved;
     }
     normalize_extension(default_ext)
 }
@@ -292,6 +351,14 @@ struct EnqueueDownloadPayload {
     pub etag: Option<String>,
     #[serde(default, alias = "lastModified")]
     pub last_modified: Option<String>,
+    #[serde(default, alias = "ytVideoFormatId", alias = "video_format_id")]
+    pub yt_video_format_id: Option<String>,
+    #[serde(default, alias = "ytAudioFormatId", alias = "audio_format_id")]
+    pub yt_audio_format_id: Option<String>,
+    #[serde(default, alias = "ytWebpageUrl", alias = "webpage_url")]
+    pub yt_webpage_url: Option<String>,
+    #[serde(default, alias = "httpHeadersJson")]
+    pub http_headers_json: Option<String>,
 }
 
 fn deserialize_protocol_or_default<'de, D>(
@@ -587,6 +654,16 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         );
 
         let mut merged_headers = payload.required_headers;
+        if let Some(ref raw_hdrs) = payload.http_headers_json {
+            let trimmed_h = raw_hdrs.trim();
+            if !trimmed_h.is_empty() {
+                if let Ok(parsed_h) = serde_json::from_str::<HashMap<String, String>>(trimmed_h) {
+                    for (k, v) in parsed_h {
+                        merged_headers.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
         for (k, v) in payload.custom_headers {
             merged_headers.insert(k, v);
         }
@@ -700,6 +777,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     known_supports_range: Some(true),
                     known_etag: None,
                     known_last_modified: None,
+                    yt_webpage_url: None,
+                    yt_format_id: None,
+                    is_audio_track: false,
                 };
                 return match app
                     .segment_engine
@@ -909,6 +989,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 known_supports_range: payload.known_supports_range,
                 known_etag: payload.etag.clone(),
                 known_last_modified: payload.last_modified.clone(),
+                yt_webpage_url: payload.yt_webpage_url.clone(),
+                yt_format_id: payload.yt_video_format_id.clone(),
+                is_audio_track: false,
             };
             // Hidden audio child task: writes into private `mux_staging/<a_id>.audio.part`
             let a_req = CreateTaskRequest {
@@ -933,6 +1016,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 known_supports_range: None,
                 known_etag: None,
                 known_last_modified: None,
+                yt_webpage_url: payload.yt_webpage_url.clone(),
+                yt_format_id: payload.yt_audio_format_id.clone(),
+                is_audio_track: true,
             };
 
             // For YouTube `googlevideo.com` adaptive pairs: serialize audio (~3 MB, conns=1)
@@ -1448,6 +1534,16 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             known_supports_range,
             known_etag,
             known_last_modified,
+            yt_webpage_url: payload.yt_webpage_url,
+            yt_format_id: payload
+                .yt_video_format_id
+                .or(payload.yt_audio_format_id),
+            is_audio_track: is_youtube_audio_stream_url(url_trimmed)
+                || payload
+                    .mime_type
+                    .as_deref()
+                    .map(|m| m.trim().to_ascii_lowercase().starts_with("audio/"))
+                    .unwrap_or(false),
         };
 
         match app
@@ -1456,8 +1552,8 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         {
             Ok(task) => {
                 info!(
-                    "nativeEnqueueDownload started task_id={} protocol={:?} final_path='{}' url='{}'",
-                    task.id, task.protocol, task.final_path, task.url
+                    "nativeEnqueueDownload started task_id={} protocol={:?} conns={} final_path='{}' url='{}'",
+                    task.id, task.protocol, task.max_connections, task.final_path, task.url
                 );
                 encode_enqueue_response(&env, EnqueueResponse::success(task.id))
             }
@@ -1912,18 +2008,29 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let Some(url) = read_jstring(&mut env, &page_url) else {
             return std::ptr::null_mut();
         };
-        // Accepts legacy `["https://..."]`, structured arrays `[{"url":...}]`,
-        // AND a single structured WebView JSON object `{"video_id":...,"formats":[...]}`
-        let sniffed: Vec<SniffedMediaEntry> = read_jstring(&mut env, &sniffed_urls_json)
+        let sniffed: Vec<SniffedMediaInput> = read_jstring(&mut env, &sniffed_urls_json)
             .map(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
                     return Vec::new();
                 }
-                if let Ok(entries) = serde_json::from_str::<Vec<SniffedMediaEntry>>(trimmed) {
+                if let Ok(entries) = serde_json::from_str::<Vec<SniffedMediaInput>>(trimmed) {
                     entries
+                } else if let Ok(urls) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    urls.into_iter()
+                        .map(|u| SniffedMediaInput {
+                            url: u,
+                            mime_type: None,
+                            referer: None,
+                            origin: None,
+                            cookie: None,
+                            user_agent: None,
+                            video_id: None,
+                            hls_manifest_url: None,
+                        })
+                        .collect()
                 } else if let Ok(single) = serde_json::from_str::<SniffedMediaInput>(trimmed) {
-                    vec![SniffedMediaEntry::Structured(single)]
+                    vec![single]
                 } else {
                     Vec::new()
                 }
@@ -2036,72 +2143,136 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 
 #[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateWebViewYouTubeSession(
+    _env: JNIEnv,
+    _class: JClass,
+    _session_json: JString,
+) -> jint {
+    // Retained as a zero-overhead compatibility no-op: YouTube metadata extraction now runs
+    // exclusively through embedded `yt-dlp` + QuickJS (`libqjs.so`) parsed & cached in Rust.
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeParseAndCacheYtDlpJson(
     mut env: JNIEnv,
     _class: JClass,
-    session_json: JString,
+    source_url: JString,
+    raw_json: JString,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let Some(app) = ENGINE.get() else {
+            return str_to_jstring(&env, r#"{"error":"Engine not initialized"}"#);
+        };
+        let Some(url_str) = read_jstring(&mut env, &source_url) else {
+            return str_to_jstring(&env, r#"{"error":"Invalid source URL"}"#);
+        };
+        let Some(raw_str) = read_jstring(&mut env, &raw_json) else {
+            return str_to_jstring(&env, r#"{"error":"Invalid raw yt-dlp JSON"}"#);
+        };
+
+        match app
+            .media_fetcher
+            .parse_and_cache_ytdlp_json(&url_str, &raw_str)
+        {
+            Ok(parsed) => match serde_json::to_string(&parsed) {
+                Ok(json_str) => str_to_jstring(&env, &json_str),
+                Err(_) => str_to_jstring(&env, r#"{"error":"Failed to serialize parsed formats"}"#),
+            },
+            Err(err_msg) => {
+                let err_obj = serde_json::json!({ "error": err_msg });
+                str_to_jstring(&env, &err_obj.to_string())
+            }
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeClassifyFileBadge(
+    mut env: JNIEnv,
+    _class: JClass,
+    filename: JString,
+    url: JString,
+    mime_type: JString,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let fname_str = read_jstring(&mut env, &filename).unwrap_or_default();
+        let url_str = read_jstring(&mut env, &url).unwrap_or_default();
+        let mime_str = read_jstring(&mut env, &mime_type).unwrap_or_default();
+
+        let fname_opt = if fname_str.trim().is_empty() {
+            None
+        } else {
+            Some(fname_str.as_str())
+        };
+        let mime_opt = if mime_str.trim().is_empty() {
+            None
+        } else {
+            Some(mime_str.as_str())
+        };
+
+        let extension = resolve_display_extension(fname_opt, &url_str, mime_opt);
+        let is_downloadable = is_downloadable_file_badge(&extension, mime_opt);
+        let payload = serde_json::json!({
+            "extension": extension,
+            "is_downloadable": is_downloadable
+        });
+        str_to_jstring(&env, &payload.to_string())
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateExternalTaskProgress(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
+    downloaded_bytes: jlong,
+    total_bytes: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(app) = ENGINE.get() else {
+            return;
+        };
+        let Some(id) = read_jstring(&mut env, &task_id) else {
+            return;
+        };
+        let dl = if downloaded_bytes > 0 {
+            downloaded_bytes as u64
+        } else {
+            0
+        };
+        let tot = if total_bytes > 0 {
+            total_bytes as u64
+        } else {
+            0
+        };
+        app.segment_engine.update_external_task_progress(&id, dl, tot);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCancelTask(
+    mut env: JNIEnv,
+    _class: JClass,
+    task_id: JString,
 ) -> jint {
     let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
         let Some(app) = ENGINE.get() else {
-            return 0;
+            return -1;
         };
-        let Some(raw) = read_jstring(&mut env, &session_json) else {
+        let Some(id) = read_jstring(&mut env, &task_id) else {
             return -2;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return 0;
-        }
-
-        let entries: Vec<SniffedMediaEntry> =
-            if let Ok(single) = serde_json::from_str::<SniffedMediaInput>(trimmed) {
-                vec![SniffedMediaEntry::Structured(single)]
-            } else if let Ok(list) = serde_json::from_str::<Vec<SniffedMediaEntry>>(trimmed) {
-                list
-            } else {
-                return -3;
-            };
-
-        let mut video_id: Option<String> = None;
-        let mut page_url: String = String::new();
-        for entry in &entries {
-            if let SniffedMediaEntry::Structured(s) = entry {
-                if video_id.is_none() {
-                    video_id = s
-                        .video_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            s.referer
-                                .as_deref()
-                                .and_then(extract_youtube_video_id)
-                                .or_else(|| extract_youtube_video_id(&s.url))
-                        });
-                }
-                if page_url.is_empty() {
-                    if let Some(ref r) = s.referer {
-                        if !r.trim().is_empty() {
-                            page_url = r.trim().to_string();
-                        }
-                    } else if s.url.starts_with("http://") || s.url.starts_with("https://") {
-                        page_url = s.url.trim().to_string();
-                    }
-                }
+        match app.segment_engine.cancel_task(&id) {
+            Ok(()) => 0,
+            Err(err) => {
+                warn!("nativeCancelTask failed for {id}: {err}");
+                -3
             }
         }
-        if page_url.is_empty() {
-            if let Some(ref vid) = video_id {
-                page_url = format!("https://www.youtube.com/watch?v={vid}");
-            }
-        }
-
-        let _ = app.media_fetcher.ingest_webview_youtube_session(
-            video_id.as_deref(),
-            &page_url,
-            &entries,
-        );
-        0
     }));
 
     result.unwrap_or(-99)

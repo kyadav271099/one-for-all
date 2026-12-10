@@ -1088,7 +1088,8 @@ private fun readClipboardUrlCandidate(context: Context): String? {
 }
 
 private fun formatContainerLockedExt(format: MediaStreamFormatDto): String {
-  val raw = format.container.trim().lowercase(Locale.US)
+  val raw =
+    format.containerExt.trim().ifEmpty { format.container.trim() }.lowercase(Locale.US)
   val ext =
     when {
       raw.isEmpty() || raw == "m3u8" || raw == "m3u" -> if (format.hasVideo) "mp4" else "m4a"
@@ -1347,16 +1348,20 @@ fun AddDownloadBottomSheet(
         val displayBytes =
           when {
             selectedFormat != null -> {
-              val vidBytes = selectedFormat.contentLengthBytes
+              val vidBytes = selectedFormat.contentLengthBytes.takeIf { it > 0L } ?: selectedFormat.totalBytes
               val audBytes = selectedFormat.pairedAudioBytes
-              if (selectedFormat.hasVideo && vidBytes > 0L && audBytes > 0L) vidBytes + audBytes
-              else vidBytes
+              if (selectedFormat.hasVideo && vidBytes > 0L && audBytes > 0L && selectedFormat.contentLengthBytes > 0L) {
+                vidBytes + audBytes
+              } else {
+                vidBytes
+              }
             }
-            else -> probeResult.totalBytes ?: 0L
+            else -> probeResult.totalBytes
           }
         val mimeOrContainer =
-          selectedFormat?.container?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
-            ?: probeResult.mimeType?.substringAfter('/')?.substringBefore(';')?.uppercase(Locale.US)
+          selectedFormat?.containerExt?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+            ?: selectedFormat?.container?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+            ?: probeResult.mimeType.substringAfter('/').substringBefore(';').uppercase(Locale.US).takeIf { it.isNotBlank() }
             ?: lockedExt.trimStart('.').uppercase(Locale.US).takeIf { it.isNotBlank() }
 
         FlowRow(
@@ -1480,10 +1485,11 @@ fun AddDownloadBottomSheet(
               val isSelected = idx == selectedFormatIndex
               val isAudioOnly = !fmt.hasVideo && fmt.hasAudio
               val totalBytes =
-                if (!isAudioOnly && fmt.pairedAudioBytes > 0L && fmt.contentLengthBytes > 0L) {
-                  fmt.contentLengthBytes + fmt.pairedAudioBytes
-                } else {
-                  fmt.contentLengthBytes
+                when {
+                  !isAudioOnly && fmt.pairedAudioBytes > 0L && fmt.contentLengthBytes > 0L ->
+                    fmt.contentLengthBytes + fmt.pairedAudioBytes
+                  fmt.totalBytes > 0L -> fmt.totalBytes
+                  else -> fmt.contentLengthBytes
                 }
               val sizeLabel =
                 when {
@@ -1493,7 +1499,8 @@ fun AddDownloadBottomSheet(
                 }
               val detailLine =
                 buildList {
-                  if (fmt.container.isNotBlank()) add(fmt.container.uppercase(Locale.US))
+                  val extLabel = fmt.containerExt.ifBlank { fmt.container }
+                  if (extLabel.isNotBlank()) add(extLabel.uppercase(Locale.US))
                   fmt.codec?.takeIf { it.isNotBlank() }?.let { add(it.substringBefore('.')) }
                   if (!isAudioOnly && fmt.fps != null && fmt.fps > 30) add("${fmt.fps}fps")
                   if (isAudioOnly && fmt.bitrateBps > 0L) add("${fmt.bitrateBps / 1000L} kbps")

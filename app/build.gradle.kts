@@ -97,9 +97,10 @@ android {
 
   packaging {
     jniLibs {
-      // Mandatory for Android 15+/17 16 KB ELF page alignment so native libraries are mmap'd
-      // uncompressed directly from the APK on 16 KB page-size devices.
-      useLegacyPackaging = false
+      // Required so embedded CPython (libpython.so) and QuickJS (libqjs.so) from
+      // youtubedl-android:library:0.18.1 extract with execute permission into nativeLibraryDir;
+      // all native .so binaries remain 16 KB ELF page-aligned via Rust build.rs and CMakeLists.txt.
+      useLegacyPackaging = true
     }
     resources {
       excludes += setOf(
@@ -233,6 +234,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.serialization.json)
+
+  // YTDLnis YouTube engine: embedded CPython + yt-dlp + QuickJS (libqjs.so) ONLY.
+  // Intentionally omits ffmpeg and aria2c artifacts (muxing uses AndroidMediaMuxerBridge,
+  // downloading uses our native Rust engine).
+  implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 
   // Test dependencies
   testImplementation(libs.junit)

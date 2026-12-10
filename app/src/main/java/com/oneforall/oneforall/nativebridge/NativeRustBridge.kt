@@ -1,7 +1,9 @@
 package com.oneforall.oneforall.nativebridge
 
+import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
+import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -9,12 +11,11 @@ import kotlinx.serialization.json.Json
  * Thin JNI bridge for `liboneforall_rust.so`.
  *
  * Cold-start invariant: zero `System.loadLibrary` or heavy initialization runs inside static
- * `<clinit>` on the main thread. Native shared libraries are loaded lazily on `Dispatchers.IO`
- * via [ensureLoaded] from `OneForAllApp` in exact dependency order:
- * `c++_shared` -> `oneforall_cpp` -> `oneforall_rust`.
+ * `<clinit>` on the main thread. Native shared libraries and [YtDlpEngineBridge] are initialized
+ * lazily on `Dispatchers.IO`.
  *
- * All core download, QUIC, Orbot SOCKS5h, Brave AdBlock, InnerTube extraction,
- * tracker subscription, and SQLite persistence logic runs exclusively inside Rust.
+ * All JSON format parsing, resolution grouping/sorting, probe caching, direct multi-connection
+ * downloading, real-time speed math, extension-locked renaming, and SQLite state run in Rust.
  */
 @Keep
 object NativeRustBridge {
@@ -43,6 +44,10 @@ object NativeRustBridge {
   @Volatile
   var isLoaded: Boolean = false
     private set
+
+  fun initApplicationContext(context: Context) {
+    YtDlpEngineBridge.attachApplicationContext(context.applicationContext)
+  }
 
   /**
    * Idempotently loads `c++_shared` -> `oneforall_cpp` -> `oneforall_rust` in exact dependency
@@ -138,7 +143,20 @@ object NativeRustBridge {
   external fun nativeRenameTask(taskId: String, newName: String): Int
 
   @JvmStatic
-  external fun nativeUpdateWebViewYouTubeSession(sessionJson: String): Int
+  external fun nativeParseAndCacheYtDlpJson(sourceUrl: String, rawJson: String): String
+
+  @JvmStatic
+  external fun nativeClassifyFileBadge(filename: String, url: String, mimeType: String): String
+
+  @JvmStatic
+  external fun nativeUpdateExternalTaskProgress(
+    taskId: String,
+    downloadedBytes: Long,
+    totalBytes: Long,
+  )
+
+  @JvmStatic
+  external fun nativeCancelTask(taskId: String): Int
 
   @JvmStatic external fun nativeRefreshTrackers(): ByteArray?
 
@@ -400,9 +418,35 @@ object NativeRustBridge {
     return runCatching { nativeRenameTask(taskId, newName) }.getOrDefault(-101)
   }
 
-  fun safeUpdateWebViewYouTubeSession(sessionJson: String): Int {
-    if (!isLoaded || sessionJson.isBlank()) return 0
-    return runCatching { nativeUpdateWebViewYouTubeSession(sessionJson) }.getOrDefault(-101)
+  fun safeParseAndCacheYtDlpJson(sourceUrl: String, rawJson: String): String {
+    if (!isLoaded || sourceUrl.isBlank() || rawJson.isBlank()) return ""
+    return runCatching { nativeParseAndCacheYtDlpJson(sourceUrl, rawJson) }.getOrDefault("")
+  }
+
+  fun safeClassifyFileBadge(
+    filename: String = "",
+    url: String = "",
+    mimeType: String = "",
+  ): FileBadgeClassificationDto {
+    if (!isLoaded) return FileBadgeClassificationDto()
+    return runCatching {
+      val raw = nativeClassifyFileBadge(filename, url, mimeType)
+      if (raw.isBlank()) {
+        FileBadgeClassificationDto()
+      } else {
+        json.decodeFromString<FileBadgeClassificationDto>(raw)
+      }
+    }.getOrDefault(FileBadgeClassificationDto())
+  }
+
+  fun safeUpdateExternalTaskProgress(taskId: String, downloadedBytes: Long, totalBytes: Long) {
+    if (!isLoaded || taskId.isBlank()) return
+    runCatching { nativeUpdateExternalTaskProgress(taskId, downloadedBytes, totalBytes) }
+  }
+
+  fun safeCancelTask(taskId: String): Int {
+    if (!isLoaded || taskId.isBlank()) return -100
+    return runCatching { nativeCancelTask(taskId) }.getOrDefault(-101)
   }
 
   fun safeAddFavorite(title: String, url: String): Int {
@@ -420,50 +464,51 @@ object NativeRustBridge {
     return runCatching { nativeShutdown() }.getOrDefault(-101)
   }
 
-  @Volatile
-  private var ytDecipherDelegate: ((playerJsUrl: String, payloadJson: String) -> String)? = null
-
-  @Volatile
-  private var ytWebViewSessionDelegate: ((videoId: String) -> Boolean)? = null
-
-  fun registerYouTubeNativeCallbacks(
-    onDecipherUrls: ((playerJsUrl: String, payloadJson: String) -> String)?,
-    onRequestWebViewSession: ((videoId: String) -> Boolean)?,
-  ) {
-    ytDecipherDelegate = onDecipherUrls
-    ytWebViewSessionDelegate = onRequestWebViewSession
-  }
+  // --- Native Rust -> Kotlin JNI Callbacks (Embedded yt-dlp + QuickJS Process Glue) ---
 
   /**
-   * Batched native -> Kotlin JNI callback invoked by Rust when a YouTube `MWEB`/`TVHTML5`
-   * stream requires `n=` or `signatureCipher` evaluation inside Android WebView's V8 engine.
-   * Always returns valid JSON (`"{}"` if WebView is uninitialized or unavailable).
+   * Native -> Kotlin JNI callback invoked by Rust on a YouTube metadata cache miss.
+   * Delegates to [YtDlpEngineBridge.fetchInfoJson] (`--dump-single-json --js-runtimes quickjs`)
+   * and returns the raw stdout JSON directly to Rust for parsing and 10-minute TTL caching.
    */
   @Keep
   @JvmStatic
-  fun decipherYouTubeUrlsFromNative(playerJsUrl: String, payloadJson: String): String {
-    val handler = ytDecipherDelegate ?: return "{}"
-    return runCatching {
-      handler(playerJsUrl, payloadJson).takeIf { it.isNotBlank() } ?: "{}"
-    }.getOrElse { err ->
-      Log.w(TAG, "decipherYouTubeUrlsFromNative failed: ${err.message}")
-      "{}"
-    }
+  fun fetchYtDlpInfoJsonFromNative(url: String, cookiesPath: String): String {
+    return YtDlpEngineBridge.fetchInfoJson(
+      url = url,
+      cookiesPathOverride = cookiesPath.trim().takeIf { it.isNotEmpty() },
+    )
   }
 
   /**
-   * On-demand native -> Kotlin JNI callback invoked by Rust Stage 5 fallback when all direct
-   * InnerTube clients are 60s-capped and no live WebView `poToken` is cached for `videoId`.
+   * Native -> Kotlin JNI callback invoked by Rust ONLY when direct Rust HTTP hits HTTP 403/410 or
+   * HLS/SABR on a YouTube track. Delegates to [YtDlpEngineBridge.downloadTrackFallback].
    */
   @Keep
   @JvmStatic
-  fun requestYouTubeWebViewSessionFromNative(videoId: String): Boolean {
-    val handler = ytWebViewSessionDelegate ?: return false
-    return runCatching {
-      handler(videoId)
-    }.getOrElse { err ->
-      Log.w(TAG, "requestYouTubeWebViewSessionFromNative failed: ${err.message}")
-      false
-    }
+  fun runYtDlpTrackDownloadFromNative(
+    taskId: String,
+    webpageUrl: String,
+    formatId: String,
+    outputPartPath: String,
+    isAudio: Boolean,
+  ): Boolean {
+    return YtDlpEngineBridge.downloadTrackFallback(
+      taskId = taskId,
+      webpageUrl = webpageUrl,
+      formatId = formatId,
+      outputPartPath = outputPartPath,
+      isAudio = isAudio,
+    )
+  }
+
+  /**
+   * Native -> Kotlin JNI callback invoked by Rust on task pause/cancel/delete to immediately
+   * terminate any running embedded `yt-dlp` subprocess.
+   */
+  @Keep
+  @JvmStatic
+  fun cancelYtDlpProcessFromNative(processId: String) {
+    YtDlpEngineBridge.cancelProcess(processId)
   }
 }

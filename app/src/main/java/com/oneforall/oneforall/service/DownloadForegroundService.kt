@@ -26,6 +26,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.R
+import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
@@ -226,7 +227,13 @@ class DownloadForegroundService : Service() {
       snapshot.tasks
         .filter { !it.internalHidden && it.isActive }
         .ifEmpty { snapshot.tasks.filter { it.isActive } }
-    targets.forEach { NativeRustBridge.safePauseResume(it.id) }
+    targets.forEach { task ->
+      YtDlpEngineBridge.cancelProcess("dl_${task.id}")
+      task.childTaskId?.takeIf { it.isNotBlank() }?.let { childId ->
+        YtDlpEngineBridge.cancelProcess("dl_$childId")
+      }
+      NativeRustBridge.safePauseResume(task.id)
+    }
   }
 
   private fun dispatchPendingMuxes(snapshot: EngineSnapshotDto): Int {

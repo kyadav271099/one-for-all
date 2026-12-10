@@ -20,45 +20,39 @@
 
 # ------------------------------------------------------------------------------
 # 1. Surgical JNI Safety (Exact Native Bridge Classes & Native Methods Only)
-#    Preserves nativeOnNetworkAvailable, nativeUpdateWebViewYouTubeSession,
-#    nativeProbeDownloadUrl, nativeRenameTask, etc.
+#    Preserves nativeOnNetworkAvailable, nativeParseAndCacheYtDlpJson,
+#    nativeClassifyFileBadge, nativeUpdateExternalTaskProgress, nativeCancelTask,
+#    nativeProbeDownloadUrl, nativeRenameTask, and Rust -> Kotlin yt-dlp callbacks.
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
-    public static java.lang.String decipherYouTubeUrlsFromNative(java.lang.String, java.lang.String);
-    public static boolean requestYouTubeWebViewSessionFromNative(java.lang.String);
+    public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String);
+    public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
+    public static void cancelYtDlpProcessFromNative(java.lang.String);
 }
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
 }
 
+# Surgical youtubedl-android library rules (embedded CPython + yt-dlp + QuickJS only)
+-keep class com.yausername.youtubedl_android.** { *; }
+-dontwarn com.yausername.youtubedl_android.**
+-dontwarn org.apache.commons.compress.**
+
 # ------------------------------------------------------------------------------
 # 2. Surgical WebView @JavascriptInterface Safety
-#    Preserves SPA URL bar hooks, YouTube player session bridge, media sniffing,
-#    visitorData capture, and Proton Drive Blob bridge under R8 full mode
+#    Preserves lightweight SPA URL observer and Proton Drive Blob bridge under R8 full mode
 # ------------------------------------------------------------------------------
 -keepclassmembers,includedescriptorclasses class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$BrowserJsBridge {
     public void onUrlChanged(java.lang.String);
-    public void onVisitorData(java.lang.String);
-    public void onYouTubeSessionCaptured(java.lang.String);
-    public void onYouTubeSession(java.lang.String);
-    public void onMediaSniffed(java.lang.String, java.lang.String);
-    public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
-}
--keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.bridge.YouTubeWebViewBridge$OffscreenSessionJsBridge {
-    public void onUrlChanged(java.lang.String);
-    public void onVisitorData(java.lang.String);
-    public void onYouTubeSessionCaptured(java.lang.String);
-    public void onYouTubeSession(java.lang.String);
-    public void onMediaSniffed(java.lang.String, java.lang.String);
     public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
 }
 -keep class android.webkit.JavascriptInterface
 
-# Surgical androidx.webkit boundary interface safety (WebViewCompat, ServiceWorkerControllerCompat, ProxyController)
+# Surgical androidx.webkit boundary interface safety (ProxyController, WebSettingsCompat)
 -keep interface org.chromium.support_lib_boundary.** { *; }
 -dontwarn org.chromium.support_lib_boundary.**
 

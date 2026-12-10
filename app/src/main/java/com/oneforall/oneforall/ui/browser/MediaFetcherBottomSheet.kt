@@ -51,16 +51,21 @@ import androidx.compose.ui.unit.dp
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
+import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.ui.Formatters
 import java.util.Locale
 
 private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String {
+  val rustExt = format.extension.trim().lowercase(Locale.US)
+  if (rustExt.isNotEmpty()) {
+    return if (rustExt.startsWith('.')) rustExt else ".$rustExt"
+  }
   val rawExt =
-    format.container.trim().lowercase(Locale.US).ifBlank {
-      if (format.hasVideo) "mp4" else "m4a"
-    }
+    format.containerExt.trim().lowercase(Locale.US)
+      .ifBlank { format.container.trim().lowercase(Locale.US) }
+      .ifBlank { if (format.hasVideo) "mp4" else "m4a" }
   val ext = if (rawExt == "m3u8" || rawExt == "m3u") "mp4" else rawExt.trimStart('.')
   return ".$ext"
 }
@@ -108,6 +113,9 @@ fun MediaFetcherBottomSheet(
     originalExt: String?,
     format: MediaStreamFormatDto,
   ) -> Unit,
+  directFileProbe: UrlProbeResultDto? = null,
+  onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
+  onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
 ) {
   val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
@@ -161,6 +169,15 @@ fun MediaFetcherBottomSheet(
     if (!userEditedName) {
       editableBaseName = buildDefaultMediaBaseName(mediaTitle, fmt)
     }
+  }
+
+  var directFileBaseName by remember(directFileProbe?.resolvedUrl, directFileProbe?.filename) {
+    val probe = directFileProbe
+    mutableStateOf(
+      probe?.baseName?.takeIf { it.isNotBlank() }
+        ?: probe?.filename?.let { Formatters.splitFilenameAndExtension(it).first }.orEmpty()
+          .ifBlank { "download" }
+    )
   }
 
   val lockedExt =
@@ -240,7 +257,9 @@ fun MediaFetcherBottomSheet(
         Spacer(modifier = Modifier.height(16.dp))
       }
 
-      if (!isLoading && videoFormats.isEmpty() && audioFormats.isEmpty()) {
+      val validDirectProbe =
+        directFileProbe?.takeIf { it.ok && allFormats.isEmpty() && !it.isMediaPage }
+      if (!isLoading && videoFormats.isEmpty() && audioFormats.isEmpty() && validDirectProbe == null) {
         Text(
           text =
             mediaResult?.error?.takeIf { it.isNotBlank() }
@@ -249,6 +268,109 @@ fun MediaFetcherBottomSheet(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(vertical = 20.dp),
         )
+      } else if (validDirectProbe != null && onDownloadDirectFile != null) {
+        val directExt = validDirectProbe.extension.trim()
+        val directSizeText =
+          if (validDirectProbe.totalBytes > 0L) {
+            Formatters.formatMegabytesOrGigabytes(validDirectProbe.totalBytes)
+          } else {
+            null
+          }
+        OutlinedTextField(
+          value = directFileBaseName,
+          onValueChange = { directFileBaseName = it },
+          label = { Text(stringResource(R.string.field_filename_label)) },
+          singleLine = true,
+          suffix =
+            if (directExt.isNotEmpty()) {
+              {
+                Surface(
+                  shape = MaterialTheme.shapes.extraSmall,
+                  color = MaterialTheme.colorScheme.tertiaryContainer,
+                  modifier = Modifier.testTag("media_fetcher_direct_locked_ext_pill"),
+                ) {
+                  Text(
+                    text = directExt,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
+            } else {
+              null
+            },
+          modifier = Modifier.fillMaxWidth().testTag("media_fetcher_direct_filename_input"),
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (directExt.isNotEmpty()) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+            ) {
+              Text(
+                text = directExt,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
+          }
+          if (directSizeText != null) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+              Text(
+                text = directSizeText,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
+          }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Button(
+          onClick = {
+            val finalName =
+              Formatters.combineFilenameWithLockedExtension(
+                directFileBaseName.trim().ifEmpty { validDirectProbe.baseName.ifBlank { "download" } },
+                directExt,
+              )
+            onDownloadDirectFile(validDirectProbe, finalName)
+            onDismiss()
+          },
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(bottom = 24.dp)
+              .heightIn(min = 48.dp)
+              .testTag("media_fetcher_download_direct_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Download,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text =
+              buildString {
+                append(stringResource(R.string.action_download))
+                if (directExt.isNotEmpty()) append(" $directExt")
+                if (directSizeText != null) append(" · $directSizeText")
+              },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       } else if (allFormats.isNotEmpty()) {
         // Extension-locked editable filename box: user edits ONLY baseName; locked extension
         // updates automatically when switching between MP4 / WebM / M4A / Opus formats.
@@ -318,8 +440,14 @@ fun MediaFetcherBottomSheet(
                 format = fmt,
                 isAudio = false,
                 isSelected = key == selectedFormatKey,
-                onSelect = { selectedFormatKey = key },
-                onQuickDownload = { dispatchFormatDownload(fmt) },
+                onSelect = {
+                  selectedFormatKey = key
+                  onFormatSelected(fmt)
+                },
+                onQuickDownload = {
+                  onFormatSelected(fmt)
+                  dispatchFormatDownload(fmt)
+                },
               )
             }
           }
@@ -354,8 +482,14 @@ fun MediaFetcherBottomSheet(
                 format = fmt,
                 isAudio = true,
                 isSelected = key == selectedFormatKey,
-                onSelect = { selectedFormatKey = key },
-                onQuickDownload = { dispatchFormatDownload(fmt) },
+                onSelect = {
+                  selectedFormatKey = key
+                  onFormatSelected(fmt)
+                },
+                onQuickDownload = {
+                  onFormatSelected(fmt)
+                  dispatchFormatDownload(fmt)
+                },
               )
             }
           }

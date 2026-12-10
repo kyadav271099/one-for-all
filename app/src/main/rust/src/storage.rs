@@ -956,6 +956,352 @@ pub fn normalize_extension(raw_ext: &str) -> String {
     }
 }
 
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_non_download_web_or_tld_ext(ext_no_dot_lower: &str) -> bool {
+    matches!(
+        ext_no_dot_lower,
+        // Website TLDs (never real file formats when seen on a bare host or domain-like slug)
+        "com"
+            | "org"
+            | "net"
+            | "onion"
+            | "io"
+            | "co"
+            | "gov"
+            | "edu"
+            | "mil"
+            | "int"
+            | "xyz"
+            | "site"
+            | "info"
+            | "biz"
+            | "app"
+            | "dev"
+            | "me"
+            | "tv"
+            | "cc"
+            | "gg"
+            | "uk"
+            | "de"
+            | "fr"
+            | "ru"
+            | "jp"
+            | "cn"
+            | "kr"
+            | "in"
+            | "br"
+            | "au"
+            | "ca"
+            | "nl"
+            | "se"
+            | "ch"
+            | "eu"
+            // Web page / server-side script endpoints (defer to MIME type if a file is served from .php etc.)
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "shtml"
+            | "php"
+            | "phtml"
+            | "asp"
+            | "aspx"
+            | "jsp"
+            | "jspx"
+            | "cgi"
+            | "cfm"
+            | "do"
+            | "action"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "css"
+    )
+}
+
+fn extract_validated_display_ext_from_segment(segment: &str) -> String {
+    let trimmed = segment
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Strip matrix parameters (e.g., ";jsessionid=...") and any accidental query/fragment.
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let no_matrix = no_query.split(';').next().unwrap_or(no_query).trim();
+    if no_matrix.is_empty() {
+        return String::new();
+    }
+
+    let decoded = percent_decode_segment(no_matrix);
+    let cleaned = decoded.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    let (without_part, _) = split_part_suffix(cleaned);
+    let lower = without_part.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(compound) && without_part.len() > compound.len() {
+            return compound.to_string();
+        }
+    }
+
+    if let Some(dot_idx) = without_part.rfind('.') {
+        if dot_idx == 0 {
+            return String::new();
+        }
+        let ext = &without_part[dot_idx + 1..];
+        if ext.is_empty() || ext.len() > 8 {
+            return String::new();
+        }
+        if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return String::new();
+        }
+        // Reject purely numeric suffixes (e.g. version strings like "v1.2" or timestamps ".2026")
+        if ext.chars().all(|c| c.is_ascii_digit()) {
+            return String::new();
+        }
+        let ext_lower = ext.to_ascii_lowercase();
+        if is_non_download_web_or_tld_ext(&ext_lower) {
+            return String::new();
+        }
+        return format!(".{ext_lower}");
+    }
+
+    String::new()
+}
+
+/// Maps a MIME type (case-insensitive, ignoring `; charset=...` parameters) to its canonical
+/// dot-prefixed lowercase file extension (e.g. `"video/x-matroska"` -> `".mkv"`).
+/// Returns `""` when unknown or generic (`application/octet-stream` is handled separately).
+pub fn map_mime_to_extension(mime_type: &str) -> &'static str {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        // Video
+        "video/x-matroska" | "video/matroska" => ".mkv",
+        "video/mp4" | "video/m4v" => ".mp4",
+        "video/webm" => ".webm",
+        "video/quicktime" => ".mov",
+        "video/x-msvideo" | "video/avi" => ".avi",
+        "video/mp2t" => ".ts",
+        "video/x-flv" => ".flv",
+        "video/3gpp" => ".3gp",
+        "video/ogg" => ".ogv",
+        // Audio
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => ".m4a",
+        "audio/mpeg" | "audio/mp3" => ".mp3",
+        "audio/webm" | "audio/opus" => ".webm",
+        "audio/flac" | "audio/x-flac" => ".flac",
+        "audio/aac" | "audio/x-aac" => ".aac",
+        "audio/ogg" | "audio/vorbis" => ".ogg",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => ".wav",
+        // Image
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/png" => ".png",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "image/avif" => ".avif",
+        "image/svg+xml" => ".svg",
+        "image/bmp" | "image/x-ms-bmp" => ".bmp",
+        "image/tiff" => ".tiff",
+        "image/heic" => ".heic",
+        "image/heif" => ".heif",
+        // Archives & packages
+        "application/zip" | "application/x-zip-compressed" => ".zip",
+        "application/x-7z-compressed" => ".7z",
+        "application/vnd.rar" | "application/x-rar-compressed" | "application/x-rar" => ".rar",
+        "application/gzip" | "application/x-gzip" => ".gz",
+        "application/x-bzip2" => ".bz2",
+        "application/x-xz" => ".xz",
+        "application/zstd" | "application/x-zstd" => ".zst",
+        "application/x-tar" => ".tar",
+        "application/pdf" => ".pdf",
+        "application/vnd.android.package-archive" => ".apk",
+        "application/epub+zip" => ".epub",
+        "application/x-iso9660-image" | "application/x-cd-image" => ".iso",
+        "application/x-bittorrent" => ".torrent",
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" => ".m3u8",
+        "application/dash+xml" => ".mpd",
+        // Documents & structured files
+        "application/msword" => ".doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ".docx",
+        "application/vnd.ms-excel" => ".xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => ".xlsx",
+        "application/vnd.ms-powerpoint" => ".ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => ".pptx",
+        "application/json" => ".json",
+        "text/csv" => ".csv",
+        "text/plain" => ".txt",
+        _ => "",
+    }
+}
+
+/// Resolves a clean, normalized, dot-prefixed lowercase file format extension (e.g. `".mkv"`,
+/// `".mp4"`, `".jpg"`, `".zip"`, `".tar.gz"`) using strict priority:
+/// 1. `filename` (preserving compound archive suffixes `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`)
+/// 2. `url` path component only (never host TLDs, query tokens, or fragments)
+/// 3. `mime_type` canonical mapping (falling back to `".bin"` for `application/octet-stream`
+///    only when `total_bytes > 0` and no other hint exists).
+pub fn resolve_display_extension_with_size(
+    filename: Option<&str>,
+    url: &str,
+    mime_type: Option<&str>,
+    total_bytes: u64,
+) -> String {
+    // Priority 1: Explicit filename
+    if let Some(raw_name) = filename {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() {
+            let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+            let ext = extract_validated_display_ext_from_segment(basename);
+            if !ext.is_empty() {
+                return ext;
+            }
+        }
+    }
+
+    // Priority 2: URL path component (stripping ?query and #fragment; never inspecting host TLDs)
+    let trimmed_url = url.trim();
+    if !trimmed_url.is_empty() {
+        let path_segment_opt: Option<String> = if let Ok(parsed) = url::Url::parse(trimmed_url) {
+            parsed
+                .path_segments()
+                .and_then(|segs| segs.filter(|s| !s.is_empty()).last().map(|s| s.to_string()))
+        } else {
+            // Handle scheme-less paths only when an explicit '/' path separator exists
+            let no_frag = trimmed_url.split('#').next().unwrap_or(trimmed_url);
+            let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+            let path_part = if let Some(rest) = no_query.strip_prefix("//") {
+                rest.find('/').map(|idx| &rest[idx + 1..]).unwrap_or("")
+            } else if no_query.contains('/') {
+                no_query
+            } else {
+                ""
+            };
+            path_part
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        };
+
+        if let Some(segment) = path_segment_opt {
+            let ext = extract_validated_display_ext_from_segment(&segment);
+            if !ext.is_empty() {
+                return ext;
+            }
+        }
+    }
+
+    // Priority 3: MIME type canonical mapping
+    if let Some(raw_mime) = mime_type {
+        let mapped = map_mime_to_extension(raw_mime);
+        if !mapped.is_empty() {
+            return mapped.to_string();
+        }
+        let clean_mime = raw_mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if clean_mime == "application/octet-stream" && total_bytes > 0 {
+            return ".bin".to_string();
+        }
+    }
+
+    String::new()
+}
+
+/// Resolves a normalized dot-prefixed lowercase file format extension (e.g. `".mkv"`, `".mp4"`,
+/// `".jpg"`, `".zip"`, `".tar.gz"`) without a known byte size (so generic `application/octet-stream`
+/// yields `""` unless filename or URL path provides a concrete extension).
+pub fn resolve_display_extension(
+    filename: Option<&str>,
+    url: &str,
+    mime_type: Option<&str>,
+) -> String {
+    resolve_display_extension_with_size(filename, url, mime_type, 0)
+}
+
+/// Classifies whether a detected URL / filename / MIME combination represents a concrete
+/// downloadable file for the Browser Download FAB badge.
+pub fn is_downloadable_file_badge(extension: &str, mime_type: Option<&str>) -> bool {
+    let clean_mime = mime_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if matches!(
+        clean_mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "text/css"
+            | "application/javascript"
+            | "text/javascript"
+    ) {
+        return false;
+    }
+
+    if !extension.trim().is_empty() {
+        return true;
+    }
+
+    clean_mime.starts_with("video/")
+        || clean_mime.starts_with("audio/")
+        || clean_mime.starts_with("image/")
+        || matches!(
+            clean_mime.as_str(),
+            "application/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/x-zip-compressed"
+                | "application/x-7z-compressed"
+                | "application/vnd.rar"
+                | "application/x-rar-compressed"
+                | "application/x-rar"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-bzip2"
+                | "application/x-xz"
+                | "application/zstd"
+                | "application/x-zstd"
+                | "application/x-tar"
+                | "application/vnd.android.package-archive"
+                | "application/epub+zip"
+                | "application/x-iso9660-image"
+                | "application/x-cd-image"
+                | "application/x-bittorrent"
+        )
+}
+
 /// Sanitizes a user-requested filename and strictly preserves `original_ext` so renaming
 /// cannot corrupt or accidentally drop the file format extension (and never doubles `.mp4.mp4`).
 pub fn enforce_preserved_extension(requested_name: &str, original_ext: &str) -> String {
@@ -1236,7 +1582,7 @@ impl StorageDb {
         let _ = conn.execute(
             "UPDATE download_tasks
              SET status = '\"paused\"', speed_bps = 0
-             WHERE status IN ('\"downloading\"', '\"verifying\"')",
+             WHERE status IN ('\"downloading\"', '\"verifying\"', '\"queued\"', '\"muxing\"')",
             [],
         );
 
