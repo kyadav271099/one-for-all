@@ -548,7 +548,7 @@ impl TaskState {
         slot.live_received_bytes
             .fetch_add(delta, Ordering::Relaxed);
         if cap_total > 0 {
-            let _ = self.live_downloaded_bytes.fetch_update(
+            let _ = self.live_downloaded_bytes.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |cur| Some(cur.saturating_add(delta).min(cap_total)),
@@ -1510,13 +1510,6 @@ impl SegmentEngine {
                     .clone()
                     .or_else(|| Some("Paired audio track failed".to_string()));
             }
-        } else if parent.status == DownloadStatus::Queued
-            && matches!(
-                child.status,
-                DownloadStatus::Downloading | DownloadStatus::Verifying
-            )
-        {
-            parent.status = DownloadStatus::Downloading;
         } else if parent.status == DownloadStatus::Completed
             && matches!(
                 child.status,
@@ -3706,7 +3699,7 @@ impl SegmentEngine {
                                                     w_slot
                                                         .cumulative_written_bytes
                                                         .fetch_add(wlen, Ordering::Relaxed);
-                                                    let _ = w_state.total_downloaded.fetch_update(
+                                                    let _ = w_state.total_downloaded.try_update(
                                                         Ordering::Release,
                                                         Ordering::Relaxed,
                                                         |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
@@ -3758,7 +3751,7 @@ impl SegmentEngine {
                                             w_slot
                                                 .cumulative_written_bytes
                                                 .fetch_add(wlen, Ordering::Relaxed);
-                                            let _ = w_state.total_downloaded.fetch_update(
+                                            let _ = w_state.total_downloaded.try_update(
                                                 Ordering::Release,
                                                 Ordering::Relaxed,
                                                 |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
@@ -5805,7 +5798,7 @@ impl HlsProgressSink for SegmentHlsSink {
         let slots = self.state.slots.read();
         if let Some(slot) = slots.get(worker_idx as usize) {
             let mut new_val = 0u64;
-            let _ = slot.cumulative_written_bytes.fetch_update(
+            let _ = slot.cumulative_written_bytes.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |cur| {
@@ -5813,7 +5806,7 @@ impl HlsProgressSink for SegmentHlsSink {
                     Some(new_val)
                 },
             );
-            let _ = slot.live_received_bytes.fetch_update(
+            let _ = slot.live_received_bytes.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |cur| Some(cur.saturating_sub(rollback_bytes)),
@@ -5822,12 +5815,12 @@ impl HlsProgressSink for SegmentHlsSink {
                 .fetch_min(new_val, Ordering::Relaxed);
         }
         drop(slots);
-        let _ = self.state.live_downloaded_bytes.fetch_update(
+        let _ = self.state.live_downloaded_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |cur| Some(cur.saturating_sub(rollback_bytes)),
         );
-        let _ = self.state.total_downloaded.fetch_update(
+        let _ = self.state.total_downloaded.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |cur| Some(cur.saturating_sub(rollback_bytes)),
