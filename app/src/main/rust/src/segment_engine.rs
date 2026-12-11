@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::StreamExt;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
@@ -168,7 +168,6 @@ pub fn gvs_connection_cap(url: &str) -> u8 {
 enum GvsFallbackOutcome {
     Completed,
     Cancelled,
-    PromotedToHls,
     FallbackToYtDlp,
 }
 
@@ -453,32 +452,40 @@ struct TaskState {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
     completion_waiters: Mutex<Vec<oneshot::Sender<Result<(), String>>>>,
+    active_run_slot: Mutex<Option<Weak<RunningTaskSlot>>>,
     onion_slice_handoffs: AtomicU32,
 }
 
-/// RAII guard guaranteeing `is_running`, speed, ETA, `started_at`, `cancel_tx`, and `abort_handle` are
-/// ALWAYS cleaned up even when a Tokio download task is immediately `.abort()`ed mid-flight.
-struct TaskRunningGuard(Arc<TaskState>);
+/// RAII execution slot guaranteeing `is_running`, `running_task_ids`, speed, ETA, `started_at`,
+/// `cancel_tx`, and `abort_handle` are ALWAYS cleaned up ONLY once BOTH the async runner AND
+/// any `spawn_blocking` `yt-dlp` subprocess for `task_id` have completely exited.
+struct RunningTaskSlot {
+    state: Arc<TaskState>,
+    running_task_ids: Arc<DashSet<String>>,
+    task_id: String,
+}
 
-impl Drop for TaskRunningGuard {
+impl Drop for RunningTaskSlot {
     fn drop(&mut self) {
-        let elapsed_total = self.0.current_duration_secs();
-        self.0
+        let elapsed_total = self.state.current_duration_secs();
+        self.state
             .base_duration_secs
             .store(elapsed_total, Ordering::Release);
-        *self.0.started_at.write() = None;
-        self.0.aggregate_speed_bps.store(0, Ordering::Release);
-        self.0
+        *self.state.started_at.write() = None;
+        self.state.aggregate_speed_bps.store(0, Ordering::Release);
+        self.state
             .eta_seconds
             .store(ETA_NONE_SENTINEL, Ordering::Release);
-        let durable = self.0.total_downloaded.load(Ordering::Acquire);
-        self.0
+        let durable = self.state.total_downloaded.load(Ordering::Acquire);
+        self.state
             .live_downloaded_bytes
             .store(durable, Ordering::Release);
-        self.0.speed_estimator.lock().reset(durable);
-        *self.0.cancel_tx.lock() = None;
-        *self.0.abort_handle.lock() = None;
-        self.0.is_running.store(false, Ordering::Release);
+        self.state.speed_estimator.lock().reset(durable);
+        *self.state.cancel_tx.lock() = None;
+        *self.state.abort_handle.lock() = None;
+        *self.state.active_run_slot.lock() = None;
+        self.state.is_running.store(false, Ordering::Release);
+        self.running_task_ids.remove(&self.task_id);
     }
 }
 
@@ -523,6 +530,7 @@ impl TaskState {
             cancel_tx: Mutex::new(None),
             abort_handle: Mutex::new(None),
             completion_waiters: Mutex::new(Vec::new()),
+            active_run_slot: Mutex::new(None),
             onion_slice_handoffs: AtomicU32::new(0),
         })
     }
@@ -640,6 +648,9 @@ pub struct SegmentEngine {
     settings: Arc<RwLock<AppSettings>>,
     fallback_download_dir: PathBuf,
     tasks: DashMap<String, Arc<TaskState>>,
+    /// Atomic per-task execution lock guaranteeing the same `task_id` NEVER spawns concurrent
+    /// runners or overlapping `yt-dlp` fallback processes (`Process ID already exists`).
+    running_task_ids: Arc<DashSet<String>>,
     concurrency_limit: RwLock<Arc<Semaphore>>,
     next_id_seq: AtomicU64,
 }
@@ -662,6 +673,7 @@ impl SegmentEngine {
             settings,
             fallback_download_dir,
             tasks: DashMap::new(),
+            running_task_ids: Arc::new(DashSet::new()),
             concurrency_limit: RwLock::new(Arc::new(Semaphore::new(max_conc))),
             next_id_seq: AtomicU64::new(1),
         });
@@ -1988,39 +2000,57 @@ impl SegmentEngine {
     }
 
     fn spawn_task_runner(self: &Arc<Self>, rt: &tokio::runtime::Handle, state: Arc<TaskState>) {
-        if state
-            .is_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-
-        // Refuse to spawn if task was already marked Failed/Completed/Paused or missing in SQLite
+        // Refuse to spawn if task was already marked Failed/Completed/Paused
         let pre_task_id = {
             let t = state.task.read();
             if matches!(
                 t.status,
                 DownloadStatus::Failed | DownloadStatus::Completed | DownloadStatus::Paused
             ) {
-                state.is_running.store(false, Ordering::Release);
                 return;
             }
             t.id.clone()
         };
+
+        // Engine-wide atomic deduplication guard: prevents two runners or overlapping `yt-dlp`
+        // fallback subprocesses from ever executing concurrently for the same `task_id`.
+        if !self.running_task_ids.insert(pre_task_id.clone()) {
+            warn!(
+                "Refusing duplicate task execution for already-running task_id={pre_task_id}"
+            );
+            return;
+        }
+
+        if state
+            .is_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.running_task_ids.remove(&pre_task_id);
+            return;
+        }
+
+        // Wrap immediately in RAII `RunningTaskSlot` so any early return or abort cleans up
+        // both `is_running` and `running_task_ids`.
+        let run_slot = Arc::new(RunningTaskSlot {
+            state: Arc::clone(&state),
+            running_task_ids: Arc::clone(&self.running_task_ids),
+            task_id: pre_task_id.clone(),
+        });
+
         if self.storage.is_task_terminal_or_missing(&pre_task_id) {
-            state.is_running.store(false, Ordering::Release);
             return;
         }
 
         state.cancelled.store(false, Ordering::Release);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         *state.cancel_tx.lock() = Some(cancel_tx);
+        *state.active_run_slot.lock() = Some(Arc::downgrade(&run_slot));
 
         let engine = Arc::clone(self);
         let state_for_handle = Arc::clone(&state);
         let join_handle = rt.spawn(async move {
-            let _running_guard = TaskRunningGuard(Arc::clone(&state));
+            let _running_slot = run_slot;
             let sem = Arc::clone(&engine.concurrency_limit.read());
             let _permit = match sem.acquire_owned().await {
                 Ok(p) => p,
@@ -2664,7 +2694,6 @@ impl SegmentEngine {
         //          `conns=1`; `conns=1` 2 MiB audio with 512 KiB sub-chunk fallback).
         // Level 2: Automatic bulletproof embedded `yt-dlp` fallback writing directly to exact
         //          `mux_staging/<task_id>.video.part` / `.audio.part` on any HTTP 403/410.
-        let mut gvs_promoted_to_hls = false;
         let mut gvs_fallback_to_ytdlp = false;
         if gvs_403_triggered.load(Ordering::Acquire)
             && !self.is_task_cancelled_or_terminal(&state, &cancel_rx)
@@ -2686,9 +2715,6 @@ impl SegmentEngine {
             {
                 Ok(GvsFallbackOutcome::Completed) => {}
                 Ok(GvsFallbackOutcome::Cancelled) => {}
-                Ok(GvsFallbackOutcome::PromotedToHls) => {
-                    gvs_promoted_to_hls = true;
-                }
                 Ok(GvsFallbackOutcome::FallbackToYtDlp) => {
                     gvs_fallback_to_ytdlp = true;
                 }
@@ -2713,14 +2739,6 @@ impl SegmentEngine {
             return self
                 .run_ytdlp_native_track_fallback(&state, &fallback_output_path, &cancel_rx)
                 .await;
-        }
-
-        if gvs_promoted_to_hls {
-            let _ = file_handle.close();
-            if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
-                return Ok(());
-            }
-            return self.run_hls_task(state, cancel_rx).await;
         }
 
         if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
@@ -3181,8 +3199,16 @@ impl SegmentEngine {
         let jni_webpage = webpage_url.clone();
         let jni_format = format_id.clone();
         let jni_out = output_part_path.to_string();
+        // Keep `running_task_ids` locked until the blocking `yt-dlp` subprocess actually exits,
+        // even if `pause_task` aborts the async future mid-flight (prevents `Process ID already exists`).
+        let blocking_run_hold = state
+            .active_run_slot
+            .lock()
+            .as_ref()
+            .and_then(Weak::upgrade);
 
         let fallback_res = tokio::task::spawn_blocking(move || {
+            let _slot_hold = blocking_run_hold;
             crate::run_ytdlp_track_download_from_native(
                 &jni_task_id,
                 &jni_webpage,

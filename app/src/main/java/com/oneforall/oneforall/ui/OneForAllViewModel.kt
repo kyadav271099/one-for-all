@@ -266,7 +266,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                 return@launch
               }
 
-              val initialExt = normalizeBadgeExtension(classified.extension)
+              val initialExt =
+                Formatters.normalizeDotExtension(classified.extension)
+                  ?: Formatters.normalizeDotExtension(
+                    Formatters.splitFilenameAndExtension(candidateFileName).second
+                  )
               val initialSize =
                 if (candidateLen > 0L) Formatters.formatMegabytesOrGigabytes(candidateLen) else null
               publishTabFabBadge(
@@ -288,7 +292,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               }
 
               val resolvedExt =
-                normalizeBadgeExtension(probed.extension)
+                Formatters.normalizeDotExtension(probed.extension)
+                  ?: Formatters.normalizeDotExtension(
+                    Formatters.splitFilenameAndExtension(probed.filename).second
+                  )
                   ?: initialExt
               val resolvedBytes =
                 when {
@@ -353,9 +360,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         ?: result.adaptiveAudioStreams.maxByOrNull { it.bitrateBps }
 
     val resolvedExt =
-      normalizeBadgeExtension(result.extension)
-        ?: topFormat?.let { resolveFormatBadgeExtension(it) }
-        ?: topFormat?.let { if (it.hasVideo) ".mp4" else ".m4a" }
+      Formatters.normalizeDotExtension(result.extension)
+        ?: topFormat?.let(Formatters::resolveFormatDotExtension)
     val resolvedBytes =
       when {
         result.totalBytes > 0L -> result.totalBytes
@@ -391,7 +397,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     format: MediaStreamFormatDto,
   ) {
     val resolvedTabId = tabId ?: browserTabManager?.state?.value?.activeTab?.id
-    val resolvedExt = resolveFormatBadgeExtension(format)
+    val resolvedExt = Formatters.resolveFormatDotExtension(format)
     val resolvedBytes = resolveFormatTotalBytes(format)
     val sizeText =
       when {
@@ -409,21 +415,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       )
     )
   }
-
-  private fun normalizeBadgeExtension(raw: String?): String? {
-    val trimmed = raw?.trim()?.lowercase(Locale.US).orEmpty()
-    if (trimmed.isEmpty()) return null
-    return if (trimmed.startsWith('.')) trimmed else ".$trimmed"
-  }
-
-  private fun resolveFormatBadgeExtension(format: MediaStreamFormatDto): String? =
-    normalizeBadgeExtension(format.extension)
-      ?: normalizeBadgeExtension(format.containerExt)
-      ?: normalizeBadgeExtension(
-        format.container.takeUnless {
-          it.equals("m3u8", ignoreCase = true) || it.equals("m3u", ignoreCase = true)
-        }
-      )
 
   private fun resolveFormatTotalBytes(format: MediaStreamFormatDto): Long =
     when {
@@ -471,7 +462,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
     ytFetchJob =
       viewModelScope.launch(Dispatchers.IO) {
-        YtDlpEngineBridge.cancelActiveFetch()
+        if (forceRefresh) {
+          YtDlpEngineBridge.cancelActiveFetch()
+        } else {
+          YtDlpEngineBridge.cancelActiveFetchIfDifferent(cleanVid)
+        }
         startEngineAfterFirstFrame()
         (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
 
@@ -537,6 +532,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun publishSnapshot(next: EngineSnapshotDto, markInitialized: Boolean = true) {
+    YtDlpEngineBridge.setOrbotProxy(
+      enabled = next.torSocks5hEnabled,
+      host = next.settings.orbotSocksHost,
+      socksPort = next.settings.orbotSocksPort,
+    )
     _snapshot.value = next
     _uiState.update { prev ->
       prev.copy(

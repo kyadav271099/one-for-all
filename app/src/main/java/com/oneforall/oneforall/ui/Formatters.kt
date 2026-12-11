@@ -254,6 +254,86 @@ object Formatters {
     }
     return "$cleanBase$cleanExt"
   }
+
+  private val GENERIC_MIME_SUBTYPES =
+    setOf("octet-stream", "force-download", "download", "unknown", "binary")
+
+  /**
+   * Normalizes a raw extension string into a clean dot-prefixed lowercase token (e.g., `".mkv"`,
+   * `".mp4"`, `".jpg"`, `".tar.gz"`), returning `null` if blank or invalid.
+   */
+  fun normalizeDotExtension(raw: String?): String? {
+    val cleaned = raw?.trim()?.lowercase(Locale.US)?.trimStart('.').orEmpty()
+    if (cleaned.isEmpty() || cleaned.length > 12) return null
+    if (!cleaned.all { it.isLetterOrDigit() || it == '.' }) return null
+    if (cleaned.startsWith('.') || cleaned.endsWith('.')) return null
+    return ".$cleaned"
+  }
+
+  /**
+   * Resolves the canonical dot-prefixed container extension (e.g., `".mp4"`, `".webm"`, `".m4a"`)
+   * for a Rust-provided [com.oneforall.oneforall.nativebridge.MediaStreamFormatDto].
+   */
+  fun resolveFormatDotExtension(
+    format: com.oneforall.oneforall.nativebridge.MediaStreamFormatDto,
+  ): String {
+    normalizeDotExtension(format.extension)?.let { return it }
+    normalizeDotExtension(
+      format.containerExt.takeUnless {
+        it.equals("m3u8", ignoreCase = true) || it.equals("m3u", ignoreCase = true)
+      }
+    )?.let { return it }
+    normalizeDotExtension(
+      format.container.takeUnless {
+        it.equals("m3u8", ignoreCase = true) || it.equals("m3u", ignoreCase = true)
+      }
+    )?.let { return it }
+    return if (format.hasVideo) ".mp4" else ".m4a"
+  }
+
+  /**
+   * Resolves the clean file format chip label (e.g., `".MP4"`, `".MKV"`, `".JPG"`, `".ZIP"`) for
+   * the Download Link bottom sheet, never displaying generic `"OCTET-STREAM"`.
+   */
+  fun resolveDownloadFormatChip(
+    selectedFormat: com.oneforall.oneforall.nativebridge.MediaStreamFormatDto?,
+    lockedExt: String,
+    probeExtension: String?,
+    probeFilename: String?,
+    probeMimeType: String?,
+  ): String? {
+    if (selectedFormat != null) {
+      return resolveFormatDotExtension(selectedFormat).uppercase(Locale.US)
+    }
+    normalizeDotExtension(lockedExt)?.let { return it.uppercase(Locale.US) }
+    normalizeDotExtension(probeExtension)?.let { return it.uppercase(Locale.US) }
+    normalizeDotExtension(splitFilenameAndExtension(probeFilename.orEmpty()).second)?.let {
+      return it.uppercase(Locale.US)
+    }
+    val subtype =
+      probeMimeType
+        ?.substringAfter('/', "")
+        ?.substringBefore(';')
+        ?.trim()
+        ?.lowercase(Locale.US)
+        .orEmpty()
+    if (subtype.isEmpty() || subtype in GENERIC_MIME_SUBTYPES) {
+      return null
+    }
+    val mapped =
+      when (subtype) {
+        "jpeg" -> ".jpg"
+        "x-matroska" -> ".mkv"
+        "quicktime" -> ".mov"
+        "vnd.android.package-archive" -> ".apk"
+        "x-7z-compressed" -> ".7z"
+        "x-rar-compressed", "vnd.rar" -> ".rar"
+        "x-gzip" -> ".gz"
+        "svg+xml" -> ".svg"
+        else -> normalizeDotExtension(subtype.removePrefix("x-"))
+      }
+    return mapped?.uppercase(Locale.US)
+  }
 }
 
 fun splitFilenameAndExtension(name: String): Pair<String, String> =

@@ -1849,78 +1849,50 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
+fn apply_settings_json_impl(mut env: JNIEnv, settings_json: JString) -> i32 {
+    let Some(app) = ENGINE.get() else {
+        return -1;
+    };
+    let Some(raw) = read_jstring(&mut env, &settings_json) else {
+        return -2;
+    };
+    let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) else {
+        return -3;
+    };
+    parsed.sanitize();
+
+    if app.storage.save_settings(&parsed).is_err() {
+        return -4;
+    }
+    let _rt_guard = app.runtime.enter();
+    if app.network.apply_settings(&parsed).is_err() {
+        return -5;
+    }
+    app.segment_engine
+        .update_concurrency_limit(parsed.max_concurrent_downloads);
+    app.adblock
+        .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
+    *app.settings.write() = parsed;
+    bump_state_version();
+    0
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveSettingsJson(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     settings_json: JString,
 ) -> jint {
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        let Some(app) = ENGINE.get() else {
-            return -1;
-        };
-        let Some(raw) = read_jstring(&mut env, &settings_json) else {
-            return -2;
-        };
-        let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) else {
-            return -3;
-        };
-        parsed.sanitize();
-
-        if app.storage.save_settings(&parsed).is_err() {
-            return -4;
-        }
-        let _rt_guard = app.runtime.enter();
-        if app.network.apply_settings(&parsed).is_err() {
-            return -5;
-        }
-        app.segment_engine
-            .update_concurrency_limit(parsed.max_concurrent_downloads);
-        app.adblock
-            .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
-        *app.settings.write() = parsed;
-        bump_state_version();
-        0
-    }));
-
-    result.unwrap_or(-99)
+    catch_unwind(AssertUnwindSafe(|| apply_settings_json_impl(env, settings_json))).unwrap_or(-99)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateSettingsJson(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     settings_json: JString,
 ) -> jint {
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        let Some(app) = ENGINE.get() else {
-            return -1;
-        };
-        let Some(raw) = read_jstring(&mut env, &settings_json) else {
-            return -2;
-        };
-        let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) else {
-            return -3;
-        };
-        parsed.sanitize();
-
-        if app.storage.save_settings(&parsed).is_err() {
-            return -4;
-        }
-        let _rt_guard = app.runtime.enter();
-        if app.network.apply_settings(&parsed).is_err() {
-            return -5;
-        }
-        app.segment_engine
-            .update_concurrency_limit(parsed.max_concurrent_downloads);
-        app.adblock
-            .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
-        *app.settings.write() = parsed;
-        bump_state_version();
-        0
-    }));
-
-    result.unwrap_or(-99)
+    catch_unwind(AssertUnwindSafe(|| apply_settings_json_impl(env, settings_json))).unwrap_or(-99)
 }
 
 #[no_mangle]
@@ -2181,17 +2153,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(-99)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateWebViewYouTubeSession(
-    _env: JNIEnv,
-    _class: JClass,
-    _session_json: JString,
-) -> jint {
-    // Retained as a zero-overhead compatibility no-op: YouTube metadata extraction now runs
-    // exclusively through embedded `yt-dlp` + QuickJS (`libqjs.so`) parsed & cached in Rust.
-    0
 }
 
 #[no_mangle]

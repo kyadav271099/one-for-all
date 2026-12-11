@@ -1390,6 +1390,73 @@ pub fn resolve_display_extension(
     resolve_display_extension_with_size(filename, url, mime_type, 0)
 }
 
+/// Maps a normalized dot-prefixed lowercase file extension (e.g. `".mkv"`, `".jpg"`, `".zip"`)
+/// to its canonical MIME type so generic `application/octet-stream` headers are upgraded once a
+/// real file format is resolved from `Content-Disposition`, URL path, or magic bytes.
+/// Returns `""` when no specific MIME type applies (e.g. `""` or `".bin"`).
+pub fn extension_to_canonical_mime(ext: &str) -> &'static str {
+    let norm = ext.trim().to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches('.');
+    match trimmed {
+        // Video
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ts" => "video/mp2t",
+        "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
+        "ogv" => "video/ogg",
+        // Audio
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        // Image
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        // Archives & packages
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "gz" | "tar.gz" | "tgz" => "application/gzip",
+        "bz2" | "tar.bz2" => "application/x-bzip2",
+        "xz" | "tar.xz" => "application/x-xz",
+        "zst" | "tar.zst" => "application/zstd",
+        "tar" => "application/x-tar",
+        "pdf" => "application/pdf",
+        "apk" => "application/vnd.android.package-archive",
+        "epub" => "application/epub+zip",
+        "iso" => "application/x-iso9660-image",
+        "torrent" => "application/x-bittorrent",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mpd" => "application/dash+xml",
+        // Documents
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "txt" => "text/plain",
+        _ => "",
+    }
+}
+
 /// Classifies whether a detected URL / filename / MIME combination represents a concrete
 /// downloadable file for the Browser Download FAB badge.
 pub fn is_downloadable_file_badge(extension: &str, mime_type: Option<&str>) -> bool {

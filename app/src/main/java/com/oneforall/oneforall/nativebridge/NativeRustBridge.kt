@@ -284,13 +284,6 @@ object NativeRustBridge {
     return runCatching { nativeOnNetworkAvailable() }.getOrDefault(-101)
   }
 
-  fun safeGetDownloads(): List<DownloadTaskDto> {
-    if (!isLoaded) return emptyList()
-    return runCatching {
-      val bytes = nativeGetDownloadsJson() ?: return emptyList()
-      json.decodeFromString<List<DownloadTaskDto>>(bytes.decodeToString())
-    }.getOrDefault(emptyList())
-  }
 
   fun safeGetSettings(): AppSettingsDto {
     if (!isLoaded) return AppSettingsDto()
@@ -307,12 +300,6 @@ object NativeRustBridge {
     }.getOrDefault(-101)
   }
 
-  fun safeUpdateSettings(settings: AppSettingsDto): Int {
-    if (!isLoaded) return -100
-    return runCatching {
-      nativeUpdateSettingsJson(json.encodeToString(settings))
-    }.getOrDefault(-101)
-  }
 
   fun safeSetSiteAdblock(domain: String, enabled: Boolean): Int {
     if (!isLoaded) return -100
@@ -418,10 +405,6 @@ object NativeRustBridge {
     return runCatching { nativeRenameTask(taskId, newName) }.getOrDefault(-101)
   }
 
-  fun safeParseAndCacheYtDlpJson(sourceUrl: String, rawJson: String): String {
-    if (!isLoaded || sourceUrl.isBlank() || rawJson.isBlank()) return ""
-    return runCatching { nativeParseAndCacheYtDlpJson(sourceUrl, rawJson) }.getOrDefault("")
-  }
 
   fun safeClassifyFileBadge(
     filename: String = "",
@@ -444,10 +427,6 @@ object NativeRustBridge {
     runCatching { nativeUpdateExternalTaskProgress(taskId, downloadedBytes, totalBytes) }
   }
 
-  fun safeCancelTask(taskId: String): Int {
-    if (!isLoaded || taskId.isBlank()) return -100
-    return runCatching { nativeCancelTask(taskId) }.getOrDefault(-101)
-  }
 
   fun safeAddFavorite(title: String, url: String): Int {
     if (!isLoaded) return -100

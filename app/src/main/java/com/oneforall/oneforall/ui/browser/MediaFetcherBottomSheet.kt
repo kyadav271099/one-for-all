@@ -57,18 +57,8 @@ import java.util.Locale
 
 private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
 
-fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String {
-  val rustExt = format.extension.trim().lowercase(Locale.US)
-  if (rustExt.isNotEmpty()) {
-    return if (rustExt.startsWith('.')) rustExt else ".$rustExt"
-  }
-  val rawExt =
-    format.containerExt.trim().lowercase(Locale.US)
-      .ifBlank { format.container.trim().lowercase(Locale.US) }
-      .ifBlank { if (format.hasVideo) "mp4" else "m4a" }
-  val ext = if (rawExt == "m3u8" || rawExt == "m3u") "mp4" else rawExt.trimStart('.')
-  return ".$ext"
-}
+fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
+  Formatters.resolveFormatDotExtension(format)
 
 fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): String {
   val safeBase =
@@ -80,16 +70,6 @@ fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): Str
   } else {
     safeBase
   }
-}
-
-/**
- * Builds a clean suggested filename from the extracted page title and stream format while
- * leaving all protocol, URL, and header routing strictly to Rust's [MediaStreamFormatDto].
- */
-fun buildSuggestedMediaFilename(title: String, format: MediaStreamFormatDto): String {
-  val lockedExt = resolveLockedExtensionForFormat(format)
-  val baseWithQuality = buildDefaultMediaBaseName(title, format)
-  return "$baseWithQuality$lockedExt"
 }
 
 private fun formatIdentityKey(format: MediaStreamFormatDto): String =
@@ -269,7 +249,12 @@ fun MediaFetcherBottomSheet(
           modifier = Modifier.padding(vertical = 20.dp),
         )
       } else if (validDirectProbe != null && onDownloadDirectFile != null) {
-        val directExt = validDirectProbe.extension.trim()
+        val directExt =
+          Formatters.normalizeDotExtension(validDirectProbe.extension)
+            ?: Formatters.normalizeDotExtension(
+              Formatters.splitFilenameAndExtension(validDirectProbe.filename).second
+            )
+            ?: ""
         val directSizeText =
           if (validDirectProbe.totalBytes > 0L) {
             Formatters.formatMegabytesOrGigabytes(validDirectProbe.totalBytes)
@@ -281,20 +266,21 @@ fun MediaFetcherBottomSheet(
           onValueChange = { directFileBaseName = it },
           label = { Text(stringResource(R.string.field_filename_label)) },
           singleLine = true,
-          suffix =
+          trailingIcon =
             if (directExt.isNotEmpty()) {
               {
                 Surface(
                   shape = MaterialTheme.shapes.extraSmall,
                   color = MaterialTheme.colorScheme.tertiaryContainer,
-                  modifier = Modifier.testTag("media_fetcher_direct_locked_ext_pill"),
+                  modifier =
+                    Modifier.padding(end = 8.dp).testTag("media_fetcher_direct_locked_ext_pill"),
                 ) {
                   Text(
                     text = directExt,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                   )
                 }
               }
@@ -382,18 +368,18 @@ fun MediaFetcherBottomSheet(
           },
           label = { Text(stringResource(R.string.field_filename_label)) },
           singleLine = true,
-          suffix = {
+          trailingIcon = {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.secondaryContainer,
-              modifier = Modifier.testTag("media_fetcher_locked_ext_pill"),
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+              modifier = Modifier.padding(end = 8.dp).testTag("media_fetcher_locked_ext_pill"),
             ) {
               Text(
                 text = lockedExt,
                 style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
               )
             }
           },

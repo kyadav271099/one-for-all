@@ -5,10 +5,12 @@ import android.os.SystemClock
 import android.util.Log
 import android.webkit.CookieManager
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -30,7 +32,7 @@ import kotlinx.coroutines.withContext
  *   live in Kotlin — raw `--dump-single-json` stdout and raw progress byte counts are forwarded
  *   directly into the native Rust core.
  * - Strictly lazy off-main-thread initialization guarded by a Kotlin [Mutex] on [Dispatchers.IO].
- * - Background nightly `yt-dlp` self-update runs non-blocking at most once every 24 hours.
+ * - Background nightly `yt-dlp` self-update runs non-blocking at most once every 12 hours.
  * - Uses ONLY `YoutubeDL` / `YoutubeDLRequest` from `:library:0.18.1` (zero `FFmpeg` AAR calls).
  */
 object YtDlpEngineBridge {
@@ -39,21 +41,31 @@ object YtDlpEngineBridge {
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val FETCH_EXTRACTOR_ARGS = "youtube:player_client=tv_simply,web,mweb,android_vr"
-  private const val DOWNLOAD_EXTRACTOR_ARGS = "youtube:player_client=tv_simply,web,mweb"
+  private const val FETCH_EXTRACTOR_ARGS =
+    "youtube:player_client=android_vr,web_safari,tv_simply;player_skip=webpage,configs;formats=missing_pot"
+  private const val DOWNLOAD_EXTRACTOR_ARGS =
+    "youtube:player_client=web_safari,tv_simply,android_vr;player_skip=webpage,configs"
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
 
   private val VALID_FORMAT_ID_REGEX = Regex("^[A-Za-z0-9_+.-]{1,64}$")
+  private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9._:\\[\\]-]{1,128}$")
   private val TOTAL_SIZE_REGEX =
     Regex("""of\s+~?\s*([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)\b""", RegexOption.IGNORE_CASE)
+
+  private data class ActiveFetchState(
+    val videoId: String?,
+    val processId: String,
+  )
 
   private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val initMutex = Mutex()
   private val updateScheduled = AtomicBoolean(false)
-  private val fetchSeq = AtomicLong(0L)
-  private val activeFetchProcessId = AtomicReference<String?>(null)
+  private val procSeq = AtomicLong(0L)
+  private val activeFetchState = AtomicReference<ActiveFetchState?>(null)
+  private val activeDownloadProcs = ConcurrentHashMap<String, String>()
+  private val orbotProxyUrl = AtomicReference<String?>(null)
 
   @Volatile private var appContext: Context? = null
   @Volatile private var initialized: Boolean = false
@@ -63,9 +75,25 @@ object YtDlpEngineBridge {
   }
 
   /**
+   * Synchronizes the user's explicit Orbot Tor SOCKS5h toggle into `yt-dlp`.
+   * `--proxy` is passed ONLY when [enabled] is `true`; clearnet YouTube fetches never route
+   * over Tor when Orbot is OFF.
+   */
+  fun setOrbotProxy(enabled: Boolean, host: String = "127.0.0.1", socksPort: Int = 9050) {
+    if (!enabled) {
+      orbotProxyUrl.set(null)
+      return
+    }
+    val cleanHost = host.trim().ifEmpty { "127.0.0.1" }
+    val safeHost = if (SAFE_HOST_REGEX.matches(cleanHost)) cleanHost else "127.0.0.1"
+    val safePort = socksPort.coerceIn(1, 65535)
+    orbotProxyUrl.set("socks5h://$safeHost:$safePort")
+  }
+
+  /**
    * Thread-safe lazy background initialization of embedded CPython + `yt-dlp` + QuickJS (`libqjs.so`).
    * Never blocks the main thread; schedules a silent non-blocking nightly `yt-dlp` auto-update
-   * check at most once every 24 hours.
+   * check at most once every 12 hours.
    */
   suspend fun ensureInitialized(context: Context): Boolean {
     val ctx = context.applicationContext
@@ -121,7 +149,6 @@ object YtDlpEngineBridge {
         if (nowMs - lastMs < UPDATE_INTERVAL_MS) {
           return@launch
         }
-        // Record check timestamp before network attempt so offline/error startups do not retry in a tight loop
         runCatching {
           stampFile.parentFile?.mkdirs()
           stampFile.writeText(nowMs.toString())
@@ -204,45 +231,80 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Cancels any currently running metadata `--dump-single-json` probe immediately (e.g. when the
-   * user navigates to a new YouTube video or closes the Browser tab).
+   * Cancels any currently running metadata `--dump-single-json` probe unconditionally (e.g. when
+   * leaving YouTube, closing the tab, or tapping manual Refresh).
    */
   fun cancelActiveFetch() {
-    val prev = activeFetchProcessId.getAndSet(null) ?: return
-    cancelProcess(prev)
+    val prev = activeFetchState.getAndSet(null) ?: return
+    destroyProcessSafe(prev.processId)
   }
 
   /**
-   * Terminates an active `yt-dlp` subprocess by process ID. Also checks the `"dl_"` prefixed
-   * companion ID so Rust task cancellations always hit the exact running process.
+   * Cancels an active metadata probe ONLY if it is for a DIFFERENT YouTube [videoId].
+   * Never kills an already in-flight fetch for the same video.
+   */
+  fun cancelActiveFetchIfDifferent(videoId: String?) {
+    val cleanVid = videoId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanVid == null) {
+      cancelActiveFetch()
+      return
+    }
+    val current = activeFetchState.get() ?: return
+    if (current.videoId != cleanVid && activeFetchState.compareAndSet(current, null)) {
+      destroyProcessSafe(current.processId)
+    }
+  }
+
+  /**
+   * Terminates an active `yt-dlp` subprocess by process ID or Rust task ID.
+   * Resolves the exact monotonic `dl_<taskId>_<seq>` ID from [activeDownloadProcs] first so
+   * task cancellations/deletions always hit the live subprocess.
    */
   fun cancelProcess(processId: String) {
     val cleanId = processId.trim()
     if (cleanId.isEmpty() || !initialized) return
+    val taskKey = cleanId.removePrefix("dl_")
     val candidates = linkedSetOf(cleanId)
-    if (cleanId.startsWith("dl_")) {
-      val stripped = cleanId.removePrefix("dl_")
-      if (stripped.isNotEmpty()) {
-        candidates.add(stripped)
-      }
-    } else {
-      candidates.add("dl_$cleanId")
+    if (taskKey.isNotEmpty()) {
+      activeDownloadProcs.remove(taskKey)?.let { candidates.add(it) }
+      candidates.add(taskKey)
+      candidates.add("dl_$taskKey")
     }
-    candidates.forEach { id ->
-      runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+    candidates.forEach(::destroyProcessSafe)
+  }
+
+  private fun destroyProcessSafe(processId: String) {
+    if (processId.isBlank() || !initialized) return
+    runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+  }
+
+  private fun nextUniqueFetchProcessId(requestedId: String?): String {
+    val seq = procSeq.incrementAndGet()
+    val base = requestedId?.trim().orEmpty().ifEmpty { "yt_fetch" }
+    return "${base}_$seq"
+  }
+
+  private fun allocateDownloadProcessId(taskKey: String): String {
+    val nextId = "dl_${taskKey}_${procSeq.incrementAndGet()}"
+    val previousId = activeDownloadProcs.put(taskKey, nextId)
+    if (previousId != null && previousId != nextId) {
+      destroyProcessSafe(previousId)
     }
+    return nextId
   }
 
   /**
-   * Runs `yt-dlp --dump-single-json --js-runtimes quickjs` using YTDLnis's proven speed flags and
-   * returns the raw stdout JSON string directly to Rust (zero JSON parsing in Kotlin).
+   * Runs `yt-dlp --dump-single-json --js-runtimes quickjs` using fast YTDLnis flags and returns
+   * the raw stdout JSON string directly to Rust (zero JSON parsing in Kotlin).
    *
-   * Automatically cancels any previous in-flight fetch process, attaches login cookies only when
-   * logged in, and retries once with WebView cookies if YouTube returns an age/login/bot gate.
+   * - Never kills an in-flight fetch for the SAME `videoId`; only cancels a stale fetch when
+   *   navigating to a different video.
+   * - Attaches `--cookies` up front whenever WebView YouTube login cookies exist.
+   * - Passes `--proxy` ONLY when the user explicitly turned Orbot ON.
    */
   fun fetchInfoJson(
     url: String,
-    processId: String = "yt_fetch_${fetchSeq.incrementAndGet()}",
+    processId: String = "yt_fetch",
     cookiesPathOverride: String? = null,
   ): String {
     val cleanUrl = url.trim()
@@ -254,10 +316,16 @@ object YtDlpEngineBridge {
       return "__ERR__:Embedded yt-dlp engine unavailable"
     }
 
-    val cleanProcessId = processId.trim().ifEmpty { "yt_fetch_${fetchSeq.incrementAndGet()}" }
-    val previousId = activeFetchProcessId.getAndSet(cleanProcessId)
-    if (previousId != null && previousId != cleanProcessId) {
-      cancelProcess(previousId)
+    val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
+    val uniqueProcessId = nextUniqueFetchProcessId(processId)
+    val nextState = ActiveFetchState(videoId = incomingVideoId, processId = uniqueProcessId)
+    val previousState = activeFetchState.getAndSet(nextState)
+    if (
+      previousState != null &&
+        previousState.processId != uniqueProcessId &&
+        (incomingVideoId == null || previousState.videoId != incomingVideoId)
+    ) {
+      destroyProcessSafe(previousState.processId)
     }
 
     return try {
@@ -268,22 +336,29 @@ object YtDlpEngineBridge {
           ?.let(::File)
       val initialCookies = explicitCookies ?: exportYouTubeCookiesIfLoggedIn(ctx)
 
-      val firstAttempt = executeDumpSingleJson(cleanUrl, cleanProcessId, initialCookies)
+      val firstAttempt = executeDumpSingleJson(cleanUrl, uniqueProcessId, initialCookies)
       if (!firstAttempt.startsWith("__ERR__:")) {
         return firstAttempt
       }
 
-      // Retry once with WebView cookies if anonymous fetch failed and WebView has YouTube cookies
+      // Retry once with WebView cookies using a brand-new unique process ID
       if (initialCookies == null) {
         val retryCookies = exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         if (retryCookies != null) {
-          Log.i(TAG, "Retrying yt-dlp metadata fetch with WebView cookies after anonymous failure")
-          return executeDumpSingleJson(cleanUrl, cleanProcessId, retryCookies)
+          val retryProcessId = nextUniqueFetchProcessId(processId)
+          val retryState = ActiveFetchState(videoId = incomingVideoId, processId = retryProcessId)
+          activeFetchState.compareAndSet(nextState, retryState)
+          Log.i(TAG, "Retrying yt-dlp metadata fetch with WebView cookies (proc=$retryProcessId)")
+          try {
+            return executeDumpSingleJson(cleanUrl, retryProcessId, retryCookies)
+          } finally {
+            activeFetchState.compareAndSet(retryState, null)
+          }
         }
       }
       firstAttempt
     } finally {
-      activeFetchProcessId.compareAndSet(cleanProcessId, null)
+      activeFetchState.compareAndSet(nextState, null)
     }
   }
 
@@ -293,15 +368,23 @@ object YtDlpEngineBridge {
     cookiesFile: File?,
   ): String {
     return runCatching {
+      val proxy = orbotProxyUrl.get()
       val request =
         YoutubeDLRequest(cleanUrl).apply {
           addOption("--dump-single-json")
           addOption("--no-playlist")
           addOption("--no-warnings")
           addOption("--no-check-certificates")
-          addOption("--socket-timeout", "15")
+          addOption("--skip-download")
+          addOption("--no-write-subs")
+          addOption("--no-write-auto-subs")
+          addOption("--ignore-no-formats-error")
+          addOption("--socket-timeout", "12")
           addOption("--js-runtimes", "quickjs")
           addOption("--extractor-args", FETCH_EXTRACTOR_ARGS)
+          if (!proxy.isNullOrBlank()) {
+            addOption("--proxy", proxy)
+          }
           if (cookiesFile != null && cookiesFile.isFile) {
             addOption("--cookies", cookiesFile.absolutePath)
           }
@@ -324,8 +407,8 @@ object YtDlpEngineBridge {
    * Bulletproof fallback track downloader invoked by Rust ONLY if Rust's fast direct HTTP engine
    * encounters HTTP 403/410 or HLS/SABR on a specific YouTube track.
    *
-   * Streams raw byte progress into `NativeRustBridge.safeUpdateExternalTaskProgress` so Rust's
-   * 2-second rolling window + EWMA (`alpha = 0.35`) speed estimator drives the UI card smoothly.
+   * Assigns a strictly unique monotonic process ID (`dl_<taskKey>_<seq>`) to every attempt so
+   * `Process ID already exists` can never occur on retries or resumes.
    */
   fun downloadTrackFallback(
     taskId: String,
@@ -351,15 +434,17 @@ object YtDlpEngineBridge {
       return false
     }
 
-    val processId = if (cleanTaskId.startsWith("dl_")) cleanTaskId else "dl_$cleanTaskId"
+    val taskKey = cleanTaskId.removePrefix("dl_").ifEmpty { cleanTaskId }
     val outFile = File(cleanOutput)
     val initialCookies = exportYouTubeCookiesIfLoggedIn(ctx)
 
-    // Attempt 1: requested exact format ID using tv_simply,web,mweb (never android_vr first)
+    // Attempt 1: exact requested format ID with guaranteed-unique process ID
+    val attempt1ProcId = allocateDownloadProcessId(taskKey)
     if (
       executeDownloadTrackAttempt(
         cleanTaskId = cleanTaskId,
-        processId = processId,
+        taskKey = taskKey,
+        processId = attempt1ProcId,
         cleanUrl = cleanUrl,
         formatSelector = cleanFormat,
         outFile = outFile,
@@ -370,8 +455,7 @@ object YtDlpEngineBridge {
       return true
     }
 
-    // Attempt 2: generic height/audio selector fallback (+ any available WebView cookies)
-    // recovers cleanly from 403/410 on client-specific itags
+    // Attempt 2: generic fallback selector with a NEW guaranteed-unique process ID
     val retrySelector =
       when {
         isAudio -> "bestaudio[ext=m4a]/bestaudio"
@@ -380,13 +464,15 @@ object YtDlpEngineBridge {
         else -> "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
       }
     val retryCookies = initialCookies ?: exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
+    val attempt2ProcId = allocateDownloadProcessId(taskKey)
     Log.i(
       TAG,
-      "Retrying yt-dlp fallback with generic selector='$retrySelector' (task=$cleanTaskId, origFormat=$cleanFormat)",
+      "Retrying yt-dlp fallback with generic selector='$retrySelector' (task=$cleanTaskId, proc=$attempt2ProcId, origFormat=$cleanFormat)",
     )
     return executeDownloadTrackAttempt(
       cleanTaskId = cleanTaskId,
-      processId = processId,
+      taskKey = taskKey,
+      processId = attempt2ProcId,
       cleanUrl = cleanUrl,
       formatSelector = retrySelector,
       outFile = outFile,
@@ -397,6 +483,7 @@ object YtDlpEngineBridge {
 
   private fun executeDownloadTrackAttempt(
     cleanTaskId: String,
+    taskKey: String,
     processId: String,
     cleanUrl: String,
     formatSelector: String,
@@ -404,95 +491,103 @@ object YtDlpEngineBridge {
     cookiesFile: File?,
     isAudio: Boolean,
   ): Boolean {
-    return runCatching {
-      outFile.parentFile?.mkdirs()
-      if (outFile.exists()) {
-        outFile.delete()
-      }
-
-      val request =
-        YoutubeDLRequest(cleanUrl).apply {
-          addOption("-f", formatSelector)
-          addOption("-o", outFile.absolutePath)
-          addOption("--no-playlist")
-          addOption("--no-part")
-          addOption("--force-overwrites")
-          addOption("--no-mtime")
-          addOption("--no-warnings")
-          addOption("--no-check-certificates")
-          addOption("--newline")
-          addOption("--concurrent-fragments", "4")
-          addOption("--js-runtimes", "quickjs")
-          addOption("--extractor-args", DOWNLOAD_EXTRACTOR_ARGS)
-          if (cookiesFile != null && cookiesFile.isFile) {
-            addOption("--cookies", cookiesFile.absolutePath)
-          }
+    return try {
+      runCatching {
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) {
+          outFile.delete()
         }
 
-      var lastEmitMs = 0L
-      var lastDownloadedBytes = 0L
-      var knownTotalBytes = 0L
-
-      val response =
-        YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-          val parsedLineTotal = parseTotalBytesFromProgressLine(line)
-          if (parsedLineTotal > knownTotalBytes) {
-            knownTotalBytes = parsedLineTotal
+        val proxy = orbotProxyUrl.get()
+        val request =
+          YoutubeDLRequest(cleanUrl).apply {
+            addOption("-f", formatSelector)
+            addOption("-o", outFile.absolutePath)
+            addOption("--no-playlist")
+            addOption("--no-part")
+            addOption("--force-overwrites")
+            addOption("--no-mtime")
+            addOption("--no-warnings")
+            addOption("--no-check-certificates")
+            addOption("--newline")
+            addOption("--concurrent-fragments", "4")
+            addOption("--js-runtimes", "quickjs")
+            addOption("--extractor-args", DOWNLOAD_EXTRACTOR_ARGS)
+            if (!proxy.isNullOrBlank()) {
+              addOption("--proxy", proxy)
+            }
+            if (cookiesFile != null && cookiesFile.isFile) {
+              addOption("--cookies", cookiesFile.absolutePath)
+            }
           }
 
-          val now = SystemClock.elapsedRealtime()
-          if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-            lastEmitMs = now
-            val diskBytes = if (outFile.exists()) outFile.length() else 0L
-            val pctBytes =
-              if (progress > 0f && progress <= 100f && knownTotalBytes > 0L) {
-                ((knownTotalBytes.toDouble() * (progress.toDouble() / 100.0)).toLong())
-                  .coerceIn(0L, knownTotalBytes)
-              } else {
-                0L
-              }
-            val currentBytes = maxOf(lastDownloadedBytes, diskBytes, pctBytes)
-            lastDownloadedBytes = currentBytes
+        var lastEmitMs = 0L
+        var lastDownloadedBytes = 0L
+        var knownTotalBytes = 0L
 
-            val totalEstimate =
-              when {
-                knownTotalBytes > 0L -> maxOf(knownTotalBytes, currentBytes)
-                progress > 0.5f && progress <= 100f && currentBytes > 0L ->
-                  ((currentBytes.toDouble() / (progress.toDouble() / 100.0)).toLong())
-                    .coerceAtLeast(currentBytes)
-                else -> 0L
-              }
-            NativeRustBridge.safeUpdateExternalTaskProgress(
-              taskId = cleanTaskId,
-              downloadedBytes = currentBytes,
-              totalBytes = totalEstimate,
-            )
+        val response =
+          YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+            val parsedLineTotal = parseTotalBytesFromProgressLine(line)
+            if (parsedLineTotal > knownTotalBytes) {
+              knownTotalBytes = parsedLineTotal
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
+              lastEmitMs = now
+              val diskBytes = if (outFile.exists()) outFile.length() else 0L
+              val pctBytes =
+                if (progress > 0f && progress <= 100f && knownTotalBytes > 0L) {
+                  ((knownTotalBytes.toDouble() * (progress.toDouble() / 100.0)).toLong())
+                    .coerceIn(0L, knownTotalBytes)
+                } else {
+                  0L
+                }
+              val currentBytes = maxOf(lastDownloadedBytes, diskBytes, pctBytes)
+              lastDownloadedBytes = currentBytes
+
+              val totalEstimate =
+                when {
+                  knownTotalBytes > 0L -> maxOf(knownTotalBytes, currentBytes)
+                  progress > 0.5f && progress <= 100f && currentBytes > 0L ->
+                    ((currentBytes.toDouble() / (progress.toDouble() / 100.0)).toLong())
+                      .coerceAtLeast(currentBytes)
+                  else -> 0L
+                }
+              NativeRustBridge.safeUpdateExternalTaskProgress(
+                taskId = cleanTaskId,
+                downloadedBytes = currentBytes,
+                totalBytes = totalEstimate,
+              )
+            }
           }
+
+        if (response.exitCode == 0 && outFile.exists() && outFile.length() > 0L) {
+          val finalSize = outFile.length()
+          NativeRustBridge.safeUpdateExternalTaskProgress(
+            taskId = cleanTaskId,
+            downloadedBytes = finalSize,
+            totalBytes = finalSize,
+          )
+          Log.i(
+            TAG,
+            "yt-dlp track fallback succeeded (task=$cleanTaskId, format=$formatSelector, audio=$isAudio, bytes=$finalSize)",
+          )
+          true
+        } else {
+          val errDetail = response.err.orEmpty().trim().take(240)
+          Log.w(
+            TAG,
+            "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, format=$formatSelector): $errDetail",
+          )
+          false
         }
-
-      if (response.exitCode == 0 && outFile.exists() && outFile.length() > 0L) {
-        val finalSize = outFile.length()
-        NativeRustBridge.safeUpdateExternalTaskProgress(
-          taskId = cleanTaskId,
-          downloadedBytes = finalSize,
-          totalBytes = finalSize,
-        )
-        Log.i(
-          TAG,
-          "yt-dlp track fallback succeeded (task=$cleanTaskId, format=$formatSelector, audio=$isAudio, bytes=$finalSize)",
-        )
-        true
-      } else {
-        val errDetail = response.err.orEmpty().trim().take(240)
-        Log.w(
-          TAG,
-          "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, format=$formatSelector): $errDetail",
-        )
+      }.getOrElse { err ->
+        Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId, format=$formatSelector): ${err.message}")
         false
       }
-    }.getOrElse { err ->
-      Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId, format=$formatSelector): ${err.message}")
-      false
+    } finally {
+      activeDownloadProcs.remove(taskKey, processId)
     }
   }
 
@@ -515,16 +610,6 @@ object YtDlpEngineBridge {
         else -> return 0L
       }
     return (value * multiplier).toLong().coerceAtLeast(0L)
-  }
-
-  private fun isAuthOrBotGateError(errorText: String): Boolean {
-    val lower = errorText.lowercase(Locale.US)
-    return lower.contains("sign in to confirm") ||
-      lower.contains("login_required") ||
-      lower.contains("age-restricted") ||
-      lower.contains("confirm your age") ||
-      lower.contains("not a bot") ||
-      lower.contains("sign in")
   }
 
   private fun isSafeHttpUrl(raw: String): Boolean {

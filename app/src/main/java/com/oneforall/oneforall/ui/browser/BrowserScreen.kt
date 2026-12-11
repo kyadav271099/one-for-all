@@ -95,6 +95,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
+import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import kotlinx.coroutines.Job
@@ -338,7 +339,15 @@ fun BrowserScreen(
         (badge.tabId == null || badge.tabId == currentTabId) &&
         (badge.pageUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(badge.pageUrl, currentUrl))
     }
-  val detectedFileExtension = activeBadge?.detectedFileExtension?.takeIf { it.isNotBlank() }
+  val detectedFileExtension =
+    Formatters.normalizeDotExtension(activeBadge?.detectedFileExtension)
+      ?: activeBadge?.directProbeResult?.let { probe ->
+        Formatters.normalizeDotExtension(probe.extension)
+          ?: Formatters.normalizeDotExtension(
+            Formatters.splitFilenameAndExtension(probe.filename).second
+          )
+      }
+      ?: Formatters.normalizeDotExtension(activeMediaResult?.extension)
   val detectedFileSizeText = activeBadge?.detectedFileSizeText?.takeIf { it.isNotBlank() }
   val hasDetectedDownload =
     totalDetectedQualities > 0 || detectedFileExtension != null || detectedFileSizeText != null

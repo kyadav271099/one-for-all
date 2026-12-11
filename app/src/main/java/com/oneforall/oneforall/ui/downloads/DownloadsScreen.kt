@@ -1087,16 +1087,6 @@ private fun readClipboardUrlCandidate(context: Context): String? {
   }.getOrNull()
 }
 
-private fun formatContainerLockedExt(format: MediaStreamFormatDto): String {
-  val raw =
-    format.containerExt.trim().ifEmpty { format.container.trim() }.lowercase(Locale.US)
-  val ext =
-    when {
-      raw.isEmpty() || raw == "m3u8" || raw == "m3u" -> if (format.hasVideo) "mp4" else "m4a"
-      else -> raw.trimStart('.')
-    }
-  return ".$ext"
-}
 
 @OptIn(
   ExperimentalMaterial3Api::class,
@@ -1177,10 +1167,19 @@ fun AddDownloadBottomSheet(
     selectedFormatIndex = 0
     val probedExt =
       when {
-        res.isMediaPage && res.formats.isNotEmpty() -> formatContainerLockedExt(res.formats.first())
-        !res.extension.isNullOrBlank() -> ".${res.extension.trim().trimStart('.')}"
-        !res.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res.filename).second
-        else -> ""
+        res.isMediaPage && res.formats.isNotEmpty() ->
+          Formatters.resolveFormatDotExtension(res.formats.first())
+        else ->
+          Formatters.normalizeDotExtension(res.extension)
+            ?: Formatters.normalizeDotExtension(
+              Formatters.splitFilenameAndExtension(res.filename).second
+            )
+            ?: Formatters.normalizeDotExtension(
+              Formatters.splitFilenameAndExtension(
+                res.resolvedUrl.substringBefore('?').substringBefore('#')
+              ).second
+            )
+            ?: ""
       }
     val probedBase =
       when {
@@ -1209,7 +1208,7 @@ fun AddDownloadBottomSheet(
   // Keep lockedExt and quality suffix automatically synchronized when switching selected media quality
   LaunchedEffect(selectedFormat) {
     val fmt = selectedFormat ?: return@LaunchedEffect
-    lockedExt = formatContainerLockedExt(fmt)
+    lockedExt = Formatters.resolveFormatDotExtension(fmt)
     if (!userEditedName) {
       val res = probeResult
       val rawBase =
@@ -1345,7 +1344,7 @@ fun AddDownloadBottomSheet(
         }
       }
 
-      // 4. Detected Metadata Chips (MIME / Container, File Size, Multi-conn Range support)
+      // 4. Detected Metadata Chips (File Format .MP4/.MKV/.JPG/.ZIP, File Size MB/GB, Multi-conn)
       if (!probeState.isLoading && probeResult != null && probeResult.ok) {
         val displayBytes =
           when {
@@ -1360,27 +1359,32 @@ fun AddDownloadBottomSheet(
             }
             else -> probeResult.totalBytes
           }
-        val mimeOrContainer =
-          selectedFormat?.containerExt?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
-            ?: selectedFormat?.container?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
-            ?: probeResult.mimeType.substringAfter('/').substringBefore(';').uppercase(Locale.US).takeIf { it.isNotBlank() }
-            ?: lockedExt.trimStart('.').uppercase(Locale.US).takeIf { it.isNotBlank() }
+        val formatChipLabel =
+          Formatters.resolveDownloadFormatChip(
+            selectedFormat = selectedFormat,
+            lockedExt = lockedExt,
+            probeExtension = probeResult.extension,
+            probeFilename = probeResult.filename,
+            probeMimeType = probeResult.mimeType,
+          )
 
         FlowRow(
           horizontalArrangement = Arrangement.spacedBy(6.dp),
           verticalArrangement = Arrangement.spacedBy(6.dp),
           modifier = Modifier.fillMaxWidth().testTag("add_download_probe_meta_chips"),
         ) {
-          if (!mimeOrContainer.isNullOrBlank()) {
+          if (!formatChipLabel.isNullOrBlank()) {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.primaryContainer,
+              color = MaterialTheme.colorScheme.tertiaryContainer,
+              modifier = Modifier.testTag("add_download_format_chip"),
             ) {
               Text(
-                text = mimeOrContainer,
+                text = formatChipLabel,
                 style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
               )
             }
@@ -1389,6 +1393,7 @@ fun AddDownloadBottomSheet(
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
               color = MaterialTheme.colorScheme.secondaryContainer,
+              modifier = Modifier.testTag("add_download_size_chip"),
             ) {
               Text(
                 text = Formatters.formatBytes(displayBytes),
@@ -1402,12 +1407,12 @@ fun AddDownloadBottomSheet(
           if (probeResult.supportsRange) {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.tertiaryContainer,
+              color = MaterialTheme.colorScheme.primaryContainer,
             ) {
               Text(
                 text = stringResource(R.string.badge_range_supported),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
               )
             }
@@ -1415,7 +1420,7 @@ fun AddDownloadBottomSheet(
         }
       }
 
-      // 5. Extension-Locked Editable Filename Box (editable baseName + locked extension suffix pill)
+      // 5. Extension-Locked Editable Filename Box (editable baseName + always-visible trailing locked extension pill)
       OutlinedTextField(
         value = baseName,
         onValueChange = { next ->
@@ -1431,20 +1436,22 @@ fun AddDownloadBottomSheet(
           )
         },
         singleLine = true,
-        suffix =
+        trailingIcon =
           if (lockedExt.isNotEmpty()) {
             {
               Surface(
                 shape = MaterialTheme.shapes.extraSmall,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.testTag("add_download_locked_ext_pill"),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier =
+                  Modifier.padding(end = 8.dp).testTag("add_download_locked_ext_pill"),
               ) {
                 Text(
                   text = lockedExt,
                   style = MaterialTheme.typography.labelMedium,
-                  fontWeight = FontWeight.SemiBold,
-                  color = MaterialTheme.colorScheme.onSecondaryContainer,
-                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  fontFamily = FontFamily.Monospace,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colorScheme.onTertiaryContainer,
+                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                 )
               }
             }
@@ -1762,20 +1769,21 @@ private fun RenameTaskDialog(
           onValueChange = { baseName = it },
           label = { Text(stringResource(R.string.field_filename_label)) },
           singleLine = true,
-          suffix =
+          trailingIcon =
             if (lockedExt.isNotEmpty()) {
               {
                 Surface(
                   shape = MaterialTheme.shapes.extraSmall,
-                  color = MaterialTheme.colorScheme.secondaryContainer,
-                  modifier = Modifier.testTag("rename_locked_ext_pill"),
+                  color = MaterialTheme.colorScheme.tertiaryContainer,
+                  modifier = Modifier.padding(end = 8.dp).testTag("rename_locked_ext_pill"),
                 ) {
                   Text(
                     text = lockedExt,
                     style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                   )
                 }
               }
