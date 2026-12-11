@@ -32,31 +32,42 @@ import kotlinx.coroutines.withContext
  * - ZERO JSON parsing, ZERO format ranking/sorting, ZERO metadata caching, and ZERO speed math
  *   live in Kotlin — raw `--dump-single-json` stdout and raw progress byte counts are forwarded
  *   directly into the native Rust core.
- * - Passes the exact Android path `--js-runtimes quickjs:<nativeLibraryDir>/libqjs.so` plus
- *   `--no-cache-dir` so `yt-dlp-ejs` solves YouTube JS challenges reliably on Android.
- * - Uses `yt-dlp`'s built-in default YouTube client selection (NO `player_skip=webpage,configs`
- *   and NO hardcoded client override on the primary path) with targeted fallbacks only when needed.
+ * - Uses a persistent on-disk `--cache-dir <cacheDir>/ytdlp_cache` so `yt-dlp` + `yt-dlp-ejs`
+ *   reuse YouTube's `base.js` and solved JS challenge functions across videos instead of
+ *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
+ *   signature extraction errors.
+ * - Uses the fast `tv` client profile (`youtube:player_client=tv;skip=translated_subs`) with
+ *   QuickJS (`--js-runtimes quickjs:<nativeLibraryDir>/libqjs.so`) as the primary path (NEVER
+ *   passing `player_skip=webpage,configs`), falling back cleanly to cookies on auth gates or
+ *   default `yt-dlp` clients (`youtube:skip=translated_subs`) on player/empty-format errors.
  * - Uses ONLY `:library:0.18.1` (zero `FFmpeg` AAR calls; never passes `+` merge selectors).
  */
 object YtDlpEngineBridge {
   private const val TAG = "YtDlpEngineBridge"
   private const val UPDATE_STAMP_FILE = "yt_dlp_last_update_ts"
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
+  private const val YTDLP_CACHE_DIR_NAME = "ytdlp_cache"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val FALLBACK_EXTRACTOR_ARGS =
-    "youtube:player_client=web_safari,web_embedded,mweb"
+  private const val PRIMARY_EXTRACTOR_ARGS = "youtube:player_client=tv;skip=translated_subs"
+  private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
 
-  private val VALID_FORMAT_ID_REGEX = Regex("^[A-Za-z0-9_+.-]{1,64}$")
-  private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9._:\\[\\]-]{1,128}$")
-  private val TOTAL_SIZE_REGEX =
+  // Lazily compiled so attachApplicationContext() during Application.onCreate() does zero regex work
+  private val validFormatIdRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    Regex("^[A-Za-z0-9_+.-]{1,64}$")
+  }
+  private val safeHostRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    Regex("^[A-Za-z0-9._:\\[\\]-]{1,128}$")
+  }
+  private val totalSizeRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
     Regex(
       """of\s+~?\s*([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)\b""",
       RegexOption.IGNORE_CASE,
     )
+  }
 
   private data class ActiveFetchState(
     val videoId: String?,
@@ -68,8 +79,10 @@ object YtDlpEngineBridge {
     val errorText: String = "",
   )
 
-  private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val initMutex = Mutex()
+  private val bgScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  }
+  private val initMutex by lazy(LazyThreadSafetyMode.PUBLICATION) { Mutex() }
   private val updateLock = Any()
   private val updateScheduled = AtomicBoolean(false)
   private val emergencyUpdateAttempted = AtomicBoolean(false)
@@ -96,7 +109,7 @@ object YtDlpEngineBridge {
       return
     }
     val cleanHost = host.trim().ifEmpty { "127.0.0.1" }
-    val safeHost = if (SAFE_HOST_REGEX.matches(cleanHost)) cleanHost else "127.0.0.1"
+    val safeHost = if (safeHostRegex.matches(cleanHost)) cleanHost else "127.0.0.1"
     val safePort = socksPort.coerceIn(1, 65535)
     orbotProxyUrl.set("socks5h://$safeHost:$safePort")
   }
@@ -105,6 +118,26 @@ object YtDlpEngineBridge {
     val nativeDir = ctx.applicationInfo?.nativeLibraryDir ?: return null
     val qjsFile = File(nativeDir, "libqjs.so")
     return qjsFile.takeIf { it.exists() && it.canExecute() }
+  }
+
+  private fun resolveYtDlpCacheDir(ctx: Context): File =
+    File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME).apply {
+      if (!exists()) {
+        mkdirs()
+      }
+    }
+
+  private fun clearYtDlpCacheDir(ctx: Context) {
+    runCatching {
+      val dir = File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME)
+      if (dir.exists()) {
+        dir.deleteRecursively()
+      }
+      dir.mkdirs()
+      Log.i(TAG, "Cleared yt-dlp persistent cache dir after player/signature error")
+    }.onFailure { err ->
+      Log.w(TAG, "Failed to clear yt-dlp cache dir: ${err.message}")
+    }
   }
 
   /**
@@ -128,6 +161,7 @@ object YtDlpEngineBridge {
         val ok =
           runCatching {
             YoutubeDL.getInstance().init(ctx)
+            resolveYtDlpCacheDir(ctx)
             initialized = true
             val version = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
             val qjsFile = File(ctx.applicationInfo.nativeLibraryDir, "libqjs.so")
@@ -369,13 +403,16 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Runs `yt-dlp --dump-single-json` with `--js-runtimes quickjs:<nativeLibraryDir>/libqjs.so`
-   * and `--no-cache-dir`, letting `yt-dlp` use its built-in default YouTube client selection on
-   * the primary path, then applying targeted fallbacks ONLY when the error matches a known gate:
+   * Runs `yt-dlp --dump-single-json` with persistent `--cache-dir <cacheDir>/ytdlp_cache`,
+   * QuickJS (`--js-runtimes quickjs:<nativeLibraryDir>/libqjs.so`), and the fast `tv` client
+   * profile (`youtube:player_client=tv;skip=translated_subs`) on the primary path.
+   *
+   * Targeted fallbacks run ONLY when primary fails or yields an empty formats array:
    * - Auth / bot / age gate: retries ONCE with WebView cookies (if not already sent).
-   * - Player URL / extraction error: runs a one-time session `yt-dlp` update (STABLE -> NIGHTLY)
-   *   and retries with default clients; if still failing, runs ONE fallback with
-   *   `youtube:player_client=web_safari,web_embedded,mweb` (never `player_skip=webpage,configs`).
+   * - Player URL / signature error / extraction error / empty formats: clears `ytdlp_cache` ONLY
+   *   when error indicates player/signature failure, then retries ONCE with default `yt-dlp`
+   *   clients (`youtube:skip=translated_subs`) + QuickJS, and runs a one-time session self-update
+   *   if player/extractor error still persists.
    */
   fun fetchInfoJson(
     url: String,
@@ -393,6 +430,7 @@ object YtDlpEngineBridge {
 
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val qjsFile = resolveQuickJsBinary(ctx)
+    val cacheDir = resolveYtDlpCacheDir(ctx)
     val primaryProcId = nextUniqueFetchProcessId(processId)
     val primaryState = ActiveFetchState(videoId = incomingVideoId, processId = primaryProcId)
     val previousState = activeFetchState.getAndSet(primaryState)
@@ -419,46 +457,84 @@ object YtDlpEngineBridge {
           ?.trim()
           ?.takeIf { it.isNotEmpty() && !it.startsWith("-") && File(it).isFile }
           ?.let(::File)
-      val initialCookies = explicitCookies ?: exportYouTubeCookiesIfLoggedIn(ctx)
+      var activeCookies = explicitCookies ?: exportYouTubeCookiesIfLoggedIn(ctx)
 
-      // 1. Primary path: yt-dlp built-in default clients + QuickJS libqjs.so + --no-cache-dir
+      // 1. Fast Primary Path: TV client + persistent disk cache + QuickJS (no player_skip)
       var lastResult =
         executeDumpSingleJson(
           cleanUrl = cleanUrl,
           processId = primaryProcId,
+          cacheDir = cacheDir,
           qjsFile = qjsFile,
-          cookiesFile = initialCookies,
-          extractorArgsOverride = null,
+          cookiesFile = activeCookies,
+          extractorArgs = PRIMARY_EXTRACTOR_ARGS,
         )
-      if (!lastResult.startsWith("__ERR__:")) {
+      if (hasValidNonEmptyFormats(lastResult)) {
         return lastResult
       }
 
-      // 2. Targeted Auth / Bot / Age-Gate fallback: retry ONCE with WebView cookies if available
-      if (isAuthOrBotError(lastResult) && initialCookies == null) {
+      val primaryReturnedEmptyFormats = !lastResult.startsWith("__ERR__:")
+
+      // 2. Targeted Auth / Bot / Age-Gate fallback: retry ONCE with WebView cookies if not sent
+      if (!primaryReturnedEmptyFormats && isAuthOrBotError(lastResult) && activeCookies == null) {
         val webCookies = exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         if (webCookies != null) {
+          activeCookies = webCookies
           val retryProcId = advanceTrackedProcess()
           Log.i(TAG, "Retrying yt-dlp fetch with WebView cookies after auth/bot gate (proc=$retryProcId)")
           val cookieAttempt =
             executeDumpSingleJson(
               cleanUrl = cleanUrl,
               processId = retryProcId,
+              cacheDir = cacheDir,
               qjsFile = qjsFile,
               cookiesFile = webCookies,
-              extractorArgsOverride = null,
+              extractorArgs = PRIMARY_EXTRACTOR_ARGS,
             )
-          if (!cookieAttempt.startsWith("__ERR__:")) {
+          if (hasValidNonEmptyFormats(cookieAttempt)) {
             return cookieAttempt
           }
           lastResult = cookieAttempt
         }
       }
 
-      // 3. Targeted Player URL / Extractor failure fallback (never blind cookie retries)
-      if (isExtractorOrPlayerError(lastResult)) {
-        if (emergencyUpdateAttempted.compareAndSet(false, true)) {
-          Log.i(TAG, "Player/extractor error detected; running one-time session yt-dlp update")
+      // 3. Targeted Default-Clients Fallback: run ONCE if TV client returned empty formats or
+      //    failed with player/signature/extraction error (clearing cache ONLY on player/sig errors)
+      val shouldTryDefaultClients =
+        primaryReturnedEmptyFormats ||
+          !lastResult.startsWith("__ERR__:") ||
+          isExtractorOrPlayerError(lastResult) ||
+          isAuthOrBotError(lastResult)
+
+      if (shouldTryDefaultClients) {
+        if (isCacheInvalidationError(lastResult)) {
+          clearYtDlpCacheDir(ctx)
+        }
+        val defaultProcId = advanceTrackedProcess()
+        Log.i(
+          TAG,
+          "TV client fallback -> retrying with default yt-dlp clients '$DEFAULT_CLIENTS_EXTRACTOR_ARGS' (proc=$defaultProcId)",
+        )
+        val defaultAttempt =
+          executeDumpSingleJson(
+            cleanUrl = cleanUrl,
+            processId = defaultProcId,
+            cacheDir = resolveYtDlpCacheDir(ctx),
+            qjsFile = qjsFile,
+            cookiesFile = activeCookies,
+            extractorArgs = DEFAULT_CLIENTS_EXTRACTOR_ARGS,
+          )
+        if (hasValidNonEmptyFormats(defaultAttempt)) {
+          return defaultAttempt
+        }
+        lastResult = defaultAttempt
+
+        // 4. One-time session self-update recovery ONLY if player/extractor failure persists
+        if (isExtractorOrPlayerError(lastResult) && emergencyUpdateAttempted.compareAndSet(false, true)) {
+          if (isCacheInvalidationError(lastResult)) {
+            clearYtDlpCacheDir(ctx)
+          }
+          Log.i(TAG, "Persistent player/extractor error; running one-time session yt-dlp update")
           if (runYoutubeDlSelfUpdate(ctx, reason = "player_url_recovery")) {
             recordUpdateSuccessTimestamp(
               File(ctx.noBackupFilesDir, UPDATE_STAMP_FILE),
@@ -469,38 +545,24 @@ object YtDlpEngineBridge {
               executeDumpSingleJson(
                 cleanUrl = cleanUrl,
                 processId = postUpdateProcId,
+                cacheDir = resolveYtDlpCacheDir(ctx),
                 qjsFile = qjsFile,
-                cookiesFile = initialCookies,
-                extractorArgsOverride = null,
+                cookiesFile = activeCookies,
+                extractorArgs = DEFAULT_CLIENTS_EXTRACTOR_ARGS,
               )
-            if (!postUpdateAttempt.startsWith("__ERR__:")) {
+            if (hasValidNonEmptyFormats(postUpdateAttempt)) {
               return postUpdateAttempt
             }
             lastResult = postUpdateAttempt
           }
         }
-
-        // One clean fallback using web_safari,web_embedded,mweb (strictly NO player_skip=webpage,configs)
-        val fallbackProcId = advanceTrackedProcess()
-        Log.i(
-          TAG,
-          "Retrying yt-dlp fetch with fallback clients '$FALLBACK_EXTRACTOR_ARGS' (proc=$fallbackProcId)",
-        )
-        val fallbackAttempt =
-          executeDumpSingleJson(
-            cleanUrl = cleanUrl,
-            processId = fallbackProcId,
-            qjsFile = qjsFile,
-            cookiesFile = initialCookies,
-            extractorArgsOverride = FALLBACK_EXTRACTOR_ARGS,
-          )
-        if (!fallbackAttempt.startsWith("__ERR__:")) {
-          return fallbackAttempt
-        }
-        lastResult = fallbackAttempt
       }
 
-      lastResult
+      if (!lastResult.startsWith("__ERR__:")) {
+        "__ERR__:No downloadable formats returned by yt-dlp"
+      } else {
+        lastResult
+      }
     } finally {
       activeFetchState.compareAndSet(trackedState, null)
     }
@@ -509,9 +571,10 @@ object YtDlpEngineBridge {
   private fun executeDumpSingleJson(
     cleanUrl: String,
     processId: String,
+    cacheDir: File,
     qjsFile: File?,
     cookiesFile: File?,
-    extractorArgsOverride: String?,
+    extractorArgs: String?,
   ): String {
     return runCatching {
       val proxy = orbotProxyUrl.get()
@@ -521,16 +584,17 @@ object YtDlpEngineBridge {
           addOption("--no-playlist")
           addOption("--no-warnings")
           addOption("--no-check-certificates")
-          addOption("--no-cache-dir")
           addOption("--skip-download")
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
-          addOption("--socket-timeout", "15")
+          addOption("--no-write-thumbnail")
+          addOption("--cache-dir", cacheDir.absolutePath)
+          addOption("--socket-timeout", "12")
           if (qjsFile != null) {
             addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
           }
-          if (!extractorArgsOverride.isNullOrBlank()) {
-            addOption("--extractor-args", extractorArgsOverride)
+          if (!extractorArgs.isNullOrBlank()) {
+            addOption("--extractor-args", extractorArgs)
           }
           if (!proxy.isNullOrBlank()) {
             addOption("--proxy", proxy)
@@ -555,11 +619,13 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Bulletproof single-track fallback downloader invoked by Rust ONLY if Rust's fast direct HTTP
-   * engine encounters HTTP 403/410 or HLS/SABR on a specific YouTube track.
+   * Bulletproof single-track fallback downloader invoked by Rust ONLY if Rust's fast direct 16-conn
+   * HTTP engine encounters HTTP 403/410 or HLS/SABR on a specific YouTube track.
    *
    * - Always downloads a SINGLE video or audio track (NEVER passes a `+` merge selector requiring
    *   `ffmpeg`) so `AndroidMediaMuxerBridge` performs zero-reencode MP4/WebM muxing cleanly.
+   * - Uses persistent `--cache-dir <cacheDir>/ytdlp_cache`, QuickJS `libqjs.so`, and
+   *   `--concurrent-fragments 8`.
    * - Assigns a strictly unique monotonic process ID (`dl_<taskKey>_<seq>`) to every attempt so
    *   `Process ID already exists` can never occur on retries or resumes.
    */
@@ -583,7 +649,7 @@ object YtDlpEngineBridge {
       Log.w(TAG, "Rejected invalid yt-dlp fallback arguments for task=$cleanTaskId")
       return false
     }
-    if (!VALID_FORMAT_ID_REGEX.matches(cleanFormat) || cleanFormat.startsWith("-") || cleanFormat.contains('+')) {
+    if (!validFormatIdRegex.matches(cleanFormat) || cleanFormat.startsWith("-") || cleanFormat.contains('+')) {
       Log.w(TAG, "Rejected invalid single-track yt-dlp formatId='$cleanFormat' for task=$cleanTaskId")
       return false
     }
@@ -595,9 +661,10 @@ object YtDlpEngineBridge {
     val taskKey = cleanTaskId.removePrefix("dl_").ifEmpty { cleanTaskId }
     val outFile = File(cleanOutput)
     val qjsFile = resolveQuickJsBinary(ctx)
+    val cacheDir = resolveYtDlpCacheDir(ctx)
     val initialCookies = exportYouTubeCookiesIfLoggedIn(ctx)
 
-    // Attempt 1: exact requested single-track format ID using yt-dlp default clients + QuickJS
+    // Attempt 1: exact requested single-track format ID using fast TV client + persistent cache
     val attempt1ProcId = allocateDownloadProcessId(taskKey)
     val attempt1 =
       executeDownloadTrackAttempt(
@@ -607,21 +674,26 @@ object YtDlpEngineBridge {
         cleanUrl = cleanUrl,
         formatSelector = cleanFormat,
         outFile = outFile,
+        cacheDir = cacheDir,
         qjsFile = qjsFile,
         cookiesFile = initialCookies,
-        extractorArgsOverride = null,
+        extractorArgs = PRIMARY_EXTRACTOR_ARGS,
         isAudio = isAudio,
       )
     if (attempt1.succeeded) {
       return true
     }
 
-    // Attempt 2: single-track safe selector (strictly NO '+' merge operator requiring ffmpeg)
+    if (isCacheInvalidationError(attempt1.errorText)) {
+      clearYtDlpCacheDir(ctx)
+    }
+
+    // Attempt 2: single-track safe selector with default yt-dlp clients (strictly NO '+' merge)
     val retrySelector =
       if (isAudio) {
         "bestaudio[ext=m4a]/bestaudio"
       } else {
-        "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]/best"
+        "bestvideo[height<=1080][ext=mp4]/best[height<=1080]/best"
       }
     val retryCookies =
       if (initialCookies != null) {
@@ -631,8 +703,6 @@ object YtDlpEngineBridge {
       } else {
         null
       }
-    val retryExtractorArgs =
-      if (isExtractorOrPlayerError(attempt1.errorText)) FALLBACK_EXTRACTOR_ARGS else null
     val attempt2ProcId = allocateDownloadProcessId(taskKey)
     Log.i(
       TAG,
@@ -646,9 +716,10 @@ object YtDlpEngineBridge {
       cleanUrl = cleanUrl,
       formatSelector = retrySelector,
       outFile = outFile,
+      cacheDir = resolveYtDlpCacheDir(ctx),
       qjsFile = qjsFile,
       cookiesFile = retryCookies,
-      extractorArgsOverride = retryExtractorArgs,
+      extractorArgs = DEFAULT_CLIENTS_EXTRACTOR_ARGS,
       isAudio = isAudio,
     ).succeeded
   }
@@ -660,9 +731,10 @@ object YtDlpEngineBridge {
     cleanUrl: String,
     formatSelector: String,
     outFile: File,
+    cacheDir: File,
     qjsFile: File?,
     cookiesFile: File?,
-    extractorArgsOverride: String?,
+    extractorArgs: String?,
     isAudio: Boolean,
   ): TrackAttemptResult {
     return try {
@@ -683,14 +755,14 @@ object YtDlpEngineBridge {
             addOption("--no-mtime")
             addOption("--no-warnings")
             addOption("--no-check-certificates")
-            addOption("--no-cache-dir")
+            addOption("--cache-dir", cacheDir.absolutePath)
             addOption("--newline")
-            addOption("--concurrent-fragments", "4")
+            addOption("--concurrent-fragments", "8")
             if (qjsFile != null) {
               addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
             }
-            if (!extractorArgsOverride.isNullOrBlank()) {
-              addOption("--extractor-args", extractorArgsOverride)
+            if (!extractorArgs.isNullOrBlank()) {
+              addOption("--extractor-args", extractorArgs)
             }
             if (!proxy.isNullOrBlank()) {
               addOption("--proxy", proxy)
@@ -771,6 +843,24 @@ object YtDlpEngineBridge {
     }
   }
 
+  /**
+   * Lightweight non-parsing sanity check verifying `yt-dlp --dump-single-json` returned a JSON
+   * payload with a non-empty `formats` list (all real JSON parsing stays strictly in Rust).
+   */
+  private fun hasValidNonEmptyFormats(rawOutput: String): Boolean {
+    if (rawOutput.isBlank() || rawOutput.startsWith("__ERR__:")) return false
+    if (!rawOutput.startsWith("{")) return false
+    val formatsIdx = rawOutput.indexOf("\"formats\"")
+    if (formatsIdx < 0) return false
+    val bracketIdx = rawOutput.indexOf('[', formatsIdx + 9)
+    if (bracketIdx < 0) return false
+    var cursor = bracketIdx + 1
+    while (cursor < rawOutput.length && rawOutput[cursor].isWhitespace()) {
+      cursor++
+    }
+    return cursor < rawOutput.length && rawOutput[cursor] != ']'
+  }
+
   private fun isAuthOrBotError(errorText: String): Boolean {
     val lower = errorText.lowercase(Locale.US)
     return lower.contains("sign in to confirm") ||
@@ -782,13 +872,21 @@ object YtDlpEngineBridge {
       lower.contains("not a bot")
   }
 
+  private fun isCacheInvalidationError(errorText: String): Boolean {
+    val lower = errorText.lowercase(Locale.US)
+    return lower.contains("no player url available") ||
+      lower.contains("signature extraction failed") ||
+      lower.contains("nsig extraction failed")
+  }
+
   private fun isExtractorOrPlayerError(errorText: String): Boolean {
     val lower = errorText.lowercase(Locale.US)
     return lower.contains("no player url available") ||
       lower.contains("unable to extract") ||
       lower.contains("failed to extract") ||
       lower.contains("signature extraction") ||
-      lower.contains("nsig extraction")
+      lower.contains("nsig extraction") ||
+      lower.contains("requested format is not available")
   }
 
   private fun sanitizeShortError(raw: String): String {
@@ -803,7 +901,7 @@ object YtDlpEngineBridge {
 
   private fun parseTotalBytesFromProgressLine(line: String?): Long {
     if (line.isNullOrBlank()) return 0L
-    val match = TOTAL_SIZE_REGEX.find(line) ?: return 0L
+    val match = totalSizeRegex.find(line) ?: return 0L
     val value = match.groupValues.getOrNull(1)?.toDoubleOrNull() ?: return 0L
     val unit = match.groupValues.getOrNull(2)?.lowercase(Locale.US) ?: return 0L
     val multiplier =

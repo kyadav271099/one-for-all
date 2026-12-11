@@ -32,8 +32,12 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.selectAll
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -79,12 +83,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextRange
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -230,26 +233,36 @@ fun BrowserScreen(
 
   // Chrome / Brave Select-All-On-Focus Address Bar synced with active tab URL
   val activeTabUrl = activeTab?.url.orEmpty()
-  var addressFieldValue by remember {
-    mutableStateOf(TextFieldValue(text = activeTabUrl))
-  }
-  var latestTypedAddress by remember { mutableStateOf(activeTabUrl) }
+  val addressFieldState = rememberTextFieldState(initialText = activeTabUrl)
   var isAddressBarFocused by remember { mutableStateOf(false) }
   var pendingSelectAllOnTapUp by remember { mutableStateOf(false) }
   val addressFocusRequester = remember { FocusRequester() }
 
   LaunchedEffect(activeTab?.id, activeTabUrl) {
-    if (!isAddressBarFocused) {
-      latestTypedAddress = activeTabUrl
-      if (activeTabUrl != addressFieldValue.text) {
-        addressFieldValue = TextFieldValue(text = activeTabUrl, selection = TextRange.Zero)
-      }
+    if (!isAddressBarFocused && addressFieldState.text.toString() != activeTabUrl) {
+      addressFieldState.setTextAndPlaceCursorAtEnd(activeTabUrl)
     }
   }
 
   LaunchedEffect(pendingSelectAllOnTapUp) {
     if (pendingSelectAllOnTapUp) {
-      delay(180L)
+      val targetText = addressFieldState.text.toString()
+      val selJob =
+        launch {
+          snapshotFlow { addressFieldState.selection to addressFieldState.text.toString() }
+            .collect { (sel, txt) ->
+              if (pendingSelectAllOnTapUp && txt == targetText && txt.isNotEmpty()) {
+                if (sel.start != 0 || sel.end != txt.length) {
+                  pendingSelectAllOnTapUp = false
+                  addressFieldState.edit { selectAll() }
+                }
+              } else if (txt != targetText) {
+                pendingSelectAllOnTapUp = false
+              }
+            }
+        }
+      delay(220L)
+      selJob.cancel()
       pendingSelectAllOnTapUp = false
     }
   }
@@ -265,7 +278,8 @@ fun BrowserScreen(
   val currentTabId = activeTab?.id
   val currentUrl = activeTab?.url.orEmpty()
   val currentYtVideoId = remember(currentUrl) { BrowserTabManager.extractYouTubeVideoId(currentUrl) }
-  val isYouTubeVideoPage = currentYtVideoId != null && activeTab?.isHomePage != true
+  val activeYouTubeVideoId = if (activeTab?.isHomePage != true) currentYtVideoId else null
+  val isYouTubeVideoPage = activeYouTubeVideoId != null
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
   val sniffedRevision = activeTab?.sniffedRevision ?: 0
   var genericFetchJob by remember { mutableStateOf<Job?>(null) }
@@ -279,8 +293,9 @@ fun BrowserScreen(
   }
 
   fun requestGenericMediaFetch(force: Boolean = false) {
-    val tabId = currentTabId ?: return
-    if (currentUrl.isBlank() || activeTab?.isHomePage == true || isYouTubeVideoPage) return
+    val tab = activeTab ?: return
+    if (currentUrl.isBlank() || tab.isHomePage || isYouTubeVideoPage) return
+    val tabId = tab.id
     val sniffed = tabManager.getSniffedEntries(tabId)
     if (!force && sniffed.isEmpty()) return
 
@@ -440,7 +455,7 @@ fun BrowserScreen(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-              if (addressFieldValue.text.isEmpty()) {
+              if (addressFieldState.text.isEmpty()) {
                 Text(
                   text = stringResource(R.string.browser_url_hint),
                   style = MaterialTheme.typography.bodySmall,
@@ -450,7 +465,7 @@ fun BrowserScreen(
                 )
               }
               val submitAddressInput: () -> Unit = {
-                val queryToSubmit = latestTypedAddress.trim()
+                val queryToSubmit = addressFieldState.text.toString().trim()
                 isAddressBarFocused = false
                 pendingSelectAllOnTapUp = false
                 focusManager.clearFocus()
@@ -459,19 +474,8 @@ fun BrowserScreen(
                 }
               }
               BasicTextField(
-                value = addressFieldValue,
-                onValueChange = { incoming ->
-                  if (pendingSelectAllOnTapUp && incoming.text == addressFieldValue.text) {
-                    pendingSelectAllOnTapUp = false
-                    addressFieldValue =
-                      incoming.copy(selection = TextRange(0, incoming.text.length))
-                  } else {
-                    pendingSelectAllOnTapUp = false
-                    addressFieldValue = incoming
-                    latestTypedAddress = incoming.text
-                  }
-                },
-                singleLine = true,
+                state = addressFieldState,
+                lineLimits = TextFieldLineLimits.SingleLine,
                 textStyle =
                   MaterialTheme.typography.bodySmall.copy(
                     color = MaterialTheme.colorScheme.onSurface
@@ -482,12 +486,7 @@ fun BrowserScreen(
                     imeAction = ImeAction.Go,
                     keyboardType = KeyboardType.Uri,
                   ),
-                keyboardActions =
-                  KeyboardActions(
-                    onGo = { submitAddressInput() },
-                    onSearch = { submitAddressInput() },
-                    onDone = { submitAddressInput() },
-                  ),
+                onKeyboardAction = { submitAddressInput() },
                 modifier =
                   Modifier.fillMaxWidth()
                     .focusRequester(addressFocusRequester)
@@ -495,12 +494,10 @@ fun BrowserScreen(
                       if (focusState.isFocused && !isAddressBarFocused) {
                         isAddressBarFocused = true
                         pendingSelectAllOnTapUp = true
-                        latestTypedAddress = activeTabUrl
-                        addressFieldValue =
-                          TextFieldValue(
-                            text = activeTabUrl,
-                            selection = TextRange(0, activeTabUrl.length),
-                          )
+                        addressFieldState.edit {
+                          replace(0, length, activeTabUrl)
+                          selectAll()
+                        }
                       } else if (!focusState.isFocused && isAddressBarFocused) {
                         isAddressBarFocused = false
                         pendingSelectAllOnTapUp = false
@@ -509,12 +506,11 @@ fun BrowserScreen(
                     .testTag("browser_address_bar_input"),
               )
             }
-            if (isAddressBarFocused && addressFieldValue.text.isNotEmpty()) {
+            if (isAddressBarFocused && addressFieldState.text.isNotEmpty()) {
               IconButton(
                 onClick = {
                   pendingSelectAllOnTapUp = false
-                  latestTypedAddress = ""
-                  addressFieldValue = TextFieldValue(text = "", selection = TextRange.Zero)
+                  addressFieldState.clearText()
                 },
                 modifier = Modifier.size(28.dp).testTag("browser_address_bar_clear_button"),
               ) {
@@ -658,12 +654,12 @@ fun BrowserScreen(
       if (activeTab != null && !activeTab.isHomePage) {
         val openDownloadSheet: () -> Unit = {
           showMediaSheet = true
-          if (isYouTubeVideoPage) {
+          if (activeYouTubeVideoId != null) {
             // Instant zero-re-fetch open if cached; only trigger fetch if idle & missing result
-            if (activeMediaResult == null && !isDetectingActiveMedia && currentYtVideoId != null) {
+            if (activeMediaResult == null && !isDetectingActiveMedia) {
               viewModel.onBrowserYouTubeUrlChanged(
-                youtubeUrl = "https://www.youtube.com/watch?v=$currentYtVideoId",
-                videoId = currentYtVideoId,
+                youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+                videoId = activeYouTubeVideoId,
                 forceRefresh = true,
               )
             }
@@ -942,10 +938,10 @@ fun BrowserScreen(
       errorMessage = activeErrorMessage,
       onDismiss = { showMediaSheet = false },
       onRefresh = {
-        if (isYouTubeVideoPage && currentYtVideoId != null) {
+        if (activeYouTubeVideoId != null) {
           viewModel.onBrowserYouTubeUrlChanged(
-            youtubeUrl = "https://www.youtube.com/watch?v=$currentYtVideoId",
-            videoId = currentYtVideoId,
+            youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+            videoId = activeYouTubeVideoId,
             forceRefresh = true,
           )
         } else {
@@ -957,8 +953,10 @@ fun BrowserScreen(
         viewModel.enqueueMediaDownload(
           format = fmt,
           suggestedFilename = suggestedFilename,
-          maxConnections = snapshot.settings.defaultConnections,
-          videoId = activeMediaResult?.videoId ?: currentYtVideoId,
+          maxConnections =
+            if (isYouTubeVideoPage) 16
+            else snapshot.settings.defaultConnections.takeIf { it > 0 } ?: 16,
+          videoId = activeMediaResult?.videoId ?: activeYouTubeVideoId,
           originalExt = originalExt,
         )
       },

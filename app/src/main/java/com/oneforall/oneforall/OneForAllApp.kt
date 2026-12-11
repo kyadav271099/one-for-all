@@ -43,10 +43,9 @@ class OneForAllApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
-    // Strictly zero blocking/disk/JNI/YoutubeDL work on cold launch.
+    // Strictly zero blocking/disk/JNI/serialization/YoutubeDL work on cold launch.
     // MainActivity defers ensureNativeCoreInitialized() past initial drawn frames onto Dispatchers.IO.
     YtDlpEngineBridge.attachApplicationContext(applicationContext)
-    NativeRustBridge.initApplicationContext(applicationContext)
   }
 
   fun ensureNativeCoreInitialized() {
@@ -170,6 +169,6 @@ class OneForAllApp : Application() {
 
   companion object {
     private const val TAG = "OneForAllApp"
-    private const val YTDLP_WARMUP_SETTLE_DELAY_MS = 1200L
+    private const val YTDLP_WARMUP_SETTLE_DELAY_MS = 2500L
   }
 }

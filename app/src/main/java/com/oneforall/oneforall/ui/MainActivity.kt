@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity() {
   }
 
   companion object {
-    private const val FIRST_FRAME_SETTLE_MS = 80L
+    private const val FIRST_FRAME_SETTLE_MS = 280L
   }
 }
 

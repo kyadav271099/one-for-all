@@ -334,6 +334,67 @@ object Formatters {
       }
     return mapped?.uppercase(Locale.US)
   }
+
+  /**
+   * Formats raw codec strings returned by Rust (e.g. `av01.0.08M.08`, `vp09.00.41.08`,
+   * `avc1.640028`, `mp4a.40.2`, `opus`) into crisp Material 3 chip labels (`AV1`, `VP9`,
+   * `H.264`, `AAC`, `Opus`).
+   */
+  fun formatCodecDisplayBadge(rawCodec: String?, isAudio: Boolean = false): String? {
+    val cleaned = rawCodec?.trim().orEmpty()
+    if (cleaned.isEmpty() || cleaned.equals("none", ignoreCase = true) || cleaned.equals("unknown", ignoreCase = true)) {
+      return null
+    }
+    val lower = cleaned.lowercase(Locale.US)
+    return when {
+      lower.startsWith("av01") || lower.startsWith("av1") -> "AV1"
+      lower.startsWith("vp09") || lower.startsWith("vp9") -> "VP9"
+      lower.startsWith("vp08") || lower.startsWith("vp8") -> "VP8"
+      lower.startsWith("avc1") || lower.startsWith("avc3") || lower.contains("h264") || lower.contains("h.264") -> "H.264"
+      lower.startsWith("hev1") || lower.startsWith("hvc1") || lower.contains("hevc") || lower.contains("h265") -> "HEVC"
+      lower.startsWith("mp4a") || lower.startsWith("aac") -> "AAC"
+      lower.startsWith("opus") -> "Opus"
+      lower.startsWith("vorbis") -> "Vorbis"
+      lower.startsWith("mp3") -> "MP3"
+      lower.startsWith("flac") -> "FLAC"
+      isAudio && lower.contains("m4a") -> "AAC"
+      else -> cleaned.substringBefore('.').uppercase(Locale.US).take(10)
+    }
+  }
+
+  private val FILENAME_TAG_CLEAN_REGEX = Regex("""[^A-Za-z0-9]+""")
+
+  /**
+   * Produces a clean, filesystem-safe quality suffix tag (`2160p`, `1440p`, `1080p60`, `1080p`,
+   * `720p`, `480p`, `360p`, `audio_m4a`, `audio_opus`) for default YouTube/media filenames.
+   */
+  fun buildQualityFilenameTag(
+    format: com.oneforall.oneforall.nativebridge.MediaStreamFormatDto?,
+  ): String {
+    if (format == null) return ""
+    val isAudioOnly = !format.hasVideo && format.hasAudio
+    if (isAudioOnly) {
+      val ext = resolveFormatDotExtension(format).trimStart('.').lowercase(Locale.US)
+      val codecLower = format.codec?.lowercase(Locale.US).orEmpty()
+      return when {
+        codecLower.contains("opus") -> "audio_opus"
+        ext == "m4a" || codecLower.startsWith("mp4a") || codecLower.contains("aac") -> "audio_m4a"
+        ext.isNotEmpty() -> "audio_$ext"
+        else -> "audio"
+      }
+    }
+    val height = format.height ?: 0
+    if (height > 0) {
+      val fps = format.fps ?: 0
+      return if (fps >= 48) "${height}p${fps}" else "${height}p"
+    }
+    val rawLabel = format.qualityLabel.substringBefore('·').substringBefore('•').trim()
+    return rawLabel
+      .replace(FILENAME_TAG_CLEAN_REGEX, "_")
+      .trim('_')
+      .lowercase(Locale.US)
+      .take(20)
+  }
 }
 
 fun splitFilenameAndExtension(name: String): Pair<String, String> =

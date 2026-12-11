@@ -116,6 +116,7 @@ import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -150,17 +151,21 @@ fun DownloadsScreen(
 
   var isBatteryExempt by remember { mutableStateOf(true) }
   var batteryBannerDismissed by remember { mutableStateOf(false) }
+  var initialBatteryCheckCompleted by remember { mutableStateOf(false) }
 
   LaunchedEffect(context) {
+    // Defer PowerManager Binder IPC past initial cold-start frames
+    delay(600L)
     isBatteryExempt =
       withContext(Dispatchers.IO) {
         BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
       }
+    initialBatteryCheckCompleted = true
   }
 
   DisposableEffect(lifecycleOwner, context) {
     val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
+      if (event == Lifecycle.Event.ON_RESUME && initialBatteryCheckCompleted) {
         coroutineScope.launch(Dispatchers.IO) {
           val exempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
           withContext(Dispatchers.Main.immediate) { isBatteryExempt = exempt }
@@ -1190,15 +1195,15 @@ fun AddDownloadBottomSheet(
       }
     lockedExt = probedExt
     if (!userEditedName && probedBase.isNotEmpty()) {
-      val initialQuality =
+      val initialQualityTag =
         if (res.isMediaPage && res.formats.isNotEmpty()) {
-          res.formats.first().qualityLabel.trim()
+          Formatters.buildQualityFilenameTag(res.formats.first())
         } else {
           ""
         }
       baseName =
-        if (initialQuality.isNotEmpty() && !probedBase.endsWith("_$initialQuality", ignoreCase = true)) {
-          "${probedBase}_$initialQuality"
+        if (initialQualityTag.isNotEmpty() && !probedBase.endsWith("_$initialQualityTag", ignoreCase = true)) {
+          "${probedBase}_$initialQualityTag"
         } else {
           probedBase
         }
@@ -1212,17 +1217,21 @@ fun AddDownloadBottomSheet(
     if (!userEditedName) {
       val res = probeResult
       val rawBase =
-        when {
-          !res?.baseName.isNullOrBlank() -> res?.baseName?.trim().orEmpty()
-          !res?.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res?.filename.orEmpty()).first
-          !res?.title.isNullOrBlank() -> res?.title?.trim().orEmpty()
-          else -> ""
+        if (res != null) {
+          when {
+            res.baseName.isNotBlank() -> res.baseName.trim()
+            res.filename.isNotBlank() -> Formatters.splitFilenameAndExtension(res.filename).first
+            res.title.isNotBlank() -> res.title.trim()
+            else -> ""
+          }
+        } else {
+          ""
         }
       if (rawBase.isNotEmpty()) {
-        val quality = fmt.qualityLabel.trim()
+        val qualityTag = Formatters.buildQualityFilenameTag(fmt)
         baseName =
-          if (quality.isNotEmpty() && !rawBase.endsWith("_$quality", ignoreCase = true)) {
-            "${rawBase}_$quality"
+          if (qualityTag.isNotEmpty() && !rawBase.endsWith("_$qualityTag", ignoreCase = true)) {
+            "${rawBase}_$qualityTag"
           } else {
             rawBase
           }
@@ -1488,7 +1497,7 @@ fun AddDownloadBottomSheet(
             items(
               items = mediaFormats.withIndex().toList(),
               key = { (idx, fmt) ->
-                "probe_fmt_${idx}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}"
+                "probe_fmt_${idx}_${fmt.videoFormatId.orEmpty()}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}_${fmt.codec.orEmpty()}"
               },
             ) { (idx, fmt) ->
               val isSelected = idx == selectedFormatIndex
@@ -1506,12 +1515,13 @@ fun AddDownloadBottomSheet(
                   fmt.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", fmt.sizeMb)
                   else -> "Stream"
                 }
-              val detailLine =
+              val dotExt = Formatters.resolveFormatDotExtension(fmt)
+              val codecChip = Formatters.formatCodecDisplayBadge(fmt.codec, isAudioOnly)
+              val extraInfo =
                 buildList {
-                  val extLabel = fmt.containerExt.ifBlank { fmt.container }
-                  if (extLabel.isNotBlank()) add(extLabel.uppercase(Locale.US))
-                  fmt.codec?.takeIf { it.isNotBlank() }?.let { add(it.substringBefore('.')) }
-                  if (!isAudioOnly && fmt.fps != null && fmt.fps > 30) add("${fmt.fps}fps")
+                  if (!isAudioOnly && fmt.fps != null && fmt.fps > 30 && !fmt.qualityLabel.contains("${fmt.fps}")) {
+                    add("${fmt.fps}fps")
+                  }
                   if (isAudioOnly && fmt.bitrateBps > 0L) add("${fmt.bitrateBps / 1000L} kbps")
                 }.joinToString(" • ")
 
@@ -1530,7 +1540,7 @@ fun AddDownloadBottomSheet(
                 Row(
                   modifier =
                     Modifier.fillMaxWidth()
-                      .heightIn(min = 48.dp)
+                      .heightIn(min = 50.dp)
                       .padding(horizontal = 10.dp, vertical = 6.dp),
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1547,7 +1557,10 @@ fun AddDownloadBottomSheet(
                       else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp),
                   )
-                  Column(modifier = Modifier.weight(1f)) {
+                  Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                  ) {
                     Text(
                       text = fmt.qualityLabel.ifBlank { if (isAudioOnly) "Audio" else "Video" },
                       style = MaterialTheme.typography.bodyMedium,
@@ -1555,14 +1568,45 @@ fun AddDownloadBottomSheet(
                       maxLines = 1,
                       overflow = TextOverflow.Ellipsis,
                     )
-                    if (detailLine.isNotEmpty()) {
-                      Text(
-                        text = detailLine,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                      )
+                    FlowRow(
+                      horizontalArrangement = Arrangement.spacedBy(5.dp),
+                      verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                      Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                      ) {
+                        Text(
+                          text = dotExt,
+                          style = MaterialTheme.typography.labelSmall,
+                          fontFamily = FontFamily.Monospace,
+                          fontWeight = FontWeight.Bold,
+                          color = MaterialTheme.colorScheme.onTertiaryContainer,
+                          modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                      }
+                      if (codecChip != null) {
+                        Surface(
+                          shape = MaterialTheme.shapes.extraSmall,
+                          color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                          Text(
+                            text = codecChip,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                          )
+                        }
+                      }
+                      if (extraInfo.isNotEmpty()) {
+                        Text(
+                          text = extraInfo,
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                          modifier = Modifier.padding(top = 1.dp),
+                        )
+                      }
                     }
                   }
                   Text(

@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,24 +59,30 @@ import com.oneforall.oneforall.ui.Formatters
 import java.util.Locale
 
 private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
+private val MULTI_UNDERSCORE_REGEX = Regex("""_+""")
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
   Formatters.resolveFormatDotExtension(format)
 
 fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): String {
   val safeBase =
-    title.replace(INVALID_FILENAME_CHARS, "_").trim().trim('.').take(80).ifBlank { "media" }
-  val safeQuality =
-    format?.qualityLabel?.replace(INVALID_FILENAME_CHARS, "_")?.trim()?.take(24).orEmpty()
-  return if (safeQuality.isNotEmpty() && !safeBase.endsWith("_$safeQuality", ignoreCase = true)) {
-    "${safeBase}_$safeQuality"
+    title
+      .replace(INVALID_FILENAME_CHARS, "_")
+      .replace(MULTI_UNDERSCORE_REGEX, "_")
+      .trim()
+      .trim('.', '_')
+      .take(80)
+      .ifBlank { "media" }
+  val qualityTag = Formatters.buildQualityFilenameTag(format)
+  return if (qualityTag.isNotEmpty() && !safeBase.endsWith("_$qualityTag", ignoreCase = true)) {
+    "${safeBase}_$qualityTag"
   } else {
     safeBase
   }
 }
 
 private fun formatIdentityKey(format: MediaStreamFormatDto): String =
-  "${format.itag}_${format.protocol}_${format.qualityLabel}_${format.container}_${format.url.hashCode()}"
+  "${format.videoFormatId.orEmpty()}_${format.audioFormatId.orEmpty()}_${format.itag}_${format.protocol}_${format.qualityLabel}_${format.container}_${format.codec.orEmpty()}_${format.url.hashCode()}"
 
 /**
  * Material 3 Expressive bottom sheet displaying ALL resolved Video qualities (2160p down to 144p)
@@ -106,7 +115,7 @@ fun MediaFetcherBottomSheet(
       if (mediaResult == null) emptyList()
       else {
         (mediaResult.adaptiveVideoStreams + mediaResult.progressiveStreams)
-          .distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}_${it.itag}" }
+          .distinctBy { formatIdentityKey(it) }
           .sortedWith(
             compareByDescending<MediaStreamFormatDto> { it.height ?: 0 }
               .thenByDescending { it.fps ?: 0 }
@@ -118,7 +127,7 @@ fun MediaFetcherBottomSheet(
   val audioFormats =
     remember(mediaResult) {
       mediaResult?.adaptiveAudioStreams
-        ?.distinctBy { "${it.url}_${it.qualityLabel}_${it.container}_${it.protocol}_${it.itag}" }
+        ?.distinctBy { formatIdentityKey(it) }
         ?.sortedByDescending { it.bitrateBps }
         .orEmpty()
     }
@@ -545,6 +554,7 @@ fun MediaFetcherBottomSheet(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MediaFormatRow(
   format: MediaStreamFormatDto,
@@ -554,10 +564,11 @@ private fun MediaFormatRow(
   onQuickDownload: () -> Unit,
 ) {
   val totalBytes =
-    if (!isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L) {
-      format.contentLengthBytes + format.pairedAudioBytes
-    } else {
-      format.contentLengthBytes
+    when {
+      !isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L ->
+        format.contentLengthBytes + format.pairedAudioBytes
+      format.totalBytes > 0L -> format.totalBytes
+      else -> format.contentLengthBytes
     }
   val sizeText =
     when {
@@ -566,12 +577,26 @@ private fun MediaFormatRow(
       else -> "Stream"
     }
 
-  val subtitleParts = buildList {
-    if (format.container.isNotBlank()) add(format.container.uppercase(Locale.US))
-    format.codec?.takeIf { it.isNotBlank() }?.let { add(it.substringBefore('.')) }
-    if (format.fps != null && format.fps > 30 && !isAudio) add("${format.fps}fps")
-    if (format.bitrateBps > 0L && isAudio) add("${format.bitrateBps / 1000L} kbps")
-  }
+  val dotExt = Formatters.resolveFormatDotExtension(format)
+  val codecChip = Formatters.formatCodecDisplayBadge(format.codec, isAudio)
+  val primaryLabel =
+    format.qualityLabel.ifBlank {
+      when {
+        isAudio -> "Audio · ${dotExt.trimStart('.').uppercase(Locale.US)}"
+        (format.height ?: 0) >= 2160 -> "2160p 4K"
+        (format.height ?: 0) >= 1440 -> "1440p 2K"
+        (format.height ?: 0) > 0 -> "${format.height}p"
+        else -> "Video"
+      }
+    }
+  val extraMeta = buildList {
+    if (!isAudio && format.fps != null && format.fps > 30 && !primaryLabel.contains("${format.fps}")) {
+      add("${format.fps}fps")
+    }
+    if (isAudio && format.bitrateBps > 0L) {
+      add("${format.bitrateBps / 1000L} kbps")
+    }
+  }.joinToString(" • ")
 
   val isHlsFormat = format.isHls || format.protocol.equals("hls", ignoreCase = true)
 
@@ -586,26 +611,58 @@ private fun MediaFormatRow(
     border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
     modifier =
       Modifier.fillMaxWidth()
-        .testTag("media_format_${format.qualityLabel}_${format.container}")
+        .testTag("media_format_${format.qualityLabel}_${format.container}_${format.codec.orEmpty()}")
         .clickable(onClick = onSelect),
   ) {
     Row(
       modifier =
         Modifier.fillMaxWidth()
-          .heightIn(min = 52.dp)
-          .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+          .heightIn(min = 54.dp)
+          .padding(start = 12.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = primaryLabel,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          Text(
-            text = format.qualityLabel.ifBlank { if (isAudio) "Audio" else "Video" },
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-          )
+          Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+          ) {
+            Text(
+              text = dotExt,
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onTertiaryContainer,
+              modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+          }
+          if (codecChip != null) {
+            Surface(
+              shape = MaterialTheme.shapes.extraSmall,
+              color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+              Text(
+                text = codecChip,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+              )
+            }
+          }
           if (isHlsFormat) {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
@@ -621,12 +678,12 @@ private fun MediaFormatRow(
           } else if (format.needsFfmpegMux || !format.pairedAudioUrl.isNullOrBlank()) {
             Surface(
               shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.tertiaryContainer,
+              color = MaterialTheme.colorScheme.surfaceContainerHighest,
             ) {
               Text(
                 text = stringResource(R.string.media_fetcher_mux_badge),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
               )
             }
@@ -644,16 +701,18 @@ private fun MediaFormatRow(
               )
             }
           }
-        }
-        if (subtitleParts.isNotEmpty()) {
-          Text(
-            text = subtitleParts.joinToString(" • "),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          if (extraMeta.isNotEmpty()) {
+            Text(
+              text = extraMeta,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(top = 1.dp),
+            )
+          }
         }
       }
 
+      Spacer(modifier = Modifier.width(6.dp))
       Text(
         text = sizeText,
         style = MaterialTheme.typography.labelLarge,

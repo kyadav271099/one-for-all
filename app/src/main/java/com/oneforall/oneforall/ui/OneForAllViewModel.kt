@@ -838,6 +838,18 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         ?: format.container.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() && it != "m3u8" && it != "m3u" }
         ?: if (format.hasVideo) "mp4" else "m4a"
 
+    val isYouTubeMedia =
+      cleanVideoId != null ||
+        format.webpageUrl?.contains("youtube.com", ignoreCase = true) == true ||
+        format.webpageUrl?.contains("youtu.be", ignoreCase = true) == true ||
+        trimmedUrl.contains("googlevideo.com", ignoreCase = true)
+    val resolvedConnections =
+      when {
+        maxConnections != null && maxConnections > 0 -> maxConnections.coerceIn(1, 32)
+        isYouTubeMedia -> 16
+        else -> _snapshot.value.settings.defaultConnections.takeIf { it > 0 }?.coerceIn(1, 32) ?: 16
+      }
+
     val request =
       EnqueueDownloadRequestDto(
         url = trimmedUrl,
@@ -848,7 +860,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         protocol = resolvedProtocol,
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         videoId = cleanVideoId,
-        maxConnections = maxConnections,
+        maxConnections = resolvedConnections,
         requiredHeaders = format.requiredHeaders,
         knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L } ?: format.totalBytes.takeIf { it > 0L },
         knownSupportsRange =

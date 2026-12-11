@@ -27,13 +27,15 @@ object NativeRustBridge {
   const val NETWORK_ETHERNET: Int = 3
   const val NETWORK_VPN: Int = 4
 
-  // Single shared pre-configured Json instance (zero per-poll allocations)
-  val json: Json = Json {
-    ignoreUnknownKeys = true
-    isLenient = true
-    coerceInputValues = true
-    encodeDefaults = true
-    explicitNulls = false
+  // Lazily initialized on first background JNI worker call (zero <clinit> work on main thread)
+  val json: Json by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    Json {
+      ignoreUnknownKeys = true
+      isLenient = true
+      coerceInputValues = true
+      encodeDefaults = true
+      explicitNulls = false
+    }
   }
 
   private val loadLock = Any()

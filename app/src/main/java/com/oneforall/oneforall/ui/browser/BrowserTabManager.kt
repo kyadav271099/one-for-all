@@ -200,15 +200,16 @@ class BrowserTabManager {
     val webView = createConfiguredWebView(appContext, tabId)
     webViews[tabId] = webView
     sniffedEntriesByTab[tabId] = ConcurrentHashMap()
-    lastPageUrlByTab[tabId] = initialUrl.orEmpty()
+    val cleanInitialUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
+    val isHome = cleanInitialUrl == null
+    lastPageUrlByTab[tabId] = cleanInitialUrl.orEmpty()
 
-    val isHome = initialUrl.isNullOrBlank()
-    val ytVid = initialUrl?.let(::extractYouTubeVideoId)
+    val ytVid = cleanInitialUrl?.let(::extractYouTubeVideoId)
     val newTab =
       BrowserTabState(
         id = tabId,
-        title = if (isHome) "New Tab" else initialUrl!!,
-        url = initialUrl.orEmpty(),
+        title = cleanInitialUrl ?: "New Tab",
+        url = cleanInitialUrl.orEmpty(),
         isHomePage = isHome,
         youtubeVideoId = ytVid,
       )
@@ -223,8 +224,8 @@ class BrowserTabManager {
       )
     syncActiveYouTubeFlows()
 
-    if (!isHome && initialUrl != null) {
-      loadUrlInTab(tabId, initialUrl)
+    if (cleanInitialUrl != null) {
+      loadUrlInTab(tabId, cleanInitialUrl)
     }
     if (select) {
       resumeActive()
