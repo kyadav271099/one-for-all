@@ -258,7 +258,9 @@ fun AppScaffold(
       probeState = urlProbeState,
       defaultConnections = snapshot.settings.defaultConnections,
       savePath = snapshot.settings.defaultDownloadDir,
-      onProbeUrl = { viewModel.probeDownloadUrl(it) },
+      onProbeUrl = { url, immediate ->
+        viewModel.probeDownloadUrl(url = url, immediate = immediate)
+      },
       onClearProbe = viewModel::clearUrlProbe,
       onDismiss = {
         viewModel.clearUrlProbe()

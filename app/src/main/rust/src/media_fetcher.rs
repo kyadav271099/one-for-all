@@ -23,13 +23,14 @@ use crate::protocols::{parse_ed2k_uri, run_supervised_tool, ProtocolError};
 pub use crate::storage::{resolve_display_extension, resolve_display_extension_with_size};
 use crate::storage::{
     enforce_preserved_extension, map_mime_to_extension, normalize_extension,
+    sniff_extension_from_magic_bytes,
 };
 
 /// 10-minute TTL for parsed `yt-dlp` YouTube metadata (eliminates duplicate extraction calls
 /// between browser sniff, paste-link probe, and Download enqueue).
 const YTDLP_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-/// 5-minute TTL for direct HTTP/HTTPS/`.onion` probe metadata (eliminates double-fetching on Download).
-const DIRECT_PROBE_TTL: Duration = Duration::from_secs(5 * 60);
+/// 10-minute TTL for direct HTTP/HTTPS/`.onion` probe metadata (eliminates double-fetching on Download).
+const DIRECT_PROBE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_YTDLP_CACHE_ENTRIES: usize = 64;
 const MAX_DIRECT_PROBE_ENTRIES: usize = 128;
 
@@ -1076,7 +1077,7 @@ impl MediaFetcher {
             };
         }
 
-        // Check 5-minute direct probe cache before hitting the network again
+        // Check 10-minute direct probe cache before hitting the network again
         if let Some(cached) = self.lookup_probed_metadata(trimmed) {
             let ext = if !cached.extension.trim().is_empty() {
                 normalize_extension(&cached.extension)
@@ -1105,7 +1106,12 @@ impl MediaFetcher {
             };
         }
 
-        // Direct HTTP/HTTPS/`.onion` URL probe (up to 8 redirects, 10s timeout, HEAD -> GET Range: bytes=0-0 fallback)
+        // Direct HTTP/HTTPS/`.onion` URL probe:
+        // - Uses warm pooled NetworkManager probe clients (`clearnet_probe_client` / `tor_probe_client`)
+        // - Sends single-round-trip `GET Range: bytes=0-0` directly (skips slow `HEAD`!)
+        // - Retries 1x after 300ms on transient Tor `.onion` circuit reset/timeout
+        // - Falls back once to plain `GET` on HTTP 416 or sniffs up to 512 leading bytes when
+        //   extension is missing and MIME is `application/octet-stream`/empty.
         let custom_headers: HashMap<String, String> = headers_json
             .and_then(|raw| {
                 let t = raw.trim();
@@ -1117,24 +1123,16 @@ impl MediaFetcher {
             })
             .unwrap_or_default();
 
-        let resolved_ua = resolve_user_agent_for_url(trimmed, settings);
-        let probe_client = if self.network.is_orbot_enabled() || is_onion_url(trimmed) {
-            match self.network.client_for_url(trimmed) {
-                Ok(c) => c,
-                Err(e) => return make_err(format!("Failed to initialize probe client: {e}")),
-            }
+        let is_onion = is_onion_url(trimmed);
+        let probe_timeout = if is_onion || self.network.is_orbot_enabled() {
+            Duration::from_secs(20)
         } else {
-            match reqwest::Client::builder()
-                .use_rustls_tls()
-                .redirect(reqwest::redirect::Policy::limited(8))
-                .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(10))
-                .user_agent(resolved_ua.clone())
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => return make_err(format!("Failed to initialize HTTP probe client: {e}")),
-            }
+            Duration::from_secs(15)
+        };
+        let resolved_ua = resolve_user_agent_for_url(trimmed, settings);
+        let probe_client = match self.network.probe_client_for_url(trimmed) {
+            Ok(c) => c,
+            Err(e) => return make_err(format!("Failed to initialize probe client: {e}")),
         };
 
         let has_custom_ua = custom_headers
@@ -1166,29 +1164,77 @@ impl MediaFetcher {
         let mut supports_range = false;
         let mut etag: Option<String> = None;
         let mut last_modified: Option<String> = None;
-        let mut need_range_get = true;
+        let mut sniffed_magic_ext = String::new();
+        let mut need_plain_get_fallback = false;
+        let mut need_magic_range_sniff = false;
         let mut last_http_err: Option<String> = None;
 
-        if let Ok(Ok(resp)) = tokio::time::timeout(
-            Duration::from_secs(10),
-            apply_headers(probe_client.head(trimmed)).send(),
-        )
-        .await
-        {
+        let max_attempts: u8 = if is_onion { 2 } else { 1 };
+        let mut primary_resp_opt: Option<reqwest::Response> = None;
+        for attempt in 1..=max_attempts {
+            match tokio::time::timeout(
+                probe_timeout,
+                apply_headers(probe_client.get(trimmed).header("Range", "bytes=0-0")).send(),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    primary_resp_opt = Some(resp);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    if attempt < max_attempts {
+                        warn!(
+                            "Tor .onion probe attempt {attempt}/{max_attempts} failed ({e}); retrying in 300ms"
+                        );
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    return make_err(format!("Probe request failed: {e}"));
+                }
+                Err(_) => {
+                    if attempt < max_attempts {
+                        warn!(
+                            "Tor .onion probe attempt {attempt}/{max_attempts} timed out; retrying in 300ms"
+                        );
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    return make_err(format!(
+                        "Probe request timed out after {}s",
+                        probe_timeout.as_secs()
+                    ));
+                }
+            }
+        }
+
+        if let Some(mut resp) = primary_resp_opt {
             let status = resp.status();
             final_url = resp.url().to_string();
-            if status.is_success() {
+            if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                if status == StatusCode::PARTIAL_CONTENT {
+                    supports_range = true;
+                } else if let Some(ar) = resp
+                    .headers()
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    supports_range = ar.to_ascii_lowercase().contains("bytes");
+                }
                 if let Some(ct) = resp
                     .headers()
                     .get(CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                 {
-                    mime_type = ct
+                    let parsed_mime = ct
                         .split(';')
                         .next()
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
+                    if !parsed_mime.is_empty() {
+                        mime_type = parsed_mime;
+                    }
                 }
                 if let Some(cd) = resp
                     .headers()
@@ -1196,21 +1242,6 @@ impl MediaFetcher {
                     .and_then(|v| v.to_str().ok())
                 {
                     content_disp_name = parse_content_disposition_filename(cd);
-                }
-                if let Some(cl) = resp
-                    .headers()
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                {
-                    total_bytes = cl;
-                }
-                if let Some(ar) = resp
-                    .headers()
-                    .get("accept-ranges")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    supports_range = ar.to_ascii_lowercase().contains("bytes");
                 }
                 if let Some(et) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
                     let t = et.trim();
@@ -1228,34 +1259,82 @@ impl MediaFetcher {
                         last_modified = Some(t.to_string());
                     }
                 }
-                if total_bytes > 0 || content_disp_name.is_some() {
-                    need_range_get = false;
+                if let Some(cr) = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                {
+                    total_bytes = cr;
+                } else if status != StatusCode::PARTIAL_CONTENT {
+                    if let Some(cl) = resp
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        total_bytes = cl;
+                    }
                 }
-            } else if !matches!(
-                status,
-                StatusCode::METHOD_NOT_ALLOWED
-                    | StatusCode::FORBIDDEN
-                    | StatusCode::NOT_IMPLEMENTED
-                    | StatusCode::BAD_REQUEST
-            ) {
+
+                let prelim_name = content_disp_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| extract_url_path_basename(&final_url));
+                let prelim_ext = resolve_display_extension_with_size(
+                    prelim_name.as_deref(),
+                    &final_url,
+                    Some(&mime_type),
+                    0,
+                );
+                let is_generic_mime =
+                    mime_type.is_empty() || mime_type == "application/octet-stream";
+
+                if prelim_ext.is_empty() && is_generic_mime {
+                    if status == StatusCode::OK {
+                        // Already holding a 200 stream — read at most 512 bytes directly (zero extra RTT)
+                        let mut head_buf = Vec::with_capacity(512);
+                        while head_buf.len() < 512 {
+                            match tokio::time::timeout(Duration::from_secs(3), resp.chunk()).await {
+                                Ok(Ok(Some(chunk))) => {
+                                    let take = (512 - head_buf.len()).min(chunk.len());
+                                    head_buf.extend_from_slice(&chunk[..take]);
+                                }
+                                _ => break,
+                            }
+                        }
+                        let sniffed = sniff_extension_from_magic_bytes(&head_buf);
+                        if !sniffed.is_empty() {
+                            sniffed_magic_ext = sniffed.to_string();
+                        }
+                    } else if status == StatusCode::PARTIAL_CONTENT {
+                        need_magic_range_sniff = true;
+                    }
+                }
+                drop(resp);
+            } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                drop(resp);
+                need_plain_get_fallback = true;
+            } else {
                 last_http_err = Some(format!("HTTP {}", status.as_u16()));
+                drop(resp);
             }
         }
 
-        if need_range_get {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                apply_headers(probe_client.get(trimmed).header("Range", "bytes=0-0")).send(),
-            )
-            .await
-            {
-                Ok(Ok(resp)) => {
-                    let status = resp.status();
+        // Single fallback plain GET on HTTP 416 (or tiny Range: bytes=0-511 magic-byte sniff)
+        if need_plain_get_fallback || need_magic_range_sniff {
+            let req = if need_plain_get_fallback {
+                apply_headers(probe_client.get(trimmed))
+            } else {
+                apply_headers(probe_client.get(trimmed).header("Range", "bytes=0-511"))
+            };
+            if let Ok(Ok(mut resp)) = tokio::time::timeout(probe_timeout, req.send()).await {
+                let status = resp.status();
+                if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
                     final_url = resp.url().to_string();
-                    if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
-                        if status == StatusCode::PARTIAL_CONTENT {
-                            supports_range = true;
-                        } else if let Some(ar) = resp
+                    if need_plain_get_fallback {
+                        if let Some(ar) = resp
                             .headers()
                             .get("accept-ranges")
                             .and_then(|v| v.to_str().ok())
@@ -1286,8 +1365,19 @@ impl MediaFetcher {
                                 content_disp_name = parse_content_disposition_filename(cd);
                             }
                         }
+                        if total_bytes == 0 {
+                            if let Some(cl) = resp
+                                .headers()
+                                .get(CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                            {
+                                total_bytes = cl;
+                            }
+                        }
                         if etag.is_none() {
-                            if let Some(et) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
+                            if let Some(et) =
+                                resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
                             {
                                 let t = et.trim();
                                 if !t.is_empty() {
@@ -1307,38 +1397,43 @@ impl MediaFetcher {
                                 }
                             }
                         }
-                        if let Some(cr) = resp
-                            .headers()
-                            .get(CONTENT_RANGE)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(parse_content_range_total)
-                        {
-                            total_bytes = cr;
-                        } else if status != StatusCode::PARTIAL_CONTENT {
-                            if let Some(cl) = resp
-                                .headers()
-                                .get(CONTENT_LENGTH)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.trim().parse::<u64>().ok())
-                            {
-                                total_bytes = cl;
+                    }
+
+                    let prelim_name = content_disp_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| extract_url_path_basename(&final_url));
+                    let prelim_ext = resolve_display_extension_with_size(
+                        prelim_name.as_deref(),
+                        &final_url,
+                        Some(&mime_type),
+                        0,
+                    );
+                    let is_generic_mime =
+                        mime_type.is_empty() || mime_type == "application/octet-stream";
+
+                    if prelim_ext.is_empty() && is_generic_mime {
+                        let mut head_buf = Vec::with_capacity(512);
+                        while head_buf.len() < 512 {
+                            match tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await {
+                                Ok(Ok(Some(chunk))) => {
+                                    let take = (512 - head_buf.len()).min(chunk.len());
+                                    head_buf.extend_from_slice(&chunk[..take]);
+                                }
+                                _ => break,
                             }
                         }
-                        drop(resp);
-                    } else {
-                        last_http_err = Some(format!("HTTP {}", status.as_u16()));
+                        let sniffed = sniff_extension_from_magic_bytes(&head_buf);
+                        if !sniffed.is_empty() {
+                            sniffed_magic_ext = sniffed.to_string();
+                        }
                     }
+                    last_http_err = None;
+                } else if need_plain_get_fallback {
+                    last_http_err = Some(format!("HTTP {}", status.as_u16()));
                 }
-                Ok(Err(e)) => {
-                    if total_bytes == 0 && content_disp_name.is_none() && mime_type.is_empty() {
-                        return make_err(format!("Probe request failed: {e}"));
-                    }
-                }
-                Err(_) => {
-                    if total_bytes == 0 && content_disp_name.is_none() && mime_type.is_empty() {
-                        return make_err("Probe request timed out after 10s".to_string());
-                    }
-                }
+                drop(resp);
             }
         }
 
@@ -1354,12 +1449,19 @@ impl MediaFetcher {
             .or(url_basename)
             .unwrap_or_else(|| "download".to_string());
 
-        let ext = resolve_display_extension_with_size(
+        let resolved_ext = resolve_display_extension_with_size(
             Some(&raw_name),
             &final_url,
             Some(&mime_type),
             total_bytes,
         );
+        let ext = if !sniffed_magic_ext.is_empty()
+            && (resolved_ext.is_empty() || resolved_ext == ".bin")
+        {
+            sniffed_magic_ext
+        } else {
+            resolved_ext
+        };
         let filename = enforce_preserved_extension(&raw_name, &ext);
         let base_name = strip_extension_suffix(&filename, &ext);
         let effective_mime = if mime_type.is_empty() {
@@ -1535,6 +1637,14 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             .get("url")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry
+                    .get("manifest_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_default();
         if format_id.is_empty() || url.is_empty() {
             continue;
@@ -1750,48 +1860,66 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
     let mut progressive_streams: Vec<MediaStreamFormat> = Vec::new();
 
     for ((height, is_high_fps), candidates) in video_buckets {
-        let has_direct_https = candidates.iter().any(|c| !c.is_hls);
-        // Skip `m3u8_native` HLS ONLY when direct HTTPS exists for this resolution;
-        // keep HLS as fallback if no direct HTTPS exists for that resolution.
-        let filtered: Vec<&RawYtDlpFormat> = if has_direct_https {
-            candidates.into_iter().filter(|c| !c.is_hls).collect()
-        } else {
-            candidates
-        };
-
-        // Prefer MP4 (`avc1` > `av01` > `vp9`) + best m4a (or progressive MP4),
-        // falling back to WebM (`vp9` > `av01`) + best webm/opus audio.
-        let best_mp4 = filtered
+        // Within each `(height, is_high_fps)` bucket, prefer:
+        // 1. Direct `https` MP4 (`avc1`/`av01`)
+        // 2. Direct `https` WebM (`vp9`)
+        // 3. `m3u8_native` MP4 (or `m3u8_native` WebM) so EVERY resolution (2160p -> 144p) is preserved!
+        let direct_mp4 = candidates
             .iter()
             .copied()
-            .filter(|c| is_mp4_compatible_video(c))
+            .filter(|c| !c.is_hls && is_mp4_compatible_video(c))
             .max_by(|a, b| compare_mp4_video_candidates(a, b));
-
-        let best_webm = filtered
+        let direct_webm = candidates
             .iter()
             .copied()
-            .filter(|c| !is_mp4_compatible_video(c))
+            .filter(|c| !c.is_hls && !is_mp4_compatible_video(c))
+            .max_by(|a, b| compare_webm_video_candidates(a, b));
+        let hls_mp4 = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.is_hls && is_mp4_compatible_video(c))
+            .max_by(|a, b| compare_mp4_video_candidates(a, b));
+        let hls_webm = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.is_hls && !is_mp4_compatible_video(c))
             .max_by(|a, b| compare_webm_video_candidates(a, b));
 
-        let (chosen, paired_audio, container_ext) = if let Some(mp4) = best_mp4 {
-            if mp4.has_audio || mp4.is_hls {
+        let (chosen, paired_audio, container_ext) = if let Some(mp4) = direct_mp4 {
+            if mp4.has_audio {
                 (mp4, None, "mp4")
             } else if let Some(m4a) = best_m4a_audio {
                 (mp4, Some(m4a), "mp4")
-            } else if let Some(webm) = best_webm {
+            } else if let Some(webm) = direct_webm {
                 let webm_audio = best_webm_audio.or(best_m4a_audio);
                 (webm, webm_audio, "webm")
             } else {
                 (mp4, best_webm_audio, "mp4")
             }
-        } else if let Some(webm) = best_webm {
-            if webm.has_audio || webm.is_hls {
-                let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
+        } else if let Some(webm) = direct_webm {
+            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
+            if webm.has_audio {
                 (webm, None, ext)
             } else {
-                let webm_audio = best_webm_audio.or(best_m4a_audio);
-                let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
+                let webm_audio = if ext == "mp4" {
+                    best_m4a_audio.or(best_webm_audio)
+                } else {
+                    best_webm_audio.or(best_m4a_audio)
+                };
                 (webm, webm_audio, ext)
+            }
+        } else if let Some(mp4) = hls_mp4 {
+            if mp4.has_audio {
+                (mp4, None, "mp4")
+            } else {
+                (mp4, best_m4a_audio.or(best_webm_audio), "mp4")
+            }
+        } else if let Some(webm) = hls_webm {
+            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
+            if webm.has_audio {
+                (webm, None, ext)
+            } else {
+                (webm, best_webm_audio.or(best_m4a_audio), ext)
             }
         } else {
             continue;
@@ -1801,8 +1929,8 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         let quality_label = build_youtube_quality_label(height, is_high_fps, container_ext);
         let paired_audio_bytes = paired_audio.map(|a| a.total_bytes).unwrap_or(0);
         let combined_bytes = chosen.total_bytes.saturating_add(paired_audio_bytes);
-        let needs_mux = !chosen.has_audio && paired_audio.is_some() && !chosen.is_hls;
-        let is_prog = chosen.has_audio || chosen.is_hls || !needs_mux;
+        let needs_mux = !chosen.has_audio && paired_audio.is_some();
+        let is_prog = chosen.has_audio || !needs_mux;
         let headers_json =
             serde_json::to_string(&chosen.http_headers).unwrap_or_else(|_| "{}".to_string());
         let mime_type = if container_ext == "webm" {
@@ -1853,9 +1981,9 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             needs_ffmpeg_mux: needs_mux,
             is_hls: chosen.is_hls,
             protocol: if chosen.is_hls {
-                "hls".to_string()
+                "m3u8_native".to_string()
             } else {
-                "youtube".to_string()
+                "https".to_string()
             },
             codec: Some(chosen.vcodec.clone()),
             required_headers: chosen.http_headers.clone(),
@@ -1905,16 +2033,31 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         || !progressive_streams.is_empty()
         || !adaptive_audio_streams.is_empty();
 
-    let top_format = adaptive_video_streams
+    // Top-level default badge extension & total_bytes: prefer recommended 1080p if available,
+    // else highest available video format, else audio fallback.
+    let preferred_1080p = adaptive_video_streams
         .iter()
         .chain(progressive_streams.iter())
+        .filter(|f| f.height == Some(1080))
         .max_by(|a, b| {
-            a.height
-                .unwrap_or(0)
-                .cmp(&b.height.unwrap_or(0))
+            u8::from(!a.is_hls)
+                .cmp(&u8::from(!b.is_hls))
                 .then_with(|| a.fps.unwrap_or(0).cmp(&b.fps.unwrap_or(0)))
-                .then_with(|| u8::from(!a.is_hls).cmp(&u8::from(!b.is_hls)))
                 .then_with(|| a.bitrate_bps.cmp(&b.bitrate_bps))
+        });
+    let top_format = preferred_1080p
+        .or_else(|| {
+            adaptive_video_streams
+                .iter()
+                .chain(progressive_streams.iter())
+                .max_by(|a, b| {
+                    a.height
+                        .unwrap_or(0)
+                        .cmp(&b.height.unwrap_or(0))
+                        .then_with(|| a.fps.unwrap_or(0).cmp(&b.fps.unwrap_or(0)))
+                        .then_with(|| u8::from(!a.is_hls).cmp(&u8::from(!b.is_hls)))
+                        .then_with(|| a.bitrate_bps.cmp(&b.bitrate_bps))
+                })
         })
         .or_else(|| adaptive_audio_streams.first());
     let default_extension = top_format
@@ -2007,9 +2150,9 @@ fn build_audio_only_format(
         needs_ffmpeg_mux: false,
         is_hls: raw.is_hls,
         protocol: if raw.is_hls {
-            "hls".to_string()
+            "m3u8_native".to_string()
         } else {
-            "youtube".to_string()
+            "https".to_string()
         },
         codec: Some(raw.acodec.clone()),
         required_headers: raw.http_headers.clone(),

@@ -37,9 +37,10 @@ object YtDlpEngineBridge {
   private const val TAG = "YtDlpEngineBridge"
   private const val UPDATE_STAMP_FILE = "yt_dlp_last_update_ts"
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
-  private const val UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1000L
+  private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val EXTRACTOR_ARGS = "youtube:player_client=android_vr,web,tv_simply"
+  private const val FETCH_EXTRACTOR_ARGS = "youtube:player_client=tv_simply,web,mweb,android_vr"
+  private const val DOWNLOAD_EXTRACTOR_ARGS = "youtube:player_client=tv_simply,web,mweb"
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -272,11 +273,11 @@ object YtDlpEngineBridge {
         return firstAttempt
       }
 
-      // Retry once with WebView cookies ONLY when anonymous fetch hit a login/age/bot restriction
-      if (initialCookies == null && isAuthOrBotGateError(firstAttempt)) {
+      // Retry once with WebView cookies if anonymous fetch failed and WebView has YouTube cookies
+      if (initialCookies == null) {
         val retryCookies = exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         if (retryCookies != null) {
-          Log.i(TAG, "Retrying yt-dlp metadata fetch with WebView cookies after auth/bot gate")
+          Log.i(TAG, "Retrying yt-dlp metadata fetch with WebView cookies after anonymous failure")
           return executeDumpSingleJson(cleanUrl, cleanProcessId, retryCookies)
         }
       }
@@ -300,7 +301,7 @@ object YtDlpEngineBridge {
           addOption("--no-check-certificates")
           addOption("--socket-timeout", "15")
           addOption("--js-runtimes", "quickjs")
-          addOption("--extractor-args", EXTRACTOR_ARGS)
+          addOption("--extractor-args", FETCH_EXTRACTOR_ARGS)
           if (cookiesFile != null && cookiesFile.isFile) {
             addOption("--cookies", cookiesFile.absolutePath)
           }
@@ -351,18 +352,68 @@ object YtDlpEngineBridge {
     }
 
     val processId = if (cleanTaskId.startsWith("dl_")) cleanTaskId else "dl_$cleanTaskId"
+    val outFile = File(cleanOutput)
+    val initialCookies = exportYouTubeCookiesIfLoggedIn(ctx)
+
+    // Attempt 1: requested exact format ID using tv_simply,web,mweb (never android_vr first)
+    if (
+      executeDownloadTrackAttempt(
+        cleanTaskId = cleanTaskId,
+        processId = processId,
+        cleanUrl = cleanUrl,
+        formatSelector = cleanFormat,
+        outFile = outFile,
+        cookiesFile = initialCookies,
+        isAudio = isAudio,
+      )
+    ) {
+      return true
+    }
+
+    // Attempt 2: generic height/audio selector fallback (+ any available WebView cookies)
+    // recovers cleanly from 403/410 on client-specific itags
+    val retrySelector =
+      when {
+        isAudio -> "bestaudio[ext=m4a]/bestaudio"
+        cleanOutput.endsWith(".video.part", ignoreCase = true) ->
+          "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/bestvideo/best"
+        else -> "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+      }
+    val retryCookies = initialCookies ?: exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
+    Log.i(
+      TAG,
+      "Retrying yt-dlp fallback with generic selector='$retrySelector' (task=$cleanTaskId, origFormat=$cleanFormat)",
+    )
+    return executeDownloadTrackAttempt(
+      cleanTaskId = cleanTaskId,
+      processId = processId,
+      cleanUrl = cleanUrl,
+      formatSelector = retrySelector,
+      outFile = outFile,
+      cookiesFile = retryCookies,
+      isAudio = isAudio,
+    )
+  }
+
+  private fun executeDownloadTrackAttempt(
+    cleanTaskId: String,
+    processId: String,
+    cleanUrl: String,
+    formatSelector: String,
+    outFile: File,
+    cookiesFile: File?,
+    isAudio: Boolean,
+  ): Boolean {
     return runCatching {
-      val outFile = File(cleanOutput)
       outFile.parentFile?.mkdirs()
       if (outFile.exists()) {
         outFile.delete()
       }
 
-      val cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx)
       val request =
         YoutubeDLRequest(cleanUrl).apply {
-          addOption("-f", cleanFormat)
-          addOption("-o", cleanOutput)
+          addOption("-f", formatSelector)
+          addOption("-o", outFile.absolutePath)
           addOption("--no-playlist")
           addOption("--no-part")
           addOption("--force-overwrites")
@@ -372,7 +423,7 @@ object YtDlpEngineBridge {
           addOption("--newline")
           addOption("--concurrent-fragments", "4")
           addOption("--js-runtimes", "quickjs")
-          addOption("--extractor-args", EXTRACTOR_ARGS)
+          addOption("--extractor-args", DOWNLOAD_EXTRACTOR_ARGS)
           if (cookiesFile != null && cookiesFile.isFile) {
             addOption("--cookies", cookiesFile.absolutePath)
           }
@@ -428,19 +479,19 @@ object YtDlpEngineBridge {
         )
         Log.i(
           TAG,
-          "yt-dlp track fallback succeeded (task=$cleanTaskId, format=$cleanFormat, audio=$isAudio, bytes=$finalSize)",
+          "yt-dlp track fallback succeeded (task=$cleanTaskId, format=$formatSelector, audio=$isAudio, bytes=$finalSize)",
         )
         true
       } else {
         val errDetail = response.err.orEmpty().trim().take(240)
         Log.w(
           TAG,
-          "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId): $errDetail",
+          "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, format=$formatSelector): $errDetail",
         )
         false
       }
     }.getOrElse { err ->
-      Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId): ${err.message}")
+      Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId, format=$formatSelector): ${err.message}")
       false
     }
   }

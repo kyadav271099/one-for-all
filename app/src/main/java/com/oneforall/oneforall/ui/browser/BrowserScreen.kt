@@ -232,13 +232,17 @@ fun BrowserScreen(
   var addressFieldValue by remember {
     mutableStateOf(TextFieldValue(text = activeTabUrl))
   }
+  var latestTypedAddress by remember { mutableStateOf(activeTabUrl) }
   var isAddressBarFocused by remember { mutableStateOf(false) }
   var pendingSelectAllOnTapUp by remember { mutableStateOf(false) }
   val addressFocusRequester = remember { FocusRequester() }
 
-  LaunchedEffect(activeTab?.id, activeTabUrl, isAddressBarFocused) {
-    if (!isAddressBarFocused && activeTabUrl != addressFieldValue.text) {
-      addressFieldValue = TextFieldValue(text = activeTabUrl, selection = TextRange.Zero)
+  LaunchedEffect(activeTab?.id, activeTabUrl) {
+    if (!isAddressBarFocused) {
+      latestTypedAddress = activeTabUrl
+      if (activeTabUrl != addressFieldValue.text) {
+        addressFieldValue = TextFieldValue(text = activeTabUrl, selection = TextRange.Zero)
+      }
     }
   }
 
@@ -426,6 +430,15 @@ fun BrowserScreen(
                   overflow = TextOverflow.Ellipsis,
                 )
               }
+              val submitAddressInput: () -> Unit = {
+                val queryToSubmit = latestTypedAddress.trim()
+                isAddressBarFocused = false
+                pendingSelectAllOnTapUp = false
+                focusManager.clearFocus()
+                if (queryToSubmit.isNotEmpty()) {
+                  tabManager.loadUrlOrSearch(queryToSubmit)
+                }
+              }
               BasicTextField(
                 value = addressFieldValue,
                 onValueChange = { incoming ->
@@ -436,6 +449,7 @@ fun BrowserScreen(
                   } else {
                     pendingSelectAllOnTapUp = false
                     addressFieldValue = incoming
+                    latestTypedAddress = incoming.text
                   }
                 },
                 singleLine = true,
@@ -451,10 +465,9 @@ fun BrowserScreen(
                   ),
                 keyboardActions =
                   KeyboardActions(
-                    onGo = {
-                      focusManager.clearFocus()
-                      tabManager.loadUrlOrSearch(addressFieldValue.text)
-                    }
+                    onGo = { submitAddressInput() },
+                    onSearch = { submitAddressInput() },
+                    onDone = { submitAddressInput() },
                   ),
                 modifier =
                   Modifier.fillMaxWidth()
@@ -463,6 +476,7 @@ fun BrowserScreen(
                       if (focusState.isFocused && !isAddressBarFocused) {
                         isAddressBarFocused = true
                         pendingSelectAllOnTapUp = true
+                        latestTypedAddress = activeTabUrl
                         addressFieldValue =
                           TextFieldValue(
                             text = activeTabUrl,
@@ -471,11 +485,6 @@ fun BrowserScreen(
                       } else if (!focusState.isFocused && isAddressBarFocused) {
                         isAddressBarFocused = false
                         pendingSelectAllOnTapUp = false
-                        addressFieldValue =
-                          TextFieldValue(
-                            text = activeTabUrl,
-                            selection = TextRange.Zero,
-                          )
                       }
                     }
                     .testTag("browser_address_bar_input"),
@@ -485,6 +494,7 @@ fun BrowserScreen(
               IconButton(
                 onClick = {
                   pendingSelectAllOnTapUp = false
+                  latestTypedAddress = ""
                   addressFieldValue = TextFieldValue(text = "", selection = TextRange.Zero)
                 },
                 modifier = Modifier.size(28.dp).testTag("browser_address_bar_clear_button"),

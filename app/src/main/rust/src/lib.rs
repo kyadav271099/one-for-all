@@ -375,13 +375,15 @@ where
     if trimmed.is_empty() {
         return Ok(DownloadProtocol::Http);
     }
-    match trimmed.to_ascii_lowercase().as_str() {
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
         "http" | "https" => Ok(DownloadProtocol::Http),
-        "hls" | "m3u8" => Ok(DownloadProtocol::Hls),
+        "hls" | "m3u8" | "m3u8_native" => Ok(DownloadProtocol::Hls),
         "youtube" | "you_tube" | "yt" => Ok(DownloadProtocol::YouTube),
         "torrent" | "bittorrent" | "magnet" => Ok(DownloadProtocol::Torrent),
         "aria2" | "aria2c" => Ok(DownloadProtocol::Aria2),
         "ed2k" => Ok(DownloadProtocol::Ed2k),
+        _ if lower.contains("m3u8") => Ok(DownloadProtocol::Hls),
         _ => {
             let value = serde_json::Value::String(trimmed.to_string());
             serde_json::from_value::<DownloadProtocol>(value).map_err(serde::de::Error::custom)
@@ -678,6 +680,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .clone()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| extract_youtube_video_id(url_trimmed))
+            .or_else(|| {
+                payload
+                    .yt_webpage_url
+                    .as_deref()
+                    .and_then(extract_youtube_video_id)
+            })
             .or_else(|| app.media_fetcher.lookup_video_id_for_url(url_trimmed))
             .or_else(|| {
                 payload
@@ -686,6 +694,18 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     .or(payload.paired_audio_url.as_deref())
                     .and_then(|a| app.media_fetcher.lookup_video_id_for_url(a.trim()))
             });
+
+        let has_yt_context = source_video_id.is_some()
+            || payload
+                .yt_webpage_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let normalized_protocol = if normalized_protocol == DownloadProtocol::Http && has_yt_context
+        {
+            DownloadProtocol::YouTube
+        } else {
+            normalized_protocol
+        };
 
         let settings_snap = app.settings.read().clone();
         let preferred_dest_dir = payload
@@ -870,10 +890,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             return encode_enqueue_response(&env, EnqueueResponse::success(task_id_ret));
         }
 
-        // 3. Adaptive YouTube/Video + Audio pair -> download both streams in parallel & mux
+        // 3. Adaptive YouTube/Video + Audio pair -> download both streams & mux
         //    (uses C++20 ffmpeg if installed, otherwise persists PendingMux for Android MediaMuxer).
-        //    Never intercept HLS playlists here; `.m3u8` URLs always go to `hls_downloader.rs`.
-        let resolved_audio_url = if normalized_protocol == DownloadProtocol::Hls {
+        //    Non-YouTube `.m3u8` playlists go directly to `hls_downloader.rs`; YouTube `m3u8_native`
+        //    adaptive pairs delegate their HLS track to embedded `yt-dlp` staging and still mux with
+        //    their paired audio track into `MuxingReady`.
+        let resolved_audio_url = if normalized_protocol == DownloadProtocol::Hls && !has_yt_context {
             None
         } else {
             payload
@@ -881,8 +903,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| payload.paired_audio_url.filter(|s| !s.trim().is_empty()))
                 .filter(|a| {
-                    normalize_download_protocol(DownloadProtocol::Http, a.trim(), None)
-                        != DownloadProtocol::Hls
+                    has_yt_context
+                        || normalize_download_protocol(DownloadProtocol::Http, a.trim(), None)
+                            != DownloadProtocol::Hls
                 })
         };
 
@@ -953,7 +976,17 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 merged_headers
             };
 
-            let is_gvs_pair = is_googlevideo_url(url_trimmed) || is_googlevideo_url(audio_trimmed);
+            let is_gvs_pair =
+                is_googlevideo_url(url_trimmed) || is_googlevideo_url(audio_trimmed) || has_yt_context;
+            let audio_protocol = normalize_download_protocol(
+                if has_yt_context {
+                    DownloadProtocol::YouTube
+                } else {
+                    DownloadProtocol::Http
+                },
+                audio_trimmed,
+                None,
+            );
             let video_max_conns = if is_googlevideo_url(url_trimmed) {
                 Some(gvs_connection_cap(url_trimmed))
             } else {
@@ -999,7 +1032,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 url: audio_trimmed.to_string(),
                 file_name: Some(audio_tmp),
                 dest_dir: Some(staging_dir_str),
-                protocol: normalized_protocol,
+                protocol: audio_protocol,
                 mime_type: None,
                 max_connections: audio_max_conns,
                 custom_headers: audio_headers,
@@ -1096,7 +1129,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                 // Parent was deleted, failed, or promoted to HLS while audio was running
                                 let v_is_hls = engine_ref
                                     .snapshot_task_raw(&v_id)
-                                    .map(|t| t.protocol == DownloadProtocol::Hls)
+                                    .map(|t| {
+                                        t.protocol == DownloadProtocol::Hls
+                                            && t.storage_path.is_none()
+                                    })
                                     .unwrap_or(false);
                                 if v_is_hls {
                                     let _ = engine_ref.delete_task(&a_id, true);
@@ -1220,7 +1256,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                         Ok(Err(err)) => {
                                             let v_is_hls = engine_ref
                                                 .snapshot_task_raw(&v_id)
-                                                .map(|t| t.protocol == DownloadProtocol::Hls)
+                                                .map(|t| {
+                                                    t.protocol == DownloadProtocol::Hls
+                                                        && t.storage_path.is_none()
+                                                })
                                                 .unwrap_or(false);
                                             if !v_is_hls {
                                                 let reason = if err.trim().is_empty() {
@@ -1250,7 +1289,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                                 res = &mut video_done_rx, if video_finished.is_none() => {
                                     let v_is_hls = engine_ref
                                         .snapshot_task_raw(&v_id)
-                                        .map(|t| t.protocol == DownloadProtocol::Hls)
+                                        .map(|t| {
+                                            t.protocol == DownloadProtocol::Hls
+                                                && t.storage_path.is_none()
+                                        })
                                         .unwrap_or(false);
                                     if v_is_hls {
                                         let _ = engine_ref.delete_task(&a_id, true);
@@ -1284,7 +1326,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 let v_snap_opt = engine_ref.snapshot_task_raw(&v_id);
                 if v_snap_opt
                     .as_ref()
-                    .map(|t| t.protocol == DownloadProtocol::Hls)
+                    .map(|t| t.protocol == DownloadProtocol::Hls && t.storage_path.is_none())
                     .unwrap_or(false)
                 {
                     let _ = engine_ref.delete_task(&a_id, true);

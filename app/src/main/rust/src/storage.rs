@@ -1161,6 +1161,148 @@ pub fn map_mime_to_extension(mime_type: &str) -> &'static str {
     }
 }
 
+/// Sniffs a canonical dot-prefixed lowercase file extension from the leading bytes (up to 512 bytes)
+/// of an HTTP response when `Content-Type` is `application/octet-stream`/empty and neither the
+/// filename nor URL path provides a valid extension.
+pub fn sniff_extension_from_magic_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.len() < 2 {
+        return "";
+    }
+
+    // JPEG: FF D8 FF
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return ".jpg";
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return ".png";
+    }
+    // GIF: GIF87a / GIF89a
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return ".gif";
+    }
+    // RIFF containers: WebP / WAV / AVI
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" {
+        if &bytes[8..12] == b"WEBP" {
+            return ".webp";
+        }
+        if &bytes[8..12] == b"WAVE" {
+            return ".wav";
+        }
+        if &bytes[8..12] == b"AVI " {
+            return ".avi";
+        }
+    }
+    // Matroska / WebM EBML header: 1A 45 DF A3
+    if bytes.len() >= 4
+        && bytes[0] == 0x1A
+        && bytes[1] == 0x45
+        && bytes[2] == 0xDF
+        && bytes[3] == 0xA3
+    {
+        if bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"webm")) {
+            return ".webm";
+        }
+        return ".mkv";
+    }
+    // ISO BMFF (`ftyp` at offset 4..8): MP4 / M4A / MOV / AVIF / HEIC / 3GP
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"M4A " || brand == b"M4B " {
+            return ".m4a";
+        }
+        if brand == b"qt  " {
+            return ".mov";
+        }
+        if brand == b"avif" || brand == b"avis" {
+            return ".avif";
+        }
+        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+            return ".heic";
+        }
+        if brand.starts_with(b"3gp") {
+            return ".3gp";
+        }
+        return ".mp4";
+    }
+    // ZIP / APK: 50 4B 03 04 or 50 4B 05 06
+    if bytes.len() >= 4
+        && bytes[0] == 0x50
+        && bytes[1] == 0x4B
+        && ((bytes[2] == 0x03 && bytes[3] == 0x04) || (bytes[2] == 0x05 && bytes[3] == 0x06))
+    {
+        if bytes.windows(19).any(|w| w == b"AndroidManifest.xml")
+            || bytes.windows(11).any(|w| w == b"classes.dex")
+        {
+            return ".apk";
+        }
+        return ".zip";
+    }
+    // RAR: Rar!\x1A\x07
+    if bytes.len() >= 6 && &bytes[..6] == b"Rar!\x1A\x07" {
+        return ".rar";
+    }
+    // 7z: 37 7A BC AF 27 1C
+    if bytes.len() >= 6
+        && bytes[0] == 0x37
+        && bytes[1] == 0x7A
+        && bytes[2] == 0xBC
+        && bytes[3] == 0xAF
+        && bytes[4] == 0x27
+        && bytes[5] == 0x1C
+    {
+        return ".7z";
+    }
+    // GZIP: 1F 8B
+    if bytes[0] == 0x1F && bytes[1] == 0x8B {
+        return ".gz";
+    }
+    // BZIP2: BZh
+    if bytes.len() >= 3 && &bytes[..3] == b"BZh" {
+        return ".bz2";
+    }
+    // XZ: FD 37 7A 58 5A 00
+    if bytes.len() >= 6
+        && bytes[0] == 0xFD
+        && bytes[1] == 0x37
+        && bytes[2] == 0x7A
+        && bytes[3] == 0x58
+        && bytes[4] == 0x5A
+        && bytes[5] == 0x00
+    {
+        return ".xz";
+    }
+    // ZSTD: 28 B5 2F FD
+    if bytes.len() >= 4
+        && bytes[0] == 0x28
+        && bytes[1] == 0xB5
+        && bytes[2] == 0x2F
+        && bytes[3] == 0xFD
+    {
+        return ".zst";
+    }
+    // PDF: %PDF-
+    if bytes.len() >= 5 && &bytes[..5] == b"%PDF-" {
+        return ".pdf";
+    }
+    // FLAC: fLaC
+    if bytes.len() >= 4 && &bytes[..4] == b"fLaC" {
+        return ".flac";
+    }
+    // OGG: OggS
+    if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        return ".ogg";
+    }
+    // MP3: ID3 tag or MPEG audio frame sync
+    if (bytes.len() >= 3 && &bytes[..3] == b"ID3")
+        || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x06) != 0)
+    {
+        return ".mp3";
+    }
+
+    ""
+}
+
 /// Resolves a clean, normalized, dot-prefixed lowercase file format extension (e.g. `".mkv"`,
 /// `".mp4"`, `".jpg"`, `".zip"`, `".tar.gz"`) using strict priority:
 /// 1. `filename` (preserving compound archive suffixes `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`)

@@ -215,13 +215,38 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             return@collect
           }
 
-          val candidateUrl = activeTab.detectedDownloadUrl?.takeIf { it.isNotBlank() } ?: pageUrl
+          val latestSniffed =
+            if (activeTab.detectedDownloadUrl.isNullOrBlank() && activeTab.sniffedMediaCount > 0) {
+              manager.getSniffedEntries(tabId).lastOrNull()
+            } else {
+              null
+            }
+          val candidateUrl =
+            activeTab.detectedDownloadUrl?.takeIf { it.isNotBlank() }
+              ?: latestSniffed?.url?.takeIf { it.isNotBlank() }
+              ?: pageUrl
           val candidateFileName = activeTab.detectedDownloadFileName.orEmpty()
-          val candidateMime = activeTab.detectedDownloadMimeType.orEmpty()
+          val candidateMime =
+            activeTab.detectedDownloadMimeType?.takeIf { it.isNotBlank() }
+              ?: latestSniffed?.mimeType.orEmpty()
           val candidateLen = activeTab.detectedDownloadContentLength
-          val candidateHeaders = activeTab.detectedDownloadHeaders
-          val hasExplicitDownloadHit = !activeTab.detectedDownloadUrl.isNullOrBlank()
-          val probeKey = "$tabId|$pageUrl|$candidateUrl|$candidateFileName|$candidateMime|$candidateLen"
+          val candidateHeaders =
+            if (activeTab.detectedDownloadHeaders.isNotEmpty()) {
+              activeTab.detectedDownloadHeaders
+            } else if (latestSniffed != null) {
+              buildMap {
+                latestSniffed.referer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+                latestSniffed.origin?.takeIf { it.isNotBlank() }?.let { put("Origin", it) }
+                latestSniffed.cookie?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+                latestSniffed.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+              }
+            } else {
+              emptyMap()
+            }
+          val hasExplicitDownloadHit =
+            !activeTab.detectedDownloadUrl.isNullOrBlank() || latestSniffed != null
+          val probeKey =
+            "$tabId|$pageUrl|$candidateUrl|$candidateFileName|$candidateMime|$candidateLen|${activeTab.sniffedRevision}"
           if (probeKey == lastDirectProbeKey) return@collect
           lastDirectProbeKey = probeKey
 
@@ -312,17 +337,25 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       publishTabFabBadge(BrowserFabBadgeUiState(tabId = resolvedTabId, pageUrl = pageUrl))
       return
     }
+    val videoFormats = result.adaptiveVideoStreams + result.progressiveStreams
     val topFormat =
-      (result.adaptiveVideoStreams + result.progressiveStreams)
+      videoFormats
+        .filter { (it.height ?: 0) == 1080 }
         .maxWithOrNull(
+          compareBy<MediaStreamFormatDto> { it.fps ?: 0 }
+            .thenBy { it.bitrateBps }
+        )
+        ?: videoFormats.maxWithOrNull(
           compareBy<MediaStreamFormatDto> { it.height ?: 0 }
             .thenBy { it.fps ?: 0 }
             .thenBy { it.bitrateBps }
-        ) ?: result.adaptiveAudioStreams.maxByOrNull { it.bitrateBps }
+        )
+        ?: result.adaptiveAudioStreams.maxByOrNull { it.bitrateBps }
 
     val resolvedExt =
       normalizeBadgeExtension(result.extension)
         ?: topFormat?.let { resolveFormatBadgeExtension(it) }
+        ?: topFormat?.let { if (it.hasVideo) ".mp4" else ".m4a" }
     val resolvedBytes =
       when {
         result.totalBytes > 0L -> result.totalBytes
@@ -623,6 +656,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun probeDownloadUrl(
     url: String,
     headers: Map<String, String> = emptyMap(),
+    immediate: Boolean = false,
   ) {
     val trimmed = url.trim()
     urlProbeJob?.cancel()
@@ -644,7 +678,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     _urlProbeState.value = UrlProbeUiState(url = trimmed, isLoading = true, result = null)
     urlProbeJob =
       viewModelScope.launch(Dispatchers.IO) {
-        delay(URL_PROBE_DEBOUNCE_MS)
+        if (!immediate) {
+          delay(URL_PROBE_DEBOUNCE_MS)
+        }
         startEngineAfterFirstFrame()
         (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
         val probed = NativeRustBridge.safeProbeDownloadUrl(trimmed, headers)
@@ -770,7 +806,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         maxConnections = maxConnections,
         requiredHeaders = format.requiredHeaders,
         knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L } ?: format.totalBytes.takeIf { it > 0L },
-        knownSupportsRange = if (format.isHls || resolvedProtocol.equals("hls", ignoreCase = true)) null else true,
+        knownSupportsRange =
+          if (
+            format.isHls ||
+              resolvedProtocol.equals("hls", ignoreCase = true) ||
+              resolvedProtocol.contains("m3u8", ignoreCase = true)
+          ) {
+            null
+          } else {
+            true
+          },
         ytVideoFormatId = format.videoFormatId?.trim()?.takeIf { it.isNotEmpty() },
         ytAudioFormatId = format.audioFormatId?.trim()?.takeIf { it.isNotEmpty() },
         ytWebpageUrl = format.webpageUrl?.trim()?.takeIf { it.isNotEmpty() },
@@ -1039,6 +1084,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     private const val TAG = "OneForAllViewModel"
     private const val ACTIVE_POLL_INTERVAL_MS = 350L
     private const val IDLE_POLL_INTERVAL_MS = 2000L
-    private const val URL_PROBE_DEBOUNCE_MS = 300L
+    private const val URL_PROBE_DEBOUNCE_MS = 250L
   }
 }

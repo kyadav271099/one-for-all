@@ -1108,7 +1108,7 @@ fun AddDownloadBottomSheet(
   probeState: UrlProbeUiState,
   defaultConnections: Int,
   savePath: String,
-  onProbeUrl: (String) -> Unit,
+  onProbeUrl: (url: String, immediate: Boolean) -> Unit,
   onClearProbe: () -> Unit,
   onDismiss: () -> Unit,
   onConfirmDirect: (
@@ -1150,12 +1150,12 @@ fun AddDownloadBottomSheet(
     }
   val detectedHint = remember(checksum) { Formatters.hintChecksumFormatLabel(checksum) }
 
-  // Auto-detect valid URL on clipboard when sheet opens and trigger native Rust probe
+  // Auto-detect valid URL on clipboard when sheet opens and trigger immediate (0ms) native Rust probe
   LaunchedEffect(Unit) {
     val clipUrl = readClipboardUrlCandidate(context)
     if (clipUrl != null && url.isBlank()) {
       url = clipUrl
-      onProbeUrl(clipUrl)
+      onProbeUrl(clipUrl, true)
     }
   }
 
@@ -1256,9 +1256,11 @@ fun AddDownloadBottomSheet(
       OutlinedTextField(
         value = url,
         onValueChange = { next ->
+          val prevLen = url.length
+          val isPaste = kotlin.math.abs(next.length - prevLen) >= 6
           url = next
           userEditedName = false
-          onProbeUrl(next)
+          onProbeUrl(next, isPaste)
         },
         label = { Text(stringResource(R.string.field_url_label)) },
         placeholder = { Text(stringResource(R.string.field_url_placeholder)) },
@@ -1295,7 +1297,7 @@ fun AddDownloadBottomSheet(
                 if (!pasted.isNullOrBlank()) {
                   url = pasted
                   userEditedName = false
-                  onProbeUrl(pasted)
+                  onProbeUrl(pasted, true)
                 }
               },
               modifier = Modifier.testTag("add_download_paste_button"),

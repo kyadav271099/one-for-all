@@ -247,21 +247,69 @@ fn build_orbot_socks5h_client(socks_host: &str, socks_port: u16) -> Result<Clien
     Ok(client)
 }
 
+/// Warm, long-lived clearnet probe client (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`,
+/// 20s connect/read timeouts, raw uncompressed body for accurate `Content-Range` & magic-byte
+/// sniffing). Eliminates per-paste `reqwest::Client` creation and cold TLS handshakes.
+fn build_clearnet_probe_client() -> Result<Client, NetworkError> {
+    let client = Client::builder()
+        .use_rustls_tls()
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(20))
+        .no_gzip()
+        .no_brotli()
+        .redirect(reqwest::redirect::Policy::limited(12))
+        .build()?;
+    Ok(client)
+}
+
+/// Warm, long-lived Tor/Orbot `socks5h://` probe client for `.onion` and Tor-routed paste probes
+/// (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`, 20s connect/read timeouts, raw uncompressed
+/// body for `Range: bytes=0-0` and 512-byte magic-byte sniffing).
+fn build_tor_probe_client(socks_host: &str, socks_port: u16) -> Result<Client, NetworkError> {
+    let proxy_uri = format!("socks5h://{socks_host}:{socks_port}");
+    let proxy = Proxy::all(&proxy_uri)
+        .map_err(|e| NetworkError::InvalidProxy(format!("{proxy_uri}: {e}")))?;
+
+    let client = Client::builder()
+        .proxy(proxy)
+        .use_rustls_tls()
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(120))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(20))
+        .no_gzip()
+        .no_brotli()
+        .redirect(reqwest::redirect::Policy::limited(12))
+        .build()?;
+    Ok(client)
+}
+
 struct OrbotConfigState {
     host: String,
     port: u16,
     client: Client,
     multisocket_client: Client,
+    probe_client: Client,
 }
 
 /// Centralized async networking hub managing:
 /// - Dedicated multi-socket HTTP/1.1 accelerator clients (1..=32 independent TCP sockets)
+/// - Warm pooled clearnet & Tor SOCKS5h probe clients (instant paste-link probing)
 /// - Zero-pool fresh-socket retry clients for instant stall recovery
 /// - HTTP/3 QUIC connection migration + pooled HTTP/2 ALPN clients for metadata/probes/fallback
 /// - Deep Orbot `socks5h://` routing across ALL clients with strict `.onion` DNS-leak protection
 pub struct NetworkManager {
     direct_client: RwLock<Client>,
     multisocket_direct_client: RwLock<Client>,
+    clearnet_probe_client: RwLock<Client>,
     orbot_state: RwLock<OrbotConfigState>,
     orbot_enabled: AtomicBool,
     quic_enabled: AtomicBool,
@@ -276,12 +324,15 @@ impl NetworkManager {
     pub fn new(settings: &AppSettings) -> Result<Arc<Self>, NetworkError> {
         let direct_client = build_direct_http_client()?;
         let multisocket_direct_client = build_multisocket_http1_client(None)?;
+        let clearnet_probe_client = build_clearnet_probe_client()?;
         let orbot_client =
             build_orbot_socks5h_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
         let orbot_multisocket_client = build_multisocket_http1_client(Some((
             &settings.orbot_socks_host,
             settings.orbot_socks_port,
         )))?;
+        let orbot_probe_client =
+            build_tor_probe_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
         let (migration_tx, _rx) = watch::channel(1u64);
 
         let quic_endpoint = if settings.quic_enabled {
@@ -293,11 +344,13 @@ impl NetworkManager {
         Ok(Arc::new(Self {
             direct_client: RwLock::new(direct_client),
             multisocket_direct_client: RwLock::new(multisocket_direct_client),
+            clearnet_probe_client: RwLock::new(clearnet_probe_client),
             orbot_state: RwLock::new(OrbotConfigState {
                 host: settings.orbot_socks_host.clone(),
                 port: settings.orbot_socks_port,
                 client: orbot_client,
                 multisocket_client: orbot_multisocket_client,
+                probe_client: orbot_probe_client,
             }),
             orbot_enabled: AtomicBool::new(settings.orbot_enabled),
             quic_enabled: AtomicBool::new(settings.quic_enabled),
@@ -348,11 +401,14 @@ impl NetworkManager {
                 &settings.orbot_socks_host,
                 settings.orbot_socks_port,
             )))?;
+            let rebuilt_probe =
+                build_tor_probe_client(&settings.orbot_socks_host, settings.orbot_socks_port)?;
             let mut state = self.orbot_state.write();
             state.host = settings.orbot_socks_host.clone();
             state.port = settings.orbot_socks_port;
             state.client = rebuilt;
             state.multisocket_client = rebuilt_multi;
+            state.probe_client = rebuilt_probe;
             info!(
                 "Reconfigured Orbot SOCKS5h proxy to socks5h://{}:{}",
                 settings.orbot_socks_host, settings.orbot_socks_port
@@ -404,6 +460,9 @@ impl NetworkManager {
         if let Ok(fresh_multi) = build_multisocket_http1_client(None) {
             *self.multisocket_direct_client.write() = fresh_multi;
         }
+        if let Ok(fresh_probe) = build_clearnet_probe_client() {
+            *self.clearnet_probe_client.write() = fresh_probe;
+        }
 
         let _ = self.migration_tx.send(gen);
         self.network_recovery_notify.notify_waiters();
@@ -423,6 +482,9 @@ impl NetworkManager {
         }
         if let Ok(fresh_multi) = build_multisocket_http1_client(None) {
             *self.multisocket_direct_client.write() = fresh_multi;
+        }
+        if let Ok(fresh_probe) = build_clearnet_probe_client() {
+            *self.clearnet_probe_client.write() = fresh_probe;
         }
 
         let _ = self.migration_tx.send(gen);
@@ -452,6 +514,27 @@ impl NetworkManager {
 
     pub fn is_quic_available(&self) -> bool {
         self.quic_enabled.load(Ordering::Acquire) && self.quic_endpoint.read().is_some()
+    }
+
+    /// Shared warm clearnet probe client (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`).
+    pub fn clearnet_probe_client(&self) -> Client {
+        self.clearnet_probe_client.read().clone()
+    }
+
+    /// Shared warm Tor `socks5h://` probe client (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`).
+    pub fn tor_probe_client(&self) -> Client {
+        self.orbot_state.read().probe_client.clone()
+    }
+
+    /// Selects the warm pooled probe client for `url_str` with strict `.onion` routing isolation:
+    /// - `.onion` URLs ALWAYS route through `tor_probe_client()` (`socks5h://`, never clearnet).
+    /// - Clearnet URLs route through `tor_probe_client()` when Orbot is enabled, or
+    ///   `clearnet_probe_client()` when Orbot is off.
+    pub fn probe_client_for_url(&self, url_str: &str) -> Result<Client, NetworkError> {
+        if is_onion_url(url_str) || self.orbot_enabled.load(Ordering::Acquire) {
+            return Ok(self.tor_probe_client());
+        }
+        Ok(self.clearnet_probe_client())
     }
 
     /// Returns the pooled HTTP/2 + HTTP/3 ALPN client for metadata probes, trackers, favicons,

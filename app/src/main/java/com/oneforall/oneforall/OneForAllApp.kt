@@ -40,9 +40,10 @@ class OneForAllApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
-    // Strictly zero blocking work on main thread; store applicationContext reference only.
+    // Strictly zero blocking work on main thread; dispatch background init on Dispatchers.IO.
     YtDlpEngineBridge.attachApplicationContext(applicationContext)
     NativeRustBridge.initApplicationContext(applicationContext)
+    ensureNativeCoreInitialized()
   }
 
   fun ensureNativeCoreInitialized() {
@@ -83,7 +84,7 @@ class OneForAllApp : Application() {
       }
     }
 
-    // Warm up embedded CPython + yt-dlp + QuickJS & 24h nightly auto-update asynchronously off main thread
+    // Warm up embedded CPython + yt-dlp + QuickJS & 12h nightly auto-update asynchronously off main thread
     if (ytDlpWarmupStarted.compareAndSet(false, true)) {
       appScope.launch {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }

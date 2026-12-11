@@ -124,17 +124,9 @@ int32_t StorageAllocator::PreallocateFd(int fd, int64_t total_size,
     return -fallocate_err;
   }
 
-  // 2. Secondary path: posix_fallocate64 (handles mounts without direct fallocate syscall)
-  const int posix_rc = ::posix_fallocate64(fd, 0, target_off);
-  if (posix_rc == 0) {
-    out_mode = PreallocateMode::kPosixFallocate;
-    return 0;
-  }
-  if (posix_rc == ENOSPC || posix_rc == EDQUOT || posix_rc == EFBIG) {
-    return -posix_rc;
-  }
-
-  // 3. Universal fallback: sparse ftruncate64 for FAT32/exFAT/FUSE/sdcardfs mounts
+  // 2. Instant O(1) sparse fallback via ftruncate64 for FUSE/Scoped Storage/sdcardfs/FAT32/exFAT.
+  // Deliberately skip posix_fallocate64, which emulates missing fallocate by synchronously
+  // zero-filling megabytes of flash storage and stalling download worker startup.
   int trunc_rc = 0;
   do {
     trunc_rc = ::ftruncate64(fd, target_off);

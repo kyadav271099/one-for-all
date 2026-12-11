@@ -32,6 +32,7 @@ import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -594,6 +595,41 @@ class BrowserTabManager {
       if (cur != null && cur.isAtTop != atTop) {
         updateTab(tabId) { it.copy(isAtTop = atTop) }
       }
+    }
+
+    webView.setOnLongClickListener { view ->
+      val hit = (view as? WebView)?.hitTestResult
+      val extra = hit?.extra?.trim().orEmpty()
+      val hitType = hit?.type ?: WebView.HitTestResult.UNKNOWN_TYPE
+      val isMediaHit =
+        hitType == WebView.HitTestResult.IMAGE_TYPE ||
+          hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
+          (hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE &&
+            (isSniffableGenericMediaUrl(extra) || isLikelyDirectFileLink(extra)))
+      if (isMediaHit && (extra.startsWith("http://", true) || extra.startsWith("https://", true))) {
+        val referer = lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
+        val ua = (view as? WebView)?.settings?.userAgentString
+        ioScope.launch {
+          val cookie = runCatching { CookieManager.getInstance().getCookie(extra) }.getOrNull()
+          val headers = buildMap {
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+            if (!ua.isNullOrBlank()) put("User-Agent", ua)
+            if (referer != null) put("Referer", referer)
+          }
+          mainHandler.post {
+            updateTab(tabId) {
+              it.copy(
+                detectedDownloadUrl = extra,
+                detectedDownloadFileName = null,
+                detectedDownloadMimeType = null,
+                detectedDownloadContentLength = 0L,
+                detectedDownloadHeaders = headers,
+              )
+            }
+          }
+        }
+      }
+      false
     }
 
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
@@ -1233,15 +1269,31 @@ class BrowserTabManager {
       val trimmed = rawInput.trim()
       if (trimmed.isEmpty()) return ""
       val lower = trimmed.lowercase(Locale.US)
-      if (lower.startsWith("http://") || lower.startsWith("https://")) return trimmed
-      if (lower.startsWith("magnet:?") || lower.startsWith("ed2k://")) return trimmed
-      val looksLikeHost =
-        !trimmed.contains(' ') &&
-          (trimmed.contains('.') || lower.endsWith(".onion") || lower.startsWith("localhost"))
-      return if (looksLikeHost) {
-        if (lower.endsWith(".onion")) "http://$trimmed" else "https://$trimmed"
+      if (
+        lower.startsWith("http://") ||
+          lower.startsWith("https://") ||
+          lower.startsWith("about:") ||
+          lower.startsWith("file:") ||
+          lower.startsWith("data:") ||
+          lower.startsWith("magnet:?") ||
+          lower.startsWith("ed2k://")
+      ) {
+        return trimmed
+      }
+      val isLocalhost =
+        lower == "localhost" ||
+          lower.startsWith("localhost:") ||
+          lower.startsWith("localhost/")
+      val isSearchQuery = trimmed.contains(' ') || (!trimmed.contains('.') && !isLocalhost)
+      if (isSearchQuery) {
+        val encoded = runCatching { URLEncoder.encode(trimmed, "UTF-8") }.getOrElse { Uri.encode(trimmed) }
+        return "https://duckduckgo.com/?q=$encoded"
+      }
+      val hostPart = lower.substringBefore('/').substringBefore('?').substringBefore('#')
+      return if (hostPart.endsWith(".onion")) {
+        "http://$trimmed"
       } else {
-        "https://duckduckgo.com/?q=${Uri.encode(trimmed)}"
+        "https://$trimmed"
       }
     }
 
@@ -1329,6 +1381,24 @@ class BrowserTabManager {
         lower.contains(".mp3") ||
         lower.contains(".flac") ||
         lower.contains(".opus")
+    }
+
+    private fun isLikelyDirectFileLink(url: String): Boolean {
+      val path = url.lowercase(Locale.US).substringBefore('?').substringBefore('#')
+      return path.endsWith(".jpg") ||
+        path.endsWith(".jpeg") ||
+        path.endsWith(".png") ||
+        path.endsWith(".webp") ||
+        path.endsWith(".gif") ||
+        path.endsWith(".svg") ||
+        path.endsWith(".avif") ||
+        path.endsWith(".pdf") ||
+        path.endsWith(".zip") ||
+        path.endsWith(".7z") ||
+        path.endsWith(".rar") ||
+        path.endsWith(".tar.gz") ||
+        path.endsWith(".apk") ||
+        path.endsWith(".iso")
     }
 
     private fun inferResourceType(request: WebResourceRequest, url: String): String {

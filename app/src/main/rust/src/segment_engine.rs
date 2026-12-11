@@ -85,9 +85,10 @@ const MIN_PARALLEL_RANGE_BYTES: u64 = 262_144;
 /// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB uses all 16
 /// connections (and clearnet files >= 512 KiB can scale up to 32).
 const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
-/// Per-worker initial connect stagger for `.onion` URLs so Orbot's local SOCKS5 listener accepts
-/// all 16 handshakes cleanly without local socket backlog drops.
-const TOR_ONION_WORKER_STAGGER_MS: u64 = 60;
+/// Per-worker initial connect stagger for `.onion` URLs: Worker 0 launches at 0ms with ZERO
+/// delay, and Workers 1..=15 ramp smoothly in 20ms waves (all 16 active within 300ms) so Orbot's
+/// local SOCKS5 listener accepts every handshake cleanly without stalling startup.
+const TOR_ONION_WORKER_STAGGER_MS: u64 = 20;
 /// Maximum per-worker transient Tor circuit retries before handing off the slice or failing.
 const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 5;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
