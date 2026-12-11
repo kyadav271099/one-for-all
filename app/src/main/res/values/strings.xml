@@ -288,9 +288,11 @@
     <string name="media_fetcher_video_section">Video Qualities</string>
     <string name="media_fetcher_audio_section">Audio Qualities</string>
     <string name="media_fetcher_loading">Resolving streams via native Rust engine…</string>
+    <string name="media_fetcher_fetching_youtube">Fetching YouTube qualities…</string>
     <string name="media_fetcher_detecting_pill">Detecting qualities…</string>
     <string name="media_fetcher_empty">No downloadable streams detected on this page yet. Play the video or tap Refresh.</string>
     <string name="media_fetcher_refresh">Refresh</string>
+    <string name="action_retry">Retry</string>
     <string name="media_fetcher_mux_badge">MediaMuxer</string>
     <string name="media_fetcher_capped_fallback_badge">60s cap</string>
 </resources>

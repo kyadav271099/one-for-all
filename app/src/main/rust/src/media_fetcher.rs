@@ -178,6 +178,8 @@ pub struct YtDlpStreamContext {
     pub webpage_url: String,
     pub format_id: String,
     pub is_audio: bool,
+    pub is_hls_or_dash: bool,
+    pub protocol: String,
     pub total_bytes: u64,
     pub headers: HashMap<String, String>,
     pub cached_at: Instant,
@@ -270,7 +272,11 @@ impl MediaFetcher {
     }
 
     /// Stores a direct HTTP/Tor probe entry under both `original_url` and `resolved_url`.
+    /// Never caches empty/failed probes (`total_bytes == 0 && extension.is_empty()`).
     pub fn store_probed_metadata(&self, info: ProbedDownloadInfo) {
+        if info.total_bytes == 0 && info.extension.trim().is_empty() {
+            return;
+        }
         if self.direct_probe_cache.len() >= MAX_DIRECT_PROBE_ENTRIES {
             let now = Instant::now();
             self.direct_probe_cache
@@ -286,6 +292,21 @@ impl MediaFetcher {
         }
         if !resolved.is_empty() {
             self.direct_probe_cache.insert(resolved, info);
+        }
+    }
+
+    /// Removes any stale cached YouTube probe entry so a user Retry always runs fresh.
+    pub fn evict_cached_ytdlp(&self, page_url: &str, canonical_url: &str, video_id: Option<&str>) {
+        let p_key = normalize_cache_key(page_url);
+        if !p_key.is_empty() {
+            self.probed_metadata_cache.remove(&p_key);
+        }
+        let c_key = normalize_cache_key(canonical_url);
+        if !c_key.is_empty() {
+            self.probed_metadata_cache.remove(&c_key);
+        }
+        if let Some(vid) = video_id.filter(|v| !v.trim().is_empty()) {
+            self.probed_metadata_cache.remove(&format!("yt:{vid}"));
         }
     }
 
@@ -362,6 +383,12 @@ impl MediaFetcher {
     }
 
     fn cache_ytdlp_result(&self, source_url: &str, result: &MediaFetchResult) {
+        let total_formats = result.adaptive_video_streams.len()
+            + result.progressive_streams.len()
+            + result.adaptive_audio_streams.len();
+        if total_formats == 0 {
+            return;
+        }
         let now = Instant::now();
         if self.probed_metadata_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
             self.probed_metadata_cache
@@ -438,6 +465,8 @@ impl MediaFetcher {
                     webpage_url: webpage.clone(),
                     format_id,
                     is_audio: is_audio_only,
+                    is_hls_or_dash: fmt.is_hls || is_hls_or_dash_protocol(&fmt.protocol),
+                    protocol: fmt.protocol.clone(),
                     total_bytes: fmt.content_length_bytes,
                     headers: fmt.required_headers.clone(),
                     cached_at: now,
@@ -447,7 +476,10 @@ impl MediaFetcher {
                 self.stream_context_cache
                     .insert(fmt.url.trim().to_string(), ctx);
 
-                if fmt.content_length_bytes > 0 && !fmt.is_hls {
+                if fmt.content_length_bytes > 0
+                    && !fmt.is_hls
+                    && !is_hls_or_dash_protocol(&fmt.protocol)
+                {
                     let track_ext = if !fmt.extension.is_empty() {
                         fmt.extension.clone()
                     } else {
@@ -491,11 +523,18 @@ impl MediaFetcher {
                         .clone()
                         .or_else(|| extract_gvs_itag(trimmed_audio).map(|i| i.to_string()))
                         .unwrap_or_else(|| "bestaudio".to_string());
+                    let audio_is_hls = is_sabr_or_youtube_hls_url(trimmed_audio, DownloadProtocol::YouTube);
                     let audio_ctx = YtDlpStreamContext {
                         video_id: vid.clone(),
                         webpage_url: webpage.clone(),
                         format_id: audio_fid,
                         is_audio: true,
+                        is_hls_or_dash: audio_is_hls,
+                        protocol: if audio_is_hls {
+                            "m3u8_native".to_string()
+                        } else {
+                            "https".to_string()
+                        },
                         total_bytes: fmt.paired_audio_bytes,
                         headers: fmt.required_headers.clone(),
                         cached_at: now,
@@ -698,12 +737,14 @@ impl MediaFetcher {
             Ok(Ok(json_str)) => json_str,
             Ok(Err(err_msg)) => {
                 warn!("yt-dlp metadata extraction failed for '{canonical_url}': {err_msg}");
+                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
                 guard.finish(Err(err_msg.clone()));
                 return make_err_result(err_msg);
             }
             Err(join_err) => {
                 let msg = format!("yt-dlp worker task aborted: {join_err}");
                 warn!("{msg}");
+                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
                 guard.finish(Err(msg.clone()));
                 return make_err_result(msg);
             }
@@ -726,6 +767,7 @@ impl MediaFetcher {
             }
             Err(parse_err) => {
                 warn!("Failed to parse yt-dlp info JSON for '{canonical_url}': {parse_err}");
+                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
                 guard.finish(Err(parse_err.clone()));
                 make_err_result(parse_err)
             }
@@ -1764,16 +1806,21 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let vcodec = clean_codec_value(entry.get("vcodec"));
-        let acodec = clean_codec_value(entry.get("acodec"));
+        let vcodec_val = entry.get("vcodec");
+        let acodec_val = entry.get("acodec");
+        let vcodec_explicit_none = is_explicit_none_codec(vcodec_val);
+        let acodec_explicit_none = is_explicit_none_codec(acodec_val);
+        let vcodec = clean_codec_value(vcodec_val);
+        let acodec = clean_codec_value(acodec_val);
 
-        // Skip storyboard / image-only / DRM entries
+        // Skip storyboard / image-only / DRM / empty-codec entries
         if ext == "mhtml"
             || ext == "jpg"
             || ext == "jpeg"
             || ext == "webp"
             || ext == "png"
             || format_note.contains("storyboard")
+            || (vcodec_explicit_none && acodec_explicit_none)
         {
             continue;
         }
@@ -1785,13 +1832,29 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             continue;
         }
 
-        let protocol = entry
+        let raw_protocol = entry
             .get("protocol")
             .and_then(|v| v.as_str())
             .unwrap_or("https")
             .trim()
             .to_ascii_lowercase();
-        let is_hls = protocol.contains("m3u8") || is_hls_url(&url);
+        let url_lower = url.to_ascii_lowercase();
+        let is_hls = raw_protocol.contains("m3u8")
+            || raw_protocol.contains("dash")
+            || is_hls_url(&url)
+            || url_lower.contains(".m3u8")
+            || url_lower.contains("manifest.googlevideo.com");
+        let protocol = if raw_protocol.contains("m3u8")
+            || is_hls_url(&url)
+            || url_lower.contains(".m3u8")
+            || url_lower.contains("manifest.googlevideo.com")
+        {
+            "m3u8_native".to_string()
+        } else if raw_protocol.contains("dash") {
+            "http_dash_segments".to_string()
+        } else {
+            "https".to_string()
+        };
 
         let width = entry
             .get("width")
@@ -1831,19 +1894,25 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             .max(0.0)
             .max(vbr_kbps + abr_kbps);
 
+        let vcodec_present = !vcodec.is_empty();
+        let acodec_present = !acodec.is_empty();
         let is_audio_only_hint = resolution_str.contains("audio only")
             || format_note.contains("audio only")
-            || (vcodec.is_empty()
+            || (vcodec_explicit_none && acodec_present)
+            || (!vcodec_present
                 && height.is_none()
-                && (!acodec.is_empty()
+                && (acodec_present
                     || matches!(
                         ext.as_str(),
                         "m4a" | "mp3" | "opus" | "ogg" | "aac" | "flac" | "weba"
                     )
                     || abr_kbps > 0.0));
 
-        let has_video = !is_audio_only_hint && height.is_some_and(|h| h >= 144);
-        let has_audio = is_audio_only_hint || !acodec.is_empty();
+        let has_video =
+            !is_audio_only_hint && !vcodec_explicit_none && height.is_some_and(|h| h >= 144);
+        let has_audio = is_audio_only_hint
+            || acodec_present
+            || (has_video && is_hls && acodec_val.is_none() && vcodec_present);
         if !has_video && !has_audio {
             continue;
         }
@@ -1912,7 +1981,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         return Err("yt-dlp returned zero playable media formats".to_string());
     }
 
-    // Pick best `m4a`/`mp4` audio and best `webm`/`opus` audio (prefer direct HTTPS over HLS)
+    // Pick best `m4a`/`aac` audio and best `webm`/`opus` audio (prefer direct `https` over `m3u8_native`, highest `abr`/`tbr`)
     let audio_only: Vec<&RawYtDlpFormat> = raw_formats
         .iter()
         .filter(|f| f.has_audio && !f.has_video)
@@ -1933,11 +2002,12 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         .iter()
         .copied()
         .filter(|f| {
+            let ac = f.acodec.to_ascii_lowercase();
             f.ext == "m4a"
                 || f.ext == "mp4"
                 || f.ext == "aac"
-                || f.acodec.to_ascii_lowercase().contains("mp4a")
-                || f.acodec.to_ascii_lowercase().contains("aac")
+                || ac.starts_with("mp4a")
+                || ac.contains("aac")
         })
         .max_by(|a, b| cmp_audio(a, b));
 
@@ -1945,12 +2015,13 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         .iter()
         .copied()
         .filter(|f| {
+            let ac = f.acodec.to_ascii_lowercase();
             f.ext == "webm"
                 || f.ext == "opus"
                 || f.ext == "ogg"
                 || f.ext == "weba"
-                || f.acodec.to_ascii_lowercase().contains("opus")
-                || f.acodec.to_ascii_lowercase().contains("vorbis")
+                || ac.contains("opus")
+                || ac.contains("vorbis")
         })
         .max_by(|a, b| cmp_audio(a, b));
 
@@ -1971,25 +2042,36 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         let is_high_fps = f.fps.unwrap_or(30.0) >= 48.0;
         video_buckets.entry((h, is_high_fps)).or_default().push(f);
     }
-    let bucket_count = video_buckets.len();
 
     let mut adaptive_video_streams: Vec<MediaStreamFormat> = Vec::new();
     let mut progressive_streams: Vec<MediaStreamFormat> = Vec::new();
 
     for ((height, is_high_fps), candidates) in video_buckets {
-        // Within each `(height, is_high_fps)` bucket, prefer:
-        // 1. Direct `https` MP4 (`avc1` > `av01` > `vp9`) paired with best `m4a` audio
-        // 2. Direct `https` WebM (`vp9`) paired with best `webm`/`opus` audio
-        // 3. `m3u8_native` / `http_dash_segments` MP4 or WebM so EVERY tier (2160p -> 144p) appears!
-        let direct_mp4 = candidates
+        // Within each `(height, is_high_fps)` bucket, rank candidates in strict priority:
+        // 1. Direct `https` MP4 adaptive (`avc1` > `av01` > `mp4`) + best `m4a` audio
+        // 2. Direct `https` WebM adaptive (`vp9`) + best `webm`/`opus` audio
+        // 3. Progressive `https` MP4 (if no better adaptive track exists for that height)
+        // 4. `m3u8_native` / HLS MP4 (paired with `m4a` if video-only, or standalone if muxed)
+        // 5. `m3u8_native` / HLS WebM fallback
+        let direct_adaptive_mp4 = candidates
             .iter()
             .copied()
-            .filter(|c| !c.is_hls && is_mp4_compatible_video(c))
+            .filter(|c| !c.is_hls && !c.has_audio && is_mp4_compatible_video(c))
             .max_by(|a, b| compare_mp4_video_candidates(a, b));
-        let direct_webm = candidates
+        let direct_adaptive_webm = candidates
             .iter()
             .copied()
-            .filter(|c| !c.is_hls && !is_mp4_compatible_video(c))
+            .filter(|c| !c.is_hls && !c.has_audio && !is_mp4_compatible_video(c))
+            .max_by(|a, b| compare_webm_video_candidates(a, b));
+        let direct_progressive_mp4 = candidates
+            .iter()
+            .copied()
+            .filter(|c| !c.is_hls && c.has_audio && is_mp4_compatible_video(c))
+            .max_by(|a, b| compare_mp4_video_candidates(a, b));
+        let direct_progressive_other = candidates
+            .iter()
+            .copied()
+            .filter(|c| !c.is_hls && c.has_audio && !is_mp4_compatible_video(c))
             .max_by(|a, b| compare_webm_video_candidates(a, b));
         let hls_mp4 = candidates
             .iter()
@@ -2002,29 +2084,25 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             .filter(|c| c.is_hls && !is_mp4_compatible_video(c))
             .max_by(|a, b| compare_webm_video_candidates(a, b));
 
-        let (chosen, paired_audio, container_ext) = if let Some(mp4) = direct_mp4 {
-            if mp4.has_audio {
-                (mp4, None, "mp4")
-            } else if let Some(m4a) = best_m4a_audio {
-                (mp4, Some(m4a), "mp4")
-            } else if let Some(webm) = direct_webm {
-                let webm_audio = best_webm_audio.or(best_any_audio);
-                (webm, webm_audio, "webm")
-            } else {
-                (mp4, best_any_audio, "mp4")
-            }
-        } else if let Some(webm) = direct_webm {
+        let (chosen, paired_audio, container_ext) = if let (Some(mp4), Some(m4a)) =
+            (direct_adaptive_mp4, best_m4a_audio)
+        {
+            (mp4, Some(m4a), "mp4")
+        } else if let (Some(webm), Some(audio)) =
+            (direct_adaptive_webm, best_webm_audio.or(best_any_audio))
+        {
             let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
-            if webm.has_audio {
-                (webm, None, ext)
-            } else {
-                let webm_audio = if ext == "mp4" {
-                    best_m4a_audio.or(best_any_audio)
-                } else {
-                    best_webm_audio.or(best_any_audio)
-                };
-                (webm, webm_audio, ext)
-            }
+            (webm, Some(audio), ext)
+        } else if let Some(prog) = direct_progressive_mp4 {
+            (prog, None, "mp4")
+        } else if let Some(prog) = direct_progressive_other {
+            let ext = if prog.ext == "mp4" { "mp4" } else { "webm" };
+            (prog, None, ext)
+        } else if let Some(mp4) = direct_adaptive_mp4 {
+            (mp4, best_any_audio, "mp4")
+        } else if let Some(webm) = direct_adaptive_webm {
+            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
+            (webm, best_any_audio, ext)
         } else if let Some(mp4) = hls_mp4 {
             if mp4.has_audio {
                 (mp4, None, "mp4")
@@ -2097,11 +2175,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             has_audio: chosen.has_audio || paired_audio.is_some(),
             needs_ffmpeg_mux: needs_mux,
             is_hls: chosen.is_hls,
-            protocol: if chosen.is_hls {
-                "m3u8_native".to_string()
-            } else {
-                chosen.protocol.clone()
-            },
+            protocol: chosen.protocol.clone(),
             codec: (!chosen.vcodec.is_empty()).then(|| chosen.vcodec.clone()),
             required_headers: chosen.http_headers.clone(),
             http_headers_json: headers_json,
@@ -2164,6 +2238,9 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
     let has_any = !adaptive_video_streams.is_empty()
         || !progressive_streams.is_empty()
         || !adaptive_audio_streams.is_empty();
+    if !has_any {
+        return Err("No downloadable formats returned by yt-dlp".to_string());
+    }
 
     // Top-level default badge extension & total_bytes: prefer recommended 1080p if available,
     // else highest available video format, else audio fallback.
@@ -2206,16 +2283,32 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         })
         .unwrap_or(0);
 
+    let mut summary_video: Vec<&MediaStreamFormat> = adaptive_video_streams
+        .iter()
+        .chain(progressive_streams.iter())
+        .collect();
+    summary_video.sort_by(|a, b| {
+        b.height
+            .unwrap_or(0)
+            .cmp(&a.height.unwrap_or(0))
+            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+    });
+    let mut summary_labels: Vec<&str> = Vec::with_capacity(
+        summary_video.len() + adaptive_audio_streams.len(),
+    );
+    for f in &summary_video {
+        summary_labels.push(f.quality_label.as_str());
+    }
+    for f in &adaptive_audio_streams {
+        summary_labels.push(f.quality_label.as_str());
+    }
     info!(
-        "Parsed yt-dlp JSON for '{webpage_url}' (raw={}, audio_only={}, buckets={}, adaptive_video={}, progressive={}, audio_out={}, default_ext='{}', default_bytes={})",
+        "Parsed yt-dlp YouTube formats (vid={}, raw={}, ui_count={}, labels=[{}])",
+        video_id.as_deref().unwrap_or("unknown"),
         raw_formats.len(),
-        audio_only.len(),
-        bucket_count,
-        adaptive_video_streams.len(),
-        progressive_streams.len(),
-        adaptive_audio_streams.len(),
-        default_extension,
-        default_total_bytes
+        summary_labels.len(),
+        summary_labels.join(", ")
     );
 
     Ok(MediaFetchResult {
@@ -2231,11 +2324,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         progressive_streams,
         adaptive_video_streams,
         adaptive_audio_streams,
-        error: if has_any {
-            None
-        } else {
-            Some("No downloadable formats returned by yt-dlp".to_string())
-        },
+        error: None,
     })
 }
 
@@ -2260,6 +2349,13 @@ fn upgrade_generic_mime(raw_mime: &str, resolved_ext: &str) -> String {
     } else {
         base
     }
+}
+
+/// Returns `true` when `yt-dlp` explicitly set a codec field to `"none"`.
+fn is_explicit_none_codec(val: Option<&Value>) -> bool {
+    val.and_then(|v| v.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("none"))
+        .unwrap_or(false)
 }
 
 /// Normalizes a `vcodec`/`acodec` JSON field, treating `null`, `""`, `"none"`, and `"null"` as absent.
@@ -2463,7 +2559,6 @@ fn build_youtube_quality_label(height: u32, is_high_fps: bool, container_ext: &s
         h if h >= 4320 => " 8K",
         h if h >= 2160 => " 4K",
         h if h >= 1440 => " 2K",
-        h if h >= 1080 => " HD",
         _ => "",
     };
     format!("{height}p{fps_suffix}{tier} · {ext_tag}")
@@ -2556,12 +2651,23 @@ pub fn is_youtube_audio_stream_url(url: &str) -> bool {
     )
 }
 
+pub fn is_hls_or_dash_protocol(protocol: &str) -> bool {
+    let lower = protocol.trim().to_ascii_lowercase();
+    lower.contains("m3u8") || lower.contains("dash")
+}
+
 pub fn is_sabr_or_youtube_hls_url(url: &str, protocol: DownloadProtocol) -> bool {
     if protocol == DownloadProtocol::Hls || is_hls_url(url) {
         return true;
     }
     let lower = url.to_ascii_lowercase();
-    lower.contains("/sabr") || lower.contains("sabr=1")
+    lower.contains(".m3u8")
+        || lower.contains("manifest.googlevideo.com")
+        || lower.contains("m3u8")
+        || lower.contains("/dash")
+        || lower.contains("http_dash_segments")
+        || lower.contains("/sabr")
+        || lower.contains("sabr=1")
 }
 
 pub fn extract_gvs_itag(url: &str) -> Option<u32> {

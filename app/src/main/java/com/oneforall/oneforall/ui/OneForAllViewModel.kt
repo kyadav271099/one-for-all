@@ -23,12 +23,15 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -67,6 +70,7 @@ data class BrowserYouTubeUiState(
   val url: String? = null,
   val isDetecting: Boolean = false,
   val mediaResult: MediaFetchResultDto? = null,
+  val errorMessage: String? = null,
 ) {
   val detectedQualityCount: Int
     get() {
@@ -165,10 +169,17 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     ytObserverJob?.cancel()
     ytObserverJob =
       viewModelScope.launch {
-        manager.currentYouTubeUrl.collect { ytUrl ->
-          val vid = ytUrl?.let(BrowserTabManager::extractYouTubeVideoId)
-          onBrowserYouTubeUrlChanged(youtubeUrl = ytUrl, videoId = vid, forceRefresh = false)
-        }
+        manager.currentYouTubeUrl
+          .map { ytUrl -> ytUrl?.let(BrowserTabManager::extractYouTubeVideoId)?.trim()?.takeIf(String::isNotEmpty) }
+          .distinctUntilChanged()
+          .collect { vid ->
+            val canonicalUrl = vid?.let { "https://www.youtube.com/watch?v=$it" }
+            onBrowserYouTubeUrlChanged(
+              youtubeUrl = canonicalUrl,
+              videoId = vid,
+              forceRefresh = false,
+            )
+          }
       }
   }
 
@@ -447,7 +458,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     val cur = _browserYouTubeState.value
-    if (!forceRefresh && cur.videoId == cleanVid && (cur.isDetecting || cur.mediaResult != null)) {
+    if (
+      !forceRefresh &&
+        cur.videoId == cleanVid &&
+        (cur.isDetecting || cur.detectedQualityCount > 0)
+    ) {
       return
     }
 
@@ -458,37 +473,67 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         url = cleanUrl,
         isDetecting = true,
         mediaResult = if (cur.videoId == cleanVid) cur.mediaResult else null,
+        errorMessage = null,
       )
 
     ytFetchJob =
       viewModelScope.launch(Dispatchers.IO) {
-        if (forceRefresh) {
-          YtDlpEngineBridge.cancelActiveFetch()
-        } else {
-          YtDlpEngineBridge.cancelActiveFetchIfDifferent(cleanVid)
-        }
-        startEngineAfterFirstFrame()
-        (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+        try {
+          if (forceRefresh) {
+            YtDlpEngineBridge.cancelActiveFetch()
+          } else {
+            YtDlpEngineBridge.cancelActiveFetchIfDifferent(cleanVid)
+          }
+          startEngineAfterFirstFrame()
+          (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
 
-        // Calls Rust `nativeFetchMediaFormats` -> 10-min cache hit OR `YtDlpEngineBridge.fetchInfoJson`
-        // -> Rust `parse_ytdlp_info_json` + cache
-        val result =
-          NativeRustBridge.safeFetchMediaFormats(
-            pageUrl = cleanUrl,
-            sniffedEntries = listOf(SniffedMediaInputDto(url = cleanUrl, videoId = cleanVid)),
-          )
-
-        if (_browserYouTubeState.value.videoId == cleanVid) {
-          _browserYouTubeState.value =
-            BrowserYouTubeUiState(
-              videoId = cleanVid,
-              url = cleanUrl,
-              isDetecting = false,
-              mediaResult = result,
+          // Calls Rust `nativeFetchMediaFormats` -> 10-min cache hit OR `YtDlpEngineBridge.fetchInfoJson`
+          // -> Rust `parse_ytdlp_info_json` + cache
+          val result =
+            NativeRustBridge.safeFetchMediaFormats(
+              pageUrl = cleanUrl,
+              sniffedEntries = listOf(SniffedMediaInputDto(url = cleanUrl, videoId = cleanVid)),
             )
-          val activeTab = browserTabManager?.state?.value?.activeTab
-          if (activeTab != null && activeTab.youtubeVideoId == cleanVid) {
-            updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, result)
+
+          if (_browserYouTubeState.value.videoId == cleanVid) {
+            val streamCount =
+              (result?.adaptiveVideoStreams?.size ?: 0) +
+                (result?.progressiveStreams?.size ?: 0) +
+                (result?.adaptiveAudioStreams?.size ?: 0)
+            val resolvedError =
+              if (streamCount == 0) {
+                result?.error?.trim()?.takeIf { it.isNotEmpty() }
+                  ?: "Could not fetch YouTube qualities. Tap Retry to try again."
+              } else {
+                null
+              }
+            _browserYouTubeState.value =
+              BrowserYouTubeUiState(
+                videoId = cleanVid,
+                url = cleanUrl,
+                isDetecting = false,
+                mediaResult = result,
+                errorMessage = resolvedError,
+              )
+            val activeTab = browserTabManager?.state?.value?.activeTab
+            if (activeTab != null && activeTab.youtubeVideoId == cleanVid && streamCount > 0) {
+              updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, result)
+            }
+          }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          Log.w(TAG, "YouTube metadata fetch exception for $cleanVid: ${t.message}")
+          if (_browserYouTubeState.value.videoId == cleanVid) {
+            _browserYouTubeState.value =
+              BrowserYouTubeUiState(
+                videoId = cleanVid,
+                url = cleanUrl,
+                isDetecting = false,
+                mediaResult = null,
+                errorMessage = t.message?.take(180)?.takeIf { it.isNotBlank() }
+                  ?: "YouTube extraction interrupted. Tap Retry.",
+              )
           }
         }
       }

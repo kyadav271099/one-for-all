@@ -14,18 +14,21 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * Minimal Android [Application] glue for One for all.
  *
  * Cold-start invariants:
- * - ZERO synchronous JNI calls, ZERO `System.loadLibrary`, ZERO disk I/O, ZERO `WebView`
- *   initialization, ZERO `CookieManager` access, and ZERO `YoutubeDL.init` execute on the main
- *   thread in [onCreate].
- * - Native `.so` loading, Rust SQLite WAL + Tokio + QUIC initialization, and
- *   [YtDlpEngineBridge.ensureInitialized] all run asynchronously on [Dispatchers.IO] at background
- *   thread priority so startup RenderThread frames never drop.
+ * - ZERO synchronous JNI calls, ZERO `System.loadLibrary`, ZERO disk I/O, ZERO `SharedPreferences`,
+ *   ZERO `WebView` initialization, ZERO `CookieManager` access, and ZERO `YoutubeDL.init` execute
+ *   on the main thread in [onCreate].
+ * - Native `.so` loading and Rust SQLite WAL + Tokio + QUIC initialization are deferred until
+ *   after the first Compose frames draw (`MainActivity` -> `OneForAllViewModel.startEngineAfterFirstFrame`)
+ *   at background thread priority so cold launch never skips Choreographer frames.
+ * - Embedded `yt-dlp` + QuickJS (`libqjs.so`) warmup runs strictly after Rust init settles on
+ *   [Dispatchers.IO] at background priority (or lazily on first YouTube fetch).
  */
 class OneForAllApp : Application() {
   val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -40,10 +43,10 @@ class OneForAllApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
-    // Strictly zero blocking work on main thread; dispatch background init on Dispatchers.IO.
+    // Strictly zero blocking/disk/JNI/YoutubeDL work on cold launch.
+    // MainActivity defers ensureNativeCoreInitialized() past initial drawn frames onto Dispatchers.IO.
     YtDlpEngineBridge.attachApplicationContext(applicationContext)
     NativeRustBridge.initApplicationContext(applicationContext)
-    ensureNativeCoreInitialized()
   }
 
   fun ensureNativeCoreInitialized() {
@@ -54,7 +57,6 @@ class OneForAllApp : Application() {
           runCatching { Process.getThreadPriority(Process.myTid()) }
             .getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
         try {
-          // Yield CPU priority to UI/RenderThread during initial .so dlopen & AdBlock/SQLite init
           runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
           loaded = NativeRustBridge.ensureLoaded()
           NativeRustBridge.initApplicationContext(applicationContext)
@@ -84,9 +86,12 @@ class OneForAllApp : Application() {
       }
     }
 
-    // Warm up embedded CPython + yt-dlp + QuickJS & 12h nightly auto-update asynchronously off main thread
+    // Warm up embedded CPython + yt-dlp + QuickJS strictly after Rust init settles so launch frames
+    // never contend with asset extraction or network update checks.
     if (ytDlpWarmupStarted.compareAndSet(false, true)) {
       appScope.launch {
+        nativeReadyDeferred.await()
+        delay(YTDLP_WARMUP_SETTLE_DELAY_MS)
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
         YtDlpEngineBridge.ensureInitialized(applicationContext)
       }
@@ -165,5 +170,6 @@ class OneForAllApp : Application() {
 
   companion object {
     private const val TAG = "OneForAllApp"
+    private const val YTDLP_WARMUP_SETTLE_DELAY_MS = 1200L
   }
 }

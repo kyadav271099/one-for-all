@@ -181,6 +181,7 @@ enum ParallelGvsOutcome {
     Done,
     Cancelled,
     DowngradeToSequential(Vec<bool>),
+    FallbackToYtDlp,
 }
 
 #[derive(Debug, Error)]
@@ -437,6 +438,7 @@ struct TaskState {
     yt_webpage_url: RwLock<Option<String>>,
     yt_format_id: RwLock<Option<String>>,
     is_audio_track: AtomicBool,
+    yt_is_hls_or_dash: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
     /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
@@ -497,6 +499,7 @@ impl TaskState {
         yt_webpage_url: Option<String>,
         yt_format_id: Option<String>,
         is_audio_track: bool,
+        yt_is_hls_or_dash: bool,
     ) -> Arc<Self> {
         let downloaded = task.downloaded_bytes;
         let total = task.total_bytes;
@@ -517,6 +520,7 @@ impl TaskState {
             yt_webpage_url: RwLock::new(yt_webpage_url),
             yt_format_id: RwLock::new(yt_format_id),
             is_audio_track: AtomicBool::new(is_audio_track),
+            yt_is_hls_or_dash: AtomicBool::new(yt_is_hls_or_dash),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
@@ -695,6 +699,7 @@ impl SegmentEngine {
                 .map(|vid| format!("https://www.youtube.com/watch?v={vid}"));
             let restored_format_id = extract_gvs_itag(&task.url).map(|i| i.to_string());
             let restored_is_audio = is_youtube_audio_stream_url(&task.url);
+            let restored_is_hls_or_dash = is_sabr_or_youtube_hls_url(&task.url, task.protocol);
             engine.tasks.insert(
                 task.id.clone(),
                 TaskState::new(
@@ -704,6 +709,7 @@ impl SegmentEngine {
                     restored_webpage,
                     restored_format_id,
                     restored_is_audio,
+                    restored_is_hls_or_dash,
                 ),
             );
         }
@@ -831,10 +837,17 @@ impl SegmentEngine {
             max_conns = max_conns.min(TOR_ONION_MAX_CONNECTIONS).max(1);
         }
 
+        let mut merged_custom_headers = ytdlp_ctx
+            .as_ref()
+            .map(|c| c.headers.clone())
+            .unwrap_or_default();
+        for (k, v) in req.custom_headers {
+            merged_custom_headers.insert(k, v);
+        }
         let sanitized_headers = if is_gvs {
-            sanitize_youtube_stream_headers(&clean_url, &req.custom_headers)
+            sanitize_youtube_stream_headers(&clean_url, &merged_custom_headers)
         } else {
-            req.custom_headers
+            merged_custom_headers
         };
 
         let expected_algo = match (&req.expected_checksum, req.expected_checksum_algo) {
@@ -934,6 +947,12 @@ impl SegmentEngine {
             youtube_video_id: resolved_video_id.clone(),
         };
 
+        let resolved_is_hls_or_dash = ytdlp_ctx
+            .as_ref()
+            .map(|c| c.is_hls_or_dash)
+            .unwrap_or(false)
+            || is_sabr_or_youtube_hls_url(&task.url, task.protocol);
+
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
         let state = TaskState::new(
@@ -943,6 +962,7 @@ impl SegmentEngine {
             resolved_yt_webpage,
             resolved_yt_format_id,
             resolved_is_audio,
+            resolved_is_hls_or_dash,
         );
         if preknown_etag.is_some() {
             *state.probe_headers.write() = Some(ProbeIntegrityHeaders {
@@ -1301,10 +1321,12 @@ impl SegmentEngine {
         } else {
             state.estimated_total_bytes.load(Ordering::Relaxed)
         };
+        let prev_dl = state.live_downloaded_bytes.load(Ordering::Acquire);
+        let raw_mono = downloaded_bytes.max(prev_dl);
         let clamped_dl = if effective_total > 0 {
-            downloaded_bytes.min(effective_total)
+            raw_mono.min(effective_total)
         } else {
-            downloaded_bytes
+            raw_mono
         };
         state
             .live_downloaded_bytes
@@ -1465,6 +1487,9 @@ impl SegmentEngine {
             .downloaded_bytes
             .saturating_add(child.downloaded_bytes);
         parent.total_bytes = parent.total_bytes.saturating_add(child.total_bytes);
+        if parent.total_bytes > 0 {
+            parent.downloaded_bytes = parent.downloaded_bytes.min(parent.total_bytes);
+        }
         parent.speed_bps = parent.speed_bps.saturating_add(child.speed_bps);
         parent.eta_seconds = if parent.speed_bps > 0 && parent.total_bytes > parent.downloaded_bytes
         {
@@ -1485,6 +1510,13 @@ impl SegmentEngine {
                     .clone()
                     .or_else(|| Some("Paired audio track failed".to_string()));
             }
+        } else if parent.status == DownloadStatus::Queued
+            && matches!(
+                child.status,
+                DownloadStatus::Downloading | DownloadStatus::Verifying
+            )
+        {
+            parent.status = DownloadStatus::Downloading;
         } else if parent.status == DownloadStatus::Completed
             && matches!(
                 child.status,
@@ -2159,12 +2191,24 @@ impl SegmentEngine {
         }
         let initial_task = state.task.read().clone();
 
-        // If this is a YouTube HLS or SABR track, hand off directly to embedded `yt-dlp`
-        // so QuickJS challenge solving and fragment merging run natively to our staging path.
+        // Check stream protocol first: if this is a YouTube HLS, DASH manifest,
+        // `manifest.googlevideo.com`, or SABR track, skip direct HTTP byte-range GET and invoke
+        // embedded `yt-dlp` immediately so QuickJS challenge solving and fragment merging run cleanly.
         let has_yt_context = state.yt_webpage_url.read().is_some()
             || state.source_video_id.read().is_some()
             || initial_task.protocol == DownloadProtocol::YouTube;
-        if has_yt_context && is_sabr_or_youtube_hls_url(&initial_task.url, initial_task.protocol) {
+        let is_yt_hls_or_dash = state.yt_is_hls_or_dash.load(Ordering::Acquire)
+            || is_sabr_or_youtube_hls_url(&initial_task.url, initial_task.protocol)
+            || self
+                .media_fetcher
+                .lookup_ytdlp_stream_context(&initial_task.url)
+                .map(|c| c.is_hls_or_dash)
+                .unwrap_or(false);
+        if has_yt_context && is_yt_hls_or_dash {
+            info!(
+                "Task {} detected YouTube HLS/DASH/manifest stream; handing off directly to yt-dlp fallback",
+                initial_task.id
+            );
             return self
                 .run_ytdlp_native_track_fallback(
                     &state,
@@ -2267,12 +2311,29 @@ impl SegmentEngine {
                         drop(resp);
                     }
                     Ok(resp) => {
+                        let code = resp.status();
+                        drop(resp);
+                        if (code == StatusCode::FORBIDDEN || code == StatusCode::GONE)
+                            && has_yt_context
+                        {
+                            warn!(
+                                "Task {} GVS initial probe returned HTTP {}; handing off directly to yt-dlp fallback",
+                                initial_task.id,
+                                code.as_u16()
+                            );
+                            return self
+                                .run_ytdlp_native_track_fallback(
+                                    &state,
+                                    initial_task.active_disk_path(),
+                                    &cancel_rx,
+                                )
+                                .await;
+                        }
                         warn!(
                             "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + yt-dlp fallback",
                             initial_task.id,
-                            resp.status().as_u16()
+                            code.as_u16()
                         );
-                        drop(resp);
                     }
                     Err(err) => {
                         warn!(
@@ -3388,10 +3449,11 @@ impl SegmentEngine {
             {
                 ParallelGvsOutcome::Done => return Ok(GvsAttemptOutcome::Done),
                 ParallelGvsOutcome::Cancelled => return Ok(GvsAttemptOutcome::Cancelled),
+                ParallelGvsOutcome::FallbackToYtDlp => return Ok(GvsAttemptOutcome::Forbidden403),
                 ParallelGvsOutcome::DowngradeToSequential(completed_chunks) => {
                     let done_cnt = completed_chunks.iter().filter(|&&b| b).count();
                     warn!(
-                        "Task {} YouTube parallel conns=3 hit HTTP 403/410; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
+                        "Task {} YouTube parallel conns=3 hit HTTP 403; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
                         state.task.read().id,
                         done_cnt,
                         completed_chunks.len()
@@ -3503,6 +3565,7 @@ impl SegmentEngine {
         let shared_rn = Arc::new(AtomicU32::new(0));
         let completed_chunks = Arc::new(Mutex::new(completed_init));
         let hit_403 = Arc::new(AtomicBool::new(false));
+        let hit_410 = Arc::new(AtomicBool::new(false));
 
         let (phase_cancel_tx, phase_cancel_rx) = watch::channel(*cancel_rx.borrow());
         let forward_tx = phase_cancel_tx.clone();
@@ -3533,6 +3596,7 @@ impl SegmentEngine {
             let w_rn = Arc::clone(&shared_rn);
             let w_completed = Arc::clone(&completed_chunks);
             let w_hit_403 = Arc::clone(&hit_403);
+            let w_hit_410 = Arc::clone(&hit_410);
             let w_phase_tx = phase_cancel_tx.clone();
             let mut w_cancel = phase_cancel_rx.clone();
             let mut w_net_rx = self.network.subscribe_network_changes();
@@ -3580,6 +3644,9 @@ impl SegmentEngine {
                                         "YouTube parallel worker {} hit HTTP {} on chunk #{} [&range={}-{}&rn={}]",
                                         w_slot.connection_index, code.as_u16(), chunk_idx, offset, chunk_end, rn
                                     );
+                                    if code == StatusCode::GONE {
+                                        w_hit_410.store(true, Ordering::Release);
+                                    }
                                     w_hit_403.store(true, Ordering::Release);
                                     let _ = w_phase_tx.send(true);
                                     w_slot.set_status(SegmentStatus::Retrying);
@@ -3820,6 +3887,10 @@ impl SegmentEngine {
                 state.sync_downloaded_bytes(*contiguous_offset);
             }
             return Ok(ParallelGvsOutcome::Cancelled);
+        }
+
+        if hit_410.load(Ordering::Acquire) {
+            return Ok(ParallelGvsOutcome::FallbackToYtDlp);
         }
 
         if hit_403.load(Ordering::Acquire) {

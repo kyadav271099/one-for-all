@@ -998,6 +998,29 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 Some(4)
             };
 
+            let v_ctx = app.media_fetcher.lookup_ytdlp_stream_context(url_trimmed);
+            let a_ctx = app.media_fetcher.lookup_ytdlp_stream_context(audio_trimmed);
+            let audio_known_bytes = a_ctx
+                .as_ref()
+                .map(|c| c.total_bytes)
+                .filter(|&b| b > 0)
+                .or_else(|| media_fetcher::extract_gvs_clen(audio_trimmed));
+            let video_known_bytes = v_ctx
+                .as_ref()
+                .map(|c| c.total_bytes)
+                .filter(|&b| b > 0)
+                .or_else(|| media_fetcher::extract_gvs_clen(url_trimmed))
+                .or_else(|| {
+                    payload.known_total_bytes.filter(|&b| b > 0).map(|total| {
+                        let a_b = audio_known_bytes.unwrap_or(0);
+                        if a_b > 0 && total > a_b {
+                            total.saturating_sub(a_b)
+                        } else {
+                            total
+                        }
+                    })
+                });
+
             // Parent visible task: shows clean non-colliding public `final_path` in UI,
             // writes raw video stream into private `mux_staging/<v_id>.video.part`
             let v_req = CreateTaskRequest {
@@ -1018,7 +1041,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 parent_task_id: None,
                 child_task_id: Some(a_id.clone()),
                 storage_path: Some(video_part_path.clone()),
-                known_total_bytes: payload.known_total_bytes.filter(|&b| b > 0),
+                known_total_bytes: video_known_bytes,
                 known_supports_range: payload.known_supports_range,
                 known_etag: payload.etag.clone(),
                 known_last_modified: payload.last_modified.clone(),
@@ -1045,7 +1068,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 parent_task_id: Some(v_id.clone()),
                 child_task_id: None,
                 storage_path: Some(audio_part_path.clone()),
-                known_total_bytes: None,
+                known_total_bytes: audio_known_bytes,
                 known_supports_range: None,
                 known_etag: None,
                 known_last_modified: None,

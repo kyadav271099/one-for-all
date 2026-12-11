@@ -93,6 +93,8 @@ fun MediaFetcherBottomSheet(
     originalExt: String?,
     format: MediaStreamFormatDto,
   ) -> Unit,
+  isYouTubePage: Boolean = false,
+  errorMessage: String? = null,
   directFileProbe: UrlProbeResultDto? = null,
   onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
   onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
@@ -230,9 +232,14 @@ fun MediaFetcherBottomSheet(
         LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-          text = stringResource(R.string.media_fetcher_loading),
+          text =
+            stringResource(
+              if (isYouTubePage) R.string.media_fetcher_fetching_youtube
+              else R.string.media_fetcher_loading
+            ),
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.testTag("media_fetcher_loading_status"),
         )
         Spacer(modifier = Modifier.height(16.dp))
       }
@@ -240,14 +247,42 @@ fun MediaFetcherBottomSheet(
       val validDirectProbe =
         directFileProbe?.takeIf { it.ok && allFormats.isEmpty() && !it.isMediaPage }
       if (!isLoading && videoFormats.isEmpty() && audioFormats.isEmpty() && validDirectProbe == null) {
-        Text(
-          text =
-            mediaResult?.error?.takeIf { it.isNotBlank() }
-              ?: stringResource(R.string.media_fetcher_empty),
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(vertical = 20.dp),
-        )
+        val displayError =
+          errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+            ?: mediaResult?.error?.trim()?.takeIf { it.isNotEmpty() }
+            ?: stringResource(R.string.media_fetcher_empty)
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 24.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth().testTag("media_fetcher_error_card"),
+          ) {
+            Text(
+              text = displayError,
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            )
+          }
+          Button(
+            onClick = onRefresh,
+            modifier =
+              Modifier.fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("media_fetcher_retry_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Refresh,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.action_retry))
+          }
+        }
       } else if (validDirectProbe != null && onDownloadDirectFile != null) {
         val directExt =
           Formatters.normalizeDotExtension(validDirectProbe.extension)

@@ -312,16 +312,26 @@ fun BrowserScreen(
     }
   }
 
+  val activeYouTubeState =
+    browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
+
   val activeMediaResult: MediaFetchResultDto? =
     if (isYouTubeVideoPage) {
-      browserYouTubeState.takeIf { it.videoId == currentYtVideoId }?.mediaResult
+      activeYouTubeState?.mediaResult
     } else {
       genericMediaResult
     }
 
+  val activeErrorMessage: String? =
+    if (isYouTubeVideoPage) {
+      activeYouTubeState?.errorMessage ?: activeYouTubeState?.mediaResult?.error
+    } else {
+      genericMediaResult?.error
+    }
+
   val isDetectingActiveMedia: Boolean =
     if (isYouTubeVideoPage) {
-      browserYouTubeState.videoId == currentYtVideoId && browserYouTubeState.isDetecting
+      activeYouTubeState?.isDetecting == true
     } else {
       isFetchingGenericMedia
     }
@@ -734,13 +744,27 @@ fun BrowserScreen(
               tonalElevation = 2.dp,
               modifier = Modifier.testTag("browser_detecting_qualities_pill"),
             ) {
-              Text(
-                text = stringResource(R.string.media_fetcher_detecting_pill),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-              )
+              ) {
+                CircularProgressIndicator(
+                  strokeWidth = 2.dp,
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  modifier = Modifier.size(13.dp),
+                )
+                Text(
+                  text =
+                    stringResource(
+                      if (isYouTubeVideoPage) R.string.media_fetcher_fetching_youtube
+                      else R.string.media_fetcher_detecting_pill
+                    ),
+                  style = MaterialTheme.typography.labelSmall,
+                  fontWeight = FontWeight.Medium,
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+              }
             }
           }
 
@@ -914,6 +938,8 @@ fun BrowserScreen(
     MediaFetcherBottomSheet(
       mediaResult = activeMediaResult,
       isLoading = isDetectingActiveMedia || activeBadge?.isProbingDirectFile == true,
+      isYouTubePage = isYouTubeVideoPage,
+      errorMessage = activeErrorMessage,
       onDismiss = { showMediaSheet = false },
       onRefresh = {
         if (isYouTubeVideoPage && currentYtVideoId != null) {
