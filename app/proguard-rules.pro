@@ -26,7 +26,7 @@
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     native <methods>;
-    public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String);
+    public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
     public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
     public static void cancelYtDlpProcessFromNative(java.lang.String);
 }

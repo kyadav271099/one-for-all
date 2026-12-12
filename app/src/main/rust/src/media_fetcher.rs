@@ -370,55 +370,69 @@ impl MediaFetcher {
     }
 
     /// Parses raw `yt-dlp --dump-single-json` output, stores it in the 10-minute TTL
-    /// `probed_metadata_cache` keyed by BOTH `video_id` and `source_url`, indexes all stream URLs
-    /// for zero-probe enqueue & `yt-dlp` fallback, and returns the structured `MediaFetchResult`.
+    /// `probed_metadata_cache` keyed by BOTH `video_id` and `source_url` when full formats were
+    /// extracted, indexes all stream URLs for zero-probe enqueue & `yt-dlp` fallback, and returns
+    /// the structured `MediaFetchResult`.
     pub fn parse_and_cache_ytdlp_json(
         &self,
         source_url: &str,
         raw_json: &str,
     ) -> Result<MediaFetchResult, String> {
-        let result = parse_ytdlp_info_json(source_url, raw_json)?;
+        let result = parse_ytdlp_info_json_with_strategy(source_url, raw_json, -1)?;
         self.cache_ytdlp_result(source_url, &result);
         Ok(result)
     }
 
     fn cache_ytdlp_result(&self, source_url: &str, result: &MediaFetchResult) {
-        let total_formats = result.adaptive_video_streams.len()
-            + result.progressive_streams.len()
-            + result.adaptive_audio_streams.len();
+        let total_formats = youtube_total_format_count(result);
         if total_formats == 0 {
             return;
         }
         let now = Instant::now();
-        if self.probed_metadata_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
-            self.probed_metadata_cache
-                .retain(|_, v| now.duration_since(v.cached_at) <= YTDLP_CACHE_TTL);
+        // Only insert into `probed_metadata_cache` when full formats (at least 1 adaptive video
+        // stream or >= 2 distinct formats) were extracted so a partial 360p-only fallback never
+        // blocks a retry from recovering full HD/4K qualities.
+        if !result.adaptive_video_streams.is_empty() || total_formats >= 2 {
             if self.probed_metadata_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
-                self.probed_metadata_cache.clear();
+                self.probed_metadata_cache
+                    .retain(|_, v| now.duration_since(v.cached_at) <= YTDLP_CACHE_TTL);
+                if self.probed_metadata_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                    self.probed_metadata_cache.clear();
+                }
+            }
+
+            let cached = CachedProbe {
+                result: result.clone(),
+                cached_at: now,
+            };
+
+            let src_key = normalize_cache_key(source_url);
+            if !src_key.is_empty() {
+                self.probed_metadata_cache.insert(src_key, cached.clone());
+            }
+            let res_src_key = normalize_cache_key(&result.source_url);
+            if !res_src_key.is_empty() {
+                self.probed_metadata_cache
+                    .insert(res_src_key, cached.clone());
+            }
+            if let Some(ref vid) = result.video_id {
+                let vid_key = format!("yt:{vid}");
+                self.probed_metadata_cache.insert(vid_key, cached);
             }
         }
+
+        self.index_ytdlp_stream_contexts(source_url, result, now);
+    }
+
+    fn index_ytdlp_stream_contexts(
+        &self,
+        source_url: &str,
+        result: &MediaFetchResult,
+        now: Instant,
+    ) {
         if self.stream_context_cache.len() >= MAX_YTDLP_CACHE_ENTRIES * 16 {
             self.stream_context_cache
                 .retain(|_, v| now.duration_since(v.cached_at) <= YTDLP_CACHE_TTL);
-        }
-
-        let cached = CachedProbe {
-            result: result.clone(),
-            cached_at: now,
-        };
-
-        let src_key = normalize_cache_key(source_url);
-        if !src_key.is_empty() {
-            self.probed_metadata_cache.insert(src_key, cached.clone());
-        }
-        let res_src_key = normalize_cache_key(&result.source_url);
-        if !res_src_key.is_empty() {
-            self.probed_metadata_cache
-                .insert(res_src_key, cached.clone());
-        }
-        if let Some(ref vid) = result.video_id {
-            let vid_key = format!("yt:{vid}");
-            self.probed_metadata_cache.insert(vid_key, cached);
         }
 
         let vid = result
@@ -725,53 +739,162 @@ impl MediaFetcher {
             return cached;
         }
 
-        // 3. Invoke YTDLnis embedded CPython + yt-dlp + QuickJS (`libqjs.so`) via JNI bridge
-        info!("Invoking embedded yt-dlp metadata extraction for '{canonical_url}'");
-        let url_for_jni = canonical_url.clone();
-        let jni_res = tokio::task::spawn_blocking(move || {
-            crate::fetch_ytdlp_info_json_from_native(&url_for_jni, "")
-        })
-        .await;
-
-        let raw_json = match jni_res {
-            Ok(Ok(json_str)) => json_str,
-            Ok(Err(err_msg)) => {
-                warn!("yt-dlp metadata extraction failed for '{canonical_url}': {err_msg}");
-                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
-                guard.finish(Err(err_msg.clone()));
-                return make_err_result(err_msg);
+        // 3. Rust-Orchestrated 3-Strategy YouTube Fetch Ladder (0 -> 1 -> 2):
+        //    - Strategy 0 (Fast Path ~2-4s): `android_vr,web_safari` + persistent cache + QuickJS.
+        //      Returns immediately if at least 1 adaptive video stream (or height >= 720) AND
+        //      at least 1 audio stream were extracted.
+        //    - Strategy 1 (Unconditional Fallback): Pure `yt-dlp` default clients (no player_client
+        //      override) + persistent cache + QuickJS. Runs whenever Strategy 0 fails for ANY reason
+        //      OR returns 0 adaptive video streams.
+        //    - Strategy 2 (Clean-Cache + WebView Cookies Recovery): Clears `ytdlp_cache`, attaches
+        //      WebView cookies, and runs default clients + QuickJS ONLY if both 0 and 1 failed or
+        //      produced 0 playable formats.
+        let vid_log = video_id.as_deref().unwrap_or("unknown");
+        async fn invoke_ytdlp_strategy(
+            canonical_url: &str,
+            vid_log: &str,
+            strategy: i32,
+        ) -> Result<String, String> {
+            let url_for_jni = canonical_url.to_string();
+            let proc_id = format!("yt_fetch_{vid_log}_s{strategy}");
+            match tokio::task::spawn_blocking(move || {
+                crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
             }
-            Err(join_err) => {
-                let msg = format!("yt-dlp worker task aborted: {join_err}");
-                warn!("{msg}");
-                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
-                guard.finish(Err(msg.clone()));
-                return make_err_result(msg);
-            }
-        };
+        }
 
-        match self.parse_and_cache_ytdlp_json(&canonical_url, &raw_json) {
-            Ok(mut parsed) => {
-                // Also store under caller's original page_url if it differed (e.g. shorts/youtu.be)
+        let mut best_result: Option<MediaFetchResult> = None;
+        let mut last_error: Option<String> = None;
+
+        // --- Strategy 0: Fast Path ---
+        info!("Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0)");
+        match invoke_ytdlp_strategy(&canonical_url, vid_log, 0).await {
+            Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
+            {
+                Ok(parsed) => {
+                    if has_rich_youtube_formats(&parsed) {
+                        let mut final_res = parsed;
+                        self.cache_ytdlp_result(&canonical_url, &final_res);
+                        if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
+                            self.cache_ytdlp_result(page_url, &final_res);
+                        }
+                        if self.active_fetch_gen.load(Ordering::Acquire) != expected_gen {
+                            info!("yt-dlp fetch for '{canonical_url}' finished after tab switch; cached for instant reuse");
+                        }
+                        if final_res.source_url.is_empty() {
+                            final_res.source_url = canonical_url;
+                        }
+                        guard.finish(Ok(final_res.clone()));
+                        return final_res;
+                    }
+                    last_error = Some(
+                        "Strategy 0 returned incomplete formats (no adaptive HD video + audio)"
+                            .to_string(),
+                    );
+                    best_result = Some(parsed);
+                }
+                Err(parse_err) => {
+                    warn!("Strategy 0 JSON parse failed for '{vid_log}': {parse_err}");
+                    last_error = Some(parse_err);
+                }
+            },
+            Err(err_msg) => {
+                warn!("Strategy 0 yt-dlp extraction failed for '{vid_log}': {err_msg}");
+                last_error = Some(err_msg);
+            }
+        }
+
+        // --- Strategy 1: Unconditional Fallback to yt-dlp Default Clients ---
+        info!(
+            "YouTube fast strategy 0 incomplete/failed for '{}'; escalating to strategy 1 (yt-dlp default clients)",
+            vid_log
+        );
+        match invoke_ytdlp_strategy(&canonical_url, vid_log, 1).await {
+            Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 1)
+            {
+                Ok(parsed) => {
+                    let should_replace = match best_result.as_ref() {
+                        None => true,
+                        Some(prev) => {
+                            (has_rich_youtube_formats(&parsed) && !has_rich_youtube_formats(prev))
+                                || youtube_total_format_count(&parsed)
+                                    > youtube_total_format_count(prev)
+                        }
+                    };
+                    if should_replace {
+                        best_result = Some(parsed);
+                    }
+                }
+                Err(parse_err) => {
+                    warn!("Strategy 1 JSON parse failed for '{vid_log}': {parse_err}");
+                    last_error = Some(parse_err);
+                }
+            },
+            Err(err_msg) => {
+                warn!("Strategy 1 yt-dlp extraction failed for '{vid_log}': {err_msg}");
+                last_error = Some(err_msg);
+            }
+        }
+
+        // --- Strategy 2: Clean-Cache + WebView Cookies Recovery (ONLY if 0 and 1 yielded 0 playable formats) ---
+        if best_result
+            .as_ref()
+            .map(youtube_total_format_count)
+            .unwrap_or(0)
+            == 0
+        {
+            warn!(
+                "YouTube strategy 1 failed for '{}'; escalating to strategy 2 (cache reset + cookies)",
+                vid_log
+            );
+            match invoke_ytdlp_strategy(&canonical_url, vid_log, 2).await {
+                Ok(raw_json) => {
+                    match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 2) {
+                        Ok(parsed) => {
+                            best_result = Some(parsed);
+                        }
+                        Err(parse_err) => {
+                            warn!("Strategy 2 JSON parse failed for '{vid_log}': {parse_err}");
+                            last_error = Some(parse_err);
+                        }
+                    }
+                }
+                Err(err_msg) => {
+                    warn!("Strategy 2 yt-dlp extraction failed for '{vid_log}': {err_msg}");
+                    last_error = Some(err_msg);
+                }
+            }
+        }
+
+        // --- Finalize Best-Effort Result & Strict Cache Hygiene ---
+        if let Some(mut final_res) = best_result {
+            let total_formats = youtube_total_format_count(&final_res);
+            if total_formats > 0 {
+                self.cache_ytdlp_result(&canonical_url, &final_res);
                 if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
-                    self.cache_ytdlp_result(page_url, &parsed);
+                    self.cache_ytdlp_result(page_url, &final_res);
                 }
                 if self.active_fetch_gen.load(Ordering::Acquire) != expected_gen {
                     info!("yt-dlp fetch for '{canonical_url}' finished after tab switch; cached for instant reuse");
                 }
-                if parsed.source_url.is_empty() {
-                    parsed.source_url = canonical_url;
+                if final_res.source_url.is_empty() {
+                    final_res.source_url = canonical_url;
                 }
-                guard.finish(Ok(parsed.clone()));
-                parsed
-            }
-            Err(parse_err) => {
-                warn!("Failed to parse yt-dlp info JSON for '{canonical_url}': {parse_err}");
-                self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
-                guard.finish(Err(parse_err.clone()));
-                make_err_result(parse_err)
+                guard.finish(Ok(final_res.clone()));
+                return final_res;
             }
         }
+
+        let err_msg = last_error
+            .unwrap_or_else(|| "YouTube extraction failed across all 3 strategies".to_string());
+        warn!("All 3 yt-dlp strategies failed for '{canonical_url}': {err_msg}");
+        self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
+        guard.finish(Err(err_msg.clone()));
+        make_err_result(err_msg)
     }
 
     async fn probe_generic_media_page(
@@ -1115,20 +1238,29 @@ impl MediaFetcher {
             return make_err("Malformed URL".to_string());
         }
 
-        // YouTube URLs -> 10-minute TTL cached YTDLnis yt-dlp extraction (ALL qualities 2160p..144p + Audio)
+        // YouTube URLs -> 10-minute TTL cached 3-strategy yt-dlp extraction (ALL qualities 2160p..144p + codecs + Audio)
         if is_youtube_url(trimmed) {
             let media = self.fetch_media_formats(trimmed, &[], settings).await;
             let mut formats: Vec<MediaStreamFormat> = Vec::new();
-            let mut seen_buckets: HashSet<(u32, bool)> = HashSet::new();
+            let mut seen_buckets: HashSet<(u32, bool, VideoCodecFamily)> = HashSet::new();
 
             let mut combined_video: Vec<MediaStreamFormat> = Vec::new();
             combined_video.extend(media.adaptive_video_streams.iter().cloned());
             combined_video.extend(media.progressive_streams.iter().cloned());
             combined_video.sort_by(|a, b| {
+                let a_fam = VideoCodecFamily::from_raw(
+                    a.codec.as_deref().unwrap_or(""),
+                    &a.container_ext,
+                );
+                let b_fam = VideoCodecFamily::from_raw(
+                    b.codec.as_deref().unwrap_or(""),
+                    &b.container_ext,
+                );
                 b.height
                     .unwrap_or(0)
                     .cmp(&a.height.unwrap_or(0))
                     .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+                    .then_with(|| b_fam.rank().cmp(&a_fam.rank()))
                     .then_with(|| u8::from(!b.is_hls).cmp(&u8::from(!a.is_hls)))
                     .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
             });
@@ -1136,7 +1268,11 @@ impl MediaFetcher {
             for v in combined_video {
                 let h = v.height.unwrap_or(0);
                 let high_fps = v.fps.unwrap_or(30) >= 48;
-                if h == 0 || seen_buckets.insert((h, high_fps)) {
+                let fam = VideoCodecFamily::from_raw(
+                    v.codec.as_deref().unwrap_or(""),
+                    &v.container_ext,
+                );
+                if h == 0 || seen_buckets.insert((h, high_fps, fam)) {
                     formats.push(v);
                 }
             }
@@ -1701,9 +1837,18 @@ struct RawYtDlpFormat {
 }
 
 /// Parses raw `yt-dlp --dump-single-json` output into our unified `MediaFetchResult`, returning
-/// ALL available YouTube resolutions (`2160p` down to `144p`) + Audio-Only (`Audio · M4A`,
-/// `Audio · Opus`), sorted descending with paired audio tracks and exact `yt-dlp` `http_headers`.
+/// ALL available YouTube resolutions (`2160p 4K` down to `144p`) grouped by `(tier_p, is_high_fps,
+/// codec_family)` (`H.264 MP4`, `VP9 WebM`, `AV1 MP4`) + Audio-Only (`Audio · M4A`, `Audio · Opus`),
+/// sorted descending with paired audio tracks and exact `yt-dlp` `http_headers`.
 pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFetchResult, String> {
+    parse_ytdlp_info_json_with_strategy(source_url, raw_json, -1)
+}
+
+pub fn parse_ytdlp_info_json_with_strategy(
+    source_url: &str,
+    raw_json: &str,
+    strategy: i32,
+) -> Result<MediaFetchResult, String> {
     let root: Value = serde_json::from_str(raw_json)
         .map_err(|e| format!("Invalid yt-dlp JSON payload: {e}"))?;
 
@@ -1861,16 +2006,24 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             .and_then(|v| v.as_u64())
             .filter(|&w| w > 0)
             .map(|w| w as u32);
-        let raw_height = entry.get("height").and_then(|v| v.as_u64());
-        // Skip tiny storyboard thumbnails (< 144p) when explicit height is present
-        if raw_height.is_some_and(|h| h > 0 && h < 144) {
-            continue;
+        let raw_height = entry
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .filter(|&h| h > 0)
+            .map(|h| h as u32);
+
+        // Accept ultrawide videos (`height >= 72 || width >= 128`) and vertical Shorts while
+        // discarding tiny non-video storyboard frames (`height < 72 && width < 128`).
+        if let Some(rh) = raw_height {
+            if rh < 72 && width.unwrap_or(0) < 128 {
+                continue;
+            }
         }
-        let height = raw_height
-            .filter(|&h| h >= 144)
-            .map(|h| h as u32)
+        let parsed_height = raw_height
             .or_else(|| parse_height_from_text(&resolution_str))
             .or_else(|| parse_height_from_text(&format_note));
+        let tier_height = resolve_youtube_standard_tier(width, parsed_height);
+
         let fps = entry
             .get("fps")
             .and_then(|v| v.as_f64())
@@ -1900,7 +2053,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             || format_note.contains("audio only")
             || (vcodec_explicit_none && acodec_present)
             || (!vcodec_present
-                && height.is_none()
+                && tier_height.is_none()
                 && (acodec_present
                     || matches!(
                         ext.as_str(),
@@ -1908,8 +2061,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
                     )
                     || abr_kbps > 0.0));
 
-        let has_video =
-            !is_audio_only_hint && !vcodec_explicit_none && height.is_some_and(|h| h >= 144);
+        let has_video = !is_audio_only_hint && !vcodec_explicit_none && tier_height.is_some();
         let has_audio = is_audio_only_hint
             || acodec_present
             || (has_video && is_hls && acodec_val.is_none() && vcodec_present);
@@ -1964,7 +2116,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             vcodec,
             acodec,
             width,
-            height,
+            height: tier_height,
             fps,
             tbr_kbps,
             abr_kbps,
@@ -2029,99 +2181,76 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         .or(best_webm_audio)
         .or_else(|| audio_only.iter().copied().max_by(|a, b| cmp_audio(a, b)));
 
-    // Group video candidates by `(height, is_high_fps)` where `is_high_fps = fps >= 48.0`
-    let mut video_buckets: HashMap<(u32, bool), Vec<&RawYtDlpFormat>> = HashMap::new();
+    // Group video candidates by `(tier_p, is_high_fps, codec_family)` (`H.264 MP4`, `VP9 WebM`,
+    // `AV1 MP4`) where `is_high_fps = fps >= 48.0`, preferring direct `https` over `m3u8_native`
+    // inside each bucket.
+    let mut video_buckets: HashMap<(u32, bool, VideoCodecFamily), Vec<&RawYtDlpFormat>> =
+        HashMap::new();
     for f in &raw_formats {
         if !f.has_video {
             continue;
         }
-        let h = f.height.unwrap_or(0);
-        if h < 144 {
+        let Some(tier_p) = f.height else {
             continue;
-        }
+        };
         let is_high_fps = f.fps.unwrap_or(30.0) >= 48.0;
-        video_buckets.entry((h, is_high_fps)).or_default().push(f);
+        let codec_family = VideoCodecFamily::from_raw(&f.vcodec, &f.ext);
+        video_buckets
+            .entry((tier_p, is_high_fps, codec_family))
+            .or_default()
+            .push(f);
     }
 
     let mut adaptive_video_streams: Vec<MediaStreamFormat> = Vec::new();
     let mut progressive_streams: Vec<MediaStreamFormat> = Vec::new();
 
-    for ((height, is_high_fps), candidates) in video_buckets {
-        // Within each `(height, is_high_fps)` bucket, rank candidates in strict priority:
-        // 1. Direct `https` MP4 adaptive (`avc1` > `av01` > `mp4`) + best `m4a` audio
-        // 2. Direct `https` WebM adaptive (`vp9`) + best `webm`/`opus` audio
-        // 3. Progressive `https` MP4 (if no better adaptive track exists for that height)
-        // 4. `m3u8_native` / HLS MP4 (paired with `m4a` if video-only, or standalone if muxed)
-        // 5. `m3u8_native` / HLS WebM fallback
-        let direct_adaptive_mp4 = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && !c.has_audio && is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_mp4_video_candidates(a, b));
-        let direct_adaptive_webm = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && !c.has_audio && !is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_webm_video_candidates(a, b));
-        let direct_progressive_mp4 = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && c.has_audio && is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_mp4_video_candidates(a, b));
-        let direct_progressive_other = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && c.has_audio && !is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_webm_video_candidates(a, b));
-        let hls_mp4 = candidates
-            .iter()
-            .copied()
-            .filter(|c| c.is_hls && is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_mp4_video_candidates(a, b));
-        let hls_webm = candidates
-            .iter()
-            .copied()
-            .filter(|c| c.is_hls && !is_mp4_compatible_video(c))
-            .max_by(|a, b| compare_webm_video_candidates(a, b));
+    for ((tier_p, is_high_fps, codec_family), candidates) in video_buckets {
+        let preferred_audio = match codec_family {
+            VideoCodecFamily::Vp9 => best_webm_audio.or(best_any_audio),
+            VideoCodecFamily::H264 | VideoCodecFamily::Av1 => best_m4a_audio.or(best_any_audio),
+        };
 
-        let (chosen, paired_audio, container_ext) = if let (Some(mp4), Some(m4a)) =
-            (direct_adaptive_mp4, best_m4a_audio)
+        let direct_adaptive = candidates
+            .iter()
+            .copied()
+            .filter(|c| !c.is_hls && !c.has_audio)
+            .max_by(|a, b| compare_video_bucket_candidates(a, b));
+        let direct_progressive = candidates
+            .iter()
+            .copied()
+            .filter(|c| !c.is_hls && c.has_audio)
+            .max_by(|a, b| compare_video_bucket_candidates(a, b));
+        let hls_candidate = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.is_hls)
+            .max_by(|a, b| compare_video_bucket_candidates(a, b));
+
+        let (chosen, paired_audio) = if let (Some(adapt), Some(audio)) =
+            (direct_adaptive, preferred_audio)
         {
-            (mp4, Some(m4a), "mp4")
-        } else if let (Some(webm), Some(audio)) =
-            (direct_adaptive_webm, best_webm_audio.or(best_any_audio))
-        {
-            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
-            (webm, Some(audio), ext)
-        } else if let Some(prog) = direct_progressive_mp4 {
-            (prog, None, "mp4")
-        } else if let Some(prog) = direct_progressive_other {
-            let ext = if prog.ext == "mp4" { "mp4" } else { "webm" };
-            (prog, None, ext)
-        } else if let Some(mp4) = direct_adaptive_mp4 {
-            (mp4, best_any_audio, "mp4")
-        } else if let Some(webm) = direct_adaptive_webm {
-            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
-            (webm, best_any_audio, ext)
-        } else if let Some(mp4) = hls_mp4 {
-            if mp4.has_audio {
-                (mp4, None, "mp4")
+            (adapt, Some(audio))
+        } else if let Some(prog) = direct_progressive {
+            (prog, None)
+        } else if let Some(adapt) = direct_adaptive {
+            (adapt, best_any_audio)
+        } else if let Some(hls) = hls_candidate {
+            if hls.has_audio {
+                (hls, None)
             } else {
-                (mp4, best_m4a_audio.or(best_any_audio), "mp4")
-            }
-        } else if let Some(webm) = hls_webm {
-            let ext = if webm.ext == "mp4" { "mp4" } else { "webm" };
-            if webm.has_audio {
-                (webm, None, ext)
-            } else {
-                (webm, best_webm_audio.or(best_any_audio), ext)
+                (hls, preferred_audio)
             }
         } else {
             continue;
         };
 
+        let container_ext = match codec_family {
+            VideoCodecFamily::Vp9 if chosen.ext != "mp4" => "webm",
+            VideoCodecFamily::Vp9 => "mp4",
+            VideoCodecFamily::H264 | VideoCodecFamily::Av1 => "mp4",
+        };
         let fps_u32 = chosen.fps.map(|f| f.round() as u32);
-        let quality_label = build_youtube_quality_label(height, is_high_fps, container_ext);
+        let quality_label = build_youtube_quality_label(tier_p, is_high_fps, codec_family);
         let paired_audio_bytes = paired_audio.map(|a| a.total_bytes).unwrap_or(0);
         let combined_bytes = chosen.total_bytes.saturating_add(paired_audio_bytes);
         let needs_mux = !chosen.has_audio && paired_audio.is_some();
@@ -2164,7 +2293,7 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
             },
             quality_label,
             width: chosen.width,
-            height: Some(height),
+            height: Some(tier_p),
             fps: fps_u32,
             bitrate_bps: (chosen.tbr_kbps * 1000.0) as u64,
             content_length_bytes: chosen.total_bytes,
@@ -2190,20 +2319,27 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         }
     }
 
-    adaptive_video_streams.sort_by(|a, b| {
-        b.height
-            .unwrap_or(0)
-            .cmp(&a.height.unwrap_or(0))
-            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
-            .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
-    });
-    progressive_streams.sort_by(|a, b| {
-        b.height
-            .unwrap_or(0)
-            .cmp(&a.height.unwrap_or(0))
-            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
-            .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
-    });
+    let sort_video_streams = |streams: &mut Vec<MediaStreamFormat>| {
+        streams.sort_by(|a, b| {
+            let a_fam = VideoCodecFamily::from_raw(
+                a.codec.as_deref().unwrap_or(""),
+                &a.container_ext,
+            );
+            let b_fam = VideoCodecFamily::from_raw(
+                b.codec.as_deref().unwrap_or(""),
+                &b.container_ext,
+            );
+            b.height
+                .unwrap_or(0)
+                .cmp(&a.height.unwrap_or(0))
+                .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+                .then_with(|| b_fam.rank().cmp(&a_fam.rank()))
+                .then_with(|| u8::from(!b.is_hls).cmp(&u8::from(!a.is_hls)))
+                .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+        });
+    };
+    sort_video_streams(&mut adaptive_video_streams);
+    sort_video_streams(&mut progressive_streams);
 
     // Audio-Only formats (`Audio · M4A`, `Audio · Opus`) appended at the end
     let mut adaptive_audio_streams: Vec<MediaStreamFormat> = Vec::new();
@@ -2242,15 +2378,24 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         return Err("No downloadable formats returned by yt-dlp".to_string());
     }
 
-    // Top-level default badge extension & total_bytes: prefer recommended 1080p if available,
-    // else highest available video format, else audio fallback.
+    // Top-level default badge extension & total_bytes: prefer recommended 1080p H.264 MP4 if
+    // available, else highest available video format, else audio fallback.
     let preferred_1080p = adaptive_video_streams
         .iter()
         .chain(progressive_streams.iter())
         .filter(|f| f.height == Some(1080))
         .max_by(|a, b| {
+            let a_fam = VideoCodecFamily::from_raw(
+                a.codec.as_deref().unwrap_or(""),
+                &a.container_ext,
+            );
+            let b_fam = VideoCodecFamily::from_raw(
+                b.codec.as_deref().unwrap_or(""),
+                &b.container_ext,
+            );
             u8::from(!a.is_hls)
                 .cmp(&u8::from(!b.is_hls))
+                .then_with(|| a_fam.rank().cmp(&b_fam.rank()))
                 .then_with(|| a.fps.unwrap_or(0).cmp(&b.fps.unwrap_or(0)))
                 .then_with(|| a.bitrate_bps.cmp(&b.bitrate_bps))
         });
@@ -2260,10 +2405,19 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
                 .iter()
                 .chain(progressive_streams.iter())
                 .max_by(|a, b| {
+                    let a_fam = VideoCodecFamily::from_raw(
+                        a.codec.as_deref().unwrap_or(""),
+                        &a.container_ext,
+                    );
+                    let b_fam = VideoCodecFamily::from_raw(
+                        b.codec.as_deref().unwrap_or(""),
+                        &b.container_ext,
+                    );
                     a.height
                         .unwrap_or(0)
                         .cmp(&b.height.unwrap_or(0))
                         .then_with(|| a.fps.unwrap_or(0).cmp(&b.fps.unwrap_or(0)))
+                        .then_with(|| a_fam.rank().cmp(&b_fam.rank()))
                         .then_with(|| u8::from(!a.is_hls).cmp(&u8::from(!b.is_hls)))
                         .then_with(|| a.bitrate_bps.cmp(&b.bitrate_bps))
                 })
@@ -2288,10 +2442,19 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         .chain(progressive_streams.iter())
         .collect();
     summary_video.sort_by(|a, b| {
+        let a_fam = VideoCodecFamily::from_raw(
+            a.codec.as_deref().unwrap_or(""),
+            &a.container_ext,
+        );
+        let b_fam = VideoCodecFamily::from_raw(
+            b.codec.as_deref().unwrap_or(""),
+            &b.container_ext,
+        );
         b.height
             .unwrap_or(0)
             .cmp(&a.height.unwrap_or(0))
             .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| b_fam.rank().cmp(&a_fam.rank()))
             .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
     });
     let mut summary_labels: Vec<&str> = Vec::with_capacity(
@@ -2304,8 +2467,9 @@ pub fn parse_ytdlp_info_json(source_url: &str, raw_json: &str) -> Result<MediaFe
         summary_labels.push(f.quality_label.as_str());
     }
     info!(
-        "Parsed yt-dlp YouTube formats (vid={}, raw={}, ui_count={}, labels=[{}])",
+        "Parsed yt-dlp YouTube formats (vid={}, strategy={}, raw={}, ui_count={}, labels=[{}])",
         video_id.as_deref().unwrap_or("unknown"),
+        strategy,
         raw_formats.len(),
         summary_labels.len(),
         summary_labels.join(", ")
@@ -2501,67 +2665,116 @@ fn build_audio_only_format(
     }
 }
 
-fn is_mp4_compatible_video(f: &RawYtDlpFormat) -> bool {
-    let vc = f.vcodec.to_ascii_lowercase();
-    f.ext == "mp4" || vc.starts_with("avc") || vc.starts_with("h264") || vc.starts_with("av01")
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VideoCodecFamily {
+    H264,
+    Vp9,
+    Av1,
 }
 
-fn mp4_codec_preference(vcodec: &str) -> u8 {
-    let vc = vcodec.to_ascii_lowercase();
-    if vc.starts_with("avc1") || vc.starts_with("h264") {
-        3
-    } else if vc.starts_with("av01") {
-        2
-    } else if vc.starts_with("vp9") || vc.starts_with("vp09") {
-        1
-    } else {
-        0
+impl VideoCodecFamily {
+    fn from_raw(vcodec: &str, ext: &str) -> Self {
+        let vc = vcodec.to_ascii_lowercase();
+        if vc.starts_with("avc") || vc.starts_with("h264") {
+            Self::H264
+        } else if vc.starts_with("av01") || vc.starts_with("av1") {
+            Self::Av1
+        } else if vc.starts_with("vp9") || vc.starts_with("vp09") || vc.starts_with("vp8") {
+            Self::Vp9
+        } else if ext.eq_ignore_ascii_case("webm") {
+            Self::Vp9
+        } else {
+            Self::H264
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::H264 => 3,
+            Self::Vp9 => 2,
+            Self::Av1 => 1,
+        }
+    }
+
+    fn label_suffix(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264 MP4",
+            Self::Vp9 => "VP9 WebM",
+            Self::Av1 => "AV1 MP4",
+        }
     }
 }
 
-fn webm_codec_preference(vcodec: &str) -> u8 {
-    let vc = vcodec.to_ascii_lowercase();
-    if vc.starts_with("vp9") || vc.starts_with("vp09") {
-        3
-    } else if vc.starts_with("av01") {
-        2
-    } else {
-        1
+fn youtube_total_format_count(res: &MediaFetchResult) -> usize {
+    res.adaptive_video_streams.len()
+        + res.progressive_streams.len()
+        + res.adaptive_audio_streams.len()
+}
+
+fn has_rich_youtube_formats(res: &MediaFetchResult) -> bool {
+    let has_hd_or_adaptive = !res.adaptive_video_streams.is_empty()
+        || res
+            .progressive_streams
+            .iter()
+            .any(|f| f.height.unwrap_or(0) >= 720);
+    has_hd_or_adaptive && !res.adaptive_audio_streams.is_empty()
+}
+
+/// Maps `(width, height)` — including 21:9 ultrawide (`height >= 72 || width >= 128`) and 9:16
+/// vertical Shorts — to the canonical YouTube resolution tier (`4320p`..`144p`).
+fn resolve_youtube_standard_tier(width: Option<u32>, height: Option<u32>) -> Option<u32> {
+    let w = width.unwrap_or(0);
+    let h = height.unwrap_or(0);
+    if h < 72 && w < 128 {
+        return None;
     }
-}
-
-fn compare_mp4_video_candidates(a: &RawYtDlpFormat, b: &RawYtDlpFormat) -> std::cmp::Ordering {
-    (!a.is_hls)
-        .cmp(&(!b.is_hls))
-        .then_with(|| (a.ext == "mp4").cmp(&(b.ext == "mp4")))
-        .then_with(|| mp4_codec_preference(&a.vcodec).cmp(&mp4_codec_preference(&b.vcodec)))
-        .then_with(|| a.has_audio.cmp(&b.has_audio))
-        .then_with(|| a.tbr_kbps.total_cmp(&b.tbr_kbps))
-        .then_with(|| a.total_bytes.cmp(&b.total_bytes))
-}
-
-fn compare_webm_video_candidates(a: &RawYtDlpFormat, b: &RawYtDlpFormat) -> std::cmp::Ordering {
-    (!a.is_hls)
-        .cmp(&(!b.is_hls))
-        .then_with(|| webm_codec_preference(&a.vcodec).cmp(&webm_codec_preference(&b.vcodec)))
-        .then_with(|| a.tbr_kbps.total_cmp(&b.tbr_kbps))
-        .then_with(|| a.total_bytes.cmp(&b.total_bytes))
-}
-
-fn build_youtube_quality_label(height: u32, is_high_fps: bool, container_ext: &str) -> String {
-    let ext_tag = if container_ext.eq_ignore_ascii_case("webm") {
-        "WebM"
+    let short_side = if w > 0 && h > 0 { w.min(h) } else { h };
+    let long_side = w.max(h);
+    let tier = if short_side >= 4000 || long_side >= 7200 {
+        4320
+    } else if short_side >= 2000 || long_side >= 3600 {
+        2160
+    } else if short_side >= 1350 || long_side >= 2400 {
+        1440
+    } else if short_side >= 950 || long_side >= 1800 {
+        1080
+    } else if short_side >= 650 || long_side >= 1200 {
+        720
+    } else if short_side >= 420 || long_side >= 800 {
+        480
+    } else if short_side >= 300 || long_side >= 600 {
+        360
+    } else if short_side >= 200 || long_side >= 400 {
+        240
     } else {
-        "MP4"
+        144
     };
+    Some(tier)
+}
+
+fn compare_video_bucket_candidates(a: &RawYtDlpFormat, b: &RawYtDlpFormat) -> std::cmp::Ordering {
+    (!a.is_hls)
+        .cmp(&(!b.is_hls))
+        .then_with(|| a.tbr_kbps.total_cmp(&b.tbr_kbps))
+        .then_with(|| a.total_bytes.cmp(&b.total_bytes))
+}
+
+fn build_youtube_quality_label(
+    tier_p: u32,
+    is_high_fps: bool,
+    codec_family: VideoCodecFamily,
+) -> String {
     let fps_suffix = if is_high_fps { "60" } else { "" };
-    let tier = match height {
+    let tier = match tier_p {
         h if h >= 4320 => " 8K",
         h if h >= 2160 => " 4K",
         h if h >= 1440 => " 2K",
         _ => "",
     };
-    format!("{height}p{fps_suffix}{tier} · {ext_tag}")
+    format!(
+        "{tier_p}p{fps_suffix}{tier} · {}",
+        codec_family.label_suffix()
+    )
 }
 
 fn bytes_to_mb(bytes: u64) -> f64 {

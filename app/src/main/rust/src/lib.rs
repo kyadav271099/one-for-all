@@ -70,10 +70,15 @@ static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 static STATE_VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// Calls `NativeRustBridge.fetchYtDlpInfoJsonFromNative(url, cookiesPath)` using RAII thread
-/// attach, `with_local_frame`, and pending-exception clearing to fetch full `yt-dlp --dump-single-json`
-/// output from the embedded CPython + `yt-dlp` + QuickJS (`libqjs.so`) engine.
-pub fn fetch_ytdlp_info_json_from_native(url: &str, cookies_path: &str) -> Result<String, String> {
+/// Calls `NativeRustBridge.fetchYtDlpInfoJsonFromNative(url, processId, strategy)` using RAII
+/// thread attach, `with_local_frame(16, ...)`, and pending-exception clearing to execute a single
+/// Rust-selected `yt-dlp --dump-single-json` strategy (`0` = fast `android_vr,web_safari`,
+/// `1` = `yt-dlp` default clients, `2` = clean cache + WebView cookies + default clients).
+pub fn fetch_ytdlp_info_json_from_native(
+    url: &str,
+    process_id: &str,
+    strategy: i32,
+) -> Result<String, String> {
     let Some(vm) = JAVA_VM.get() else {
         return Err("JavaVM unavailable".to_string());
     };
@@ -88,16 +93,22 @@ pub fn fetch_ytdlp_info_json_from_native(url: &str, cookies_path: &str) -> Resul
         let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
         let bridge_class = JClass::from(local_obj);
         let j_url = env.new_string(url)?;
-        let j_cookies = env.new_string(cookies_path)?;
+        let j_proc_id = env.new_string(process_id)?;
         let call_res = env.call_static_method(
             &bridge_class,
             "fetchYtDlpInfoJsonFromNative",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[JValue::Object(&j_url), JValue::Object(&j_cookies)],
+            "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+            &[
+                JValue::Object(&j_url),
+                JValue::Object(&j_proc_id),
+                JValue::Int(strategy as jint),
+            ],
         );
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
-            return Ok(Err("Java exception in fetchYtDlpInfoJsonFromNative".to_string()));
+            return Ok(Err(
+                "Java exception in fetchYtDlpInfoJsonFromNative".to_string(),
+            ));
         }
         let val = match call_res {
             Ok(v) => v,

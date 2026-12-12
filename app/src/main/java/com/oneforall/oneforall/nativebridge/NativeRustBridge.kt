@@ -448,16 +448,19 @@ object NativeRustBridge {
   // --- Native Rust -> Kotlin JNI Callbacks (Embedded yt-dlp + QuickJS Process Glue) ---
 
   /**
-   * Native -> Kotlin JNI callback invoked by Rust on a YouTube metadata cache miss.
-   * Delegates to [YtDlpEngineBridge.fetchInfoJson] (`--dump-single-json --js-runtimes quickjs`)
-   * and returns the raw stdout JSON directly to Rust for parsing and 10-minute TTL caching.
+   * Native -> Kotlin JNI callback invoked by Rust for each step of the Rust-orchestrated
+   * 3-strategy YouTube fetch ladder (`0` = fast `android_vr,web_safari`, `1` = `yt-dlp` default
+   * clients, `2` = clean cache + WebView cookies + default clients).
+   *
+   * Matches exact JNI signature `(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;`.
    */
   @Keep
   @JvmStatic
-  fun fetchYtDlpInfoJsonFromNative(url: String, cookiesPath: String): String {
+  fun fetchYtDlpInfoJsonFromNative(url: String, processId: String, strategy: Int): String {
     return YtDlpEngineBridge.fetchInfoJson(
       url = url,
-      cookiesPathOverride = cookiesPath.trim().takeIf { it.isNotEmpty() },
+      processId = processId.trim().ifEmpty { "yt_fetch" },
+      strategy = strategy,
     )
   }
 

@@ -31,7 +31,9 @@ import kotlinx.coroutines.launch
  *   [Dispatchers.IO] at background priority (or lazily on first YouTube fetch).
  */
 class OneForAllApp : Application() {
-  val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  val appScope: CoroutineScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  }
 
   private val rustInitStarted = AtomicBoolean(false)
   private val ytDlpWarmupStarted = AtomicBoolean(false)

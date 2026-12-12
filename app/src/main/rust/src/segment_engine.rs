@@ -65,17 +65,20 @@ const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 /// - NEVER use un-ranged plain GET when `clen`/`total_bytes > 0` (YouTube throttles un-ranged
 ///   plain GET to ~2x playback speed).
 /// - ALWAYS fetch explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks strictly under YouTube's
-///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), 8 MiB for video/* (`conns=3`
-///   parallel on video >= 16 MiB with instant zero-loss graceful downgrade to `conns=1` on 403).
+///   10 MiB throttle boundary: 2 MiB for audio/* (`conns=1`), dynamic 1–4 MiB chunks for video/*
+///   (`conns=16` parallel HTTP/1.1 sockets with 15ms launch stagger and instant zero-loss graceful
+///   downgrade to `conns=1` on 403).
 /// - If direct Rust HTTP encounters HTTP 403/410 or the stream is HLS/SABR, seamlessly fall back
 ///   to embedded `yt-dlp` (`run_ytdlp_track_download_from_native`) writing to exact staging path.
 /// - Non-YouTube HTTP/HTTPS downloads keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
 const GVS_PROBE_RANGE_END: u64 = 65_535;
 const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
 const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
-const YT_VIDEO_CHUNK_BYTES: u64 = 8_388_608; // 8 MiB for video/* (strictly under 10 MiB GVS throttle)
-const YT_VIDEO_PARALLEL_CONNS: u8 = 3;
-const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 1_048_576; // 1 MiB dynamic GVS range floor
+const YT_VIDEO_CHUNK_MAX_BYTES: u64 = 4_194_304; // 4 MiB dynamic GVS range ceiling
+const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
+const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const YT_VIDEO_WORKER_STAGGER_MS: u64 = 15; // 15ms stagger (Worker 0 @ 0ms, all 16 active in 225ms)
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
 /// Tor `.onion` hidden services support full 16 parallel HTTP/1.1 sockets over Orbot `socks5h://`
 /// whenever `supports_range == true` and `total_bytes >= MIN_PARALLEL_RANGE_BYTES` (256 KiB).
@@ -142,8 +145,18 @@ fn is_transient_tor_error(err: &EngineError) -> bool {
         || msg.contains("error sending request")
 }
 
-/// Returns `true` when `url` is a YouTube video stream eligible for safe 3-way parallel 8 MiB
-/// `&range=` acceleration (with instant zero-loss downgrade to `conns = 1` on any HTTP 403).
+/// Selects a dynamic 1–4 MiB GVS `&range=` chunk size aligned to 256 KiB boundaries so YouTube
+/// video files >= 2 MiB saturate up to 16 parallel HTTP/1.1 connections cleanly while remaining
+/// well below YouTube's 10 MiB throttle threshold.
+fn compute_yt_video_chunk_bytes(total_bytes: u64) -> u64 {
+    let target = total_bytes / u64::from(YT_VIDEO_PARALLEL_CONNS);
+    let clamped = target.clamp(YT_VIDEO_CHUNK_MIN_BYTES, YT_VIDEO_CHUNK_MAX_BYTES);
+    let align = 262_144u64; // 256 KiB
+    clamped.div_ceil(align) * align
+}
+
+/// Returns `true` when `url` is a YouTube video stream eligible for 16-way parallel dynamic
+/// 1–4 MiB `&range=` acceleration (with instant zero-loss downgrade to `conns = 1` on HTTP 403).
 pub fn is_parallel_youtube_video_gvs_url(url: &str) -> bool {
     is_googlevideo_url(url) && !is_youtube_audio_stream_url(url)
 }
@@ -156,7 +169,7 @@ fn truncate_staging_file(path: &str) {
 
 /// Connection cap for YouTube `googlevideo.com` URLs:
 /// - `audio/*`: strictly `conns = 1`
-/// - `video/*`: `conns = 3` (parallel 8 MiB `&range=` with instant 403 downgrade to 1)
+/// - `video/*`: up to `conns = 16` (parallel 1–4 MiB `&range=` with 15ms stagger and 403 downgrade)
 pub fn gvs_connection_cap(url: &str) -> u8 {
     if is_youtube_audio_stream_url(url) {
         YT_AUDIO_MAX_CONNECTIONS
@@ -180,7 +193,7 @@ enum GvsAttemptOutcome {
 enum ParallelGvsOutcome {
     Done,
     Cancelled,
-    DowngradeToSequential(Vec<bool>),
+    DowngradeToSequential(Vec<bool>, u64),
     FallbackToYtDlp,
 }
 
@@ -2338,10 +2351,13 @@ impl SegmentEngine {
             }
 
             let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
+            let video_chunk_bytes = compute_yt_video_chunk_bytes(known_clen);
             let effective_conns = if is_parallel_youtube_video_gvs_url(&active_url)
                 && known_clen >= YT_VIDEO_PARALLEL_MIN_BYTES
             {
-                YT_VIDEO_PARALLEL_CONNS
+                initial_task
+                    .max_connections
+                    .clamp(1, YT_VIDEO_PARALLEL_CONNS)
             } else {
                 1u8
             };
@@ -2351,7 +2367,7 @@ impl SegmentEngine {
                 known_clen,
                 is_audio_gvs,
                 effective_conns,
-                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { YT_VIDEO_CHUNK_BYTES }
+                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { video_chunk_bytes }
             );
             gvs_needs_immediate_ladder = true;
             gvs_plain_get_already_failed = true;
@@ -3443,11 +3459,12 @@ impl SegmentEngine {
                 ParallelGvsOutcome::Done => return Ok(GvsAttemptOutcome::Done),
                 ParallelGvsOutcome::Cancelled => return Ok(GvsAttemptOutcome::Cancelled),
                 ParallelGvsOutcome::FallbackToYtDlp => return Ok(GvsAttemptOutcome::Forbidden403),
-                ParallelGvsOutcome::DowngradeToSequential(completed_chunks) => {
+                ParallelGvsOutcome::DowngradeToSequential(completed_chunks, parallel_chunk_size) => {
                     let done_cnt = completed_chunks.iter().filter(|&&b| b).count();
                     warn!(
-                        "Task {} YouTube parallel conns=3 hit HTTP 403; gracefully downgrading to conns=1 sequential 8 MiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
+                        "Task {} YouTube parallel GVS hit HTTP 403; gracefully downgrading to conns=1 sequential {} KiB ranged loop ({}/{} chunks preserved, zero bytes lost)",
                         state.task.read().id,
+                        parallel_chunk_size / 1024,
                         done_cnt,
                         completed_chunks.len()
                     );
@@ -3462,7 +3479,7 @@ impl SegmentEngine {
                             contiguous_offset,
                             settings,
                             cancel_rx,
-                            Some(&completed_chunks),
+                            Some((&completed_chunks, parallel_chunk_size)),
                         )
                         .await;
                 }
@@ -3497,7 +3514,7 @@ impl SegmentEngine {
         settings: &AppSettings,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<ParallelGvsOutcome, EngineError> {
-        let chunk_size = YT_VIDEO_CHUNK_BYTES; // 8 MiB
+        let chunk_size = compute_yt_video_chunk_bytes(total_bytes);
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         if num_chunks == 0 {
             return Ok(ParallelGvsOutcome::Done);
@@ -3518,7 +3535,12 @@ impl SegmentEngine {
             *flag = true;
         }
 
-        let worker_count = (YT_VIDEO_PARALLEL_CONNS as usize)
+        let configured_conns = state
+            .task
+            .read()
+            .max_connections
+            .clamp(1, YT_VIDEO_PARALLEL_CONNS) as usize;
+        let worker_count = configured_conns
             .min(num_chunks - precompleted_count)
             .max(1);
         let worker_slots: Vec<Arc<WorkerSlot>> = (0..worker_count)
@@ -3544,11 +3566,13 @@ impl SegmentEngine {
         crate::bump_state_version();
 
         info!(
-            "Task {} starting YouTube parallel ranged download (conns={}, chunks={}/{}, chunk=8MiB, total={})",
+            "Task {} starting YouTube parallel HTTP/1.1 ranged download (conns={}, chunks={}/{}, chunk={}KiB, stagger={}ms, total={})",
             state.task.read().id,
             worker_count,
             precompleted_count,
             num_chunks,
+            chunk_size / 1024,
+            YT_VIDEO_WORKER_STAGGER_MS,
             total_bytes
         );
 
@@ -3576,7 +3600,7 @@ impl SegmentEngine {
         });
 
         let mut handles = Vec::with_capacity(worker_count);
-        for slot in worker_slots.iter() {
+        for (worker_idx, slot) in worker_slots.iter().enumerate() {
             let w_client = client.clone();
             let w_base_url = base_url.clone();
             let w_headers =
@@ -3593,8 +3617,18 @@ impl SegmentEngine {
             let w_phase_tx = phase_cancel_tx.clone();
             let mut w_cancel = phase_cancel_rx.clone();
             let mut w_net_rx = self.network.subscribe_network_changes();
+            let stagger_ms = (worker_idx as u64).saturating_mul(YT_VIDEO_WORKER_STAGGER_MS);
 
             handles.push(tokio::spawn(async move {
+                if stagger_ms > 0 {
+                    tokio::select! {
+                        _ = w_cancel.changed() => {
+                            w_slot.set_status(SegmentStatus::Idle);
+                            return Ok::<(), EngineError>(());
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+                    }
+                }
                 let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
                 loop {
                     if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
@@ -3887,7 +3921,10 @@ impl SegmentEngine {
         }
 
         if hit_403.load(Ordering::Acquire) {
-            return Ok(ParallelGvsOutcome::DowngradeToSequential(completed_snapshot));
+            return Ok(ParallelGvsOutcome::DowngradeToSequential(
+                completed_snapshot,
+                chunk_size,
+            ));
         }
 
         if let Some(err) = worker_err {
@@ -3900,7 +3937,10 @@ impl SegmentEngine {
             return Ok(ParallelGvsOutcome::Done);
         }
 
-        Ok(ParallelGvsOutcome::DowngradeToSequential(completed_snapshot))
+        Ok(ParallelGvsOutcome::DowngradeToSequential(
+            completed_snapshot,
+            chunk_size,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3915,7 +3955,7 @@ impl SegmentEngine {
         contiguous_offset: &mut u64,
         settings: &AppSettings,
         cancel_rx: &watch::Receiver<bool>,
-        precompleted_chunks: Option<&[bool]>,
+        precompleted_chunks: Option<(&[bool], u64)>,
     ) -> Result<GvsAttemptOutcome, EngineError> {
         if self.is_task_cancelled_or_terminal(state, cancel_rx) {
             return Ok(GvsAttemptOutcome::Cancelled);
@@ -3927,20 +3967,22 @@ impl SegmentEngine {
         let base_url = strip_gvs_transient_params(active_url);
         let is_audio_stream = is_youtube_audio_stream_url(&base_url);
         let url_has_spc = base_url.contains("spc=");
-        let chunk_size = if is_audio_stream {
+        let chunk_size = if let Some((_, prev_chunk_size)) = precompleted_chunks {
+            prev_chunk_size.max(YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES)
+        } else if is_audio_stream {
             if url_has_spc {
                 YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES
             } else {
                 YT_AUDIO_CHUNK_BYTES
             }
         } else {
-            YT_VIDEO_CHUNK_BYTES
+            compute_yt_video_chunk_bytes(total_bytes)
         };
         let mut active_sub_chunk_bytes = chunk_size;
 
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         let mut completed_map: Vec<bool> = match precompleted_chunks {
-            Some(existing) if existing.len() == num_chunks => existing.to_vec(),
+            Some((existing, _)) if existing.len() == num_chunks => existing.to_vec(),
             _ => {
                 let mut m = vec![false; num_chunks];
                 let full_done = ((*contiguous_offset).min(total_bytes) / chunk_size) as usize;
@@ -4591,12 +4633,12 @@ impl SegmentEngine {
                             slot.set_status(SegmentStatus::Connecting);
                         }
 
-                        // Cap every YouTube GVS slice to 1 MiB (audio) / 4 MiB (video)
+                        // Cap every YouTube GVS slice to 2 MiB (audio) / 4 MiB (video)
                         let req_chunk_end = if is_gvs && supports_range && req_end != u64::MAX {
                             let yt_chunk = if is_youtube_audio_stream_url(&active_url) {
                                 YT_AUDIO_CHUNK_BYTES
                             } else {
-                                YT_VIDEO_CHUNK_BYTES
+                                YT_VIDEO_CHUNK_MAX_BYTES
                             };
                             req_end.min(
                                 req_start
