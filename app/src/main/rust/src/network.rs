@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -514,6 +514,34 @@ impl NetworkManager {
 
     pub fn is_quic_available(&self) -> bool {
         self.quic_enabled.load(Ordering::Acquire) && self.quic_endpoint.read().is_some()
+    }
+
+    /// Checks whether the configured Orbot SOCKS5 listener (`host:port`, default `127.0.0.1:9050`)
+    /// is actively accepting TCP connections within 150ms.
+    pub fn is_orbot_reachable(&self) -> bool {
+        let (host, port) = {
+            let state = self.orbot_state.read();
+            (state.host.clone(), state.port)
+        };
+        let clean_host = host.trim();
+        if clean_host.is_empty() || port == 0 {
+            return false;
+        }
+        let Ok(addrs) = (clean_host, port).to_socket_addrs() else {
+            return false;
+        };
+        let timeout = Duration::from_millis(150);
+        for addr in addrs {
+            if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Direct pooled clearnet HTTP/2 + HTTP/3 client bypassing Tor SOCKS5h.
+    pub fn clearnet_client(&self) -> Client {
+        self.direct_client.read().clone()
     }
 
     /// Shared warm clearnet probe client (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`).

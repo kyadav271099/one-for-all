@@ -459,24 +459,41 @@ impl AdblockManager {
 
         let _ = std::fs::create_dir_all(&self.cache_dir);
 
+        let orbot_reachable = network.is_orbot_enabled() && network.is_orbot_reachable();
         let fetch_futs = DEFAULT_FILTER_LIST_URLS.iter().map(|&(id, url)| {
             let cache_dir = self.cache_dir.clone();
             let settings_clone = settings.clone();
             async move {
-                let client = match network.client_for_url(url) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        warn!("Skipping filter list {id}: {err}");
-                        return false;
+                let is_onion = crate::network::is_onion_url(url);
+                let primary_client = if !is_onion && !orbot_reachable {
+                    network.clearnet_client()
+                } else {
+                    match network.client_for_url(url) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            warn!("Skipping filter list {id}: {err}");
+                            return false;
+                        }
                     }
                 };
                 let headers =
                     network.build_request_headers(url, &settings_clone, &Default::default(), None);
-                let resp_res = tokio::time::timeout(
+
+                let mut resp_res = tokio::time::timeout(
                     Duration::from_secs(FILTER_FETCH_TIMEOUT_SECS),
-                    client.get(url).headers(headers).send(),
+                    primary_client.get(url).headers(headers.clone()).send(),
                 )
                 .await;
+
+                // If Tor proxy transport failed on a public clearnet filter list URL, fall back to direct clearnet
+                if !is_onion && orbot_reachable && !matches!(resp_res, Ok(Ok(ref r)) if r.status().is_success()) {
+                    let clearnet = network.clearnet_client();
+                    resp_res = tokio::time::timeout(
+                        Duration::from_secs(FILTER_FETCH_TIMEOUT_SECS),
+                        clearnet.get(url).headers(headers).send(),
+                    )
+                    .await;
+                }
 
                 match resp_res {
                     Ok(Ok(resp)) if resp.status().is_success() => {

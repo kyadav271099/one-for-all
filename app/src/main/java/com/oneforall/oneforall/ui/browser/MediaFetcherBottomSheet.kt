@@ -81,8 +81,38 @@ fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): Str
   }
 }
 
-private fun formatIdentityKey(format: MediaStreamFormatDto): String =
-  "${format.videoFormatId.orEmpty()}_${format.audioFormatId.orEmpty()}_${format.itag}_${format.protocol}_${format.qualityLabel}_${format.container}_${format.codec.orEmpty()}_${format.url.hashCode()}"
+private fun formatSelectionKey(format: MediaStreamFormatDto): String =
+  "${format.videoFormatId.orEmpty()}|${format.audioFormatId.orEmpty()}|${format.itag}|${format.qualityLabel}|${format.container}|${format.codec.orEmpty()}"
+
+private fun findBestMatchingFormat(
+  allFormats: List<MediaStreamFormatDto>,
+  previousKey: String?,
+): MediaStreamFormatDto? {
+  if (allFormats.isEmpty()) return null
+  if (previousKey.isNullOrBlank()) return allFormats.firstOrNull()
+  allFormats.firstOrNull { formatSelectionKey(it) == previousKey }?.let { return it }
+  val parts = previousKey.split('|')
+  val prevVideoId = parts.getOrNull(0).orEmpty()
+  val prevAudioId = parts.getOrNull(1).orEmpty()
+  val prevItag = parts.getOrNull(2)?.toIntOrNull() ?: 0
+  val prevLabel = parts.getOrNull(3).orEmpty()
+  val prevContainer = parts.getOrNull(4).orEmpty()
+  if (prevItag > 0) {
+    allFormats.firstOrNull { it.itag == prevItag }?.let { return it }
+  }
+  if (prevVideoId.isNotEmpty() || prevAudioId.isNotEmpty()) {
+    allFormats.firstOrNull {
+      it.videoFormatId.orEmpty() == prevVideoId && it.audioFormatId.orEmpty() == prevAudioId
+    }?.let { return it }
+  }
+  if (prevLabel.isNotEmpty()) {
+    allFormats.firstOrNull {
+      it.qualityLabel == prevLabel && it.container == prevContainer
+    }?.let { return it }
+    allFormats.firstOrNull { it.qualityLabel == prevLabel }?.let { return it }
+  }
+  return allFormats.firstOrNull()
+}
 
 /**
  * Material 3 Expressive bottom sheet displaying ALL resolved Video qualities (2160p down to 144p)
@@ -115,7 +145,7 @@ fun MediaFetcherBottomSheet(
       if (mediaResult == null) emptyList()
       else {
         (mediaResult.adaptiveVideoStreams + mediaResult.progressiveStreams)
-          .distinctBy { formatIdentityKey(it) }
+          .distinctBy { formatSelectionKey(it) }
           .sortedWith(
             compareByDescending<MediaStreamFormatDto> { it.height ?: 0 }
               .thenByDescending { it.fps ?: 0 }
@@ -127,35 +157,40 @@ fun MediaFetcherBottomSheet(
   val audioFormats =
     remember(mediaResult) {
       mediaResult?.adaptiveAudioStreams
-        ?.distinctBy { formatIdentityKey(it) }
+        ?.distinctBy { formatSelectionKey(it) }
         ?.sortedByDescending { it.bitrateBps }
         .orEmpty()
     }
 
   val allFormats = remember(videoFormats, audioFormats) { videoFormats + audioFormats }
   val mediaTitle = mediaResult?.title?.takeIf { it.isNotBlank() } ?: "media"
+  val sheetIdentityKey =
+    mediaResult?.videoId?.trim()?.takeIf { it.isNotEmpty() }
+      ?: mediaResult?.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
+      ?: mediaTitle
 
-  var selectedFormatKey by remember(mediaResult?.videoId, mediaTitle) {
-    mutableStateOf(allFormats.firstOrNull()?.let(::formatIdentityKey))
+  var selectedFormatKey by remember(sheetIdentityKey) {
+    mutableStateOf(allFormats.firstOrNull()?.let(::formatSelectionKey))
   }
   val selectedFormat =
     remember(allFormats, selectedFormatKey) {
-      allFormats.firstOrNull { formatIdentityKey(it) == selectedFormatKey }
-        ?: allFormats.firstOrNull()
+      findBestMatchingFormat(allFormats, selectedFormatKey)
     }
 
-  var userEditedName by remember(mediaResult?.videoId, mediaTitle) { mutableStateOf(false) }
-  var editableBaseName by remember(mediaResult?.videoId, mediaTitle) {
+  var userEditedName by remember(sheetIdentityKey) { mutableStateOf(false) }
+  var editableBaseName by remember(sheetIdentityKey) {
     mutableStateOf(buildDefaultMediaBaseName(mediaTitle, allFormats.firstOrNull()))
   }
 
   LaunchedEffect(allFormats) {
-    if (selectedFormatKey == null || allFormats.none { formatIdentityKey(it) == selectedFormatKey }) {
-      selectedFormatKey = allFormats.firstOrNull()?.let(::formatIdentityKey)
+    val matched = findBestMatchingFormat(allFormats, selectedFormatKey)
+    val matchedKey = matched?.let(::formatSelectionKey)
+    if (matchedKey != null && matchedKey != selectedFormatKey) {
+      selectedFormatKey = matchedKey
     }
   }
 
-  LaunchedEffect(selectedFormat, userEditedName) {
+  LaunchedEffect(selectedFormat, mediaTitle, userEditedName) {
     val fmt = selectedFormat ?: return@LaunchedEffect
     if (!userEditedName) {
       editableBaseName = buildDefaultMediaBaseName(mediaTitle, fmt)
@@ -463,13 +498,13 @@ fun MediaFetcherBottomSheet(
 
             items(
               items = videoFormats,
-              key = { "v_${formatIdentityKey(it)}" },
+              key = { "v_${formatSelectionKey(it)}" },
             ) { fmt ->
-              val key = formatIdentityKey(fmt)
+              val key = formatSelectionKey(fmt)
               MediaFormatRow(
                 format = fmt,
                 isAudio = false,
-                isSelected = key == selectedFormatKey,
+                isSelected = key == selectedFormat?.let(::formatSelectionKey),
                 onSelect = {
                   selectedFormatKey = key
                   onFormatSelected(fmt)
@@ -505,13 +540,13 @@ fun MediaFetcherBottomSheet(
 
             items(
               items = audioFormats,
-              key = { "a_${formatIdentityKey(it)}" },
+              key = { "a_${formatSelectionKey(it)}" },
             ) { fmt ->
-              val key = formatIdentityKey(fmt)
+              val key = formatSelectionKey(fmt)
               MediaFormatRow(
                 format = fmt,
                 isAudio = true,
-                isSelected = key == selectedFormatKey,
+                isSelected = key == selectedFormat?.let(::formatSelectionKey),
                 onSelect = {
                   selectedFormatKey = key
                   onFormatSelected(fmt)

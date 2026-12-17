@@ -53,7 +53,7 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val FAST_STRATEGY_EXTRACTOR_ARGS =
-    "youtube:player_client=android_vr,web_safari;skip=translated_subs"
+    "youtube:skip=hls,dash,translated_subs"
   private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
 
   private val LOGIN_COOKIE_NAMES =
@@ -456,7 +456,7 @@ object YtDlpEngineBridge {
       val useNoCacheDir = strategy == 2
       val cookiesFile =
         when (strategy) {
-          0 -> null // android_vr rejects cookies and runs fastest anonymously
+          0 -> exportYouTubeCookiesIfLoggedIn(ctx)
           1 -> exportYouTubeCookiesIfLoggedIn(ctx)
           else -> exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         }
@@ -493,18 +493,31 @@ object YtDlpEngineBridge {
   ): String {
     val startMs = SystemClock.elapsedRealtime()
     return runCatching {
-      val proxy = orbotProxyUrl.get()
+      val configuredProxy = orbotProxyUrl.get()
+      val activeProxy =
+        if (!configuredProxy.isNullOrBlank()) {
+          if (NativeRustBridge.safeIsOrbotReachable()) {
+            configuredProxy
+          } else {
+            orbotProxyUrl.compareAndSet(configuredProxy, null)
+            Log.i(TAG, "Skipping yt-dlp --proxy because Orbot is not reachable")
+            null
+          }
+        } else {
+          null
+        }
       val request =
         YoutubeDLRequest(cleanUrl).apply {
           addOption("--dump-single-json")
           addOption("--no-playlist")
+          addOption("--ignore-config")
           addOption("--no-warnings")
           addOption("--no-check-certificates")
           addOption("--skip-download")
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
           addOption("--no-write-thumbnail")
-          addOption("--socket-timeout", "15")
+          addOption("--socket-timeout", "12")
           if (useNoCacheDir) {
             addOption("--no-cache-dir")
           } else {
@@ -516,8 +529,8 @@ object YtDlpEngineBridge {
           if (!extractorArgs.isNullOrBlank()) {
             addOption("--extractor-args", extractorArgs)
           }
-          if (!proxy.isNullOrBlank()) {
-            addOption("--proxy", proxy)
+          if (!activeProxy.isNullOrBlank()) {
+            addOption("--proxy", activeProxy)
           }
           if (cookiesFile != null && cookiesFile.isFile) {
             addOption("--cookies", cookiesFile.absolutePath)
@@ -586,7 +599,7 @@ object YtDlpEngineBridge {
     val qjsFile = resolveQuickJsBinary(ctx)
     val cacheDir = resolveYtDlpCacheDir(ctx)
 
-    // Attempt 1: exact requested single-track format ID using fast anonymous android_vr,web_safari
+    // Attempt 1: exact requested single-track format ID using default YTDLnis clients
     val attempt1ProcId = allocateDownloadProcessId(taskKey)
     val attempt1 =
       executeDownloadTrackAttempt(
@@ -598,8 +611,8 @@ object YtDlpEngineBridge {
         outFile = outFile,
         cacheDir = cacheDir,
         qjsFile = qjsFile,
-        cookiesFile = null,
-        extractorArgs = FAST_STRATEGY_EXTRACTOR_ARGS,
+        cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx),
+        extractorArgs = DEFAULT_CLIENTS_EXTRACTOR_ARGS,
         isAudio = isAudio,
       )
     if (attempt1.succeeded) {
@@ -665,12 +678,25 @@ object YtDlpEngineBridge {
           outFile.delete()
         }
 
-        val proxy = orbotProxyUrl.get()
+        val configuredProxy = orbotProxyUrl.get()
+        val activeProxy =
+          if (!configuredProxy.isNullOrBlank()) {
+            if (NativeRustBridge.safeIsOrbotReachable()) {
+              configuredProxy
+            } else {
+              orbotProxyUrl.compareAndSet(configuredProxy, null)
+              Log.i(TAG, "Skipping yt-dlp track --proxy because Orbot is not reachable")
+              null
+            }
+          } else {
+            null
+          }
         val request =
           YoutubeDLRequest(cleanUrl).apply {
             addOption("-f", formatSelector)
             addOption("-o", outFile.absolutePath)
             addOption("--no-playlist")
+            addOption("--ignore-config")
             addOption("--no-part")
             addOption("--force-overwrites")
             addOption("--no-mtime")
@@ -685,8 +711,8 @@ object YtDlpEngineBridge {
             if (!extractorArgs.isNullOrBlank()) {
               addOption("--extractor-args", extractorArgs)
             }
-            if (!proxy.isNullOrBlank()) {
-              addOption("--proxy", proxy)
+            if (!activeProxy.isNullOrBlank()) {
+              addOption("--proxy", activeProxy)
             }
             if (cookiesFile != null && cookiesFile.isFile) {
               addOption("--cookies", cookiesFile.absolutePath)

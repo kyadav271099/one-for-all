@@ -22,11 +22,13 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.Keep
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
+import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import java.io.ByteArrayInputStream
@@ -43,8 +45,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -78,6 +84,13 @@ data class BrowserTabsUiState(
   val activeTab: BrowserTabState?
     get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
 }
+
+data class YouTubePlayerCapture(
+  val videoId: String,
+  val webpageUrl: String,
+  val playerResponseJson: String,
+  val ingestedPreview: MediaFetchResultDto? = null,
+)
 
 interface BrowserHostCallbacks {
   fun onDownloadRequested(url: String, fileName: String?, headers: Map<String, String>)
@@ -121,6 +134,14 @@ class BrowserTabManager {
 
   private val _currentYouTubeVideoId = MutableStateFlow<String?>(null)
   val currentYouTubeVideoId: StateFlow<String?> = _currentYouTubeVideoId.asStateFlow()
+
+  private val _youtubePlayerCaptures =
+    MutableSharedFlow<YouTubePlayerCapture>(
+      replay = 1,
+      extraBufferCapacity = 8,
+      onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+  val youtubePlayerCaptures: SharedFlow<YouTubePlayerCapture> = _youtubePlayerCaptures.asSharedFlow()
 
   private val webViews = LinkedHashMap<String, WebView>()
   private val sniffedEntriesByTab =
@@ -589,6 +610,7 @@ class BrowserTabManager {
     cookieManager.setAcceptThirdPartyCookies(webView, true)
 
     webView.addJavascriptInterface(BrowserJsBridge(tabId), JS_BRIDGE_NAME)
+    webView.addJavascriptInterface(OneForAllYtHook(), YT_HOOK_BRIDGE_NAME)
 
     webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
       val atTop = scrollY <= 0
@@ -743,6 +765,9 @@ class BrowserTabManager {
               detectedDownloadHeaders = if (changedLogicalPage) emptyMap() else it.detectedDownloadHeaders,
             )
           }
+          if (isYouTubeUrl(safeUrl)) {
+            injectYouTubePlayerHook(view)
+          }
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -773,12 +798,18 @@ class BrowserTabManager {
               )
             }
             injectLightweightUrlObserver(view)
+            if (isYouTubeUrl(safeUrl)) {
+              injectYouTubePlayerHook(view)
+            }
           }
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {
           injectLightweightUrlObserver(view)
           if (!url.isNullOrBlank()) {
+            if (isYouTubeUrl(url)) {
+              injectYouTubePlayerHook(view)
+            }
             injectAdblockCosmeticsAsync(view, url)
           }
         }
@@ -793,6 +824,9 @@ class BrowserTabManager {
             injectAdblockCosmeticsAsync(view, safeUrl)
           }
           val effectiveUrl = if (safeUrl.isNotBlank()) safeUrl else lastPageUrlByTab[tabId].orEmpty()
+          if (isYouTubeUrl(effectiveUrl)) {
+            injectYouTubePlayerHook(view)
+          }
           val ytVid = extractYouTubeVideoId(effectiveUrl)
           updateTab(tabId) {
             it.copy(
@@ -912,6 +946,10 @@ class BrowserTabManager {
 
   private fun injectLightweightUrlObserver(webView: WebView) {
     runCatching { webView.evaluateJavascript(SPA_URL_OBSERVER_JS, null) }
+  }
+
+  private fun injectYouTubePlayerHook(webView: WebView) {
+    runCatching { webView.evaluateJavascript(YOUTUBE_PLAYER_HOOK_JS, null) }
   }
 
   private fun injectAdblockCosmeticsAsync(webView: WebView, pageUrl: String) {
@@ -1068,6 +1106,9 @@ class BrowserTabManager {
             detectedDownloadHeaders = if (!sameLogical) emptyMap() else it.detectedDownloadHeaders,
           )
         }
+        if (wv != null && isYouTubeUrl(trimmed)) {
+          injectYouTubePlayerHook(wv)
+        }
       }
     }
 
@@ -1096,6 +1137,51 @@ class BrowserTabManager {
         }.onFailure { err ->
           Log.w(TAG, "Failed saving Blob download '$safeName' ($mimeType): ${err.message}")
         }
+      }
+    }
+  }
+
+  /**
+   * Dedicated surgical `@JavascriptInterface` registered as `"OneForAllYtHook"` for instant (< 0.3s)
+   * YouTube `playerResponse` capture exclusively on `youtube.com` / `m.youtube.com`.
+   */
+  private inner class OneForAllYtHook {
+    @Keep
+    @JavascriptInterface
+    fun onPlayerResponse(
+      videoId: String?,
+      webpageUrl: String?,
+      playerResponseJson: String?,
+    ) {
+      val cleanJson = playerResponseJson?.trim().orEmpty()
+      if (cleanJson.isEmpty() || cleanJson.length > MAX_PLAYER_RESPONSE_CHARS) return
+      val cleanPageUrl =
+        webpageUrl?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+      val cleanVid =
+        videoId?.trim()?.takeIf { it.length in 6..20 }
+          ?: cleanPageUrl?.let(::extractYouTubeVideoId)?.takeIf { it.length in 6..20 }
+          ?: return
+      val canonicalUrl = cleanPageUrl ?: "https://www.youtube.com/watch?v=$cleanVid"
+
+      ioScope.launch {
+        val preview =
+          if (NativeRustBridge.isLoaded) {
+            NativeRustBridge.safeIngestBrowserYouTubePlayerJson(
+              videoId = cleanVid,
+              webpageUrl = canonicalUrl,
+              playerResponseJson = cleanJson,
+            )
+          } else {
+            null
+          }
+        _youtubePlayerCaptures.tryEmit(
+          YouTubePlayerCapture(
+            videoId = cleanVid,
+            webpageUrl = canonicalUrl,
+            playerResponseJson = cleanJson,
+            ingestedPreview = preview,
+          )
+        )
       }
     }
   }
@@ -1151,6 +1237,7 @@ class BrowserTabManager {
       runCatching { webView.setDownloadListener(null) }
       runCatching { webView.setOnScrollChangeListener(null) }
       runCatching { webView.removeJavascriptInterface(JS_BRIDGE_NAME) }
+      runCatching { webView.removeJavascriptInterface(YT_HOOK_BRIDGE_NAME) }
       runCatching { webView.clearHistory() }
       runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
       runCatching { webView.removeAllViews() }
@@ -1162,7 +1249,9 @@ class BrowserTabManager {
   companion object {
     private const val TAG = "BrowserTabManager"
     internal const val JS_BRIDGE_NAME = "OneForAllBridge"
+    internal const val YT_HOOK_BRIDGE_NAME = "OneForAllYtHook"
     private const val MAX_URL_CHARS = 4096
+    private const val MAX_PLAYER_RESPONSE_CHARS = 4_000_000
     private const val MAX_BLOB_BASE64_CHARS = 80 * 1024 * 1024 // ~60 MB decoded safeguard
     private const val MAX_SNIFFED_ENTRIES_PER_TAB = 64
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
@@ -1172,9 +1261,8 @@ class BrowserTabManager {
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();"
 
     /**
-     * Ultra-lightweight SPA URL observer: watches ONLY `history.pushState`, `history.replaceState`,
-     * `popstate`, `hashchange`, and YouTube's `yt-navigate-finish` event to notify Kotlin when the
-     * address bar changes. Zero `fetch`/`XHR` monkey-patching and zero player inspection overhead.
+     * Ultra-lightweight SPA URL observer injected across pages for address-bar sync without touching
+     * `fetch` or `XMLHttpRequest` on non-YouTube websites.
      */
     private const val SPA_URL_OBSERVER_JS =
       """
@@ -1195,6 +1283,9 @@ class BrowserTabManager {
             if (h && h !== lastHref) {
               lastHref = h;
               if (window.OneForAllBridge) window.OneForAllBridge.onUrlChanged(h);
+              if (typeof window.__ofaScheduleYtInspect === 'function') {
+                window.__ofaScheduleYtInspect();
+              }
             }
           } catch (_e) {}
         }
@@ -1221,6 +1312,162 @@ class BrowserTabManager {
         window.addEventListener('yt-navigate-finish', notify, true);
         document.addEventListener('yt-navigate-finish', notify, true);
         notify();
+      })();
+      """
+
+    /**
+     * Idempotent YouTube-only hook injected on `youtube.com` / `m.youtube.com`:
+     * 1) Clones `/youtubei/v1/player` `fetch` and `XMLHttpRequest` responses asynchronously.
+     * 2) Inspects `window.ytInitialPlayerResponse` and `#movie_player.getPlayerResponse()`.
+     * Deduplicates strictly per `videoId` and forwards raw player JSON to `window.OneForAllYtHook.onPlayerResponse`.
+     */
+    private const val YOUTUBE_PLAYER_HOOK_JS =
+      """
+      (function(){
+        try {
+          var host = (location && location.hostname ? location.hostname : '').toLowerCase();
+          if (!/(?:^|\.)(youtube\.com|youtu\.be)$/.test(host)) return;
+        } catch (_hostErr) { return; }
+        if (!window.__ofaSentYtVids) {
+          window.__ofaSentYtVids = Object.create(null);
+        }
+        function extractVid(href){
+          try {
+            var u = new URL(href);
+            var h = (u.hostname || '').toLowerCase();
+            if (h === 'youtu.be' || h === 'www.youtu.be') {
+              var s = (u.pathname || '').split('/').filter(Boolean);
+              return s.length > 0 ? s[0] : '';
+            }
+            var v = u.searchParams.get('v');
+            if (v) return v;
+            var p = (u.pathname || '').split('/').filter(Boolean);
+            if (p.length >= 2 && (p[0] === 'shorts' || p[0] === 'embed' || p[0] === 'live')) {
+              return p[1];
+            }
+          } catch (_e) {}
+          return '';
+        }
+        function emitPlayerObj(rawObj, requirePageMatch){
+          try {
+            if (!window.OneForAllYtHook || typeof window.OneForAllYtHook.onPlayerResponse !== 'function') return false;
+            var pr = (rawObj && rawObj.playerResponse) ? rawObj.playerResponse : rawObj;
+            if (!pr || !pr.streamingData) return false;
+            var hasAdaptive = Array.isArray(pr.streamingData.adaptiveFormats) && pr.streamingData.adaptiveFormats.length > 0;
+            var hasProg = Array.isArray(pr.streamingData.formats) && pr.streamingData.formats.length > 0;
+            if (!hasAdaptive && !hasProg) return false;
+            var pageVid = extractVid(location && location.href ? location.href : '');
+            var prVid = (pr.videoDetails && pr.videoDetails.videoId) ? String(pr.videoDetails.videoId) : '';
+            var vid = prVid || pageVid;
+            if (!vid) return false;
+            if (requirePageMatch && pageVid && vid !== pageVid) return false;
+            if (window.__ofaSentYtVids[vid]) return true;
+            var compact = JSON.stringify({
+              videoDetails: pr.videoDetails || { videoId: vid },
+              streamingData: pr.streamingData
+            });
+            var targetUrl = (pageVid === vid && location && location.href)
+              ? location.href
+              : ('https://www.youtube.com/watch?v=' + vid);
+            window.__ofaSentYtVids[vid] = true;
+            window.OneForAllYtHook.onPlayerResponse(vid, targetUrl, compact);
+            return true;
+          } catch (_e) { return false; }
+        }
+        function emitFromText(txt){
+          try {
+            if (!txt || typeof txt !== 'string' || txt.indexOf('streamingData') === -1) return;
+            var parsed = JSON.parse(txt);
+            emitPlayerObj(parsed, false);
+          } catch (_e) {}
+        }
+        function inspectGlobals(){
+          try {
+            var mp = document.querySelector('#movie_player');
+            if (mp && typeof mp.getPlayerResponse === 'function') {
+              try {
+                if (emitPlayerObj(mp.getPlayerResponse(), true)) return true;
+              } catch (_mp) {}
+            }
+            if (window.ytInitialPlayerResponse && emitPlayerObj(window.ytInitialPlayerResponse, true)) {
+              return true;
+            }
+            if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args) {
+              var raw = window.ytplayer.config.args.raw_player_response || window.ytplayer.config.args.player_response;
+              if (typeof raw === 'string') {
+                try { if (emitPlayerObj(JSON.parse(raw), true)) return true; } catch (_p) {}
+              } else if (raw && typeof raw === 'object') {
+                if (emitPlayerObj(raw, true)) return true;
+              }
+            }
+          } catch (_e) {}
+          return false;
+        }
+        function scheduleYtInspect(){
+          if (inspectGlobals()) return;
+          setTimeout(inspectGlobals, 120);
+          setTimeout(inspectGlobals, 350);
+          setTimeout(inspectGlobals, 800);
+        }
+        window.__ofaScheduleYtInspect = scheduleYtInspect;
+        if (!window.__ofaYtHooked) {
+          window.__ofaYtHooked = true;
+          try {
+            var origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+              window.fetch = function(input){
+                var reqUrl = '';
+                try {
+                  reqUrl = (typeof input === 'string') ? input : (input && input.url ? String(input.url) : '');
+                } catch (_u) {}
+                var promise = origFetch.apply(this, arguments);
+                if (reqUrl.indexOf('/youtubei/v1/player') !== -1 && promise && typeof promise.then === 'function') {
+                  promise.then(function(resp){
+                    try {
+                      if (resp && resp.ok && typeof resp.clone === 'function') {
+                        resp.clone().text().then(emitFromText).catch(function(){});
+                      }
+                    } catch (_c) {}
+                  }).catch(function(){});
+                }
+                return promise;
+              };
+            }
+          } catch (_f) {}
+          try {
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            if (typeof origOpen === 'function' && typeof origSend === 'function') {
+              XMLHttpRequest.prototype.open = function(method, url){
+                try { this.__ofaYtUrl = url ? String(url) : ''; } catch (_o) {}
+                return origOpen.apply(this, arguments);
+              };
+              XMLHttpRequest.prototype.send = function(){
+                try {
+                  if (this.__ofaYtUrl && this.__ofaYtUrl.indexOf('/youtubei/v1/player') !== -1 && !this.__ofaYtXhrBound) {
+                    this.__ofaYtXhrBound = true;
+                    this.addEventListener('load', function(){
+                      try {
+                        if (this.status >= 200 && this.status < 300) {
+                          if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {
+                            emitFromText(this.responseText);
+                          } else if (this.responseType === 'json' && this.response && typeof this.response === 'object') {
+                            emitPlayerObj(this.response, false);
+                          }
+                        }
+                      } catch (_xl) {}
+                    }, false);
+                  }
+                } catch (_xs) {}
+                return origSend.apply(this, arguments);
+              };
+            }
+          } catch (_x) {}
+          window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
+          document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
+          window.addEventListener('popstate', scheduleYtInspect, true);
+        }
+        scheduleYtInspect();
       })();
       """
 

@@ -25,8 +25,9 @@ use crate::integrity_engine::{
     IntegrityHints, ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::media_fetcher::{
-    extract_gvs_itag, extract_youtube_video_id, is_googlevideo_url, is_sabr_or_youtube_hls_url,
-    is_youtube_audio_stream_url, sanitize_youtube_stream_headers, set_gvs_range_query,
+    extract_gvs_itag, extract_youtube_video_id, is_googlevideo_url, is_hls_or_dash_protocol,
+    is_sabr_or_youtube_hls_url, is_youtube_audio_stream_url, is_ytdlp_resolve_uri,
+    parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers, set_gvs_range_query,
     set_gvs_range_rn_query, strip_gvs_transient_params, MediaFetcher,
 };
 use crate::models::{
@@ -239,6 +240,7 @@ pub struct CreateTaskRequest {
     pub yt_webpage_url: Option<String>,
     pub yt_format_id: Option<String>,
     pub is_audio_track: bool,
+    pub needs_ytdlp_resolve: bool,
 }
 
 /// Defensive protocol normalization: any `.m3u8` URL, HLS playlist URL, or HLS/MPEGURL
@@ -452,6 +454,7 @@ struct TaskState {
     yt_format_id: RwLock<Option<String>>,
     is_audio_track: AtomicBool,
     yt_is_hls_or_dash: AtomicBool,
+    needs_ytdlp_resolve: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
     /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
@@ -513,6 +516,7 @@ impl TaskState {
         yt_format_id: Option<String>,
         is_audio_track: bool,
         yt_is_hls_or_dash: bool,
+        needs_ytdlp_resolve: bool,
     ) -> Arc<Self> {
         let downloaded = task.downloaded_bytes;
         let total = task.total_bytes;
@@ -534,6 +538,7 @@ impl TaskState {
             yt_format_id: RwLock::new(yt_format_id),
             is_audio_track: AtomicBool::new(is_audio_track),
             yt_is_hls_or_dash: AtomicBool::new(yt_is_hls_or_dash),
+            needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
@@ -697,9 +702,11 @@ impl SegmentEngine {
 
         let restored = storage.load_all_tasks()?;
         for task in restored {
+            let parsed_resolve = parse_ytdlp_resolve_uri(&task.url);
             let restored_vid = task
                 .youtube_video_id
                 .clone()
+                .or_else(|| parsed_resolve.as_ref().map(|(v, _)| v.clone()))
                 .or_else(|| extract_youtube_video_id(&task.url));
             let hints = IntegrityHints {
                 piece_manifest: task.piece_manifest.clone(),
@@ -710,9 +717,20 @@ impl SegmentEngine {
             let restored_webpage = restored_vid
                 .as_deref()
                 .map(|vid| format!("https://www.youtube.com/watch?v={vid}"));
-            let restored_format_id = extract_gvs_itag(&task.url).map(|i| i.to_string());
-            let restored_is_audio = is_youtube_audio_stream_url(&task.url);
+            let restored_format_id = extract_gvs_itag(&task.url)
+                .map(|i| i.to_string())
+                .or_else(|| parsed_resolve.as_ref().map(|(_, f)| f.clone()));
+            let restored_is_audio = is_youtube_audio_stream_url(&task.url)
+                || task
+                    .storage_path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with(".audio.part"))
+                || matches!(
+                    restored_format_id.as_deref(),
+                    Some("139" | "140" | "141" | "249" | "250" | "251" | "256" | "258" | "599" | "600")
+                );
             let restored_is_hls_or_dash = is_sabr_or_youtube_hls_url(&task.url, task.protocol);
+            let restored_needs_resolve = is_ytdlp_resolve_uri(&task.url);
             engine.tasks.insert(
                 task.id.clone(),
                 TaskState::new(
@@ -723,6 +741,7 @@ impl SegmentEngine {
                     restored_format_id,
                     restored_is_audio,
                     restored_is_hls_or_dash,
+                    restored_needs_resolve,
                 ),
             );
         }
@@ -968,6 +987,8 @@ impl SegmentEngine {
 
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
+        let resolved_needs_ytdlp =
+            req.needs_ytdlp_resolve || is_ytdlp_resolve_uri(&task.url);
         let state = TaskState::new(
             task.clone(),
             hints,
@@ -976,6 +997,7 @@ impl SegmentEngine {
             resolved_yt_format_id,
             resolved_is_audio,
             resolved_is_hls_or_dash,
+            resolved_needs_ytdlp,
         );
         if preknown_etag.is_some() {
             *state.probe_headers.write() = Some(ProbeIntegrityHeaders {
@@ -2195,7 +2217,130 @@ impl SegmentEngine {
         if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
             return Ok(());
         }
-        let initial_task = state.task.read().clone();
+        let mut initial_task = state.task.read().clone();
+
+        // If this task was enqueued from the instant browser playerResponse preview before background
+        // `yt-dlp` signed-URL resolution finished, coalesce onto the single-flight `yt-dlp` fetch
+        // cleanly (with cancellation select!) and upgrade `url`, `headers`, `total_bytes`, and
+        // `max_connections` before entering the 16-connection HTTP/1.1 GVS or HLS downloader.
+        if is_ytdlp_resolve_uri(&initial_task.url)
+            || state.needs_ytdlp_resolve.load(Ordering::Acquire)
+        {
+            let vid_opt = state.source_video_id.read().clone();
+            let webpage_opt = state.yt_webpage_url.read().clone();
+            let fid_opt = state.yt_format_id.read().clone();
+            let is_audio = state.is_audio_track.load(Ordering::Acquire);
+            let mut cancel_watch = cancel_rx.clone();
+
+            let resolve_res = tokio::select! {
+                changed = cancel_watch.changed() => {
+                    let _ = changed;
+                    return Ok(());
+                }
+                res = self.media_fetcher.await_resolved_youtube_format(
+                    vid_opt.as_deref(),
+                    webpage_opt.as_deref(),
+                    fid_opt.as_deref(),
+                    is_audio,
+                    &initial_task.url,
+                ) => res,
+            };
+
+            if self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                return Ok(());
+            }
+
+            let resolved = match resolve_res {
+                Ok(fmt) => fmt,
+                Err(err) => {
+                    return Err(EngineError::InvalidState(format!(
+                        "YouTube stream resolution failed: {err}"
+                    )));
+                }
+            };
+
+            let resolved_url_raw = if is_audio {
+                resolved
+                    .audio_url
+                    .clone()
+                    .or_else(|| resolved.paired_audio_url.clone())
+                    .unwrap_or_else(|| resolved.url.clone())
+            } else {
+                resolved.url.clone()
+            };
+            let is_hls_now = resolved.is_hls
+                || is_hls_or_dash_protocol(&resolved.protocol)
+                || is_sabr_or_youtube_hls_url(&resolved_url_raw, initial_task.protocol);
+            let final_resolved_url = if is_googlevideo_url(&resolved_url_raw) {
+                strip_gvs_transient_params(&resolved_url_raw)
+            } else {
+                resolved_url_raw
+            };
+            let final_headers = if is_googlevideo_url(&final_resolved_url) {
+                sanitize_youtube_stream_headers(&final_resolved_url, &resolved.required_headers)
+            } else {
+                resolved.required_headers.clone()
+            };
+            let track_bytes = if is_audio {
+                resolved.content_length_bytes.max(resolved.total_bytes)
+            } else {
+                resolved.content_length_bytes
+            };
+
+            let mut updated_fid = if is_audio {
+                resolved
+                    .audio_format_id
+                    .clone()
+                    .or_else(|| extract_gvs_itag(&final_resolved_url).map(|i| i.to_string()))
+            } else {
+                resolved
+                    .video_format_id
+                    .clone()
+                    .or_else(|| extract_gvs_itag(&final_resolved_url).map(|i| i.to_string()))
+            };
+            if updated_fid.is_none() {
+                updated_fid = fid_opt;
+            }
+            if let Some(ref fid) = updated_fid {
+                *state.yt_format_id.write() = Some(fid.clone());
+            }
+            state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
+            state.needs_ytdlp_resolve.store(false, Ordering::Release);
+
+            {
+                let mut task = state.task.write();
+                task.url = final_resolved_url.clone();
+                task.custom_headers = final_headers;
+                if is_hls_now {
+                    task.protocol = DownloadProtocol::Hls;
+                    task.max_connections = YT_HLS_MAX_CONNECTIONS;
+                } else if is_googlevideo_url(&final_resolved_url) {
+                    task.protocol = DownloadProtocol::YouTube;
+                    task.supports_range = true;
+                    task.max_connections = gvs_connection_cap(&final_resolved_url);
+                }
+                if track_bytes > 0 {
+                    task.total_bytes = track_bytes;
+                    if let Some(f0) = task.files.first_mut() {
+                        f0.size_bytes = track_bytes;
+                    }
+                    state
+                        .estimated_total_bytes
+                        .store(track_bytes, Ordering::Release);
+                }
+                let _ = self.storage.update_existing_task(&task);
+            }
+            crate::bump_state_version();
+            initial_task = state.task.read().clone();
+            info!(
+                "Resolved deferred ytdlp:// stream for task {} -> url_len={}, bytes={}, hls={}, conns={}",
+                initial_task.id,
+                initial_task.url.len(),
+                initial_task.total_bytes,
+                is_hls_now,
+                initial_task.max_connections
+            );
+        }
 
         // Check stream protocol first: if this is a YouTube HLS, DASH manifest,
         // `manifest.googlevideo.com`, or SABR track, skip direct HTTP byte-range GET and invoke

@@ -50,6 +50,9 @@
     public void onUrlChanged(java.lang.String);
     public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
 }
+-keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$OneForAllYtHook {
+    public void onPlayerResponse(java.lang.String, java.lang.String, java.lang.String);
+}
 -keep class android.webkit.JavascriptInterface
 
 # Surgical androidx.webkit boundary interface safety (ProxyController, WebSettingsCompat)

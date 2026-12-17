@@ -42,7 +42,7 @@ import kotlinx.coroutines.launch
  */
 object AndroidMediaMuxerBridge {
   private const val TAG = "AndroidMediaMuxerBridge"
-  private const val SAMPLE_BUFFER_BYTES = 1024 * 1024 // 1 MiB reusable direct copy buffer
+  private const val SAMPLE_BUFFER_BYTES = 2 * 1024 * 1024 // 2 MiB reusable direct copy buffer
 
   /**
    * Process-wide deduplication set shared between `DownloadForegroundService` and

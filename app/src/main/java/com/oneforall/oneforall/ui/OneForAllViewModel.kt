@@ -129,11 +129,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   val browserFabBadgeState: StateFlow<BrowserFabBadgeUiState> = _browserFabBadgeState.asStateFlow()
 
   private val fabBadgeByTab = ConcurrentHashMap<String, BrowserFabBadgeUiState>()
+  private val browserPreviewByVideoId = ConcurrentHashMap<String, MediaFetchResultDto>()
   private var lastDirectProbeKey: String = ""
 
   private var urlProbeJob: Job? = null
   private var ytFetchJob: Job? = null
   private var ytObserverJob: Job? = null
+  private var ytPlayerCaptureJob: Job? = null
   private var tabBadgeObserverJob: Job? = null
   private var directFileProbeJob: Job? = null
 
@@ -180,6 +182,53 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               forceRefresh = false,
             )
           }
+      }
+
+    ytPlayerCaptureJob?.cancel()
+    ytPlayerCaptureJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        manager.youtubePlayerCaptures.collect { cap ->
+          startEngineAfterFirstFrame()
+          val preview =
+            cap.ingestedPreview
+              ?: run {
+                (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+                NativeRustBridge.safeIngestBrowserYouTubePlayerJson(
+                  videoId = cap.videoId,
+                  webpageUrl = cap.webpageUrl,
+                  playerResponseJson = cap.playerResponseJson,
+                )
+              }
+              ?: return@collect
+          val streamCount =
+            preview.adaptiveVideoStreams.size +
+              preview.progressiveStreams.size +
+              preview.adaptiveAudioStreams.size
+          if (streamCount == 0 || preview.error != null) return@collect
+
+          browserPreviewByVideoId[cap.videoId] = preview
+
+          _browserYouTubeState.update { cur ->
+            val matchesActive =
+              cur.videoId == cap.videoId ||
+                (cur.videoId == null && manager.currentYouTubeVideoId.value == cap.videoId)
+            if (matchesActive && cur.mediaResult?.extractor != "yt-dlp") {
+              cur.copy(
+                videoId = cap.videoId,
+                url = cur.url ?: cap.webpageUrl,
+                isDetecting = false,
+                mediaResult = preview,
+                errorMessage = null,
+              )
+            } else {
+              cur
+            }
+          }
+          val activeTab = browserTabManager?.state?.value?.activeTab
+          if (activeTab != null && activeTab.youtubeVideoId == cap.videoId) {
+            updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, preview)
+          }
+        }
       }
   }
 
@@ -458,23 +507,40 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     val cur = _browserYouTubeState.value
-    if (
-      !forceRefresh &&
-        cur.videoId == cleanVid &&
-        (cur.isDetecting || cur.detectedQualityCount > 0)
-    ) {
+    val hasFinalYtDlp =
+      cur.videoId == cleanVid &&
+        cur.mediaResult?.extractor == "yt-dlp" &&
+        cur.detectedQualityCount > 0
+    if (!forceRefresh && hasFinalYtDlp) {
+      return
+    }
+    if (!forceRefresh && cur.videoId == cleanVid && ytFetchJob?.isActive == true) {
       return
     }
 
+    val preservedPreview =
+      if (!forceRefresh) {
+        cur.takeIf { it.videoId == cleanVid && it.detectedQualityCount > 0 }?.mediaResult
+          ?: browserPreviewByVideoId[cleanVid]
+      } else {
+        browserPreviewByVideoId.remove(cleanVid)
+        null
+      }
     ytFetchJob?.cancel()
     _browserYouTubeState.value =
       BrowserYouTubeUiState(
         videoId = cleanVid,
         url = cleanUrl,
-        isDetecting = true,
-        mediaResult = if (cur.videoId == cleanVid) cur.mediaResult else null,
+        isDetecting = preservedPreview == null,
+        mediaResult = preservedPreview,
         errorMessage = null,
       )
+    if (preservedPreview != null) {
+      val activeTab = browserTabManager?.state?.value?.activeTab
+      if (activeTab != null && activeTab.youtubeVideoId == cleanVid) {
+        updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, preservedPreview)
+      }
+    }
 
     ytFetchJob =
       viewModelScope.launch(Dispatchers.IO) {
@@ -495,44 +561,63 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               sniffedEntries = listOf(SniffedMediaInputDto(url = cleanUrl, videoId = cleanVid)),
             )
 
-          if (_browserYouTubeState.value.videoId == cleanVid) {
-            val streamCount =
-              (result?.adaptiveVideoStreams?.size ?: 0) +
-                (result?.progressiveStreams?.size ?: 0) +
-                (result?.adaptiveAudioStreams?.size ?: 0)
-            val resolvedError =
-              if (streamCount == 0) {
-                result?.error?.trim()?.takeIf { it.isNotEmpty() }
-                  ?: "Could not fetch YouTube qualities. Tap Retry to try again."
-              } else {
-                null
+          _browserYouTubeState.update { latest ->
+            if (latest.videoId == cleanVid) {
+              val streamCount =
+                (result?.adaptiveVideoStreams?.size ?: 0) +
+                  (result?.progressiveStreams?.size ?: 0) +
+                  (result?.adaptiveAudioStreams?.size ?: 0)
+              val existingPreview =
+                latest.mediaResult?.takeIf { it.extractor == "youtube-instant" }
+                  ?: browserPreviewByVideoId[cleanVid]
+              val resolvedMedia = if (streamCount > 0) result else existingPreview ?: result
+              val resolvedCount =
+                (resolvedMedia?.adaptiveVideoStreams?.size ?: 0) +
+                  (resolvedMedia?.progressiveStreams?.size ?: 0) +
+                  (resolvedMedia?.adaptiveAudioStreams?.size ?: 0)
+              val resolvedError =
+                if (streamCount == 0 && resolvedCount == 0) {
+                  result?.error?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "Could not fetch YouTube qualities. Tap Retry to try again."
+                } else {
+                  null
+                }
+              val activeTab = browserTabManager?.state?.value?.activeTab
+              if (activeTab != null && activeTab.youtubeVideoId == cleanVid && resolvedCount > 0) {
+                updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, resolvedMedia)
               }
-            _browserYouTubeState.value =
               BrowserYouTubeUiState(
                 videoId = cleanVid,
                 url = cleanUrl,
                 isDetecting = false,
-                mediaResult = result,
+                mediaResult = resolvedMedia,
                 errorMessage = resolvedError,
               )
-            val activeTab = browserTabManager?.state?.value?.activeTab
-            if (activeTab != null && activeTab.youtubeVideoId == cleanVid && streamCount > 0) {
-              updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, result)
+            } else {
+              latest
             }
           }
         } catch (ce: CancellationException) {
           throw ce
         } catch (t: Throwable) {
           Log.w(TAG, "YouTube metadata fetch exception for $cleanVid: ${t.message}")
-          if (_browserYouTubeState.value.videoId == cleanVid) {
+          val liveState = _browserYouTubeState.value
+          if (liveState.videoId == cleanVid) {
+            val existingPreview =
+              liveState.mediaResult?.takeIf { it.extractor == "youtube-instant" }
             _browserYouTubeState.value =
               BrowserYouTubeUiState(
                 videoId = cleanVid,
                 url = cleanUrl,
                 isDetecting = false,
-                mediaResult = null,
-                errorMessage = t.message?.take(180)?.takeIf { it.isNotBlank() }
-                  ?: "YouTube extraction interrupted. Tap Retry.",
+                mediaResult = existingPreview,
+                errorMessage =
+                  if (existingPreview == null) {
+                    t.message?.take(180)?.takeIf { it.isNotBlank() }
+                      ?: "YouTube extraction interrupted. Tap Retry."
+                  } else {
+                    null
+                  },
               )
           }
         }
@@ -566,11 +651,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   override fun onCleared() {
     ytObserverJob?.cancel()
+    ytPlayerCaptureJob?.cancel()
     tabBadgeObserverJob?.cancel()
     directFileProbeJob?.cancel()
     ytFetchJob?.cancel()
     urlProbeJob?.cancel()
     fabBadgeByTab.clear()
+    browserPreviewByVideoId.clear()
     browserTabManager?.destroyAll()
     browserTabManager = null
     super.onCleared()
@@ -625,6 +712,27 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
       if (!nativeReady) {
         publishSnapshot(_snapshot.value, markInitialized = true)
+      } else {
+        val initialSnap = NativeRustBridge.safeGetSnapshot()
+        if (
+          (initialSnap.torSocks5hEnabled || initialSnap.settings.orbotEnabled) &&
+            !NativeRustBridge.safeIsOrbotReachable()
+        ) {
+          Log.w(
+            TAG,
+            "Persisted orbotEnabled=true at startup but Orbot is unreachable; clearing proxy override",
+          )
+          NativeRustBridge.safeSetOrbotEnabled(false)
+          YtDlpEngineBridge.setOrbotProxy(enabled = false)
+          browserTabManager?.applyOrbotProxy(
+            enabled = false,
+            host = initialSnap.settings.orbotSocksHost,
+            socksPort = initialSnap.settings.orbotSocksPort,
+            httpPort = initialSnap.settings.orbotHttpPort,
+          )
+          publishToast("Orbot not running — using direct connection")
+          fetchAndPublishSnapshot(syncService = true, checkMux = true)
+        }
       }
 
       while (isActive) {
@@ -819,8 +927,18 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     videoId: String? = null,
     originalExt: String? = null,
   ) {
-    val trimmedUrl = format.url.trim()
-    if (trimmedUrl.isEmpty()) return
+    val trimmedUrl = format.url.trim().ifEmpty { format.videoUrl?.trim().orEmpty() }
+    val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
+    val effectiveUrl =
+      trimmedUrl.ifEmpty {
+        val vid = cleanVideoId ?: BrowserTabManager.extractYouTubeVideoId(format.webpageUrl.orEmpty())
+        val fid =
+          format.videoFormatId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: format.audioFormatId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "best"
+        if (!vid.isNullOrBlank()) "ytdlp://resolve/$vid/$fid" else ""
+      }
+    if (effectiveUrl.isEmpty()) return
 
     val resolvedProtocol =
       format.protocol.trim().ifEmpty {
@@ -830,7 +948,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       format.pairedAudioUrl?.trim()?.takeIf { it.isNotEmpty() }
         ?: format.audioUrl?.trim()?.takeIf { it.isNotEmpty() }
     val cleanFileName = suggestedFilename.trim().takeIf { it.isNotEmpty() }
-    val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
     val resolvedOriginalExt =
       originalExt?.trim()?.trimStart('.')?.takeIf { it.isNotEmpty() }
         ?: cleanFileName?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
@@ -840,9 +957,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
     val isYouTubeMedia =
       cleanVideoId != null ||
+        format.needsYtdlpUrlResolve ||
+        effectiveUrl.startsWith("ytdlp://resolve/", ignoreCase = true) ||
         format.webpageUrl?.contains("youtube.com", ignoreCase = true) == true ||
         format.webpageUrl?.contains("youtu.be", ignoreCase = true) == true ||
-        trimmedUrl.contains("googlevideo.com", ignoreCase = true)
+        effectiveUrl.contains("googlevideo.com", ignoreCase = true)
     val resolvedConnections =
       when {
         maxConnections != null && maxConnections > 0 -> maxConnections.coerceIn(1, 32)
@@ -852,7 +971,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
     val request =
       EnqueueDownloadRequestDto(
-        url = trimmedUrl,
+        url = effectiveUrl,
         audioUrl = pairedAudio,
         pairedAudioUrl = pairedAudio,
         fileName = cleanFileName,
@@ -878,7 +997,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         ytWebpageUrl = format.webpageUrl?.trim()?.takeIf { it.isNotEmpty() },
         httpHeadersJson = format.httpHeadersJson.trim().takeIf { it.isNotEmpty() && it != "{}" },
       )
-    dispatchEnqueue(request, displayName = cleanFileName ?: trimmedUrl.take(48))
+    dispatchEnqueue(request, displayName = cleanFileName ?: effectiveUrl.take(48))
   }
 
   private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {

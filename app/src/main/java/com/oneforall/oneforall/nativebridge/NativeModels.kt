@@ -387,6 +387,7 @@ data class MediaStreamFormatDto(
   @SerialName("http_headers_json") val httpHeadersJson: String = "",
   @SerialName("webpage_url") val webpageUrl: String? = null,
   @SerialName("is_capped_fallback") val isCappedFallback: Boolean = false,
+  @SerialName("needs_ytdlp_url_resolve") val needsYtdlpUrlResolve: Boolean = false,
 )
 
 @Keep

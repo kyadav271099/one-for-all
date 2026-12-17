@@ -107,6 +107,8 @@ object NativeRustBridge {
 
   @JvmStatic external fun nativeSetOrbotEnabled(enabled: Boolean): Int
 
+  @JvmStatic external fun nativeIsOrbotReachable(): Boolean
+
   @JvmStatic external fun nativeOnNetworkChanged(networkType: Int): Int
 
   @JvmStatic external fun nativeOnNetworkAvailable(): Int
@@ -134,6 +136,13 @@ object NativeRustBridge {
 
   @JvmStatic
   external fun nativeFetchMediaFormats(pageUrl: String, sniffedUrlsJson: String): ByteArray?
+
+  @JvmStatic
+  external fun nativeIngestBrowserYouTubePlayerJson(
+    videoId: String,
+    webpageUrl: String,
+    playerResponseJson: String,
+  ): String
 
   @JvmStatic
   external fun nativeCancelActiveMediaFetch(tabId: String): Int
@@ -276,6 +285,11 @@ object NativeRustBridge {
     return runCatching { nativeSetOrbotEnabled(enabled) }.getOrDefault(-101)
   }
 
+  fun safeIsOrbotReachable(): Boolean {
+    if (!isLoaded) return false
+    return runCatching { nativeIsOrbotReachable() }.getOrDefault(false)
+  }
+
   fun safeOnNetworkChanged(networkType: Int): Int {
     if (!isLoaded) return -100
     return runCatching { nativeOnNetworkChanged(networkType) }.getOrDefault(-101)
@@ -368,6 +382,19 @@ object NativeRustBridge {
     }.getOrNull()
   }
 
+  fun safeIngestBrowserYouTubePlayerJson(
+    videoId: String,
+    webpageUrl: String,
+    playerResponseJson: String,
+  ): MediaFetchResultDto? {
+    if (!isLoaded || playerResponseJson.isBlank()) return null
+    return runCatching {
+      val raw = nativeIngestBrowserYouTubePlayerJson(videoId, webpageUrl, playerResponseJson)
+      if (raw.isBlank()) return null
+      json.decodeFromString<MediaFetchResultDto>(raw)
+    }.getOrNull()
+  }
+
   fun safeCancelActiveMediaFetch(tabId: String): Int {
     if (!isLoaded) return 0
     return runCatching { nativeCancelActiveMediaFetch(tabId) }.getOrDefault(-101)
@@ -449,8 +476,8 @@ object NativeRustBridge {
 
   /**
    * Native -> Kotlin JNI callback invoked by Rust for each step of the Rust-orchestrated
-   * 3-strategy YouTube fetch ladder (`0` = fast `android_vr,web_safari`, `1` = `yt-dlp` default
-   * clients, `2` = clean cache + WebView cookies + default clients).
+   * 3-strategy YouTube fetch ladder (`0` = fast `youtube:skip=hls,dash,translated_subs`,
+   * `1` = `youtube:skip=translated_subs` with HLS/DASH, `2` = clean cache + WebView cookies).
    *
    * Matches exact JNI signature `(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;`.
    */

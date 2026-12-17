@@ -28,7 +28,8 @@ use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::IntegrityHints;
 use crate::media_fetcher::{
     extract_youtube_video_id, is_googlevideo_url, is_youtube_audio_stream_url,
-    sanitize_youtube_stream_headers, MediaFetcher, SniffedMediaInput, UrlProbeResult,
+    is_ytdlp_resolve_uri, parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers, MediaFetcher,
+    SniffedMediaInput, UrlProbeResult,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
@@ -481,7 +482,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             }
         };
 
-        let loaded_settings = storage.load_settings().unwrap_or_default();
+        let mut loaded_settings = storage.load_settings().unwrap_or_default();
         let network = match runtime.block_on(async { NetworkManager::new(&loaded_settings) }) {
             Ok(net) => net,
             Err(err) => {
@@ -489,7 +490,6 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 return -5;
             }
         };
-
         let app_base_dir = db_pb
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -651,7 +651,42 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             }
         };
 
-        let url_trimmed = payload.url.trim();
+        let has_yt_context_early = payload
+            .video_id
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+            || payload
+                .yt_webpage_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let synthesized_yt_url;
+        let raw_url_trimmed = payload.url.trim();
+        let url_trimmed = if raw_url_trimmed.is_empty() && has_yt_context_early {
+            let vid_hint = payload
+                .video_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    payload
+                        .yt_webpage_url
+                        .as_deref()
+                        .and_then(extract_youtube_video_id)
+                })
+                .unwrap_or_else(|| "video".to_string());
+            let fid_hint = payload
+                .yt_video_format_id
+                .as_deref()
+                .or(payload.yt_audio_format_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("best");
+            synthesized_yt_url = format!("ytdlp://resolve/{vid_hint}/{fid_hint}");
+            synthesized_yt_url.as_str()
+        } else {
+            raw_url_trimmed
+        };
         if url_trimmed.is_empty() && payload.torrent_base64.is_none() {
             error!("nativeEnqueueDownload rejected: empty URL");
             return encode_enqueue_response(
@@ -680,7 +715,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         for (k, v) in payload.custom_headers {
             merged_headers.insert(k, v);
         }
-        let primary_headers = if is_googlevideo_url(url_trimmed) {
+        let mut primary_headers = if is_googlevideo_url(url_trimmed) {
             sanitize_youtube_stream_headers(url_trimmed, &merged_headers)
         } else {
             merged_headers.clone()
@@ -690,6 +725,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             .video_id
             .clone()
             .filter(|v| !v.trim().is_empty())
+            .or_else(|| parse_ytdlp_resolve_uri(url_trimmed).map(|(v, _)| v))
             .or_else(|| extract_youtube_video_id(url_trimmed))
             .or_else(|| {
                 payload
@@ -703,7 +739,12 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     .audio_url
                     .as_deref()
                     .or(payload.paired_audio_url.as_deref())
-                    .and_then(|a| app.media_fetcher.lookup_video_id_for_url(a.trim()))
+                    .and_then(|a| {
+                        let at = a.trim();
+                        parse_ytdlp_resolve_uri(at)
+                            .map(|(v, _)| v)
+                            .or_else(|| app.media_fetcher.lookup_video_id_for_url(at))
+                    })
             });
 
         let has_yt_context = source_video_id.is_some()
@@ -811,6 +852,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     yt_webpage_url: None,
                     yt_format_id: None,
                     is_audio_track: false,
+                    needs_ytdlp_resolve: false,
                 };
                 return match app
                     .segment_engine
@@ -980,15 +1022,82 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             let audio_part_path = format!("{staging_dir_str}/{a_id}.audio.part");
             let audio_tmp = format!("{a_id}.audio.part");
 
-            let audio_trimmed = audio_url.trim();
+            let mut effective_video_url = url_trimmed.to_string();
+            let mut effective_video_fid = payload.yt_video_format_id.clone();
+            let mut video_resolved_bytes: Option<u64> = None;
+            let mut video_needs_resolve = is_ytdlp_resolve_uri(url_trimmed);
+            if video_needs_resolve {
+                if let Some(res_v) = app.media_fetcher.lookup_resolved_youtube_format(
+                    source_video_id.as_deref(),
+                    payload.yt_webpage_url.as_deref(),
+                    effective_video_fid.as_deref(),
+                    false,
+                    url_trimmed,
+                ) {
+                    effective_video_url = res_v.url.clone();
+                    if let Some(fid) = res_v.video_format_id.clone() {
+                        effective_video_fid = Some(fid);
+                    }
+                    if res_v.content_length_bytes > 0 {
+                        video_resolved_bytes = Some(res_v.content_length_bytes);
+                    }
+                    for (k, v) in res_v.required_headers {
+                        primary_headers.insert(k, v);
+                    }
+                    if is_googlevideo_url(&effective_video_url) {
+                        primary_headers =
+                            sanitize_youtube_stream_headers(&effective_video_url, &primary_headers);
+                    }
+                    video_needs_resolve = false;
+                }
+            }
+
+            let mut audio_trimmed_str = audio_url.trim().to_string();
+            let mut effective_audio_fid = payload.yt_audio_format_id.clone();
+            let mut audio_resolved_bytes: Option<u64> = None;
+            let mut audio_needs_resolve = is_ytdlp_resolve_uri(&audio_trimmed_str);
+            let mut audio_extra_headers = merged_headers.clone();
+            if audio_needs_resolve {
+                if let Some(res_a) = app.media_fetcher.lookup_resolved_youtube_format(
+                    source_video_id.as_deref(),
+                    payload.yt_webpage_url.as_deref(),
+                    effective_audio_fid.as_deref(),
+                    true,
+                    &audio_trimmed_str,
+                ) {
+                    audio_trimmed_str = res_a
+                        .audio_url
+                        .clone()
+                        .or_else(|| res_a.paired_audio_url.clone())
+                        .unwrap_or_else(|| res_a.url.clone());
+                    if let Some(fid) = res_a.audio_format_id.clone() {
+                        effective_audio_fid = Some(fid);
+                    }
+                    let ab = res_a.content_length_bytes.max(res_a.total_bytes);
+                    if ab > 0 {
+                        audio_resolved_bytes = Some(ab);
+                    }
+                    for (k, v) in res_a.required_headers {
+                        audio_extra_headers.insert(k, v);
+                    }
+                    audio_needs_resolve = false;
+                }
+            }
+            let audio_trimmed = audio_trimmed_str.as_str();
             let audio_headers = if is_googlevideo_url(audio_trimmed) {
-                sanitize_youtube_stream_headers(audio_trimmed, &merged_headers)
+                sanitize_youtube_stream_headers(audio_trimmed, &audio_extra_headers)
             } else {
-                merged_headers
+                audio_extra_headers
             };
 
-            let is_gvs_pair =
-                is_googlevideo_url(url_trimmed) || is_googlevideo_url(audio_trimmed) || has_yt_context;
+            let is_gvs_pair = is_googlevideo_url(&effective_video_url)
+                || is_googlevideo_url(audio_trimmed)
+                || has_yt_context;
+            let video_protocol = normalize_download_protocol(
+                normalized_protocol,
+                &effective_video_url,
+                payload.mime_type.as_deref(),
+            );
             let audio_protocol = normalize_download_protocol(
                 if has_yt_context {
                     DownloadProtocol::YouTube
@@ -998,29 +1107,31 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 audio_trimmed,
                 None,
             );
-            let video_max_conns = if is_googlevideo_url(url_trimmed) {
-                Some(gvs_connection_cap(url_trimmed))
+            let video_max_conns = if is_googlevideo_url(&effective_video_url) {
+                Some(gvs_connection_cap(&effective_video_url))
+            } else if video_needs_resolve || is_ytdlp_resolve_uri(&effective_video_url) {
+                Some(16)
             } else {
                 payload.max_connections
             };
             let audio_max_conns = if is_googlevideo_url(audio_trimmed) {
                 Some(gvs_connection_cap(audio_trimmed))
+            } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
+                Some(1)
             } else {
                 Some(4)
             };
 
-            let v_ctx = app.media_fetcher.lookup_ytdlp_stream_context(url_trimmed);
+            let v_ctx = app
+                .media_fetcher
+                .lookup_ytdlp_stream_context(&effective_video_url);
             let a_ctx = app.media_fetcher.lookup_ytdlp_stream_context(audio_trimmed);
-            let audio_known_bytes = a_ctx
-                .as_ref()
-                .map(|c| c.total_bytes)
-                .filter(|&b| b > 0)
+            let audio_known_bytes = audio_resolved_bytes
+                .or_else(|| a_ctx.as_ref().map(|c| c.total_bytes).filter(|&b| b > 0))
                 .or_else(|| media_fetcher::extract_gvs_clen(audio_trimmed));
-            let video_known_bytes = v_ctx
-                .as_ref()
-                .map(|c| c.total_bytes)
-                .filter(|&b| b > 0)
-                .or_else(|| media_fetcher::extract_gvs_clen(url_trimmed))
+            let video_known_bytes = video_resolved_bytes
+                .or_else(|| v_ctx.as_ref().map(|c| c.total_bytes).filter(|&b| b > 0))
+                .or_else(|| media_fetcher::extract_gvs_clen(&effective_video_url))
                 .or_else(|| {
                     payload.known_total_bytes.filter(|&b| b > 0).map(|total| {
                         let a_b = audio_known_bytes.unwrap_or(0);
@@ -1036,10 +1147,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             // writes raw video stream into private `mux_staging/<v_id>.video.part`
             let v_req = CreateTaskRequest {
                 id: Some(v_id.clone()),
-                url: url_trimmed.to_string(),
+                url: effective_video_url,
                 file_name: Some(clean_base_name),
                 dest_dir: Some(resolved_dir.clone()),
-                protocol: normalized_protocol,
+                protocol: video_protocol,
                 mime_type: payload.mime_type.clone(),
                 max_connections: video_max_conns,
                 custom_headers: primary_headers,
@@ -1057,8 +1168,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 known_etag: payload.etag.clone(),
                 known_last_modified: payload.last_modified.clone(),
                 yt_webpage_url: payload.yt_webpage_url.clone(),
-                yt_format_id: payload.yt_video_format_id.clone(),
+                yt_format_id: effective_video_fid,
                 is_audio_track: false,
+                needs_ytdlp_resolve: video_needs_resolve,
             };
             // Hidden audio child task: writes into private `mux_staging/<a_id>.audio.part`
             let a_req = CreateTaskRequest {
@@ -1084,8 +1196,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 known_etag: None,
                 known_last_modified: None,
                 yt_webpage_url: payload.yt_webpage_url.clone(),
-                yt_format_id: payload.yt_audio_format_id.clone(),
+                yt_format_id: effective_audio_fid,
                 is_audio_track: true,
+                needs_ytdlp_resolve: audio_needs_resolve,
             };
 
             // For YouTube `googlevideo.com` adaptive pairs: serialize audio (~3 MB, conns=1)
@@ -1505,8 +1618,22 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
         // Consult 5-minute TTL probed_metadata_cache so paste-link downloads NEVER probe twice!
+        let single_is_audio = is_youtube_audio_stream_url(url_trimmed)
+            || payload
+                .mime_type
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase().starts_with("audio/"))
+                .unwrap_or(false)
+            || parse_ytdlp_resolve_uri(url_trimmed).is_some_and(|(_, f)| {
+                matches!(
+                    f.as_str(),
+                    "139" | "140" | "141" | "249" | "250" | "251" | "256" | "258" | "599" | "600"
+                )
+            });
+        let mut single_needs_resolve = is_ytdlp_resolve_uri(url_trimmed);
+        let mut resolved_single_fid = payload.yt_video_format_id.or(payload.yt_audio_format_id);
         let cached_probe = app.media_fetcher.lookup_probed_metadata(url_trimmed);
-        let effective_single_url = cached_probe
+        let mut effective_single_url = cached_probe
             .as_ref()
             .map(|p| p.resolved_url.trim())
             .filter(|u| !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")))
@@ -1522,13 +1649,48 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                     .map(|p| p.mime_type.clone())
                     .filter(|m| !m.trim().is_empty())
             });
-        let known_total_bytes = payload
+        let mut known_total_bytes = payload
             .known_total_bytes
             .filter(|&b| b > 0)
             .or_else(|| cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0));
-        let known_supports_range = payload
+        let mut known_supports_range = payload
             .known_supports_range
             .or_else(|| cached_probe.as_ref().map(|p| p.supports_range));
+        if single_needs_resolve {
+            if let Some(res_s) = app.media_fetcher.lookup_resolved_youtube_format(
+                source_video_id.as_deref(),
+                payload.yt_webpage_url.as_deref(),
+                resolved_single_fid.as_deref(),
+                single_is_audio,
+                url_trimmed,
+            ) {
+                effective_single_url = res_s.url.clone();
+                if let Some(fid) = if single_is_audio {
+                    res_s.audio_format_id.clone()
+                } else {
+                    res_s.video_format_id.clone()
+                } {
+                    resolved_single_fid = Some(fid);
+                }
+                let rb = if single_is_audio {
+                    res_s.content_length_bytes.max(res_s.total_bytes)
+                } else {
+                    res_s.content_length_bytes
+                };
+                if rb > 0 {
+                    known_total_bytes = Some(rb);
+                }
+                known_supports_range = Some(!res_s.is_hls);
+                for (k, v) in res_s.required_headers {
+                    primary_headers.insert(k, v);
+                }
+                if is_googlevideo_url(&effective_single_url) {
+                    primary_headers =
+                        sanitize_youtube_stream_headers(&effective_single_url, &primary_headers);
+                }
+                single_needs_resolve = false;
+            }
+        }
         let known_etag = payload
             .etag
             .clone()
@@ -1588,14 +1750,26 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             expected_checksum: payload.expected_checksum.clone(),
             expected_checksum_algo: Some(payload.expected_checksum_algo),
         };
+        let single_protocol = normalize_download_protocol(
+            normalized_protocol,
+            &effective_single_url,
+            effective_mime.as_deref(),
+        );
+        let single_max_conns = if is_googlevideo_url(&effective_single_url) {
+            Some(gvs_connection_cap(&effective_single_url))
+        } else if single_needs_resolve {
+            Some(if single_is_audio { 1 } else { 16 })
+        } else {
+            payload.max_connections
+        };
         let req = CreateTaskRequest {
             id: payload.id,
             url: effective_single_url,
             file_name: dedup_single_name,
             dest_dir: Some(preferred_dest_dir),
-            protocol: normalized_protocol,
+            protocol: single_protocol,
             mime_type: effective_mime,
-            max_connections: payload.max_connections,
+            max_connections: single_max_conns,
             custom_headers: primary_headers,
             expected_checksum: payload.expected_checksum,
             expected_checksum_algo: payload.expected_checksum_algo,
@@ -1611,15 +1785,9 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             known_etag,
             known_last_modified,
             yt_webpage_url: payload.yt_webpage_url,
-            yt_format_id: payload
-                .yt_video_format_id
-                .or(payload.yt_audio_format_id),
-            is_audio_track: is_youtube_audio_stream_url(url_trimmed)
-                || payload
-                    .mime_type
-                    .as_deref()
-                    .map(|m| m.trim().to_ascii_lowercase().starts_with("audio/"))
-                    .unwrap_or(false),
+            yt_format_id: resolved_single_fid,
+            is_audio_track: single_is_audio,
+            needs_ytdlp_resolve: single_needs_resolve,
         };
 
         match app
@@ -1800,6 +1968,25 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 
     result.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeIsOrbotReachable(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        let reachable = ENGINE
+            .get()
+            .is_some_and(|app| app.network.is_orbot_reachable());
+        if reachable {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
 }
 
 #[no_mangle]
@@ -2095,6 +2282,46 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         match serde_json::to_vec(&media_res) {
             Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
             Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeIngestBrowserYouTubePlayerJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    webpage_url: JString,
+    player_response_json: JString,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let Some(app) = ENGINE.get() else {
+            return str_to_jstring(&env, r#"{"error":"Engine not initialized"}"#);
+        };
+        let vid = read_jstring(&mut env, &video_id).unwrap_or_default();
+        let url = read_jstring(&mut env, &webpage_url).unwrap_or_default();
+        let Some(raw_json) = read_jstring(&mut env, &player_response_json) else {
+            return str_to_jstring(&env, r#"{"error":"Missing browser playerResponse JSON"}"#);
+        };
+        match app.media_fetcher.ingest_browser_player_json(
+            &vid,
+            &url,
+            &raw_json,
+            app.runtime.handle(),
+        ) {
+            Ok(parsed) => match serde_json::to_string(&parsed) {
+                Ok(json_str) => str_to_jstring(&env, &json_str),
+                Err(_) => str_to_jstring(
+                    &env,
+                    r#"{"error":"Failed to serialize browser player formats"}"#,
+                ),
+            },
+            Err(err_msg) => {
+                let err_obj = serde_json::json!({ "error": err_msg });
+                str_to_jstring(&env, &err_obj.to_string())
+            }
         }
     }));
 
