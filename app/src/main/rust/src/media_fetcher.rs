@@ -8,6 +8,7 @@ use dashmap::mapref::entry::Entry as DashEntry;
 use dashmap::DashMap;
 use futures_util::future::join_all;
 use log::{info, warn};
+use parking_lot::RwLock;
 use reqwest::header::{
     HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
     USER_AGENT,
@@ -218,6 +219,72 @@ impl Drop for InflightYtGuard<'_> {
     }
 }
 
+pub fn is_ytdlp_cancelled_error(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    lower == "__ytdlp_cancelled__"
+        || lower.contains("__ytdlp_cancelled__")
+        || lower.contains("cancelled")
+        || lower.contains("canceledexception")
+        || lower.contains("interruptedioexception")
+}
+
+fn has_direct_usable_youtube_streams(res: &MediaFetchResult) -> bool {
+    if !res.adaptive_video_streams.is_empty() {
+        let has_direct_adaptive_video = res.adaptive_video_streams.iter().any(|f| {
+            !f.needs_ytdlp_url_resolve
+                && !is_ytdlp_resolve_uri(&f.url)
+                && is_googlevideo_url(&f.url)
+        });
+        let has_direct_audio = res.adaptive_audio_streams.iter().any(|f| {
+            !f.needs_ytdlp_url_resolve
+                && !is_ytdlp_resolve_uri(&f.url)
+                && is_googlevideo_url(&f.url)
+        });
+        return has_direct_adaptive_video && has_direct_audio;
+    }
+    res.progressive_streams.iter().any(|f| {
+        !f.needs_ytdlp_url_resolve
+            && !is_ytdlp_resolve_uri(&f.url)
+            && is_googlevideo_url(&f.url)
+            && f.has_audio
+    })
+}
+
+/// Ref-counted RAII guard keeping an active download's YouTube video ID pinned so rapid browser
+/// tab switches never cancel or preempt signed-URL resolution needed by an active DownloadTask.
+struct PinnedVideoGuard<'a> {
+    map: &'a DashMap<String, usize>,
+    key: String,
+}
+
+impl<'a> PinnedVideoGuard<'a> {
+    fn pin(map: &'a DashMap<String, usize>, vid: Option<&str>, fallback_url: &str) -> Self {
+        let key = vid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|v| format!("yt:{v}"))
+            .unwrap_or_else(|| normalize_cache_key(fallback_url));
+        if !key.is_empty() {
+            *map.entry(key.clone()).or_insert(0) += 1;
+        }
+        Self { map, key }
+    }
+}
+
+impl Drop for PinnedVideoGuard<'_> {
+    fn drop(&mut self) {
+        if !self.key.is_empty() {
+            if let DashEntry::Occupied(mut occ) = self.map.entry(self.key.clone()) {
+                if *occ.get() <= 1 {
+                    occ.remove();
+                } else {
+                    *occ.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
 pub struct MediaFetcher {
     network: Arc<NetworkManager>,
     tools_dir: PathBuf,
@@ -234,7 +301,11 @@ pub struct MediaFetcher {
     stream_context_cache: DashMap<String, YtDlpStreamContext>,
     /// 10-minute TTL direct HTTP/HTTPS/`.onion` probe cache keyed by original & resolved URL.
     direct_probe_cache: DashMap<String, ProbedDownloadInfo>,
-    /// Generation token incremented on `cancel_active_youtube_fetch` so superseded tab fetches discard cleanly.
+    /// Current foreground browser YouTube video ID (protected by `active_fetch_gen` against stale escalation).
+    active_yt_vid: RwLock<Option<String>>,
+    /// Ref-counted set of YouTube video keys pinned by active DownloadTasks.
+    pinned_download_vids: DashMap<String, usize>,
+    /// Generation token incremented on `cancel_active_youtube_fetch` / video navigation so superseded fetches abort cleanly.
     active_fetch_gen: AtomicU64,
 }
 
@@ -248,6 +319,8 @@ impl MediaFetcher {
             inflight_yt_fetches: DashMap::new(),
             stream_context_cache: DashMap::new(),
             direct_probe_cache: DashMap::new(),
+            active_yt_vid: RwLock::new(None),
+            pinned_download_vids: DashMap::new(),
             active_fetch_gen: AtomicU64::new(1),
         })
     }
@@ -257,10 +330,44 @@ impl MediaFetcher {
         p.exists() && p.is_file()
     }
 
+    pub fn is_video_pinned(&self, vid: Option<&str>, fallback_url: &str) -> bool {
+        if let Some(v) = vid.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.pinned_download_vids.contains_key(&format!("yt:{v}")) {
+                return true;
+            }
+        }
+        let norm = normalize_cache_key(fallback_url);
+        !norm.is_empty() && self.pinned_download_vids.contains_key(&norm)
+    }
+
+    pub fn note_active_browser_video(&self, vid: Option<&str>) -> u64 {
+        let next = vid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut guard = self.active_yt_vid.write();
+        if *guard != next {
+            *guard = next;
+            return self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        self.active_fetch_gen.load(Ordering::Acquire)
+    }
+
+    fn should_continue_yt_fetch(
+        &self,
+        vid: Option<&str>,
+        fallback_url: &str,
+        expected_gen: u64,
+    ) -> bool {
+        self.is_video_pinned(vid, fallback_url)
+            || self.active_fetch_gen.load(Ordering::Acquire) == expected_gen
+    }
+
     /// Cancels any superseded YouTube extraction generation (invoked on tab navigation/close).
     pub fn cancel_active_youtube_fetch(&self) {
-        let gen = self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        info!("Marked previous YouTube metadata fetch generation superseded (gen={gen})");
+        *self.active_yt_vid.write() = None;
+        let next_gen = self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        info!("Marked previous YouTube metadata fetch generation superseded (gen={next_gen})");
     }
 
     /// Looks up a 5-minute TTL cached direct HTTP/Tor probe result by either original or resolved URL.
@@ -316,21 +423,36 @@ impl MediaFetcher {
         }
     }
 
-    /// Looks up cached `yt-dlp` YouTube result by `video_id` or `source_url` (<1ms hit).
+    /// Looks up cached `yt-dlp` or instant browser YouTube result by `video_id` or `source_url` (<1ms hit).
     pub fn lookup_cached_ytdlp(&self, key: &str) -> Option<MediaFetchResult> {
+        self.lookup_cached_ytdlp_with_mode(key, false)
+    }
+
+    /// Looks up cached YouTube metadata; when `require_signed_ytdlp` is `true`, ignores browser
+    /// `"youtube-instant"` entries so 403/410 recovery or `ytdlp://resolve` always gets `yt-dlp`
+    /// signed stream URLs.
+    fn lookup_cached_ytdlp_with_mode(
+        &self,
+        key: &str,
+        require_signed_ytdlp: bool,
+    ) -> Option<MediaFetchResult> {
         let normalized = normalize_cache_key(key);
         if normalized.is_empty() {
             return None;
         }
         if let Some(entry) = self.probed_metadata_cache.get(&normalized) {
-            if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL {
+            if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL
+                && (!require_signed_ytdlp || entry.result.extractor == "yt-dlp")
+            {
                 return Some(entry.result.clone());
             }
         }
         if let Some(vid) = extract_youtube_video_id(key) {
             let vid_key = format!("yt:{vid}");
             if let Some(entry) = self.probed_metadata_cache.get(&vid_key) {
-                if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL {
+                if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL
+                    && (!require_signed_ytdlp || entry.result.extractor == "yt-dlp")
+                {
                     return Some(entry.result.clone());
                 }
             }
@@ -606,9 +728,10 @@ impl MediaFetcher {
     }
 
     /// Instantly parses Chromium WebView's live `ytInitialPlayerResponse` JSON (< 5ms in Rust),
-    /// caches it in `browser_preview_cache`, indexes `ytdlp://resolve/<vid>/<format_id>` entries,
-    /// and ensures a background single-flight `yt-dlp` signed-URL resolution is running so any
-    /// immediate Download tap resolves seamlessly without spawning duplicate processes.
+    /// caches it in `browser_preview_cache` (and in `probed_metadata_cache` directly when
+    /// unciphered GVS stream URLs are already present, avoiding unnecessary `yt-dlp` spawns),
+    /// indexes all stream contexts, and ONLY spawns background `yt-dlp` resolution when
+    /// streams require `ytdlp://resolve/<vid>/<format_id>` signature decryption.
     pub fn ingest_browser_player_json(
         self: &Arc<Self>,
         video_id: &str,
@@ -623,15 +746,23 @@ impl MediaFetcher {
             webpage_url.trim().to_string()
         };
 
-        // If full signed yt-dlp metadata is already cached for this video, return it directly!
+        // If full signed yt-dlp metadata is already cached for this video, mark it active
+        // (superseding any previous tab's background probe) and return it directly!
         if let Some(cached_ytdlp) = self
-            .lookup_cached_ytdlp(&canonical_url)
-            .or_else(|| self.lookup_cached_ytdlp(webpage_url))
+            .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+            .or_else(|| self.lookup_cached_ytdlp_with_mode(webpage_url, true))
         {
+            let active_vid = cached_ytdlp
+                .video_id
+                .clone()
+                .or_else(|| is_valid_youtube_id(clean_vid).then(|| clean_vid.to_string()))
+                .or_else(|| extract_youtube_video_id(webpage_url));
+            self.note_active_browser_video(active_vid.as_deref());
             return Ok(cached_ytdlp);
         }
 
-        let preview = parse_browser_player_response_json(clean_vid, &canonical_url, raw_json)?;
+        let preview = parse_browser_player_response_json(clean_vid, webpage_url, raw_json)?;
+        let expected_gen = self.note_active_browser_video(preview.video_id.as_deref());
         let now = Instant::now();
         if self.browser_preview_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
             self.browser_preview_cache
@@ -652,9 +783,21 @@ impl MediaFetcher {
         if !key.is_empty() {
             self.browser_preview_cache.insert(key, cached);
         }
+
+        if has_direct_usable_youtube_streams(&preview) {
+            // Unciphered direct GVS URLs from WebView `playerResponse` are immediately downloadable
+            // via 16-connection HTTP/1.1 without spawning CPython+QuickJS `yt-dlp`.
+            self.cache_ytdlp_result(&canonical_url, &preview);
+            if normalize_cache_key(webpage_url) != normalize_cache_key(&canonical_url) {
+                self.cache_ytdlp_result(webpage_url, &preview);
+            }
+            return Ok(preview);
+        }
+
         self.index_ytdlp_stream_contexts(&canonical_url, &preview, now);
 
-        // Kick off background signed-URL resolution if not already in flight
+        // Streams lacked direct unciphered URLs -> kick off single-flight background `yt-dlp`
+        // for ONLY this current foreground video if not already in flight.
         let flight_key = preview
             .video_id
             .as_deref()
@@ -664,19 +807,20 @@ impl MediaFetcher {
         if !flight_key.is_empty() && !self.inflight_yt_fetches.contains_key(&flight_key) {
             let fetcher = Arc::clone(self);
             let bg_url = canonical_url.clone();
-            let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
             rt_handle.spawn(async move {
-                let _ = fetcher.fetch_youtube_via_ytdlp(&bg_url, expected_gen).await;
+                let _ = fetcher
+                    .fetch_youtube_via_ytdlp(&bg_url, expected_gen, false, true)
+                    .await;
             });
         }
 
         Ok(preview)
     }
 
-    /// Returns a concrete resolved `MediaStreamFormat` (including signed HTTP/GVS URLs and headers)
-    /// for a previously previewed or queued `ytdlp://resolve/<vid>/<format_id>` stream.
-    /// Hits `probed_metadata_cache` in < 1ms when available, or awaits the single-flight `yt-dlp`
-    /// leader cleanly with zero duplicate subprocess invocations.
+    /// Returns a concrete resolved `MediaStreamFormat` (including fresh signed HTTP/GVS URLs and
+    /// headers) for either a `ytdlp://resolve/<vid>/<format_id>` placeholder or a direct browser
+    /// URL that encountered HTTP 403/410. Pins `video_id` for top priority so browser navigation
+    /// never cancels an active DownloadTask's resolution.
     pub async fn await_resolved_youtube_format(
         &self,
         video_id: Option<&str>,
@@ -710,33 +854,87 @@ impl MediaFetcher {
             })
             .ok_or_else(|| "Missing YouTube video URL for deferred resolution".to_string())?;
 
-        let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
-        let fetched = self
-            .fetch_youtube_via_ytdlp(&canonical_url, expected_gen)
-            .await;
+        let _pin_guard = PinnedVideoGuard::pin(
+            &self.pinned_download_vids,
+            resolved_vid.as_deref(),
+            &canonical_url,
+        );
+        let preview_hint = self.lookup_browser_preview(resolved_vid.as_deref(), &canonical_url);
+        let hint_is_gvs = !is_ytdlp_resolve_uri(hint_url) && is_googlevideo_url(hint_url);
+        let clean_hint_gvs = hint_is_gvs.then(|| strip_gvs_transient_params(hint_url));
 
-        if let Some(ref err_msg) = fetched.error {
-            if youtube_total_format_count(&fetched) == 0 {
-                return Err(err_msg.clone());
+        for attempt in 0..2u8 {
+            if attempt == 0 && hint_is_gvs {
+                // If an existing `"yt-dlp"` cache entry resolves to the exact URL that just 403/410'd,
+                // evict it so we fetch a genuinely fresh signed stream URL instead of looping on 403.
+                if let Some(cached_ytdlp) = self
+                    .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                    .or_else(|| {
+                        resolved_vid
+                            .as_deref()
+                            .and_then(|v| self.lookup_cached_ytdlp_with_mode(v, true))
+                    })
+                {
+                    if let Some(existing_fmt) = select_resolved_format(
+                        &cached_ytdlp,
+                        target_format_id.as_deref(),
+                        is_audio,
+                        preview_hint.as_ref(),
+                    ) {
+                        let existing_url = if is_audio {
+                            existing_fmt
+                                .audio_url
+                                .as_deref()
+                                .or(existing_fmt.paired_audio_url.as_deref())
+                                .unwrap_or(&existing_fmt.url)
+                        } else {
+                            &existing_fmt.url
+                        };
+                        let existing_clean = strip_gvs_transient_params(existing_url);
+                        if clean_hint_gvs.as_deref() == Some(existing_clean.as_str()) {
+                            self.evict_cached_ytdlp(
+                                &canonical_url,
+                                &canonical_url,
+                                resolved_vid.as_deref(),
+                            );
+                        }
+                    }
+                }
             }
+
+            let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
+            let fetched = self
+                .fetch_youtube_via_ytdlp(&canonical_url, expected_gen, true, true)
+                .await;
+
+            if let Some(ref err_msg) = fetched.error {
+                if youtube_total_format_count(&fetched) == 0 {
+                    if attempt == 0 && is_ytdlp_cancelled_error(err_msg) {
+                        continue;
+                    }
+                    return Err(err_msg.clone());
+                }
+            }
+
+            let matched_opt = select_resolved_format(
+                &fetched,
+                target_format_id.as_deref(),
+                is_audio,
+                preview_hint.as_ref(),
+            );
+            return matched_opt.ok_or_else(|| {
+                format!(
+                    "No resolved {} format matched id={:?} for '{}'",
+                    if is_audio { "audio" } else { "video" },
+                    target_format_id,
+                    canonical_url
+                )
+            });
         }
 
-        // Check preview hint for desired height & codec family if exact format_id differs
-        let preview_hint = self.lookup_browser_preview(resolved_vid.as_deref(), &canonical_url);
-        let matched_opt = select_resolved_format(
-            &fetched,
-            target_format_id.as_deref(),
-            is_audio,
-            preview_hint.as_ref(),
-        );
-        matched_opt.ok_or_else(|| {
-            format!(
-                "No resolved {} format matched id={:?} for '{}'",
-                if is_audio { "audio" } else { "video" },
-                target_format_id,
-                canonical_url
-            )
-        })
+        Err(format!(
+            "Timed out waiting for pinned YouTube resolution of '{canonical_url}'"
+        ))
     }
 
     pub fn lookup_resolved_youtube_format(
@@ -815,10 +1013,13 @@ impl MediaFetcher {
         settings: &AppSettings,
     ) -> MediaFetchResult {
         let trimmed = page_url.trim();
-        let my_gen = self.active_fetch_gen.load(Ordering::Acquire);
 
         if is_youtube_url(trimmed) {
-            return self.fetch_youtube_via_ytdlp(trimmed, my_gen).await;
+            let vid = extract_youtube_video_id(trimmed);
+            let my_gen = self.note_active_browser_video(vid.as_deref());
+            return self
+                .fetch_youtube_via_ytdlp(trimmed, my_gen, false, false)
+                .await;
         }
 
         // Also check if any sniffed entry points to a YouTube video_id
@@ -827,14 +1028,23 @@ impl MediaFetcher {
             .find_map(|s| s.video_id.as_deref().filter(|v| is_valid_youtube_id(v)))
         {
             let yt_url = format!("https://www.youtube.com/watch?v={vid}");
-            return self.fetch_youtube_via_ytdlp(&yt_url, my_gen).await;
+            let my_gen = self.note_active_browser_video(Some(vid));
+            return self
+                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false)
+                .await;
         }
 
         self.probe_generic_media_page(trimmed, sniffed, settings)
             .await
     }
 
-    async fn fetch_youtube_via_ytdlp(&self, page_url: &str, expected_gen: u64) -> MediaFetchResult {
+    async fn fetch_youtube_via_ytdlp(
+        &self,
+        page_url: &str,
+        expected_gen: u64,
+        is_pinned_download: bool,
+        require_signed_ytdlp: bool,
+    ) -> MediaFetchResult {
         let video_id = extract_youtube_video_id(page_url);
         let canonical_url = match video_id.as_deref() {
             Some(vid) => format!("https://www.youtube.com/watch?v={vid}"),
@@ -859,12 +1069,13 @@ impl MediaFetcher {
 
         // 1. Sub-millisecond 10-minute TTL cache hit
         if let Some(cached) = self
-            .lookup_cached_ytdlp(&canonical_url)
-            .or_else(|| self.lookup_cached_ytdlp(page_url))
+            .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
+            .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
             info!(
-                "yt-dlp cache hit for '{}' (vid={:?}, adaptive_video={}, progressive={}, audio={})",
+                "YouTube cache hit for '{}' (extractor={}, vid={:?}, adaptive_video={}, progressive={}, audio={})",
                 canonical_url,
+                cached.extractor,
                 cached.video_id,
                 cached.adaptive_video_streams.len(),
                 cached.progressive_streams.len(),
@@ -920,8 +1131,10 @@ impl MediaFetcher {
                     }
                     if rx.changed().await.is_err() {
                         if let Some(cached) = self
-                            .lookup_cached_ytdlp(&canonical_url)
-                            .or_else(|| self.lookup_cached_ytdlp(page_url))
+                            .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
+                            .or_else(|| {
+                                self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp)
+                            })
                         {
                             return cached;
                         }
@@ -942,31 +1155,35 @@ impl MediaFetcher {
 
         // Re-check cache once inside leader to close the tiny window between lookup and entry insert
         if let Some(cached) = self
-            .lookup_cached_ytdlp(&canonical_url)
-            .or_else(|| self.lookup_cached_ytdlp(page_url))
+            .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
+            .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
             guard.finish(Ok(cached.clone()));
             return cached;
         }
 
-        // 3. Rust-Orchestrated 3-Strategy YouTube Fetch Ladder (0 -> 1 -> 2):
-        //    - Strategy 0 (Fast Primary): `youtube:skip=hls,dash,translated_subs` + persistent
-        //      cache + QuickJS + logged-in cookies. Skips slow HLS/DASH manifests and succeeds
-        //      immediately when adaptive video + audio streams are returned.
-        //    - Strategy 1 (Full Default Clients with HLS/DASH Fallback): `youtube:skip=translated_subs`
-        //      + persistent cache + QuickJS + logged-in cookies. Runs ONLY if Strategy 0 failed or
-        //      returned incomplete formats.
-        //    - Strategy 2 (Clean-Cache + Full WebView Cookies Recovery): Clears `ytdlp_cache`, passes
-        //      `--no-cache-dir`, full WebView cookies, and default clients + QuickJS ONLY if both
-        //      Strategies 0 and 1 failed or produced 0 playable formats.
+        // 3. Rust-Orchestrated 3-Strategy YouTube Fetch Ladder (0 -> 1 -> 2) with strict
+        //    cancellation + active-video generation checks so abandoned tabs NEVER escalate
+        //    to Strategy 1 or wipe `ytdlp_cache` via Strategy 2.
         let vid_log = video_id.as_deref().unwrap_or("unknown");
+        let is_still_relevant = || -> bool {
+            is_pinned_download
+                || self.should_continue_yt_fetch(
+                    video_id.as_deref(),
+                    &canonical_url,
+                    expected_gen,
+                )
+        };
+
         async fn invoke_ytdlp_strategy(
             canonical_url: &str,
             vid_log: &str,
             strategy: i32,
+            pinned: bool,
         ) -> Result<String, String> {
             let url_for_jni = canonical_url.to_string();
-            let proc_id = format!("yt_fetch_{vid_log}_s{strategy}");
+            let prefix = if pinned { "yt_dl" } else { "yt_fetch" };
+            let proc_id = format!("{prefix}_{vid_log}_s{strategy}");
             match tokio::task::spawn_blocking(move || {
                 crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
             })
@@ -977,12 +1194,23 @@ impl MediaFetcher {
             }
         }
 
+        if !is_still_relevant() {
+            info!("Aborting superseded yt-dlp fetch before strategy 0 for '{vid_log}'");
+            let cancelled = "__YTDLP_CANCELLED__".to_string();
+            guard.finish(Err(cancelled.clone()));
+            return make_err_result(cancelled);
+        }
+
         let mut best_result: Option<MediaFetchResult> = None;
         let mut last_error: Option<String> = None;
 
         // --- Strategy 0: Fast Primary (skip slow HLS/DASH manifests) ---
-        info!("Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0)");
-        match invoke_ytdlp_strategy(&canonical_url, vid_log, 0).await {
+        let use_pinned_proc =
+            is_pinned_download || self.is_video_pinned(video_id.as_deref(), &canonical_url);
+        info!(
+            "Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0, pinned={use_pinned_proc})"
+        );
+        match invoke_ytdlp_strategy(&canonical_url, vid_log, 0, use_pinned_proc).await {
             Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
             {
                 Ok(parsed) => {
@@ -1014,18 +1242,43 @@ impl MediaFetcher {
                     last_error = Some(parse_err);
                 }
             },
+            Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                info!("Strategy 0 yt-dlp cancelled cleanly for '{vid_log}' (skipping escalation & cache eviction)");
+                let cancelled = "__YTDLP_CANCELLED__".to_string();
+                guard.finish(Err(cancelled.clone()));
+                return make_err_result(cancelled);
+            }
             Err(err_msg) => {
                 warn!("Strategy 0 yt-dlp extraction failed for '{vid_log}': {err_msg}");
                 last_error = Some(err_msg);
             }
         }
 
+        if !is_still_relevant() {
+            info!("Skipping yt-dlp strategy 1 for '{vid_log}': superseded by newer video");
+            if let Some(mut partial) = best_result.take() {
+                if youtube_total_format_count(&partial) > 0 {
+                    if partial.source_url.is_empty() {
+                        partial.source_url = canonical_url.clone();
+                    }
+                    self.cache_ytdlp_result(&canonical_url, &partial);
+                    guard.finish(Ok(partial.clone()));
+                    return partial;
+                }
+            }
+            let cancelled = "__YTDLP_CANCELLED__".to_string();
+            guard.finish(Err(cancelled.clone()));
+            return make_err_result(cancelled);
+        }
+
         // --- Strategy 1: Unconditional Fallback to yt-dlp Default Clients ---
+        let use_pinned_proc =
+            is_pinned_download || self.is_video_pinned(video_id.as_deref(), &canonical_url);
         info!(
-            "YouTube fast strategy 0 incomplete/failed for '{}'; escalating to strategy 1 (yt-dlp default clients)",
-            vid_log
+            "YouTube fast strategy 0 incomplete/failed for '{}'; escalating to strategy 1 (yt-dlp default clients, pinned={})",
+            vid_log, use_pinned_proc
         );
-        match invoke_ytdlp_strategy(&canonical_url, vid_log, 1).await {
+        match invoke_ytdlp_strategy(&canonical_url, vid_log, 1, use_pinned_proc).await {
             Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 1)
             {
                 Ok(parsed) => {
@@ -1046,24 +1299,39 @@ impl MediaFetcher {
                     last_error = Some(parse_err);
                 }
             },
+            Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                info!("Strategy 1 yt-dlp cancelled cleanly for '{vid_log}' (skipping strategy 2 cache wipe)");
+                let cancelled = "__YTDLP_CANCELLED__".to_string();
+                guard.finish(Err(cancelled.clone()));
+                return make_err_result(cancelled);
+            }
             Err(err_msg) => {
                 warn!("Strategy 1 yt-dlp extraction failed for '{vid_log}': {err_msg}");
                 last_error = Some(err_msg);
             }
         }
 
-        // --- Strategy 2: Clean-Cache + WebView Cookies Recovery (ONLY if 0 and 1 yielded 0 playable formats) ---
+        // --- Strategy 2: Clean-Cache + WebView Cookies Recovery (ONLY if 0 and 1 yielded 0 playable formats
+        //     AND the request is still active or pinned) ---
         if best_result
             .as_ref()
             .map(youtube_total_format_count)
             .unwrap_or(0)
             == 0
         {
+            if !is_still_relevant() {
+                info!("Skipping yt-dlp strategy 2 for '{vid_log}': superseded by newer video");
+                let cancelled = "__YTDLP_CANCELLED__".to_string();
+                guard.finish(Err(cancelled.clone()));
+                return make_err_result(cancelled);
+            }
+            let use_pinned_proc =
+                is_pinned_download || self.is_video_pinned(video_id.as_deref(), &canonical_url);
             warn!(
-                "YouTube strategy 1 failed for '{}'; escalating to strategy 2 (cache reset + cookies)",
-                vid_log
+                "YouTube strategy 1 failed for '{}'; escalating to strategy 2 (cache reset + cookies, pinned={})",
+                vid_log, use_pinned_proc
             );
-            match invoke_ytdlp_strategy(&canonical_url, vid_log, 2).await {
+            match invoke_ytdlp_strategy(&canonical_url, vid_log, 2, use_pinned_proc).await {
                 Ok(raw_json) => {
                     match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 2) {
                         Ok(parsed) => {
@@ -1074,6 +1342,12 @@ impl MediaFetcher {
                             last_error = Some(parse_err);
                         }
                     }
+                }
+                Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                    info!("Strategy 2 yt-dlp cancelled cleanly for '{vid_log}'");
+                    let cancelled = "__YTDLP_CANCELLED__".to_string();
+                    guard.finish(Err(cancelled.clone()));
+                    return make_err_result(cancelled);
                 }
                 Err(err_msg) => {
                     warn!("Strategy 2 yt-dlp extraction failed for '{vid_log}': {err_msg}");
@@ -2534,6 +2808,18 @@ pub fn parse_browser_player_response_json(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    let page_origin = Url::parse(webpage_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| {
+            if h.starts_with("m.") {
+                "https://m.youtube.com"
+            } else {
+                "https://www.youtube.com"
+            }
+        })
+        .unwrap_or("https://m.youtube.com");
+
     let mut raw_formats: Vec<RawYtDlpFormat> =
         Vec::with_capacity(adaptive_arr.len() + progressive_arr.len());
 
@@ -2646,9 +2932,43 @@ pub fn parse_browser_player_response_json(
                 }
             });
 
+        let has_cipher = entry
+            .get("signatureCipher")
+            .or_else(|| entry.get("cipher"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let direct_url = if !has_cipher {
+            entry
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| {
+                    (s.starts_with("https://") || s.starts_with("http://"))
+                        && !is_sabr_or_youtube_hls_url(s, DownloadProtocol::YouTube)
+                })
+                .map(strip_gvs_transient_params)
+        } else {
+            None
+        };
+
         let format_id = itag_u32.to_string();
+        let (stream_url, needs_resolve, headers) = if let Some(resolved_direct) = direct_url {
+            let mut hdrs = HashMap::new();
+            hdrs.insert("Origin".to_string(), page_origin.to_string());
+            hdrs.insert("Referer".to_string(), format!("{page_origin}/"));
+            hdrs.insert("Accept".to_string(), "*/*".to_string());
+            hdrs.insert("Accept-Encoding".to_string(), "identity".to_string());
+            (resolved_direct, false, hdrs)
+        } else {
+            (
+                format!("ytdlp://resolve/{vid_str}/{format_id}"),
+                true,
+                HashMap::new(),
+            )
+        };
+
         raw_formats.push(RawYtDlpFormat {
-            url: format!("ytdlp://resolve/{vid_str}/{format_id}"),
+            url: stream_url,
             format_id,
             itag: Some(itag_u32),
             ext,
@@ -2664,8 +2984,8 @@ pub fn parse_browser_player_response_json(
             is_hls: false,
             has_video,
             has_audio,
-            needs_ytdlp_url_resolve: true,
-            http_headers: HashMap::new(),
+            needs_ytdlp_url_resolve: needs_resolve,
+            http_headers: headers,
         });
     };
 

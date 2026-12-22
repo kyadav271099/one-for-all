@@ -4,6 +4,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -518,6 +521,7 @@ fun DownloadsScreen(
                 onUpdateUrl = onUpdateUrl,
                 onDetails = onDetails,
                 onPauseResume = onPauseResume,
+                modifier = Modifier.animateItem(),
               )
             }
           }
@@ -584,6 +588,7 @@ private fun DownloadTaskCard(
   onUpdateUrl: () -> Unit,
   onDetails: () -> Unit,
   onPauseResume: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
   var showContextMenu by remember { mutableStateOf(false) }
@@ -661,7 +666,8 @@ private fun DownloadTaskCard(
     shape = MaterialTheme.shapes.medium,
     colors = CardDefaults.cardColors(containerColor = cardContainerColor),
     modifier =
-      Modifier.fillMaxWidth()
+      modifier
+        .fillMaxWidth()
         .testTag("download_task_card_${task.id}")
         .combinedClickable(
           onClick = onClick,
@@ -865,7 +871,13 @@ private fun DownloadTaskCard(
 
       Spacer(modifier = Modifier.height(8.dp))
 
-      // Material 3 Expressive wavy indicator for active downloads & background muxing
+      // Material 3 Expressive wavy indicator with 120 FPS spring interpolation for active downloads
+      val animatedProgress by
+        animateFloatAsState(
+          targetValue = if (task.isCompleted) 1f else task.progressFraction.coerceIn(0f, 1f),
+          animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+          label = "download_task_progress_${task.id}",
+        )
       if (task.isMuxing) {
         LinearWavyProgressIndicator(
           modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
@@ -873,7 +885,7 @@ private fun DownloadTaskCard(
       } else if (task.isActive) {
         if (task.totalBytes > 0L) {
           LinearWavyProgressIndicator(
-            progress = { task.progressFraction },
+            progress = { animatedProgress },
             modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
           )
         } else {
@@ -883,7 +895,7 @@ private fun DownloadTaskCard(
         }
       } else {
         LinearProgressIndicator(
-          progress = { if (task.isCompleted) 1f else task.progressFraction },
+          progress = { animatedProgress },
           modifier = Modifier.fillMaxWidth(),
           color =
             when {

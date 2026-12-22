@@ -1,5 +1,13 @@
 package com.oneforall.oneforall.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -229,8 +237,24 @@ fun AppScaffold(
         }
       }
 
-      Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-        when (activeRoot) {
+      AnimatedContent(
+        targetState = activeRoot,
+        transitionSpec = {
+          val movingForward = targetState.ordinal > initialState.ordinal
+          val offsetSign = if (movingForward) 1 else -1
+          (fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) +
+            slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) {
+              offsetSign * (it / 16)
+            }) togetherWith
+            (fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing)) +
+              slideOutHorizontally(animationSpec = tween(160, easing = FastOutSlowInEasing)) {
+                -offsetSign * (it / 16)
+              })
+        },
+        label = "root_destination_transition",
+        modifier = Modifier.weight(1f).fillMaxSize(),
+      ) { destination ->
+        when (destination) {
           RootDestination.DOWNLOADS ->
             DownloadsScreen(
               tasks = snapshot.tasks,

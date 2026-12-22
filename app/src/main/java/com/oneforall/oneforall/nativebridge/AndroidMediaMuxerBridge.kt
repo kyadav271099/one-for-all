@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
@@ -43,6 +44,11 @@ import kotlinx.coroutines.launch
 object AndroidMediaMuxerBridge {
   private const val TAG = "AndroidMediaMuxerBridge"
   private const val SAMPLE_BUFFER_BYTES = 2 * 1024 * 1024 // 2 MiB reusable direct copy buffer
+  private const val SEQUENTIAL_COPY_BUFFER_BYTES = 4 * 1024 * 1024 // 4 MiB sequential copy buffer
+  private const val MUX_STAGING_DIR_NAME = "mux_staging"
+  private val unsafeFileCharsRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    Regex("[^A-Za-z0-9._-]")
+  }
 
   /**
    * Process-wide deduplication set shared between `DownloadForegroundService` and
@@ -108,7 +114,7 @@ object AndroidMediaMuxerBridge {
             TAG,
             "Starting Android MediaMuxer handoff for task ${task.id} -> ${pending.outputPath}",
           )
-          val outcome = muxPendingTask(context = appCtx, pending = pending)
+          val outcome = muxPendingTask(context = appCtx, pending = pending, taskId = task.id)
           terminalMuxTaskIds.add(task.id)
           NativeRustBridge.safeCompleteMux(
             taskId = task.id,
@@ -151,7 +157,11 @@ object AndroidMediaMuxerBridge {
     val mimeType: String,
   )
 
-  fun muxPendingTask(context: Context, pending: PendingMuxDto): MuxOutcome {
+  fun muxPendingTask(
+    context: Context,
+    pending: PendingMuxDto,
+    taskId: String = "mux_${System.nanoTime()}",
+  ): MuxOutcome {
     val videoFile = File(pending.videoPath)
     val audioFile = File(pending.audioPath)
     val requestedOutputFile = File(pending.outputPath)
@@ -170,8 +180,10 @@ object AndroidMediaMuxerBridge {
     var muxerStarted = false
     var muxCommittedSuccessfully = false
     var tmpOutput: File? = null
+    var copiedFinalTarget: File? = null
 
     return try {
+      val muxStartMs = SystemClock.elapsedRealtime()
       val vExtractor = MediaExtractor()
       videoExtractor = vExtractor
       ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -204,19 +216,25 @@ object AndroidMediaMuxerBridge {
       val containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
       val finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
 
-      finalOutputFile.parentFile?.mkdirs()
-      val stagingTmp = File(finalOutputFile.parentFile, "${finalOutputFile.name}.muxing.tmp")
-      if (stagingTmp.exists()) {
-        stagingTmp.delete()
+      // Stage muxing on fast app-internal ext4/f2fs storage instead of writing tens of thousands
+      // of small frames directly over /storage/emulated/0 FUSE.
+      val muxStagingDir = File(context.cacheDir, MUX_STAGING_DIR_NAME).apply { mkdirs() }
+      val safeTaskId =
+        taskId.trim().replace(unsafeFileCharsRegex, "_").take(80).ifBlank {
+          "mux_${System.nanoTime()}"
+        }
+      val internalMuxOut = File(muxStagingDir, "$safeTaskId.muxed.tmp")
+      if (internalMuxOut.exists()) {
+        internalMuxOut.delete()
       }
-      tmpOutput = stagingTmp
+      tmpOutput = internalMuxOut
 
       Log.i(
         TAG,
-        "Muxing adaptive tracks (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${finalOutputFile.absolutePath}",
+        "Muxing adaptive tracks on internal storage (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
       )
 
-      val activeMuxer = MediaMuxer(stagingTmp.absolutePath, containerSpec.outputFormat)
+      val activeMuxer = MediaMuxer(internalMuxOut.absolutePath, containerSpec.outputFormat)
       muxer = activeMuxer
 
       val muxVideoTrack = activeMuxer.addTrack(videoFormat)
@@ -238,19 +256,19 @@ object AndroidMediaMuxerBridge {
       activeMuxer.release()
       muxer = null
 
+      val muxElapsedMs = (SystemClock.elapsedRealtime() - muxStartMs).coerceAtLeast(0L)
+      val copyStartMs = SystemClock.elapsedRealtime()
+
+      finalOutputFile.parentFile?.mkdirs()
       if (finalOutputFile.exists()) {
         finalOutputFile.delete()
       }
-      if (!stagingTmp.renameTo(finalOutputFile)) {
-        FileInputStream(stagingTmp).use { input ->
-          FileOutputStream(finalOutputFile).use { output ->
-            input.copyTo(output, bufferSize = 256 * 1024)
-            output.fd.sync()
-          }
-        }
-        stagingTmp.delete()
-      }
+      copiedFinalTarget = finalOutputFile
+      copySequentiallyWithFsync(internalMuxOut, finalOutputFile)
+      copiedFinalTarget = null
       muxCommittedSuccessfully = true
+
+      val copyElapsedMs = (SystemClock.elapsedRealtime() - copyStartMs).coerceAtLeast(0L)
 
       runCatching {
         MediaScannerConnection.scanFile(
@@ -263,11 +281,14 @@ object AndroidMediaMuxerBridge {
         Log.w(TAG, "MediaScanner scanFile warning for ${finalOutputFile.absolutePath}: ${scanErr.message}")
       }
 
-      Log.i(TAG, "Muxed adaptive tracks cleanly -> ${finalOutputFile.absolutePath}")
+      Log.i(
+        TAG,
+        "Muxed adaptive tracks cleanly (mux=${muxElapsedMs}ms, copy=${copyElapsedMs}ms, bytes=${finalOutputFile.length()}) -> ${finalOutputFile.absolutePath}",
+      )
       MuxOutcome(ok = true, outputPath = finalOutputFile.absolutePath)
     } catch (err: Throwable) {
       Log.e(TAG, "Android MediaMuxer failed for ${pending.outputPath}: ${err.message}", err)
-      runCatching { tmpOutput?.delete() }
+      runCatching { copiedFinalTarget?.delete() }
       MuxOutcome(
         ok = false,
         outputPath = pending.outputPath,
@@ -289,11 +310,28 @@ object AndroidMediaMuxerBridge {
       if (remainingAudio != null) {
         runCatching { remainingAudio.release() }
       }
+      // Always remove internal staging temp file.
+      runCatching { tmpOutput?.delete() }
       // Delete staging elementary streams ONLY after muxer.stop(), muxer.release(), and atomic
       // output commit all succeeded; preserve them on failure for diagnostics.
       if (muxCommittedSuccessfully) {
         runCatching { videoFile.delete() }
         runCatching { audioFile.delete() }
+      }
+    }
+  }
+
+  private fun copySequentiallyWithFsync(source: File, destination: File) {
+    val chunkBuffer = ByteArray(SEQUENTIAL_COPY_BUFFER_BYTES)
+    FileInputStream(source).use { input ->
+      FileOutputStream(destination).use { output ->
+        while (true) {
+          val read = input.read(chunkBuffer)
+          if (read <= 0) break
+          output.write(chunkBuffer, 0, read)
+        }
+        output.flush()
+        output.fd.sync()
       }
     }
   }

@@ -127,10 +127,18 @@ pub fn fetch_ytdlp_info_json_from_native(
             .get_string(&jstr)
             .map(|s| s.into())
             .unwrap_or_default();
-        if let Some(err_detail) = out.strip_prefix("__ERR__:") {
-            return Ok(Err(err_detail.trim().to_string()));
+        let trimmed_out = out.trim();
+        if trimmed_out == "__YTDLP_CANCELLED__" {
+            return Ok(Err("__YTDLP_CANCELLED__".to_string()));
         }
-        if out.trim().is_empty() {
+        if let Some(err_detail) = trimmed_out.strip_prefix("__ERR__:") {
+            let detail = err_detail.trim();
+            if detail == "__YTDLP_CANCELLED__" {
+                return Ok(Err("__YTDLP_CANCELLED__".to_string()));
+            }
+            return Ok(Err(detail.to_string()));
+        }
+        if trimmed_out.is_empty() {
             return Ok(Err("yt-dlp returned empty JSON output".to_string()));
         }
         Ok(Ok(out))

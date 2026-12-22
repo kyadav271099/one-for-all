@@ -10,7 +10,7 @@ use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{
     HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONNECTION, CONTENT_DISPOSITION,
-    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, USER_AGENT,
 };
 use reqwest::{Response, StatusCode};
 use thiserror::Error;
@@ -36,7 +36,7 @@ use crate::models::{
     PieceHashManifest, PostChecksumStatus, SegmentProgress, SegmentStatus, TaskFileEntry,
     DEFAULT_MAX_FILENAME_STEM_CHARS, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
-use crate::network::{is_onion_url, NetworkError, NetworkManager};
+use crate::network::{is_onion_url, resolve_user_agent_for_url, NetworkError, NetworkManager};
 use crate::post_checksum_repair::{
     parse_expected_checksum_input, ChecksumAlgo, PostChecksumContext, PostChecksumRepairEngine,
     SegmentRiskProfile, SegmentRiskSnapshot,
@@ -189,6 +189,12 @@ enum GvsAttemptOutcome {
     Done,
     Cancelled,
     Forbidden403,
+}
+
+enum GvsInPlaceRefreshOutcome {
+    Refreshed { total_bytes: u64 },
+    UseYtDlpTrackFallback,
+    Cancelled,
 }
 
 enum ParallelGvsOutcome {
@@ -455,6 +461,7 @@ struct TaskState {
     is_audio_track: AtomicBool,
     yt_is_hls_or_dash: AtomicBool,
     needs_ytdlp_resolve: AtomicBool,
+    yt_refreshed_from_ytdlp: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
     /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
@@ -539,6 +546,7 @@ impl TaskState {
             is_audio_track: AtomicBool::new(is_audio_track),
             yt_is_hls_or_dash: AtomicBool::new(yt_is_hls_or_dash),
             needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
+            yt_refreshed_from_ytdlp: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
@@ -2306,6 +2314,7 @@ impl SegmentEngine {
             }
             state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
             state.needs_ytdlp_resolve.store(false, Ordering::Release);
+            state.yt_refreshed_from_ytdlp.store(true, Ordering::Release);
 
             {
                 let mut task = state.task.write();
@@ -2467,24 +2476,56 @@ impl SegmentEngine {
                         if (code == StatusCode::FORBIDDEN || code == StatusCode::GONE)
                             && has_yt_context
                         {
+                            if !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
+                                warn!(
+                                    "Task {} GVS initial probe returned HTTP {}; refreshing signed URL in-place via pinned yt-dlp",
+                                    initial_task.id,
+                                    code.as_u16()
+                                );
+                                match self
+                                    .try_refresh_gvs_url_in_place(
+                                        &state,
+                                        &mut active_url,
+                                        &mut active_headers,
+                                        &cancel_rx,
+                                    )
+                                    .await
+                                {
+                                    GvsInPlaceRefreshOutcome::Refreshed { total_bytes: nb } => {
+                                        known_clen = nb;
+                                    }
+                                    GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback => {
+                                        return self
+                                            .run_ytdlp_native_track_fallback(
+                                                &state,
+                                                initial_task.active_disk_path(),
+                                                &cancel_rx,
+                                            )
+                                            .await;
+                                    }
+                                    GvsInPlaceRefreshOutcome::Cancelled => return Ok(()),
+                                }
+                            } else {
+                                warn!(
+                                    "Task {} GVS initial probe returned HTTP {}; handing off directly to yt-dlp fallback",
+                                    initial_task.id,
+                                    code.as_u16()
+                                );
+                                return self
+                                    .run_ytdlp_native_track_fallback(
+                                        &state,
+                                        initial_task.active_disk_path(),
+                                        &cancel_rx,
+                                    )
+                                    .await;
+                            }
+                        } else {
                             warn!(
-                                "Task {} GVS initial probe returned HTTP {}; handing off directly to yt-dlp fallback",
+                                "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + yt-dlp fallback",
                                 initial_task.id,
                                 code.as_u16()
                             );
-                            return self
-                                .run_ytdlp_native_track_fallback(
-                                    &state,
-                                    initial_task.active_disk_path(),
-                                    &cancel_rx,
-                                )
-                                .await;
                         }
-                        warn!(
-                            "Task {} GVS ranged probe returned HTTP {}; escalating to GVS ranged + yt-dlp fallback",
-                            initial_task.id,
-                            code.as_u16()
-                        );
                     }
                     Err(err) => {
                         warn!(
@@ -3478,6 +3519,129 @@ impl SegmentEngine {
         Ok(())
     }
 
+    async fn try_refresh_gvs_url_in_place(
+        &self,
+        state: &Arc<TaskState>,
+        active_url: &mut String,
+        active_headers: &mut HashMap<String, String>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> GvsInPlaceRefreshOutcome {
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            return GvsInPlaceRefreshOutcome::Cancelled;
+        }
+        let vid_opt = state.source_video_id.read().clone();
+        let webpage_opt = state.yt_webpage_url.read().clone();
+        let fid_opt = state.yt_format_id.read().clone();
+        let is_audio = state.is_audio_track.load(Ordering::Acquire)
+            || is_youtube_audio_stream_url(active_url);
+        let hint_url = active_url.clone();
+        let mut cancel_watch = cancel_rx.clone();
+
+        let resolve_res = tokio::select! {
+            changed = cancel_watch.changed() => {
+                let _ = changed;
+                return GvsInPlaceRefreshOutcome::Cancelled;
+            }
+            res = self.media_fetcher.await_resolved_youtube_format(
+                vid_opt.as_deref(),
+                webpage_opt.as_deref(),
+                fid_opt.as_deref(),
+                is_audio,
+                &hint_url,
+            ) => res,
+        };
+
+        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+            return GvsInPlaceRefreshOutcome::Cancelled;
+        }
+
+        let resolved = match resolve_res {
+            Ok(fmt) => fmt,
+            Err(err) => {
+                warn!(
+                    "Task {} in-place pinned yt-dlp URL refresh failed ({}); escalating to yt-dlp track fallback",
+                    state.task.read().id,
+                    err
+                );
+                return GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback;
+            }
+        };
+
+        let resolved_url_raw = if is_audio {
+            resolved
+                .audio_url
+                .clone()
+                .or_else(|| resolved.paired_audio_url.clone())
+                .unwrap_or_else(|| resolved.url.clone())
+        } else {
+            resolved.url.clone()
+        };
+
+        let task_protocol = state.task.read().protocol;
+        let is_hls_now = resolved.is_hls
+            || is_hls_or_dash_protocol(&resolved.protocol)
+            || is_sabr_or_youtube_hls_url(&resolved_url_raw, task_protocol);
+        let next_url = if is_googlevideo_url(&resolved_url_raw) {
+            strip_gvs_transient_params(&resolved_url_raw)
+        } else {
+            resolved_url_raw
+        };
+
+        state.yt_refreshed_from_ytdlp.store(true, Ordering::Release);
+        state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
+
+        let next_fid = if is_audio {
+            resolved
+                .audio_format_id
+                .clone()
+                .or_else(|| extract_gvs_itag(&next_url).map(|i| i.to_string()))
+        } else {
+            resolved
+                .video_format_id
+                .clone()
+                .or_else(|| extract_gvs_itag(&next_url).map(|i| i.to_string()))
+        };
+        if let Some(ref fid) = next_fid {
+            *state.yt_format_id.write() = Some(fid.clone());
+        }
+
+        if is_hls_now || !is_googlevideo_url(&next_url) {
+            return GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback;
+        }
+
+        let next_headers = sanitize_youtube_stream_headers(&next_url, &resolved.required_headers);
+        let resolved_bytes = parse_gvs_clen(&next_url).unwrap_or(0).max(if is_audio {
+            resolved.content_length_bytes.max(resolved.total_bytes)
+        } else {
+            resolved.content_length_bytes
+        });
+
+        *active_url = next_url.clone();
+        *active_headers = next_headers.clone();
+
+        {
+            let mut task = state.task.write();
+            task.url = next_url.clone();
+            task.custom_headers = next_headers;
+            task.supports_range = true;
+            task.max_connections = gvs_connection_cap(&next_url);
+            if resolved_bytes > 0 {
+                task.total_bytes = resolved_bytes;
+                if let Some(f0) = task.files.first_mut() {
+                    f0.size_bytes = resolved_bytes;
+                }
+                state
+                    .estimated_total_bytes
+                    .store(resolved_bytes, Ordering::Relaxed);
+            }
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
+        GvsInPlaceRefreshOutcome::Refreshed {
+            total_bytes: resolved_bytes,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_gvs_403_fallback_ladder(
         &self,
@@ -3496,58 +3660,94 @@ impl SegmentEngine {
         }
 
         let task_id = state.task.read().id.clone();
-        let current_total = initial_total_bytes;
+        let mut current_total = initial_total_bytes;
         let mut contiguous_resume_offset = std::fs::metadata(file.path())
             .map(|m| m.len())
             .unwrap_or(0);
         if current_total > 0 {
             contiguous_resume_offset = contiguous_resume_offset.min(current_total);
         }
+        let mut restart_from_zero = false;
 
-        // Level 1: Fast Rust primary explicit `&range={start}-{end}&rn={rn}&rbuf=0` chunks
-        // - Audio (`audio/*`): `conns = 1`, 2 MiB chunks (512 KiB sub-chunk fallback on 403)
-        // - Video (`video/*`): `conns = 3`, 8 MiB parallel chunks with instant zero-loss
-        //   graceful downgrade to `conns = 1` sequential 8 MiB on any HTTP 403/410
-        match self
-            .run_gvs_ranged_with_parallel(
-                state,
-                file,
-                integrity,
-                active_url,
-                active_headers,
-                current_total,
-                &mut contiguous_resume_offset,
-                settings,
-                cancel_rx,
-                false,
-            )
-            .await?
-        {
-            GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
-            GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
-            GvsAttemptOutcome::Forbidden403 => {}
+        loop {
+            match self
+                .run_gvs_ranged_with_parallel(
+                    state,
+                    file,
+                    integrity,
+                    active_url,
+                    active_headers,
+                    current_total,
+                    &mut contiguous_resume_offset,
+                    settings,
+                    cancel_rx,
+                    restart_from_zero,
+                )
+                .await?
+            {
+                GvsAttemptOutcome::Done => return Ok(GvsFallbackOutcome::Completed),
+                GvsAttemptOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+                GvsAttemptOutcome::Forbidden403 => {}
+            }
+            restart_from_zero = false;
+
+            if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+                return Ok(GvsFallbackOutcome::Cancelled);
+            }
+
+            let can_use_ytdlp = state.yt_webpage_url.read().is_some()
+                || state.source_video_id.read().is_some();
+
+            // Level 1.5: If the current URL came from browser `playerResponse` (not yet resolved by
+            // `yt-dlp` + QuickJS), refresh the signed URL in-place with top-priority pinning and
+            // immediately resume 16-connection HTTP/1.1 GVS downloading.
+            if can_use_ytdlp && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
+                warn!(
+                    "Task {} browser GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place via pinned yt-dlp",
+                    task_id, contiguous_resume_offset, current_total
+                );
+                match self
+                    .try_refresh_gvs_url_in_place(state, active_url, active_headers, cancel_rx)
+                    .await
+                {
+                    GvsInPlaceRefreshOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
+                    GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback => {
+                        return Ok(GvsFallbackOutcome::FallbackToYtDlp);
+                    }
+                    GvsInPlaceRefreshOutcome::Refreshed { total_bytes: new_total } => {
+                        if new_total > 0 && current_total > 0 && new_total != current_total {
+                            restart_from_zero = true;
+                            contiguous_resume_offset = 0;
+                        } else if contiguous_resume_offset == 0 {
+                            restart_from_zero = true;
+                        }
+                        if new_total > 0 {
+                            current_total = new_total;
+                        }
+                        info!(
+                            "Task {} in-place yt-dlp refresh succeeded (total={}); resuming 16-connection HTTP/1.1 GVS download",
+                            task_id, current_total
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Level 2: Automatic bulletproof embedded `yt-dlp` fallback (handles SABR, n-sig/PO-token
+            // challenges via QuickJS `libqjs.so`, and persistent HTTP 403/410 seamlessly).
+            if can_use_ytdlp {
+                warn!(
+                    "Task {} direct Rust YouTube download hit HTTP 403/410 at offset={}/{}; handing off seamlessly to embedded yt-dlp fallback",
+                    task_id, contiguous_resume_offset, current_total
+                );
+                return Ok(GvsFallbackOutcome::FallbackToYtDlp);
+            }
+
+            return Err(EngineError::InvalidState(
+                "YouTube GVS HTTP 403/410: direct stream rejected and no webpage URL available for yt-dlp fallback"
+                    .into(),
+            ));
         }
-
-        if self.is_task_cancelled_or_terminal(state, cancel_rx) {
-            return Ok(GvsFallbackOutcome::Cancelled);
-        }
-
-        // Level 2: Automatic bulletproof embedded `yt-dlp` fallback (handles SABR, n-sig/PO-token
-        // challenges via QuickJS `libqjs.so`, and HTTP 403/410 seamlessly).
-        let can_use_ytdlp = state.yt_webpage_url.read().is_some()
-            || state.source_video_id.read().is_some();
-        if can_use_ytdlp {
-            warn!(
-                "Task {} direct Rust YouTube download hit HTTP 403/410 at offset={}/{}; handing off seamlessly to embedded yt-dlp fallback",
-                task_id, contiguous_resume_offset, current_total
-            );
-            return Ok(GvsFallbackOutcome::FallbackToYtDlp);
-        }
-
-        Err(EngineError::InvalidState(
-            "YouTube GVS HTTP 403/410: direct stream rejected and no webpage URL available for yt-dlp fallback"
-                .into(),
-        ))
     }
 
     /// Dispatches YouTube `googlevideo.com` downloads strictly via explicit `&range={start}-{end}&rn={rn}&rbuf=0`
@@ -3722,7 +3922,8 @@ impl SegmentEngine {
         );
 
         let base_url = strip_gvs_transient_params(active_url);
-        let client = self.network.client_for_url(&base_url)?;
+        let h1_client = self.network.multisocket_http1_client(&base_url)?;
+        let h2_client = self.network.client_for_url(&base_url)?;
         let shared_next_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(precompleted_count));
         let shared_rn = Arc::new(AtomicU32::new(0));
         let completed_chunks = Arc::new(Mutex::new(completed_init));
@@ -3746,7 +3947,8 @@ impl SegmentEngine {
 
         let mut handles = Vec::with_capacity(worker_count);
         for (worker_idx, slot) in worker_slots.iter().enumerate() {
-            let w_client = client.clone();
+            let mut w_client = h1_client.clone();
+            let w_h2_client = h2_client.clone();
             let w_base_url = base_url.clone();
             let w_headers =
                 self.build_effective_headers(&base_url, settings, active_headers, None);
@@ -3800,6 +4002,7 @@ impl SegmentEngine {
 
                     let mut offset = chunk_start;
                     let mut retries: u32 = 0;
+                    let mut tried_h2_fallback = false;
 
                     while offset <= chunk_end {
                         if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
@@ -3811,6 +4014,13 @@ impl SegmentEngine {
                         match w_client.get(&req_url).headers(w_headers.clone()).send().await {
                             Ok(resp) => {
                                 let code = resp.status();
+                                if (code.as_u16() == 426 || code.as_u16() == 505)
+                                    && !tried_h2_fallback
+                                {
+                                    tried_h2_fallback = true;
+                                    w_client = w_h2_client.clone();
+                                    continue;
+                                }
                                 if code == StatusCode::FORBIDDEN || code == StatusCode::GONE {
                                     warn!(
                                         "YouTube parallel worker {} hit HTTP {} on chunk #{} [&range={}-{}&rn={}]",
@@ -4001,6 +4211,10 @@ impl SegmentEngine {
                                 retries += 1;
                                 w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
                                 w_slot.set_status(SegmentStatus::Retrying);
+                                if retries == 1 && !tried_h2_fallback {
+                                    tried_h2_fallback = true;
+                                    w_client = w_h2_client.clone();
+                                }
                                 if retries > 4 {
                                     return Err(EngineError::Http(err));
                                 }
@@ -4066,6 +4280,10 @@ impl SegmentEngine {
         }
 
         if hit_403.load(Ordering::Acquire) {
+            let any_chunk_done = completed_snapshot.iter().any(|&b| b);
+            if !any_chunk_done && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
+                return Ok(ParallelGvsOutcome::FallbackToYtDlp);
+            }
             return Ok(ParallelGvsOutcome::DowngradeToSequential(
                 completed_snapshot,
                 chunk_size,
@@ -4193,7 +4411,9 @@ impl SegmentEngine {
         }
         crate::bump_state_version();
 
-        let client = self.network.client_for_url(&base_url)?;
+        let mut client = self.network.multisocket_http1_client(&base_url)?;
+        let h2_client = self.network.client_for_url(&base_url)?;
+        let mut tried_h2_fallback = false;
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
         let mut local_cancel = cancel_rx.clone();
         let mut net_rx = self.network.subscribe_network_changes();
@@ -4241,6 +4461,13 @@ impl SegmentEngine {
                     match client.get(&req_url).headers(headers.clone()).send().await {
                         Ok(resp) => {
                             let code = resp.status();
+                            if (code.as_u16() == 426 || code.as_u16() == 505)
+                                && !tried_h2_fallback
+                            {
+                                tried_h2_fallback = true;
+                                client = h2_client.clone();
+                                continue;
+                            }
                             if code == StatusCode::FORBIDDEN || code == StatusCode::GONE {
                                 // On YouTube audio 403 at 2 MiB chunk size, try 512 KiB fallback chunk
                                 // before escalating to embedded yt-dlp fallback.
@@ -4468,6 +4695,10 @@ impl SegmentEngine {
                         }
                         Err(err) => {
                             attempt += 1;
+                            if attempt == 1 && !tried_h2_fallback {
+                                tried_h2_fallback = true;
+                                client = h2_client.clone();
+                            }
                             if attempt > 5 {
                                 return Err(EngineError::Http(err));
                             }
@@ -4520,9 +4751,10 @@ impl SegmentEngine {
         range_spec: Option<&str>,
     ) -> reqwest::header::HeaderMap {
         if is_googlevideo_url(url) {
-            // ALWAYS use sanitized YouTube headers (exact client UA, Accept: */*,
-            // Accept-Encoding: identity, no Origin/Referer for mobile clients) and NEVER
-            // attach an HTTP `Range:` header on googlevideo.com (GVS uses `&range=` query params).
+            // Preserve exact YouTube headers (client UA or browser mobile Origin/Referer,
+            // Accept: */*, Accept-Encoding: identity), injecting configured mobile Chrome UA
+            // when the browser fast-path didn't attach one, and NEVER attaching HTTP `Range:`
+            // on googlevideo.com (GVS uses `&range=` query params).
             let sanitized = sanitize_youtube_stream_headers(url, custom_headers);
             let mut headers = reqwest::header::HeaderMap::new();
             for (k, v) in &sanitized {
@@ -4536,6 +4768,12 @@ impl SegmentEngine {
                     HeaderValue::from_str(val_trimmed),
                 ) {
                     headers.insert(name, val);
+                }
+            }
+            if !headers.contains_key(USER_AGENT) {
+                let ua_str = resolve_user_agent_for_url(url, settings);
+                if let Ok(ua_val) = HeaderValue::from_str(&ua_str) {
+                    headers.insert(USER_AGENT, ua_val);
                 }
             }
             headers

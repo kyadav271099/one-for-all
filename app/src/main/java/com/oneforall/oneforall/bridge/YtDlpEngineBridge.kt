@@ -12,6 +12,8 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -74,8 +76,11 @@ object YtDlpEngineBridge {
   }
 
   private data class ActiveFetchState(
+    val seq: Long,
     val videoId: String?,
     val processId: String,
+    val isDownloadPinned: Boolean,
+    val exitedLatch: CountDownLatch = CountDownLatch(1),
   )
 
   private data class TrackAttemptResult(
@@ -87,11 +92,15 @@ object YtDlpEngineBridge {
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   }
   private val initMutex by lazy(LazyThreadSafetyMode.PUBLICATION) { Mutex() }
+  private val fetchSlotLock = Any()
   private val updateLock = Any()
   private val updateScheduled = AtomicBoolean(false)
   private val procSeq = AtomicLong(0L)
+  private val activeFetchSeq = AtomicLong(0L)
+  private val activeFetchVideoId = AtomicReference<String?>(null)
   private val activeFetchState = AtomicReference<ActiveFetchState?>(null)
   private val activeDownloadProcs = ConcurrentHashMap<String, String>()
+  private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
   private val orbotProxyUrl = AtomicReference<String?>(null)
 
   @Volatile private var appContext: Context? = null
@@ -344,17 +353,26 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Cancels any currently running metadata `--dump-single-json` probe unconditionally (e.g. when
-   * leaving YouTube, closing the tab, or tapping manual Refresh).
+   * Cancels any currently running speculative metadata `--dump-single-json` probe unconditionally
+   * (e.g. when leaving YouTube, closing the tab, or tapping manual Refresh).
+   * Pinned download resolves (`yt_dl_`) are preserved unless explicitly cancelled via task ID.
    */
   fun cancelActiveFetch() {
-    val prev = activeFetchState.getAndSet(null) ?: return
+    val prev =
+      synchronized(fetchSlotLock) {
+        val current = activeFetchState.get() ?: return
+        if (current.isDownloadPinned) return
+        activeFetchSeq.incrementAndGet()
+        activeFetchVideoId.set(null)
+        activeFetchState.set(null)
+        current
+      }
     destroyProcessSafe(prev.processId)
   }
 
   /**
-   * Cancels an active metadata probe ONLY if it is for a DIFFERENT YouTube [videoId].
-   * Never kills an already in-flight fetch for the same video.
+   * Cancels an active speculative metadata probe ONLY if it is for a DIFFERENT YouTube [videoId].
+   * Never kills an already in-flight fetch for the same video or a pinned download resolve.
    */
   fun cancelActiveFetchIfDifferent(videoId: String?) {
     val cleanVid = videoId?.trim()?.takeIf { it.isNotEmpty() }
@@ -362,10 +380,16 @@ object YtDlpEngineBridge {
       cancelActiveFetch()
       return
     }
-    val current = activeFetchState.get() ?: return
-    if (current.videoId != cleanVid && activeFetchState.compareAndSet(current, null)) {
-      destroyProcessSafe(current.processId)
-    }
+    val prev =
+      synchronized(fetchSlotLock) {
+        val current = activeFetchState.get() ?: return
+        if (current.isDownloadPinned || current.videoId == cleanVid) return
+        activeFetchSeq.incrementAndGet()
+        activeFetchVideoId.set(null)
+        activeFetchState.set(null)
+        current
+      }
+    destroyProcessSafe(prev.processId)
   }
 
   /**
@@ -388,7 +412,36 @@ object YtDlpEngineBridge {
 
   private fun destroyProcessSafe(processId: String) {
     if (processId.isBlank() || !initialized) return
+    if (cancelledProcessIds.size > 128) {
+      cancelledProcessIds.clear()
+    }
+    cancelledProcessIds.add(processId)
     runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+  }
+
+  private fun isCancellationThrowable(processId: String, err: Throwable): Boolean {
+    if (cancelledProcessIds.remove(processId)) {
+      return true
+    }
+    var cur: Throwable? = err
+    var depth = 0
+    while (cur != null && depth < 8) {
+      if (
+        cur is YoutubeDL.CanceledException ||
+          cur is InterruptedException ||
+          cur is java.io.InterruptedIOException ||
+          cur is kotlinx.coroutines.CancellationException
+      ) {
+        return true
+      }
+      val msg = cur.message?.lowercase(Locale.US).orEmpty()
+      if (msg.contains("canceled") || msg.contains("cancelled") || msg.contains("interrupted")) {
+        return true
+      }
+      cur = cur.cause
+      depth += 1
+    }
+    return false
   }
 
   private fun nextUniqueFetchProcessId(requestedId: String?): String {
@@ -437,19 +490,51 @@ object YtDlpEngineBridge {
 
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val qjsFile = resolveQuickJsBinary(ctx)
+    val isDownloadPinned = processId.trim().startsWith("yt_dl_")
     val uniqueProcId = nextUniqueFetchProcessId(processId)
-    val currentState = ActiveFetchState(videoId = incomingVideoId, processId = uniqueProcId)
-    val previousState = activeFetchState.getAndSet(currentState)
-    if (
-      previousState != null &&
-        previousState.processId != uniqueProcId &&
-        (incomingVideoId == null || previousState.videoId != incomingVideoId)
-    ) {
-      destroyProcessSafe(previousState.processId)
+
+    val mySeq: Long
+    val currentState: ActiveFetchState
+    val supersededState: ActiveFetchState?
+    synchronized(fetchSlotLock) {
+      val existing = activeFetchState.get()
+      // Never allow a speculative browse/preview probe to kill an active user-initiated download resolve.
+      if (existing != null && existing.isDownloadPinned && !isDownloadPinned) {
+        Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned download resolve runs")
+        return "__YTDLP_CANCELLED__"
+      }
+      mySeq = activeFetchSeq.incrementAndGet()
+      activeFetchVideoId.set(incomingVideoId)
+      currentState =
+        ActiveFetchState(
+          seq = mySeq,
+          videoId = incomingVideoId,
+          processId = uniqueProcId,
+          isDownloadPinned = isDownloadPinned,
+        )
+      supersededState =
+        if (existing != null && existing.processId != uniqueProcId) {
+          existing
+        } else {
+          null
+        }
+      activeFetchState.set(currentState)
+    }
+
+    if (supersededState != null) {
+      destroyProcessSafe(supersededState.processId)
+      // Give the killed yt-dlp/CPython process up to 250ms to exit cleanly before spawning the next one.
+      runCatching { supersededState.exitedLatch.await(250L, TimeUnit.MILLISECONDS) }
     }
 
     return try {
+      if (mySeq != activeFetchSeq.get()) {
+        return "__YTDLP_CANCELLED__"
+      }
       if (strategy == 2) {
+        if (mySeq != activeFetchSeq.get()) {
+          return "__YTDLP_CANCELLED__"
+        }
         clearYtDlpCacheDir(ctx)
       }
       val cacheDir = resolveYtDlpCacheDir(ctx)
@@ -465,10 +550,14 @@ object YtDlpEngineBridge {
           0 -> FAST_STRATEGY_EXTRACTOR_ARGS
           else -> DEFAULT_CLIENTS_EXTRACTOR_ARGS
         }
+      if (mySeq != activeFetchSeq.get()) {
+        return "__YTDLP_CANCELLED__"
+      }
 
       executeDumpSingleJson(
         cleanUrl = cleanUrl,
         processId = uniqueProcId,
+        mySeq = mySeq,
         strategy = strategy,
         cacheDir = cacheDir,
         useNoCacheDir = useNoCacheDir,
@@ -477,13 +566,21 @@ object YtDlpEngineBridge {
         extractorArgs = extractorArgs,
       )
     } finally {
-      activeFetchState.compareAndSet(currentState, null)
+      currentState.exitedLatch.countDown()
+      synchronized(fetchSlotLock) {
+        activeFetchState.compareAndSet(currentState, null)
+        if (activeFetchSeq.get() == mySeq) {
+          activeFetchVideoId.compareAndSet(incomingVideoId, null)
+        }
+      }
+      cancelledProcessIds.remove(uniqueProcId)
     }
   }
 
   private fun executeDumpSingleJson(
     cleanUrl: String,
     processId: String,
+    mySeq: Long,
     strategy: Int,
     cacheDir: File,
     useNoCacheDir: Boolean,
@@ -536,21 +633,49 @@ object YtDlpEngineBridge {
             addOption("--cookies", cookiesFile.absolutePath)
           }
         }
+      if (mySeq != activeFetchSeq.get()) {
+        return "__YTDLP_CANCELLED__"
+      }
       val response = YoutubeDL.getInstance().execute(request, processId)
       val out = response.out.orEmpty().trim()
       val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-      Log.i(TAG, "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (bytes=${out.length}) for $cleanUrl")
+      val superseded = mySeq != activeFetchSeq.get()
+      if (superseded) {
+        cancelledProcessIds.remove(processId)
+        Log.i(TAG, "yt-dlp strategy=$strategy superseded in ${elapsedMs}ms for $cleanUrl")
+        return "__YTDLP_CANCELLED__"
+      }
       if (out.isNotEmpty()) {
+        Log.i(TAG, "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (bytes=${out.length}) for $cleanUrl")
         out
       } else {
-        val errDetail = sanitizeShortError(response.err.orEmpty())
-        "__ERR__:${errDetail.ifEmpty { "yt-dlp returned empty JSON output" }}"
+        val rawErr = response.err.orEmpty()
+        val lowerErr = rawErr.lowercase(Locale.US)
+        if (
+          cancelledProcessIds.remove(processId) ||
+            lowerErr.contains("canceled") ||
+            lowerErr.contains("cancelled") ||
+            lowerErr.contains("interrupted")
+        ) {
+          Log.i(TAG, "yt-dlp strategy=$strategy cancelled in ${elapsedMs}ms for $cleanUrl")
+          "__YTDLP_CANCELLED__"
+        } else {
+          val errDetail = sanitizeShortError(rawErr)
+          "__ERR__:${errDetail.ifEmpty { "yt-dlp returned empty JSON output" }}"
+        }
       }
     }.getOrElse { err ->
       val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-      val shortErr = sanitizeShortError(err.message.orEmpty())
-      Log.w(TAG, "yt-dlp strategy=$strategy failed in ${elapsedMs}ms for $cleanUrl: $shortErr")
-      "__ERR__:${shortErr.ifEmpty { "yt-dlp metadata extraction failed" }}"
+      val superseded = mySeq != activeFetchSeq.get()
+      if (superseded || isCancellationThrowable(processId, err)) {
+        cancelledProcessIds.remove(processId)
+        Log.i(TAG, "yt-dlp strategy=$strategy cancelled in ${elapsedMs}ms for $cleanUrl")
+        "__YTDLP_CANCELLED__"
+      } else {
+        val shortErr = sanitizeShortError(err.message.orEmpty())
+        Log.w(TAG, "yt-dlp strategy=$strategy failed in ${elapsedMs}ms for $cleanUrl: $shortErr")
+        "__ERR__:${shortErr.ifEmpty { "yt-dlp metadata extraction failed" }}"
+      }
     }
   }
 

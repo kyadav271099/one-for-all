@@ -49,6 +49,7 @@
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$BrowserJsBridge {
     public void onUrlChanged(java.lang.String);
     public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
+    public void setPageScrollTopZero(boolean);
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$OneForAllYtHook {
     public void onPlayerResponse(java.lang.String, java.lang.String, java.lang.String);

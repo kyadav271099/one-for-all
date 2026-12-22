@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -27,6 +29,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
@@ -60,6 +63,13 @@ import java.util.Locale
 
 private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
 private val MULTI_UNDERSCORE_REGEX = Regex("""_+""")
+
+private enum class MediaFilterTab(val label: String) {
+  ALL("All"),
+  MP4("MP4"),
+  WEBM("WebM"),
+  AUDIO("Audio"),
+}
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
   Formatters.resolveFormatDotExtension(format)
@@ -168,6 +178,36 @@ fun MediaFetcherBottomSheet(
     mediaResult?.videoId?.trim()?.takeIf { it.isNotEmpty() }
       ?: mediaResult?.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
       ?: mediaTitle
+
+  var activeFilter by remember(sheetIdentityKey) { mutableStateOf(MediaFilterTab.ALL) }
+  val hasMp4 =
+    remember(videoFormats) {
+      videoFormats.any { Formatters.resolveFormatDotExtension(it).equals(".mp4", true) }
+    }
+  val hasWebm =
+    remember(videoFormats) {
+      videoFormats.any { Formatters.resolveFormatDotExtension(it).equals(".webm", true) }
+    }
+  val filteredVideoFormats =
+    remember(videoFormats, activeFilter) {
+      when (activeFilter) {
+        MediaFilterTab.ALL -> videoFormats
+        MediaFilterTab.MP4 ->
+          videoFormats.filter { Formatters.resolveFormatDotExtension(it).equals(".mp4", true) }
+        MediaFilterTab.WEBM ->
+          videoFormats.filter { Formatters.resolveFormatDotExtension(it).equals(".webm", true) }
+        MediaFilterTab.AUDIO -> emptyList()
+      }
+    }
+  val filteredAudioFormats =
+    remember(audioFormats, activeFilter) {
+      when (activeFilter) {
+        MediaFilterTab.ALL,
+        MediaFilterTab.AUDIO -> audioFormats
+        MediaFilterTab.MP4,
+        MediaFilterTab.WEBM -> emptyList()
+      }
+    }
 
   var selectedFormatKey by remember(sheetIdentityKey) {
     mutableStateOf(allFormats.firstOrNull()?.let(::formatSelectionKey))
@@ -465,7 +505,43 @@ fun MediaFetcherBottomSheet(
           modifier = Modifier.fillMaxWidth().testTag("media_fetcher_filename_input"),
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Codec/container quick filter chips (All / MP4 / WebM / Audio)
+        val visibleTabs =
+          remember(hasMp4, hasWebm, audioFormats.isNotEmpty()) {
+            buildList {
+              add(MediaFilterTab.ALL)
+              if (hasMp4) add(MediaFilterTab.MP4)
+              if (hasWebm) add(MediaFilterTab.WEBM)
+              if (audioFormats.isNotEmpty()) add(MediaFilterTab.AUDIO)
+            }
+          }
+        if (visibleTabs.size > 1) {
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier =
+              Modifier.fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(bottom = 6.dp)
+                .testTag("media_fetcher_filter_chips"),
+          ) {
+            visibleTabs.forEach { tab ->
+              FilterChip(
+                selected = activeFilter == tab,
+                onClick = { activeFilter = tab },
+                label = {
+                  Text(
+                    text = tab.label,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                },
+                modifier = Modifier.testTag("media_filter_${tab.name.lowercase(Locale.US)}"),
+              )
+            }
+          }
+        }
 
         LazyColumn(
           contentPadding = PaddingValues(bottom = 12.dp),
@@ -475,7 +551,7 @@ fun MediaFetcherBottomSheet(
               .heightIn(max = 360.dp)
               .testTag("media_fetcher_formats_list"),
         ) {
-          if (videoFormats.isNotEmpty()) {
+          if (filteredVideoFormats.isNotEmpty()) {
             item(key = "hdr_video") {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -489,7 +565,7 @@ fun MediaFetcherBottomSheet(
                   modifier = Modifier.size(18.dp),
                 )
                 Text(
-                  text = "${stringResource(R.string.media_fetcher_video_section)} (${videoFormats.size})",
+                  text = "${stringResource(R.string.media_fetcher_video_section)} (${filteredVideoFormats.size})",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                 )
@@ -497,7 +573,7 @@ fun MediaFetcherBottomSheet(
             }
 
             items(
-              items = videoFormats,
+              items = filteredVideoFormats,
               key = { "v_${formatSelectionKey(it)}" },
             ) { fmt ->
               val key = formatSelectionKey(fmt)
@@ -513,11 +589,12 @@ fun MediaFetcherBottomSheet(
                   onFormatSelected(fmt)
                   dispatchFormatDownload(fmt)
                 },
+                modifier = Modifier.animateItem(),
               )
             }
           }
 
-          if (audioFormats.isNotEmpty()) {
+          if (filteredAudioFormats.isNotEmpty()) {
             item(key = "hdr_audio") {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -531,7 +608,7 @@ fun MediaFetcherBottomSheet(
                   modifier = Modifier.size(18.dp),
                 )
                 Text(
-                  text = "${stringResource(R.string.media_fetcher_audio_section)} (${audioFormats.size})",
+                  text = "${stringResource(R.string.media_fetcher_audio_section)} (${filteredAudioFormats.size})",
                   style = MaterialTheme.typography.titleSmall,
                   fontWeight = FontWeight.SemiBold,
                 )
@@ -539,7 +616,7 @@ fun MediaFetcherBottomSheet(
             }
 
             items(
-              items = audioFormats,
+              items = filteredAudioFormats,
               key = { "a_${formatSelectionKey(it)}" },
             ) { fmt ->
               val key = formatSelectionKey(fmt)
@@ -555,6 +632,7 @@ fun MediaFetcherBottomSheet(
                   onFormatSelected(fmt)
                   dispatchFormatDownload(fmt)
                 },
+                modifier = Modifier.animateItem(),
               )
             }
           }
@@ -597,6 +675,7 @@ private fun MediaFormatRow(
   isSelected: Boolean,
   onSelect: () -> Unit,
   onQuickDownload: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   val totalBytes =
     when {
@@ -645,7 +724,8 @@ private fun MediaFormatRow(
       ),
     border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
     modifier =
-      Modifier.fillMaxWidth()
+      modifier
+        .fillMaxWidth()
         .testTag("media_format_${format.qualityLabel}_${format.container}_${format.codec.orEmpty()}")
         .clickable(onClick = onSelect),
   ) {

@@ -226,6 +226,7 @@ dependencies {
   implementation(libs.androidx.core.splashscreen)
   implementation(libs.androidx.profileinstaller)
   implementation(libs.androidx.webkit)
+  implementation(libs.androidx.swiperefreshlayout)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
