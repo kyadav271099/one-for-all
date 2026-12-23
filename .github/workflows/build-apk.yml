@@ -17,6 +17,13 @@ on:
           - release
           - both
 
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   NDK_VERSION: "28.0.13004108"
   CMAKE_VERSION: "3.31.6"
@@ -187,20 +194,40 @@ jobs:
             "$OBJDUMP" -p "$so" | grep LOAD
           done
 
-      - name: Upload Debug APK
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == 'both'
-        uses: actions/upload-artifact@v7
-        with:
-          name: app-debug.apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          archive: false
-          if-no-files-found: error
+      - name: Publish Debug APK to Rolling Release
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == 'both')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          NOTES="Automated debug build from commit ${GITHUB_SHA::7} on $(date -u '+%Y-%m-%d %H:%M UTC')"
+          if gh release view latest-debug >/dev/null 2>&1; then
+            gh release upload latest-debug "$APK_PATH" --clobber
+            gh release edit latest-debug --notes "$NOTES"
+          else
+            gh release create latest-debug "$APK_PATH" \
+              --title "Latest Debug APK" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
 
-      - name: Upload Release APK
-        if: github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both'
-        uses: actions/upload-artifact@v7
-        with:
-          name: app-release.apk
-          path: app/build/outputs/apk/release/app-release.apk
-          archive: false
-          if-no-files-found: error
+      - name: Publish Release APK to Rolling Release
+        if: github.event_name != 'pull_request' && (github.event.inputs.build_type == 'release' || github.event.inputs.build_type == 'both')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+          NOTES="Automated release build from commit ${GITHUB_SHA::7} on $(date -u '+%Y-%m-%d %H:%M UTC')"
+          if gh release view latest-release >/dev/null 2>&1; then
+            gh release upload latest-release "$APK_PATH" --clobber
+            gh release edit latest-release --notes "$NOTES"
+          else
+            gh release create latest-release "$APK_PATH" \
+              --title "Latest Release APK" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
