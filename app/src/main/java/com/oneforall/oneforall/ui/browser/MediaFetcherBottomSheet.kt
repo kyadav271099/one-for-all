@@ -2,6 +2,7 @@ package com.oneforall.oneforall.ui.browser
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -13,12 +14,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Download
@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -70,6 +72,28 @@ private enum class MediaFilterTab(val label: String) {
   WEBM("WebM"),
   AUDIO("Audio"),
 }
+
+@Immutable
+data class MediaFetcherSheetState(
+  val mediaResult: MediaFetchResultDto? = null,
+  val isLoading: Boolean = false,
+  val isYouTubePage: Boolean = false,
+  val errorMessage: String? = null,
+  val directFileProbe: UrlProbeResultDto? = null,
+)
+
+@Immutable
+data class MediaFetcherSheetActions(
+  val onDismiss: () -> Unit,
+  val onRefresh: () -> Unit,
+  val onDownloadFormat: (
+    suggestedFilename: String,
+    originalExt: String?,
+    format: MediaStreamFormatDto,
+  ) -> Unit,
+  val onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
+  val onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
+)
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
   Formatters.resolveFormatDotExtension(format)
@@ -125,37 +149,38 @@ private fun findBestMatchingFormat(
 }
 
 /**
- * Material 3 Expressive bottom sheet displaying ALL resolved Video qualities (2160p down to 144p)
- * and Audio qualities (Opus/M4A bitrates) with exact file sizes in MB/GB, an extension-locked
- * editable filename field (automatically updating the locked extension suffix when switching
- * between `.mp4`, `.webm`, `.m4a`, etc.), and one-tap Rust downloads.
+ * Material 3 Expressive bottom sheet displaying resolved Video/Audio qualities and direct file
+ * downloads. Decomposed into small `@Immutable`-backed composables to keep ART JIT compilation
+ * overhead minimal and maintain 120 FPS responsiveness.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaFetcherBottomSheet(
-  mediaResult: MediaFetchResultDto?,
-  isLoading: Boolean,
-  onDismiss: () -> Unit,
-  onRefresh: () -> Unit,
-  onDownloadFormat: (
-    suggestedFilename: String,
-    originalExt: String?,
-    format: MediaStreamFormatDto,
-  ) -> Unit,
-  isYouTubePage: Boolean = false,
-  errorMessage: String? = null,
-  directFileProbe: UrlProbeResultDto? = null,
-  onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
-  onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
+  state: MediaFetcherSheetState,
+  actions: MediaFetcherSheetActions,
 ) {
   val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+  ModalBottomSheet(
+    onDismissRequest = actions.onDismiss,
+    sheetState = sheetState,
+    modifier = Modifier.testTag("media_fetcher_bottom_sheet"),
+  ) {
+    MediaFetcherSheetContent(state = state, actions = actions)
+  }
+}
 
+@Composable
+private fun MediaFetcherSheetContent(
+  state: MediaFetcherSheetState,
+  actions: MediaFetcherSheetActions,
+) {
+  val mediaResult = state.mediaResult
   val videoFormats =
     remember(mediaResult) {
       if (mediaResult == null) emptyList()
       else {
         (mediaResult.adaptiveVideoStreams + mediaResult.progressiveStreams)
-          .distinctBy { formatSelectionKey(it) }
+          .distinctBy(::formatSelectionKey)
           .sortedWith(
             compareByDescending<MediaStreamFormatDto> { it.height ?: 0 }
               .thenByDescending { it.fps ?: 0 }
@@ -163,15 +188,13 @@ fun MediaFetcherBottomSheet(
           )
       }
     }
-
   val audioFormats =
     remember(mediaResult) {
       mediaResult?.adaptiveAudioStreams
-        ?.distinctBy { formatSelectionKey(it) }
+        ?.distinctBy(::formatSelectionKey)
         ?.sortedByDescending { it.bitrateBps }
         .orEmpty()
     }
-
   val allFormats = remember(videoFormats, audioFormats) { videoFormats + audioFormats }
   val mediaTitle = mediaResult?.title?.takeIf { it.isNotBlank() } ?: "media"
   val sheetIdentityKey =
@@ -187,6 +210,15 @@ fun MediaFetcherBottomSheet(
   val hasWebm =
     remember(videoFormats) {
       videoFormats.any { Formatters.resolveFormatDotExtension(it).equals(".webm", true) }
+    }
+  val visibleTabs =
+    remember(hasMp4, hasWebm, audioFormats.isNotEmpty()) {
+      buildList {
+        add(MediaFilterTab.ALL)
+        if (hasMp4) add(MediaFilterTab.MP4)
+        if (hasWebm) add(MediaFilterTab.WEBM)
+        if (audioFormats.isNotEmpty()) add(MediaFilterTab.AUDIO)
+      }
     }
   val filteredVideoFormats =
     remember(videoFormats, activeFilter) {
@@ -223,13 +255,11 @@ fun MediaFetcherBottomSheet(
   }
 
   LaunchedEffect(allFormats) {
-    val matched = findBestMatchingFormat(allFormats, selectedFormatKey)
-    val matchedKey = matched?.let(::formatSelectionKey)
+    val matchedKey = findBestMatchingFormat(allFormats, selectedFormatKey)?.let(::formatSelectionKey)
     if (matchedKey != null && matchedKey != selectedFormatKey) {
       selectedFormatKey = matchedKey
     }
   }
-
   LaunchedEffect(selectedFormat, mediaTitle, userEditedName) {
     val fmt = selectedFormat ?: return@LaunchedEffect
     if (!userEditedName) {
@@ -237,11 +267,11 @@ fun MediaFetcherBottomSheet(
     }
   }
 
-  var directFileBaseName by remember(directFileProbe?.resolvedUrl, directFileProbe?.filename) {
-    val probe = directFileProbe
+  val directProbe = state.directFileProbe
+  var directFileBaseName by remember(directProbe?.resolvedUrl, directProbe?.filename) {
     mutableStateOf(
-      probe?.baseName?.takeIf { it.isNotBlank() }
-        ?: probe?.filename?.let { Formatters.splitFilenameAndExtension(it).first }.orEmpty()
+      directProbe?.baseName?.takeIf { it.isNotBlank() }
+        ?: directProbe?.filename?.let { Formatters.splitFilenameAndExtension(it).first }.orEmpty()
           .ifBlank { "download" }
     )
   }
@@ -251,7 +281,23 @@ fun MediaFetcherBottomSheet(
       selectedFormat?.let(::resolveLockedExtensionForFormat) ?: ".mp4"
     }
 
-  fun dispatchFormatDownload(format: MediaStreamFormatDto) {
+  val headerTitle =
+    mediaResult?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.media_fetcher_title)
+  val headerMeta =
+    remember(mediaResult?.extractor, mediaResult?.durationSecs) {
+      if (mediaResult == null) ""
+      else {
+        buildString {
+          if (mediaResult.extractor.isNotBlank()) append(mediaResult.extractor.uppercase(Locale.US))
+          if (mediaResult.durationSecs > 0L) {
+            if (isNotEmpty()) append(" • ")
+            append(Formatters.formatDuration(mediaResult.durationSecs))
+          }
+        }
+      }
+    }
+
+  val dispatchFormatDownload: (MediaStreamFormatDto) -> Unit = { format ->
     val fmtExt = resolveLockedExtensionForFormat(format)
     val cleanBase =
       if (userEditedName) {
@@ -260,416 +306,455 @@ fun MediaFetcherBottomSheet(
         buildDefaultMediaBaseName(mediaTitle, format)
       }
     val finalName = Formatters.combineFilenameWithLockedExtension(cleanBase, fmtExt)
-    onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
-    onDismiss()
+    actions.onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
+    actions.onDismiss()
   }
 
-  ModalBottomSheet(
-    onDismissRequest = onDismiss,
-    sheetState = sheetState,
-    modifier = Modifier.testTag("media_fetcher_bottom_sheet"),
-  ) {
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text =
-              mediaResult?.title?.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.media_fetcher_title),
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
-          if (mediaResult != null && (mediaResult.durationSecs > 0L || mediaResult.extractor.isNotBlank())) {
-            val meta = buildString {
-              if (mediaResult.extractor.isNotBlank()) append(mediaResult.extractor.uppercase(Locale.US))
-              if (mediaResult.durationSecs > 0L) {
-                if (isNotEmpty()) append(" • ")
-                append(Formatters.formatDuration(mediaResult.durationSecs))
-              }
-            }
-            Text(
-              text = meta,
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-        IconButton(
-          onClick = onRefresh,
-          modifier = Modifier.testTag("media_fetcher_refresh_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Filled.Refresh,
-            contentDescription = stringResource(R.string.media_fetcher_refresh),
-          )
-        }
-      }
+  Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+    MediaSheetHeader(
+      title = headerTitle,
+      metaText = headerMeta,
+      onRefresh = actions.onRefresh,
+    )
 
-      Spacer(modifier = Modifier.height(8.dp))
+    Spacer(modifier = Modifier.height(8.dp))
 
-      if (isLoading) {
-        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-          text =
-            stringResource(
-              if (isYouTubePage) R.string.media_fetcher_fetching_youtube
-              else R.string.media_fetcher_loading
-            ),
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.testTag("media_fetcher_loading_status"),
-        )
-        Spacer(modifier = Modifier.height(16.dp))
-      }
+    if (state.isLoading) {
+      MediaSheetLoadingBanner(isYouTubePage = state.isYouTubePage)
+    }
 
-      val validDirectProbe =
-        directFileProbe?.takeIf { it.ok && allFormats.isEmpty() && !it.isMediaPage }
-      if (!isLoading && videoFormats.isEmpty() && audioFormats.isEmpty() && validDirectProbe == null) {
+    val validDirectProbe =
+      directProbe?.takeIf { it.ok && allFormats.isEmpty() && !it.isMediaPage }
+    val onDownloadDirect = actions.onDownloadDirectFile
+    when {
+      !state.isLoading && allFormats.isEmpty() && validDirectProbe == null -> {
         val displayError =
-          errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+          state.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
             ?: mediaResult?.error?.trim()?.takeIf { it.isNotEmpty() }
             ?: stringResource(R.string.media_fetcher_empty)
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 24.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          Surface(
-            shape = MaterialTheme.shapes.small,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.fillMaxWidth().testTag("media_fetcher_error_card"),
-          ) {
-            Text(
-              text = displayError,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            )
-          }
-          Button(
-            onClick = onRefresh,
-            modifier =
-              Modifier.fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .testTag("media_fetcher_retry_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Filled.Refresh,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(stringResource(R.string.action_retry))
-          }
-        }
-      } else if (validDirectProbe != null && onDownloadDirectFile != null) {
-        val directExt =
-          Formatters.normalizeDotExtension(validDirectProbe.extension)
-            ?: Formatters.normalizeDotExtension(
-              Formatters.splitFilenameAndExtension(validDirectProbe.filename).second
-            )
-            ?: ""
-        val directSizeText =
-          if (validDirectProbe.totalBytes > 0L) {
-            Formatters.formatMegabytesOrGigabytes(validDirectProbe.totalBytes)
-          } else {
-            null
-          }
-        OutlinedTextField(
-          value = directFileBaseName,
-          onValueChange = { directFileBaseName = it },
-          label = { Text(stringResource(R.string.field_filename_label)) },
-          singleLine = true,
-          trailingIcon =
-            if (directExt.isNotEmpty()) {
-              {
-                Surface(
-                  shape = MaterialTheme.shapes.extraSmall,
-                  color = MaterialTheme.colorScheme.tertiaryContainer,
-                  modifier =
-                    Modifier.padding(end = 8.dp).testTag("media_fetcher_direct_locked_ext_pill"),
-                ) {
-                  Text(
-                    text = directExt,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                  )
-                }
-              }
-            } else {
-              null
-            },
-          modifier = Modifier.fillMaxWidth().testTag("media_fetcher_direct_filename_input"),
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          if (directExt.isNotEmpty()) {
-            Surface(
-              shape = MaterialTheme.shapes.small,
-              color = MaterialTheme.colorScheme.tertiaryContainer,
-            ) {
-              Text(
-                text = directExt,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-              )
-            }
-          }
-          if (directSizeText != null) {
-            Surface(
-              shape = MaterialTheme.shapes.small,
-              color = MaterialTheme.colorScheme.secondaryContainer,
-            ) {
-              Text(
-                text = directSizeText,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-              )
-            }
-          }
-        }
-        Spacer(modifier = Modifier.height(14.dp))
-        Button(
-          onClick = {
-            val finalName =
-              Formatters.combineFilenameWithLockedExtension(
-                directFileBaseName.trim().ifEmpty { validDirectProbe.baseName.ifBlank { "download" } },
-                directExt,
-              )
-            onDownloadDirectFile(validDirectProbe, finalName)
-            onDismiss()
+        MediaSheetEmptyError(displayError = displayError, onRefresh = actions.onRefresh)
+      }
+
+      validDirectProbe != null && onDownloadDirect != null -> {
+        MediaDirectFileSection(
+          probe = validDirectProbe,
+          baseName = directFileBaseName,
+          onBaseNameChange = { directFileBaseName = it },
+          onDownload = { finalName ->
+            onDownloadDirect(validDirectProbe, finalName)
+            actions.onDismiss()
           },
-          modifier =
-            Modifier.fillMaxWidth()
-              .padding(bottom = 24.dp)
-              .heightIn(min = 48.dp)
-              .testTag("media_fetcher_download_direct_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Filled.Download,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text =
-              buildString {
-                append(stringResource(R.string.action_download))
-                if (directExt.isNotEmpty()) append(" $directExt")
-                if (directSizeText != null) append(" · $directSizeText")
-              },
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-      } else if (allFormats.isNotEmpty()) {
-        // Extension-locked editable filename box: user edits ONLY baseName; locked extension
-        // updates automatically when switching between MP4 / WebM / M4A / Opus formats.
-        OutlinedTextField(
-          value = editableBaseName,
-          onValueChange = {
+        )
+      }
+
+      allFormats.isNotEmpty() -> {
+        MediaFilenameEditorCard(
+          baseName = editableBaseName,
+          lockedExt = lockedExt,
+          onBaseNameChange = {
             editableBaseName = it
             userEditedName = true
           },
-          label = { Text(stringResource(R.string.field_filename_label)) },
-          singleLine = true,
-          trailingIcon = {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.tertiaryContainer,
-              modifier = Modifier.padding(end = 8.dp).testTag("media_fetcher_locked_ext_pill"),
-            ) {
-              Text(
-                text = lockedExt,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-              )
-            }
-          },
-          modifier = Modifier.fillMaxWidth().testTag("media_fetcher_filename_input"),
         )
-
         Spacer(modifier = Modifier.height(8.dp))
-
-        // Codec/container quick filter chips (All / MP4 / WebM / Audio)
-        val visibleTabs =
-          remember(hasMp4, hasWebm, audioFormats.isNotEmpty()) {
-            buildList {
-              add(MediaFilterTab.ALL)
-              if (hasMp4) add(MediaFilterTab.MP4)
-              if (hasWebm) add(MediaFilterTab.WEBM)
-              if (audioFormats.isNotEmpty()) add(MediaFilterTab.AUDIO)
-            }
-          }
         if (visibleTabs.size > 1) {
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier =
-              Modifier.fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(bottom = 6.dp)
-                .testTag("media_fetcher_filter_chips"),
-          ) {
-            visibleTabs.forEach { tab ->
-              FilterChip(
-                selected = activeFilter == tab,
-                onClick = { activeFilter = tab },
-                label = {
-                  Text(
-                    text = tab.label,
-                    maxLines = 1,
-                    softWrap = false,
-                  )
-                },
-                modifier = Modifier.testTag("media_filter_${tab.name.lowercase(Locale.US)}"),
-              )
-            }
-          }
+          MediaFormatFilterChips(
+            visibleTabs = visibleTabs,
+            activeFilter = activeFilter,
+            onSelectFilter = { activeFilter = it },
+          )
         }
-
-        LazyColumn(
-          contentPadding = PaddingValues(bottom = 12.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-          modifier =
-            Modifier.fillMaxWidth()
-              .heightIn(max = 360.dp)
-              .testTag("media_fetcher_formats_list"),
-        ) {
-          if (filteredVideoFormats.isNotEmpty()) {
-            item(key = "hdr_video") {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 2.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Filled.Movie,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.primary,
-                  modifier = Modifier.size(18.dp),
-                )
-                Text(
-                  text = "${stringResource(R.string.media_fetcher_video_section)} (${filteredVideoFormats.size})",
-                  style = MaterialTheme.typography.titleSmall,
-                  fontWeight = FontWeight.SemiBold,
-                )
-              }
-            }
-
-            items(
-              items = filteredVideoFormats,
-              key = { "v_${formatSelectionKey(it)}" },
-            ) { fmt ->
-              val key = formatSelectionKey(fmt)
-              MediaFormatRow(
-                format = fmt,
-                isAudio = false,
-                isSelected = key == selectedFormat?.let(::formatSelectionKey),
-                onSelect = {
-                  selectedFormatKey = key
-                  onFormatSelected(fmt)
-                },
-                onQuickDownload = {
-                  onFormatSelected(fmt)
-                  dispatchFormatDownload(fmt)
-                },
-                modifier = Modifier.animateItem(),
-              )
-            }
-          }
-
-          if (filteredAudioFormats.isNotEmpty()) {
-            item(key = "hdr_audio") {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 8.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Filled.Audiotrack,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.secondary,
-                  modifier = Modifier.size(18.dp),
-                )
-                Text(
-                  text = "${stringResource(R.string.media_fetcher_audio_section)} (${filteredAudioFormats.size})",
-                  style = MaterialTheme.typography.titleSmall,
-                  fontWeight = FontWeight.SemiBold,
-                )
-              }
-            }
-
-            items(
-              items = filteredAudioFormats,
-              key = { "a_${formatSelectionKey(it)}" },
-            ) { fmt ->
-              val key = formatSelectionKey(fmt)
-              MediaFormatRow(
-                format = fmt,
-                isAudio = true,
-                isSelected = key == selectedFormat?.let(::formatSelectionKey),
-                onSelect = {
-                  selectedFormatKey = key
-                  onFormatSelected(fmt)
-                },
-                onQuickDownload = {
-                  onFormatSelected(fmt)
-                  dispatchFormatDownload(fmt)
-                },
-                modifier = Modifier.animateItem(),
-              )
-            }
-          }
-        }
-
+        MediaFormatsLazyList(
+          filteredVideoFormats = filteredVideoFormats,
+          filteredAudioFormats = filteredAudioFormats,
+          selectedFormatKey = selectedFormat?.let(::formatSelectionKey),
+          onSelectFormat = { fmt, key ->
+            selectedFormatKey = key
+            actions.onFormatSelected(fmt)
+          },
+          onQuickDownload = { fmt ->
+            actions.onFormatSelected(fmt)
+            dispatchFormatDownload(fmt)
+          },
+        )
         if (selectedFormat != null) {
-          Spacer(modifier = Modifier.height(6.dp))
-          Button(
+          MediaDownloadActionBar(
+            selectedFormat = selectedFormat,
+            lockedExt = lockedExt,
             onClick = { dispatchFormatDownload(selectedFormat) },
-            modifier =
-              Modifier.fillMaxWidth()
-                .padding(bottom = 24.dp)
-                .heightIn(min = 48.dp)
-                .testTag("media_fetcher_download_selected_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Filled.Download,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text =
-                "${stringResource(R.string.action_download)} ${selectedFormat.qualityLabel.ifBlank { lockedExt.trimStart('.').uppercase(Locale.US) }}",
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-          }
+          )
         }
       }
     }
   }
 }
 
+@Composable
+private fun MediaSheetHeader(
+  title: String,
+  metaText: String,
+  onRefresh: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.Bold,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (metaText.isNotEmpty()) {
+        Text(
+          text = metaText,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+    IconButton(
+      onClick = onRefresh,
+      modifier = Modifier.testTag("media_fetcher_refresh_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Refresh,
+        contentDescription = stringResource(R.string.media_fetcher_refresh),
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MediaSheetLoadingBanner(isYouTubePage: Boolean) {
+  Column(modifier = Modifier.fillMaxWidth()) {
+    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+      text =
+        stringResource(
+          if (isYouTubePage) R.string.media_fetcher_fetching_youtube
+          else R.string.media_fetcher_loading
+        ),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.testTag("media_fetcher_loading_status"),
+    )
+    Spacer(modifier = Modifier.height(16.dp))
+  }
+}
+
+@Composable
+private fun MediaSheetEmptyError(
+  displayError: String,
+  onRefresh: () -> Unit,
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 24.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Surface(
+      shape = MaterialTheme.shapes.small,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      modifier = Modifier.fillMaxWidth().testTag("media_fetcher_error_card"),
+    ) {
+      Text(
+        text = displayError,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      )
+    }
+    Button(
+      onClick = onRefresh,
+      modifier =
+        Modifier.fillMaxWidth()
+          .heightIn(min = 48.dp)
+          .testTag("media_fetcher_retry_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Refresh,
+        contentDescription = null,
+        modifier = Modifier.size(18.dp),
+      )
+      Spacer(modifier = Modifier.width(8.dp))
+      Text(stringResource(R.string.action_retry))
+    }
+  }
+}
+
+@Composable
+private fun MediaDirectFileSection(
+  probe: UrlProbeResultDto,
+  baseName: String,
+  onBaseNameChange: (String) -> Unit,
+  onDownload: (String) -> Unit,
+) {
+  val directExt =
+    Formatters.normalizeDotExtension(probe.extension)
+      ?: Formatters.normalizeDotExtension(Formatters.splitFilenameAndExtension(probe.filename).second)
+      ?: ""
+  val directSizeText =
+    if (probe.totalBytes > 0L) Formatters.formatMegabytesOrGigabytes(probe.totalBytes) else null
+
+  Column(modifier = Modifier.fillMaxWidth()) {
+    OutlinedTextField(
+      value = baseName,
+      onValueChange = onBaseNameChange,
+      label = { Text(stringResource(R.string.field_filename_label)) },
+      singleLine = true,
+      trailingIcon =
+        if (directExt.isNotEmpty()) {
+          {
+            MediaCompactBadge(
+              text = directExt,
+              containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+              contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+              monospace = false,
+              modifier = Modifier.padding(end = 8.dp).testTag("media_fetcher_direct_locked_ext_pill"),
+            )
+          }
+        } else {
+          null
+        },
+      modifier = Modifier.fillMaxWidth().testTag("media_fetcher_direct_filename_input"),
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (directExt.isNotEmpty()) {
+        MediaCompactBadge(
+          text = directExt,
+          containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+          contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+          monospace = false,
+        )
+      }
+      if (directSizeText != null) {
+        MediaCompactBadge(
+          text = directSizeText,
+          containerColor = MaterialTheme.colorScheme.secondaryContainer,
+          contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+          monospace = false,
+        )
+      }
+    }
+    Spacer(modifier = Modifier.height(14.dp))
+    Button(
+      onClick = {
+        val finalName =
+          Formatters.combineFilenameWithLockedExtension(
+            baseName.trim().ifEmpty { probe.baseName.ifBlank { "download" } },
+            directExt,
+          )
+        onDownload(finalName)
+      },
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(bottom = 24.dp)
+          .heightIn(min = 48.dp)
+          .testTag("media_fetcher_download_direct_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Download,
+        contentDescription = null,
+        modifier = Modifier.size(18.dp),
+      )
+      Spacer(modifier = Modifier.width(8.dp))
+      Text(
+        text =
+          buildString {
+            append(stringResource(R.string.action_download))
+            if (directExt.isNotEmpty()) append(" $directExt")
+            if (directSizeText != null) append(" · $directSizeText")
+          },
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+private fun MediaFilenameEditorCard(
+  baseName: String,
+  lockedExt: String,
+  onBaseNameChange: (String) -> Unit,
+) {
+  OutlinedTextField(
+    value = baseName,
+    onValueChange = onBaseNameChange,
+    label = { Text(stringResource(R.string.field_filename_label)) },
+    singleLine = true,
+    trailingIcon = {
+      MediaCompactBadge(
+        text = lockedExt,
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        monospace = false,
+        modifier = Modifier.padding(end = 8.dp).testTag("media_fetcher_locked_ext_pill"),
+      )
+    },
+    modifier = Modifier.fillMaxWidth().testTag("media_fetcher_filename_input"),
+  )
+}
+
+@Composable
+private fun MediaFormatFilterChips(
+  visibleTabs: List<MediaFilterTab>,
+  activeFilter: MediaFilterTab,
+  onSelectFilter: (MediaFilterTab) -> Unit,
+) {
+  Row(
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    modifier =
+      Modifier.fillMaxWidth()
+        .horizontalScroll(rememberScrollState())
+        .padding(bottom = 6.dp)
+        .testTag("media_fetcher_filter_chips"),
+  ) {
+    visibleTabs.forEach { tab ->
+      FilterChip(
+        selected = activeFilter == tab,
+        onClick = { onSelectFilter(tab) },
+        label = { Text(text = tab.label, maxLines = 1, softWrap = false) },
+        modifier = Modifier.testTag("media_filter_${tab.name.lowercase(Locale.US)}"),
+      )
+    }
+  }
+}
+
+@Composable
+private fun MediaFormatsLazyList(
+  filteredVideoFormats: List<MediaStreamFormatDto>,
+  filteredAudioFormats: List<MediaStreamFormatDto>,
+  selectedFormatKey: String?,
+  onSelectFormat: (MediaStreamFormatDto, String) -> Unit,
+  onQuickDownload: (MediaStreamFormatDto) -> Unit,
+) {
+  LazyColumn(
+    contentPadding = PaddingValues(bottom = 12.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+    modifier =
+      Modifier.fillMaxWidth()
+        .heightIn(max = 360.dp)
+        .testTag("media_fetcher_formats_list"),
+  ) {
+    if (filteredVideoFormats.isNotEmpty()) {
+      item(key = "hdr_video") {
+        MediaSectionHeader(
+          icon = Icons.Filled.Movie,
+          tint = MaterialTheme.colorScheme.primary,
+          title = "${stringResource(R.string.media_fetcher_video_section)} (${filteredVideoFormats.size})",
+          modifier = Modifier.padding(top = 2.dp),
+        )
+      }
+      items(
+        items = filteredVideoFormats,
+        key = { "v_${formatSelectionKey(it)}" },
+      ) { fmt ->
+        val key = formatSelectionKey(fmt)
+        MediaFormatRowItem(
+          format = fmt,
+          isAudio = false,
+          isSelected = key == selectedFormatKey,
+          onSelect = { onSelectFormat(fmt, key) },
+          onQuickDownload = { onQuickDownload(fmt) },
+          modifier = Modifier.animateItem(),
+        )
+      }
+    }
+    if (filteredAudioFormats.isNotEmpty()) {
+      item(key = "hdr_audio") {
+        MediaSectionHeader(
+          icon = Icons.Filled.Audiotrack,
+          tint = MaterialTheme.colorScheme.secondary,
+          title = "${stringResource(R.string.media_fetcher_audio_section)} (${filteredAudioFormats.size})",
+          modifier = Modifier.padding(top = 8.dp),
+        )
+      }
+      items(
+        items = filteredAudioFormats,
+        key = { "a_${formatSelectionKey(it)}" },
+      ) { fmt ->
+        val key = formatSelectionKey(fmt)
+        MediaFormatRowItem(
+          format = fmt,
+          isAudio = true,
+          isSelected = key == selectedFormatKey,
+          onSelect = { onSelectFormat(fmt, key) },
+          onQuickDownload = { onQuickDownload(fmt) },
+          modifier = Modifier.animateItem(),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun MediaSectionHeader(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  tint: Color,
+  title: String,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+    modifier = modifier,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = null,
+      tint = tint,
+      modifier = Modifier.size(18.dp),
+    )
+    Text(
+      text = title,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+    )
+  }
+}
+
+@Composable
+private fun MediaDownloadActionBar(
+  selectedFormat: MediaStreamFormatDto,
+  lockedExt: String,
+  onClick: () -> Unit,
+) {
+  Spacer(modifier = Modifier.height(6.dp))
+  Button(
+    onClick = onClick,
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(bottom = 24.dp)
+        .heightIn(min = 48.dp)
+        .testTag("media_fetcher_download_selected_button"),
+  ) {
+    Icon(
+      imageVector = Icons.Filled.Download,
+      contentDescription = null,
+      modifier = Modifier.size(18.dp),
+    )
+    Spacer(modifier = Modifier.width(8.dp))
+    Text(
+      text =
+        "${stringResource(R.string.action_download)} ${selectedFormat.qualityLabel.ifBlank { lockedExt.trimStart('.').uppercase(Locale.US) }}",
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MediaFormatRow(
+private fun MediaFormatRowItem(
   format: MediaStreamFormatDto,
   isAudio: Boolean,
   isSelected: Boolean,
@@ -690,7 +775,6 @@ private fun MediaFormatRow(
       format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
       else -> "Stream"
     }
-
   val dotExt = Formatters.resolveFormatDotExtension(format)
   val codecChip = Formatters.formatCodecDisplayBadge(format.codec, isAudio)
   val primaryLabel =
@@ -703,15 +787,15 @@ private fun MediaFormatRow(
         else -> "Video"
       }
     }
-  val extraMeta = buildList {
-    if (!isAudio && format.fps != null && format.fps > 30 && !primaryLabel.contains("${format.fps}")) {
-      add("${format.fps}fps")
-    }
-    if (isAudio && format.bitrateBps > 0L) {
-      add("${format.bitrateBps / 1000L} kbps")
-    }
-  }.joinToString(" • ")
-
+  val extraMeta =
+    buildList {
+      if (!isAudio && format.fps != null && format.fps > 30 && !primaryLabel.contains("${format.fps}")) {
+        add("${format.fps}fps")
+      }
+      if (isAudio && format.bitrateBps > 0L) {
+        add("${format.bitrateBps / 1000L} kbps")
+      }
+    }.joinToString(" • ")
   val isHlsFormat = format.isHls || format.protocol.equals("hls", ignoreCase = true)
 
   Card(
@@ -751,70 +835,42 @@ private fun MediaFormatRow(
           horizontalArrangement = Arrangement.spacedBy(5.dp),
           verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          Surface(
-            shape = MaterialTheme.shapes.extraSmall,
-            color = MaterialTheme.colorScheme.tertiaryContainer,
-          ) {
-            Text(
-              text = dotExt,
-              style = MaterialTheme.typography.labelSmall,
-              fontFamily = FontFamily.Monospace,
-              fontWeight = FontWeight.Bold,
-              color = MaterialTheme.colorScheme.onTertiaryContainer,
-              modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+          MediaCompactBadge(
+            text = dotExt,
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+            monospace = true,
+          )
+          if (codecChip != null) {
+            MediaCompactBadge(
+              text = codecChip,
+              containerColor = MaterialTheme.colorScheme.secondaryContainer,
+              contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+              monospace = false,
             )
           }
-          if (codecChip != null) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.secondaryContainer,
-            ) {
-              Text(
-                text = codecChip,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-              )
-            }
-          }
           if (isHlsFormat) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.secondaryContainer,
-            ) {
-              Text(
-                text = "HLS",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-              )
-            }
+            MediaCompactBadge(
+              text = "HLS",
+              containerColor = MaterialTheme.colorScheme.secondaryContainer,
+              contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+              monospace = false,
+            )
           } else if (format.needsFfmpegMux || !format.pairedAudioUrl.isNullOrBlank()) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            ) {
-              Text(
-                text = stringResource(R.string.media_fetcher_mux_badge),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-              )
-            }
+            MediaCompactBadge(
+              text = stringResource(R.string.media_fetcher_mux_badge),
+              containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+              contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+              monospace = false,
+            )
           }
           if (format.isCappedFallback) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.errorContainer,
-            ) {
-              Text(
-                text = stringResource(R.string.media_fetcher_capped_fallback_badge),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-              )
-            }
+            MediaCompactBadge(
+              text = stringResource(R.string.media_fetcher_capped_fallback_badge),
+              containerColor = MaterialTheme.colorScheme.errorContainer,
+              contentColor = MaterialTheme.colorScheme.onErrorContainer,
+              monospace = false,
+            )
           }
           if (extraMeta.isNotEmpty()) {
             Text(
@@ -826,7 +882,6 @@ private fun MediaFormatRow(
           }
         }
       }
-
       Spacer(modifier = Modifier.width(6.dp))
       Text(
         text = sizeText,
@@ -847,5 +902,29 @@ private fun MediaFormatRow(
         )
       }
     }
+  }
+}
+
+@Composable
+private fun MediaCompactBadge(
+  text: String,
+  containerColor: Color,
+  contentColor: Color,
+  monospace: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.extraSmall,
+    color = containerColor,
+    modifier = modifier,
+  ) {
+    Text(
+      text = text,
+      style = MaterialTheme.typography.labelSmall,
+      fontFamily = if (monospace) FontFamily.Monospace else null,
+      fontWeight = FontWeight.Bold,
+      color = contentColor,
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+    )
   }
 }

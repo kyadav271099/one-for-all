@@ -269,6 +269,48 @@ pub fn cancel_ytdlp_download_from_native(task_id: &str) -> bool {
     }
 }
 
+/// Calls `NativeRustBridge.setYtDlpVideoPinnedFromNative(videoId, pinned)` to synchronize Rust's
+/// ref-counted download-pinned YouTube video IDs into `YtDlpEngineBridge` so speculative browser
+/// probes never kill an active download's `yt-dlp` resolution process.
+///
+/// Exact JNI signature: `(Ljava/lang/String;Z)V`.
+pub fn set_ytdlp_video_pinned_from_native(video_id: &str, pinned: bool) {
+    let clean_vid = video_id.trim();
+    if clean_vid.is_empty() {
+        return;
+    }
+    let Some(vm) = JAVA_VM.get() else {
+        return;
+    };
+    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_vid = env.new_string(clean_vid)?;
+        let j_pinned: jboolean = if pinned { JNI_TRUE } else { JNI_FALSE };
+        let _ = env.call_static_method(
+            &bridge_class,
+            "setYtDlpVideoPinnedFromNative",
+            "(Ljava/lang/String;Z)V",
+            &[JValue::Object(&j_vid), JValue::Bool(j_pinned)],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        Ok(())
+    });
+
+    if outcome.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 /// Monotonically increments the lock-free snapshot version counter whenever downloads,
 /// progress, settings, trackers, favorites, or AdBlock rules change.
 #[inline]

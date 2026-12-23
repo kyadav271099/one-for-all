@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -302,14 +303,27 @@ class BrowserTabManager {
     if (_state.value.tabs.none { it.id == tabId }) return
     val prevId = _state.value.activeTabId
     if (prevId != null && prevId != tabId) {
-      webViews[prevId]?.onPause()
+      webViews[prevId]?.let { prev ->
+        runCatching {
+          prev.visibility = View.INVISIBLE
+          prev.onPause()
+        }
+      }
     }
     _state.value = _state.value.copy(activeTabId = tabId)
     syncActiveYouTubeFlows()
     if (!isPausedState) {
+      val nextIsHome = _state.value.activeTab?.isHomePage == true
       webViews[tabId]?.let { wv ->
-        wv.onResume()
-        wv.resumeTimers()
+        runCatching {
+          wv.visibility = if (nextIsHome) View.INVISIBLE else View.VISIBLE
+          if (nextIsHome) {
+            wv.onPause()
+          } else {
+            wv.onResume()
+            wv.resumeTimers()
+          }
+        }
       }
     }
   }
@@ -464,6 +478,7 @@ class BrowserTabManager {
     webViews.values.forEach { wv ->
       runCatching {
         wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
+        wv.visibility = View.INVISIBLE
         wv.onPause()
       }
     }
@@ -471,7 +486,8 @@ class BrowserTabManager {
 
   /**
    * Pauses all WebViews when navigating out of the browser screen back to Downloads/Settings.
-   * Defers `webView.pauseTimers()` past the transition frame so UI animations stay at 120 FPS.
+   * Marks WebViews `INVISIBLE` and defers `webView.pauseTimers()` past the transition frame so
+   * Chromium Viz stops flushing mailboxes and UI animations stay at 120 FPS.
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
@@ -481,6 +497,7 @@ class BrowserTabManager {
       webViews.values.forEach { wv ->
         runCatching {
           wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
+          wv.visibility = View.INVISIBLE
           wv.onPause()
         }
       }
@@ -512,13 +529,29 @@ class BrowserTabManager {
     }
   }
 
+  fun pauseActiveForHome() {
+    val activeId = _state.value.activeTab?.id ?: return
+    webViews[activeId]?.let { wv ->
+      runCatching {
+        wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
+        wv.visibility = View.INVISIBLE
+        wv.onPause()
+      }
+    }
+  }
+
   fun resumeActive() {
     if (!_state.value.initialized) return
     cancelPendingTimerPause()
     isPausedState = false
-    val activeId = _state.value.activeTab?.id ?: return
-    webViews[activeId]?.let { wv ->
+    val activeTab = _state.value.activeTab ?: return
+    if (activeTab.isHomePage) {
+      pauseActiveForHome()
+      return
+    }
+    webViews[activeTab.id]?.let { wv ->
       runCatching {
+        wv.visibility = View.VISIBLE
         wv.onResume()
         wv.resumeTimers()
       }
@@ -1308,6 +1341,7 @@ class BrowserTabManager {
 
   private fun destroyWebViewSafely(webView: WebView) {
     try {
+      runCatching { webView.visibility = View.INVISIBLE }
       runCatching { webView.stopLoading() }
       runCatching { webView.onPause() }
       runCatching { webView.webChromeClient = null }

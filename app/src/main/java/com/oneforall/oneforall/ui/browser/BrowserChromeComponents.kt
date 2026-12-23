@@ -2,6 +2,7 @@ package com.oneforall.oneforall.ui.browser
 
 import android.content.Context
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
@@ -295,12 +296,13 @@ internal fun BrowserTopAddressBar(
 }
 
 /**
- * Isolated `AndroidView` hosting [TopOnlySwipeRefreshLayout] so top-bar/FAB/badge recompositions
- * never touch or recompose the live Chromium `WebView`.
+ * Isolated `AndroidView` hosting [TopOnlySwipeRefreshLayout] so top-bar/FAB/badge/banner
+ * recompositions never touch or recompose the live Chromium `WebView`.
  */
 @Composable
 internal fun BrowserWebViewHost(
   activeWebView: OneForAllWebView?,
+  isVisible: Boolean,
   isRefreshing: Boolean,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
@@ -316,21 +318,25 @@ internal fun BrowserWebViewHost(
         setOnRefreshListener { onRefresh() }
         setOnChildScrollUpCallback { _, _ ->
           val wv = attachedWebView
-          !(wv != null && wv.isReadyForPullRefresh())
+          !(wv != null && wv.visibility == View.VISIBLE && wv.isReadyForPullRefresh())
         }
       }
     },
     update = { swipeLayout ->
       swipeLayout.setColorSchemeColors(spinnerPrimary)
       swipeLayout.setProgressBackgroundColorSchemeColor(spinnerBg)
-      swipeLayout.attachWebView(activeWebView)
-      if (swipeLayout.isRefreshing != isRefreshing) {
-        swipeLayout.isRefreshing = isRefreshing
+      swipeLayout.attachWebView(activeWebView, isVisible = isVisible)
+      val targetVisibility = if (isVisible && activeWebView != null) View.VISIBLE else View.INVISIBLE
+      if (swipeLayout.visibility != targetVisibility) {
+        swipeLayout.visibility = targetVisibility
+      }
+      if (swipeLayout.isRefreshing != (isVisible && isRefreshing)) {
+        swipeLayout.isRefreshing = isVisible && isRefreshing
       }
     },
     onRelease = { swipeLayout ->
       swipeLayout.setOnRefreshListener(null)
-      swipeLayout.detachWebView()
+      swipeLayout.hideWebViewSafely()
     },
     modifier = modifier.fillMaxSize().testTag("browser_pull_to_refresh"),
   )
@@ -665,24 +671,50 @@ internal class TopOnlySwipeRefreshLayout(context: Context) : SwipeRefreshLayout(
     )
   }
 
-  fun attachWebView(webView: OneForAllWebView?) {
-    if (attachedWebView === webView) return
-    container.removeAllViews()
-    attachedWebView = webView
-    if (webView != null) {
-      (webView.parent as? ViewGroup)?.removeView(webView)
-      container.addView(
-        webView,
-        FrameLayout.LayoutParams(
-          FrameLayout.LayoutParams.MATCH_PARENT,
-          FrameLayout.LayoutParams.MATCH_PARENT,
-        ),
-      )
+  fun attachWebView(webView: OneForAllWebView?, isVisible: Boolean) {
+    if (webView == null) {
+      hideWebViewSafely()
+      return
     }
+    val currentChild = container.getChildAt(0)
+    val nextVis = if (isVisible) View.VISIBLE else View.INVISIBLE
+    if (currentChild === webView) {
+      attachedWebView = webView
+      if (webView.visibility != nextVis) {
+        webView.visibility = nextVis
+      }
+      return
+    }
+    attachedWebView?.let { prev ->
+      runCatching {
+        prev.visibility = View.INVISIBLE
+        prev.onPause()
+      }
+    }
+    container.removeAllViews()
+    (webView.parent as? ViewGroup)?.removeView(webView)
+    webView.visibility = nextVis
+    container.addView(
+      webView,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      ),
+    )
+    attachedWebView = webView
   }
 
-  fun detachWebView() {
-    container.removeAllViews()
+  /**
+   * Pauses and hides the attached WebView cleanly during navigation away from the Browser screen
+   * without ripping its GPU surface out mid-frame (`SharedImageManager::ProduceSkia` safe).
+   */
+  fun hideWebViewSafely() {
+    attachedWebView?.let { wv ->
+      runCatching {
+        wv.visibility = View.INVISIBLE
+        wv.onPause()
+      }
+    }
     attachedWebView = null
   }
 

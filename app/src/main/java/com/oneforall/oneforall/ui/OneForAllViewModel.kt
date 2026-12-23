@@ -23,6 +23,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,6 +98,24 @@ data class BrowserFabBadgeUiState(
 )
 
 /**
+ * Floating top banner event shown inside [com.oneforall.oneforall.ui.browser.BrowserScreen]
+ * whenever any video, audio, or direct file download starts from the built-in browser.
+ */
+@Immutable
+data class BrowserDownloadBannerState(
+  val id: Long,
+  val fileName: String,
+  val detailText: String,
+  val isAudioOnly: Boolean = false,
+)
+
+private data class PendingBannerInfo(
+  val fileName: String,
+  val detailText: String,
+  val isAudioOnly: Boolean,
+)
+
+/**
  * Thin Compose state holder polling immutable coarse-grained snapshots from Rust (`liboneforall_rust.so`)
  * via zero-allocation `nativeGetStateVersion()` gating strictly on [Dispatchers.IO].
  *
@@ -127,6 +146,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val _browserFabBadgeState = MutableStateFlow(BrowserFabBadgeUiState())
   val browserFabBadgeState: StateFlow<BrowserFabBadgeUiState> = _browserFabBadgeState.asStateFlow()
+
+  private val bannerSeq = AtomicLong(0L)
+  private val _browserDownloadBanner = MutableStateFlow<BrowserDownloadBannerState?>(null)
+  val browserDownloadBanner: StateFlow<BrowserDownloadBannerState?> =
+    _browserDownloadBanner.asStateFlow()
 
   private val fabBadgeByTab = ConcurrentHashMap<String, BrowserFabBadgeUiState>()
   private val browserPreviewByVideoId = ConcurrentHashMap<String, MediaFetchResultDto>()
@@ -801,6 +825,24 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     publishToast(null)
   }
 
+  fun dismissBrowserDownloadBanner(id: Long? = null) {
+    if (id == null) {
+      _browserDownloadBanner.value = null
+    } else {
+      _browserDownloadBanner.update { cur -> if (cur?.id == id) null else cur }
+    }
+  }
+
+  private fun publishBrowserDownloadBanner(info: PendingBannerInfo) {
+    _browserDownloadBanner.value =
+      BrowserDownloadBannerState(
+        id = bannerSeq.incrementAndGet(),
+        fileName = info.fileName.trim().ifEmpty { "download" },
+        detailText = info.detailText.trim(),
+        isAudioOnly = info.isAudioOnly,
+      )
+  }
+
   /**
    * Auto-probes pasted YouTube OR direct/Tor links via Rust's `nativeProbeDownloadUrl`.
    * Rust caches both YouTube `yt-dlp` metadata (10-min TTL) and direct HTTP/Tor probe metadata
@@ -880,6 +922,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     knownSupportsRange: Boolean? = null,
     etag: String? = null,
     lastModified: String? = null,
+    fromBrowser: Boolean = false,
   ) {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return
@@ -912,7 +955,26 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         etag = etag?.trim()?.takeIf { it.isNotEmpty() },
         lastModified = lastModified?.trim()?.takeIf { it.isNotEmpty() },
       )
-    dispatchEnqueue(request, displayName = cleanName ?: trimmed.take(48))
+    val display = cleanName ?: trimmed.substringAfterLast('/').substringBefore('?').takeIf { it.isNotBlank() } ?: trimmed.take(48)
+    val bannerInfo =
+      if (fromBrowser) {
+        val extLabel = resolvedOriginalExt?.uppercase(Locale.US).orEmpty()
+        val sizeLabel =
+          knownTotalBytes?.takeIf { it > 0L }?.let(Formatters::formatMegabytesOrGigabytes).orEmpty()
+        val detail =
+          listOf(extLabel, sizeLabel).filter { it.isNotEmpty() }.joinToString(" · ")
+        val isAudioExt =
+          resolvedOriginalExt?.lowercase(Locale.US) in
+            setOf("m4a", "mp3", "opus", "ogg", "flac", "wav", "aac")
+        PendingBannerInfo(
+          fileName = display,
+          detailText = detail,
+          isAudioOnly = isAudioExt,
+        )
+      } else {
+        null
+      }
+    dispatchEnqueue(request, displayName = display, browserBanner = bannerInfo)
   }
 
   /**
@@ -926,6 +988,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     maxConnections: Int? = null,
     videoId: String? = null,
     originalExt: String? = null,
+    fromBrowser: Boolean = false,
   ) {
     val trimmedUrl = format.url.trim().ifEmpty { format.videoUrl?.trim().orEmpty() }
     val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
@@ -997,17 +1060,51 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         ytWebpageUrl = format.webpageUrl?.trim()?.takeIf { it.isNotEmpty() },
         httpHeadersJson = format.httpHeadersJson.trim().takeIf { it.isNotEmpty() && it != "{}" },
       )
-    dispatchEnqueue(request, displayName = cleanFileName ?: effectiveUrl.take(48))
+    val display = cleanFileName ?: effectiveUrl.take(48)
+    val bannerInfo =
+      if (fromBrowser) {
+        val isAudioOnly = !format.hasVideo && format.hasAudio
+        val totalBytes = resolveFormatTotalBytes(format)
+        val sizeLabel =
+          when {
+            totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
+            format.sizeMb > 0.0 -> String.format(Locale.US, "%.1f MB", format.sizeMb)
+            else -> ""
+          }
+        val qualityLabel =
+          format.qualityLabel.trim().ifEmpty {
+            when {
+              isAudioOnly && format.bitrateBps > 0L -> "${format.bitrateBps / 1000L} kbps"
+              else -> resolvedOriginalExt.uppercase(Locale.US)
+            }
+          }
+        PendingBannerInfo(
+          fileName = display,
+          detailText = listOf(qualityLabel, sizeLabel).filter { it.isNotEmpty() }.joinToString(" · "),
+          isAudioOnly = isAudioOnly,
+        )
+      } else {
+        null
+      }
+    dispatchEnqueue(request, displayName = display, browserBanner = bannerInfo)
   }
 
-  private fun dispatchEnqueue(request: EnqueueDownloadRequestDto, displayName: String) {
+  private fun dispatchEnqueue(
+    request: EnqueueDownloadRequestDto,
+    displayName: String,
+    browserBanner: PendingBannerInfo? = null,
+  ) {
     viewModelScope.launch(Dispatchers.IO) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
         DownloadForegroundService.startOrSync(getApplication<Application>())
-        publishToast("Download started: $displayName")
+        if (browserBanner != null) {
+          publishBrowserDownloadBanner(browserBanner)
+        } else {
+          publishToast("Download started: $displayName")
+        }
       } else {
         val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
         Log.e(

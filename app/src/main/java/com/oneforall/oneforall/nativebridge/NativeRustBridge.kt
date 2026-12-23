@@ -522,4 +522,16 @@ object NativeRustBridge {
   fun cancelYtDlpProcessFromNative(processId: String) {
     YtDlpEngineBridge.cancelProcess(processId)
   }
+
+  /**
+   * Native -> Kotlin JNI callback invoked by Rust when a download pins/unpins a YouTube video ID,
+   * preventing speculative browse/preview probes from killing an active download's `yt-dlp` fetch.
+   *
+   * Matches exact JNI signature `(Ljava/lang/String;Z)V`.
+   */
+  @Keep
+  @JvmStatic
+  fun setYtDlpVideoPinnedFromNative(videoId: String, pinned: Boolean) {
+    YtDlpEngineBridge.setVideoPinned(videoId, pinned)
+  }
 }

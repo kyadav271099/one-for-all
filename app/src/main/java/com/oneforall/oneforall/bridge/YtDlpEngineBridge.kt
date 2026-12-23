@@ -39,7 +39,7 @@ import kotlinx.coroutines.withContext
  *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
  *   signature extraction errors.
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: `youtube:player_client=android_vr,web_safari;skip=translated_subs` + persistent
+ *   - Strategy 0: `youtube:skip=hls,dash,translated_subs` + `--no-check-formats` + persistent
  *     `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Pure `yt-dlp` default clients (`youtube:skip=translated_subs`, NO `player_client`
  *     override) + persistent `--cache-dir` + QuickJS.
@@ -101,6 +101,8 @@ object YtDlpEngineBridge {
   private val activeFetchState = AtomicReference<ActiveFetchState?>(null)
   private val activeDownloadProcs = ConcurrentHashMap<String, String>()
   private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
+  private val pinnedVideoIds: ConcurrentHashMap.KeySetView<String, Boolean> =
+    ConcurrentHashMap.newKeySet<String>()
   private val orbotProxyUrl = AtomicReference<String?>(null)
 
   @Volatile private var appContext: Context? = null
@@ -125,6 +127,23 @@ object YtDlpEngineBridge {
     val safePort = socksPort.coerceIn(1, 65535)
     orbotProxyUrl.set("socks5h://$safeHost:$safePort")
   }
+
+  /**
+   * Synchronizes Rust's ref-counted download-pinned YouTube video IDs so speculative browse/preview
+   * probes or tab switches never destroy an active download's `yt-dlp` metadata resolve process.
+   */
+  fun setVideoPinned(videoId: String, pinned: Boolean) {
+    val cleanVid = videoId.trim()
+    if (cleanVid.isEmpty()) return
+    if (pinned) {
+      pinnedVideoIds.add(cleanVid)
+    } else {
+      pinnedVideoIds.remove(cleanVid)
+    }
+  }
+
+  private fun isStatePinned(state: ActiveFetchState): Boolean =
+    state.isDownloadPinned || (state.videoId != null && pinnedVideoIds.contains(state.videoId))
 
   private fun resolveQuickJsBinary(ctx: Context): File? {
     val nativeDir = ctx.applicationInfo?.nativeLibraryDir ?: return null
@@ -355,13 +374,14 @@ object YtDlpEngineBridge {
   /**
    * Cancels any currently running speculative metadata `--dump-single-json` probe unconditionally
    * (e.g. when leaving YouTube, closing the tab, or tapping manual Refresh).
-   * Pinned download resolves (`yt_dl_`) are preserved unless explicitly cancelled via task ID.
+   * Pinned download resolves (`yt_dl_` or IDs in [pinnedVideoIds]) are preserved unless explicitly
+   * cancelled via task ID.
    */
   fun cancelActiveFetch() {
     val prev =
       synchronized(fetchSlotLock) {
         val current = activeFetchState.get() ?: return
-        if (current.isDownloadPinned) return
+        if (isStatePinned(current)) return
         activeFetchSeq.incrementAndGet()
         activeFetchVideoId.set(null)
         activeFetchState.set(null)
@@ -383,7 +403,7 @@ object YtDlpEngineBridge {
     val prev =
       synchronized(fetchSlotLock) {
         val current = activeFetchState.get() ?: return
-        if (current.isDownloadPinned || current.videoId == cleanVid) return
+        if (isStatePinned(current) || current.videoId == cleanVid) return
         activeFetchSeq.incrementAndGet()
         activeFetchVideoId.set(null)
         activeFetchState.set(null)
@@ -462,9 +482,8 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path ~2–4s): `youtube:player_client=android_vr,web_safari;skip=translated_subs`
-   *   + persistent `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS `libqjs.so` + ZERO cookies
-   *   (`android_vr` works fastest anonymously and rejects cookies).
+   * - `strategy == 0` (Fast Path): `youtube:skip=hls,dash,translated_subs` + `--no-check-formats`
+   *   + persistent `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS `libqjs.so`.
    * - `strategy == 1` (Default `yt-dlp` Client Chain + Cached QuickJS):
    *   `youtube:skip=translated_subs` (NO `player_client` override) + persistent `--cache-dir` +
    *   QuickJS + `--cookies` ONLY when real authenticated YouTube session cookies exist.
@@ -490,35 +509,63 @@ object YtDlpEngineBridge {
 
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val qjsFile = resolveQuickJsBinary(ctx)
-    val isDownloadPinned = processId.trim().startsWith("yt_dl_")
+    val isDownloadPinned =
+      processId.trim().startsWith("yt_dl_") ||
+        (incomingVideoId != null && pinnedVideoIds.contains(incomingVideoId))
     val uniqueProcId = nextUniqueFetchProcessId(processId)
 
-    val mySeq: Long
-    val currentState: ActiveFetchState
-    val supersededState: ActiveFetchState?
-    synchronized(fetchSlotLock) {
-      val existing = activeFetchState.get()
-      // Never allow a speculative browse/preview probe to kill an active user-initiated download resolve.
-      if (existing != null && existing.isDownloadPinned && !isDownloadPinned) {
-        Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned download resolve runs")
-        return "__YTDLP_CANCELLED__"
-      }
-      mySeq = activeFetchSeq.incrementAndGet()
-      activeFetchVideoId.set(incomingVideoId)
+    var mySeq: Long
+    var currentState: ActiveFetchState
+    var supersededState: ActiveFetchState?
+    while (true) {
+      var waitForPinned: ActiveFetchState? = null
+      var slotAcquired = false
+      mySeq = 0L
+      supersededState = null
       currentState =
         ActiveFetchState(
-          seq = mySeq,
+          seq = 0L,
           videoId = incomingVideoId,
           processId = uniqueProcId,
           isDownloadPinned = isDownloadPinned,
         )
-      supersededState =
-        if (existing != null && existing.processId != uniqueProcId) {
-          existing
-        } else {
-          null
+      synchronized(fetchSlotLock) {
+        val existing = activeFetchState.get()
+        val existingPinned = existing != null && isStatePinned(existing)
+        // Never allow a speculative browse/preview probe to kill an active user-initiated download resolve.
+        if (existingPinned && !isDownloadPinned) {
+          Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned download resolve runs")
+          return "__YTDLP_CANCELLED__"
         }
-      activeFetchState.set(currentState)
+        // Do not kill another pinned download's active yt-dlp resolve; serialize briefly instead.
+        if (existingPinned && isDownloadPinned && existing.processId != uniqueProcId) {
+          waitForPinned = existing
+        } else {
+          mySeq = activeFetchSeq.incrementAndGet()
+          activeFetchVideoId.set(incomingVideoId)
+          currentState =
+            ActiveFetchState(
+              seq = mySeq,
+              videoId = incomingVideoId,
+              processId = uniqueProcId,
+              isDownloadPinned = isDownloadPinned,
+            )
+          supersededState =
+            if (existing != null && !existingPinned && existing.processId != uniqueProcId) {
+              existing
+            } else {
+              null
+            }
+          activeFetchState.set(currentState)
+          slotAcquired = true
+        }
+      }
+      if (slotAcquired) break
+      val target = waitForPinned ?: continue
+      val finished = runCatching { target.exitedLatch.await(15_000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+      if (!finished) {
+        return "__ERR__:Timed out waiting for active download resolve"
+      }
     }
 
     if (supersededState != null) {
@@ -608,6 +655,9 @@ object YtDlpEngineBridge {
           addOption("--dump-single-json")
           addOption("--no-playlist")
           addOption("--ignore-config")
+          if (strategy == 0) {
+            addOption("--no-check-formats")
+          }
           addOption("--no-warnings")
           addOption("--no-check-certificates")
           addOption("--skip-download")

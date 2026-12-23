@@ -2240,6 +2240,18 @@ impl SegmentEngine {
             let is_audio = state.is_audio_track.load(Ordering::Acquire);
             let mut cancel_watch = cancel_rx.clone();
 
+            let is_deferred_uri = is_ytdlp_resolve_uri(&initial_task.url);
+            {
+                let mut task = state.task.write();
+                task.status = DownloadStatus::Downloading;
+                if is_deferred_uri {
+                    task.downloaded_bytes = 0;
+                }
+                task.speed_bps = 0;
+                let _ = self.storage.update_existing_task(&task);
+            }
+            crate::bump_state_version();
+
             let resolve_res = tokio::select! {
                 changed = cancel_watch.changed() => {
                     let _ = changed;
@@ -3536,6 +3548,14 @@ impl SegmentEngine {
             || is_youtube_audio_stream_url(active_url);
         let hint_url = active_url.clone();
         let mut cancel_watch = cancel_rx.clone();
+
+        {
+            let mut task = state.task.write();
+            task.status = DownloadStatus::Downloading;
+            task.speed_bps = 0;
+            let _ = self.storage.update_existing_task(&task);
+        }
+        crate::bump_state_version();
 
         let resolve_res = tokio::select! {
             changed = cancel_watch.changed() => {

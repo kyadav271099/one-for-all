@@ -29,6 +29,7 @@
     public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
     public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
     public static void cancelYtDlpProcessFromNative(java.lang.String);
+    public static void setYtDlpVideoPinnedFromNative(java.lang.String, boolean);
 }
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;

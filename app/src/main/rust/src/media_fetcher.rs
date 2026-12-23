@@ -16,7 +16,7 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use url::Url;
 
 use crate::hls_downloader::{is_hls_mime, is_hls_url, probe_hls_playlist};
@@ -252,34 +252,68 @@ fn has_direct_usable_youtube_streams(res: &MediaFetchResult) -> bool {
 
 /// Ref-counted RAII guard keeping an active download's YouTube video ID pinned so rapid browser
 /// tab switches never cancel or preempt signed-URL resolution needed by an active DownloadTask.
+/// Synchronizes `0 -> 1` and `1 -> 0` transitions across JNI into `YtDlpEngineBridge` and wakes
+/// any pending speculative 500ms debounce immediately.
 struct PinnedVideoGuard<'a> {
     map: &'a DashMap<String, usize>,
     key: String,
+    raw_vid: Option<String>,
 }
 
 impl<'a> PinnedVideoGuard<'a> {
-    fn pin(map: &'a DashMap<String, usize>, vid: Option<&str>, fallback_url: &str) -> Self {
-        let key = vid
+    fn pin(
+        map: &'a DashMap<String, usize>,
+        notifies: &'a DashMap<String, Arc<Notify>>,
+        vid: Option<&str>,
+        fallback_url: &str,
+    ) -> Self {
+        let raw_vid = vid
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let key = raw_vid
+            .as_deref()
             .map(|v| format!("yt:{v}"))
             .unwrap_or_else(|| normalize_cache_key(fallback_url));
+        let mut transitioned_to_pinned = false;
         if !key.is_empty() {
-            *map.entry(key.clone()).or_insert(0) += 1;
+            let mut entry = map.entry(key.clone()).or_insert(0);
+            *entry += 1;
+            if *entry == 1 {
+                transitioned_to_pinned = true;
+            }
         }
-        Self { map, key }
+        // Wake any pending 500ms speculative debounce immediately without holding DashMap shard locks.
+        if !key.is_empty() {
+            if let Some(notify) = notifies.get(&key) {
+                notify.notify_waiters();
+            }
+        }
+        if transitioned_to_pinned {
+            if let Some(ref v) = raw_vid {
+                crate::set_ytdlp_video_pinned_from_native(v, true);
+            }
+        }
+        Self { map, key, raw_vid }
     }
 }
 
 impl Drop for PinnedVideoGuard<'_> {
     fn drop(&mut self) {
+        let mut transitioned_to_unpinned = false;
         if !self.key.is_empty() {
             if let DashEntry::Occupied(mut occ) = self.map.entry(self.key.clone()) {
                 if *occ.get() <= 1 {
                     occ.remove();
+                    transitioned_to_unpinned = true;
                 } else {
                     *occ.get_mut() -= 1;
                 }
+            }
+        }
+        if transitioned_to_unpinned {
+            if let Some(ref v) = self.raw_vid {
+                crate::set_ytdlp_video_pinned_from_native(v, false);
             }
         }
     }
@@ -297,6 +331,12 @@ pub struct MediaFetcher {
     /// concurrent browser/FAB/paste probes share ONE embedded `yt-dlp` invocation instead of
     /// spawning overlapping processes that kill each other mid-flight.
     inflight_yt_fetches: DashMap<String, YtInflightRx>,
+    /// Per-video wake-up signals so download pinning, user sheet taps, or video supersession
+    /// wake a 500ms debounced speculative fetch immediately with 0ms remaining delay.
+    yt_wakeup_notifies: DashMap<String, Arc<Notify>>,
+    /// Keys explicitly requested by the user (quality sheet / retry) so a debounced speculative
+    /// fetch for the same video wakes immediately even before a download pins it.
+    yt_urgent_keys: DashMap<String, ()>,
     /// 10-minute TTL reverse index from direct stream URL -> `(video_id, webpage_url, format_id, is_audio)`.
     stream_context_cache: DashMap<String, YtDlpStreamContext>,
     /// 10-minute TTL direct HTTP/HTTPS/`.onion` probe cache keyed by original & resolved URL.
@@ -317,6 +357,8 @@ impl MediaFetcher {
             probed_metadata_cache: DashMap::new(),
             browser_preview_cache: DashMap::new(),
             inflight_yt_fetches: DashMap::new(),
+            yt_wakeup_notifies: DashMap::new(),
+            yt_urgent_keys: DashMap::new(),
             stream_context_cache: DashMap::new(),
             direct_probe_cache: DashMap::new(),
             active_yt_vid: RwLock::new(None),
@@ -328,6 +370,43 @@ impl MediaFetcher {
     pub fn has_ffmpeg_binary(&self) -> bool {
         let p = self.tools_dir.join("ffmpeg");
         p.exists() && p.is_file()
+    }
+
+    fn wakeup_notify_for(&self, key: &str) -> Arc<Notify> {
+        if self.yt_wakeup_notifies.len() >= MAX_YTDLP_CACHE_ENTRIES {
+            self.yt_wakeup_notifies
+                .retain(|k, _| self.inflight_yt_fetches.contains_key(k) || self.pinned_download_vids.contains_key(k));
+        }
+        self.yt_wakeup_notifies
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn notify_video_wakeup(&self, vid: Option<&str>, fallback_url: &str, mark_urgent: bool) {
+        let key = vid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|v| format!("yt:{v}"))
+            .unwrap_or_else(|| normalize_cache_key(fallback_url));
+        if key.is_empty() {
+            return;
+        }
+        if mark_urgent {
+            if self.yt_urgent_keys.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                self.yt_urgent_keys.retain(|k, _| self.inflight_yt_fetches.contains_key(k));
+            }
+            self.yt_urgent_keys.insert(key.clone(), ());
+        }
+        if let Some(notify) = self.yt_wakeup_notifies.get(&key) {
+            notify.notify_waiters();
+        }
+    }
+
+    fn notify_all_wakeups(&self) {
+        for entry in self.yt_wakeup_notifies.iter() {
+            entry.value().notify_waiters();
+        }
     }
 
     pub fn is_video_pinned(&self, vid: Option<&str>, fallback_url: &str) -> bool {
@@ -345,10 +424,18 @@ impl MediaFetcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut guard = self.active_yt_vid.write();
-        if *guard != next {
-            *guard = next;
-            return self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let changed_gen = {
+            let mut guard = self.active_yt_vid.write();
+            if *guard != next {
+                *guard = next;
+                Some(self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            }
+        };
+        if let Some(next_gen) = changed_gen {
+            self.notify_all_wakeups();
+            return next_gen;
         }
         self.active_fetch_gen.load(Ordering::Acquire)
     }
@@ -367,6 +454,7 @@ impl MediaFetcher {
     pub fn cancel_active_youtube_fetch(&self) {
         *self.active_yt_vid.write() = None;
         let next_gen = self.active_fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_all_wakeups();
         info!("Marked previous YouTube metadata fetch generation superseded (gen={next_gen})");
     }
 
@@ -809,7 +897,7 @@ impl MediaFetcher {
             let bg_url = canonical_url.clone();
             rt_handle.spawn(async move {
                 let _ = fetcher
-                    .fetch_youtube_via_ytdlp(&bg_url, expected_gen, false, true)
+                    .fetch_youtube_via_ytdlp(&bg_url, expected_gen, false, true, true)
                     .await;
             });
         }
@@ -856,6 +944,7 @@ impl MediaFetcher {
 
         let _pin_guard = PinnedVideoGuard::pin(
             &self.pinned_download_vids,
+            &self.yt_wakeup_notifies,
             resolved_vid.as_deref(),
             &canonical_url,
         );
@@ -904,7 +993,7 @@ impl MediaFetcher {
 
             let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
             let fetched = self
-                .fetch_youtube_via_ytdlp(&canonical_url, expected_gen, true, true)
+                .fetch_youtube_via_ytdlp(&canonical_url, expected_gen, true, true, false)
                 .await;
 
             if let Some(ref err_msg) = fetched.error {
@@ -1017,8 +1106,9 @@ impl MediaFetcher {
         if is_youtube_url(trimmed) {
             let vid = extract_youtube_video_id(trimmed);
             let my_gen = self.note_active_browser_video(vid.as_deref());
+            self.notify_video_wakeup(vid.as_deref(), trimmed, true);
             return self
-                .fetch_youtube_via_ytdlp(trimmed, my_gen, false, false)
+                .fetch_youtube_via_ytdlp(trimmed, my_gen, false, false, false)
                 .await;
         }
 
@@ -1029,8 +1119,9 @@ impl MediaFetcher {
         {
             let yt_url = format!("https://www.youtube.com/watch?v={vid}");
             let my_gen = self.note_active_browser_video(Some(vid));
+            self.notify_video_wakeup(Some(vid), &yt_url, true);
             return self
-                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false)
+                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false, false)
                 .await;
         }
 
@@ -1044,6 +1135,7 @@ impl MediaFetcher {
         expected_gen: u64,
         is_pinned_download: bool,
         require_signed_ytdlp: bool,
+        speculative_debounce: bool,
     ) -> MediaFetchResult {
         let video_id = extract_youtube_video_id(page_url);
         let canonical_url = match video_id.as_deref() {
@@ -1147,6 +1239,7 @@ impl MediaFetcher {
             InflightRole::Leader(tx) => tx,
         };
 
+        let flight_key_for_wake = flight_key.clone();
         let guard = InflightYtGuard {
             map: &self.inflight_yt_fetches,
             key: flight_key,
@@ -1158,6 +1251,7 @@ impl MediaFetcher {
             .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
             .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
+            self.yt_urgent_keys.remove(&flight_key_for_wake);
             guard.finish(Ok(cached.clone()));
             return cached;
         }
@@ -1193,6 +1287,50 @@ impl MediaFetcher {
                 Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
             }
         }
+
+        // 500ms debounce for speculative background browser pre-fetches: if the user scrolls/swipes
+        // to another video within 500ms, we abort cleanly without ever spawning CPython/QuickJS.
+        // If the user taps Download or opens the quality sheet, `notify_waiters()` wakes us in 0ms.
+        if speculative_debounce
+            && !is_pinned_download
+            && !self.is_video_pinned(video_id.as_deref(), &canonical_url)
+            && !self.yt_urgent_keys.contains_key(&flight_key_for_wake)
+        {
+            let wakeup = self.wakeup_notify_for(&flight_key_for_wake);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                let notified = wakeup.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !is_still_relevant() {
+                    info!(
+                        "Aborting debounced yt-dlp fetch before spawn for '{vid_log}' (superseded during 500ms window)"
+                    );
+                    let cancelled = "__YTDLP_CANCELLED__".to_string();
+                    self.yt_urgent_keys.remove(&flight_key_for_wake);
+                    guard.finish(Err(cancelled.clone()));
+                    return make_err_result(cancelled);
+                }
+                if self.is_video_pinned(video_id.as_deref(), &canonical_url)
+                    || self.yt_urgent_keys.contains_key(&flight_key_for_wake)
+                {
+                    info!(
+                        "Waking debounced yt-dlp fetch immediately for '{vid_log}' (pinned or user-requested)"
+                    );
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => break,
+                    _ = &mut notified => {}
+                }
+            }
+        }
+        self.yt_urgent_keys.remove(&flight_key_for_wake);
 
         if !is_still_relevant() {
             info!("Aborting superseded yt-dlp fetch before strategy 0 for '{vid_log}'");

@@ -127,6 +127,10 @@ fun AppScaffold(
         viewModel = viewModel,
         onRequestNotificationPermission = onRequestNotificationPermission,
         onClose = { isBrowserOpen = false },
+        onOpenDownloads = {
+          activeRoot = RootDestination.DOWNLOADS
+          isBrowserOpen = false
+        },
       )
     }
     return

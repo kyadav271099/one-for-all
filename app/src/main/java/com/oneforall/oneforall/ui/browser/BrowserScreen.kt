@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.selectAll
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -33,8 +34,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
+import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
+import com.oneforall.oneforall.ui.BrowserFabBadgeUiState
+import com.oneforall.oneforall.ui.BrowserYouTubeUiState
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import kotlinx.coroutines.Job
@@ -42,29 +46,29 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * On-demand Private Browser screen powered by Chromium Blink + V8 System WebView,
- * Brave `adblock-rust` per-site filtering, Orbot `.onion` proxy override, SPA real-time
- * address bar updates, exact top-only [SwipeRefreshLayout] pull-to-refresh, and instant
- * watch-only YouTube quality detection via Rust + embedded `yt-dlp` (`QuickJS`).
+ * On-demand Private Browser screen powered by Chromium Blink + V8 System WebView.
  *
- * UI chrome is decomposed into scoped composables (`BrowserChromeComponents.kt`) so
- * address-bar/progress/badge state updates never recompose the live `WebView`.
+ * Decomposed into isolated, state-scoped hosts (`BrowserTopBarHost`, `BrowserWebViewStage`,
+ * `BraveDownloadStartedBannerHost`, `BrowserDownloadPillHost`, `BrowserBottomBarHost`,
+ * `BrowserTabSwitcherSheet`, `BrowserMediaSheetHost`) so:
+ * - Banner visibility, download progress, and address-bar typing NEVER recompose `BrowserWebViewHost`.
+ * - Each composable compiles quickly under ART JIT (eliminating the ~7 MB compilation spike).
+ * - `BrowserWebViewHost` stays mounted stably with `INVISIBLE`/`onPause()` on Home transitions so
+ *   Chromium Viz never emits `SharedImageManager::ProduceSkia` mailbox errors.
  */
 @Composable
 fun BrowserScreen(
   viewModel: OneForAllViewModel,
   onRequestNotificationPermission: () -> Unit,
   onClose: () -> Unit,
+  onOpenDownloads: () -> Unit = onClose,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
-  val focusManager = LocalFocusManager.current
   val coroutineScope = rememberCoroutineScope()
 
   val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
-  val browserYouTubeState by viewModel.browserYouTubeState.collectAsStateWithLifecycle()
-  val fabBadgeState by viewModel.browserFabBadgeState.collectAsStateWithLifecycle()
   val tabManager = remember { viewModel.getOrCreateBrowserTabManager() }
   val tabsState by tabManager.state.collectAsStateWithLifecycle()
   val activeTab = tabsState.activeTab
@@ -74,8 +78,234 @@ fun BrowserScreen(
   var genericMediaResult by remember { mutableStateOf<MediaFetchResultDto?>(null) }
   var isFetchingGenericMedia by remember { mutableStateOf(false) }
   var isPullRefreshing by remember { mutableStateOf(false) }
+  var genericFetchJob by remember { mutableStateOf<Job?>(null) }
 
-  // File upload callback bridge (`WebChromeClient.onShowFileChooser`)
+  val currentTabId = activeTab?.id
+  val currentUrl = activeTab?.url.orEmpty()
+  val isHomePage = activeTab == null || activeTab.isHomePage
+  val currentYtVideoId =
+    remember(currentUrl) {
+      if (BrowserTabManager.isWatchOrShortsVideoUrl(currentUrl)) {
+        BrowserTabManager.extractYouTubeVideoId(currentUrl)
+      } else {
+        null
+      }
+    }
+  val activeYouTubeVideoId = if (!isHomePage) currentYtVideoId else null
+  val isYouTubeVideoPage = activeYouTubeVideoId != null
+
+  BrowserFileChooserAndLifecycleEffect(
+    tabManager = tabManager,
+    lifecycleOwner = lifecycleOwner,
+    viewModel = viewModel,
+    defaultConnections = snapshot.settings.defaultConnections,
+    settings = snapshot.settings,
+    initialized = tabsState.initialized,
+    onRequestNotificationPermission = onRequestNotificationPermission,
+  )
+
+  // Toggle WebView visibility & pause cleanly when switching between Home and a live webpage.
+  LaunchedEffect(tabsState.initialized, currentTabId, isHomePage) {
+    if (!tabsState.initialized) return@LaunchedEffect
+    if (isHomePage) {
+      tabManager.pauseActiveForHome()
+    } else {
+      tabManager.resumeActive()
+    }
+  }
+
+  LaunchedEffect(activeTab?.isLoading) {
+    if (activeTab?.isLoading == false && isPullRefreshing) {
+      delay(150L)
+      isPullRefreshing = false
+    }
+  }
+
+  LaunchedEffect(currentTabId, currentUrl.substringBefore('#')) {
+    genericFetchJob?.cancel()
+    genericFetchJob = null
+    genericMediaResult = null
+    isFetchingGenericMedia = false
+  }
+
+  val requestGenericMediaFetch: (Boolean) -> Unit = { force ->
+    val tab = activeTab
+    if (tab != null && currentUrl.isNotBlank() && !tab.isHomePage && !isYouTubeVideoPage) {
+      val tabId = tab.id
+      val sniffed = tabManager.getSniffedEntries(tabId)
+      if (force || sniffed.isNotEmpty()) {
+        genericFetchJob?.cancel()
+        isFetchingGenericMedia = true
+        genericFetchJob =
+          coroutineScope.launch {
+            try {
+              val fetched = viewModel.fetchMediaFormats(currentUrl, sniffed)
+              val liveUrl = tabManager.state.value.activeTab?.url.orEmpty()
+              if (BrowserTabManager.isSameLogicalPage(liveUrl, currentUrl)) {
+                genericMediaResult = fetched
+                if (fetched != null) {
+                  viewModel.updateFabBadgeFromMediaResult(tabId, currentUrl, fetched)
+                }
+              }
+            } finally {
+              isFetchingGenericMedia = false
+            }
+          }
+      }
+    }
+  }
+
+  val sniffedCount = activeTab?.sniffedMediaCount ?: 0
+  val sniffedRevision = activeTab?.sniffedRevision ?: 0
+  LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
+    if (!isYouTubeVideoPage && currentUrl.isNotBlank() && !isHomePage && sniffedCount > 0) {
+      delay(250L)
+      requestGenericMediaFetch(false)
+    }
+  }
+
+  val exitBrowser: () -> Unit = {
+    tabManager.pauseAll()
+    tabManager.flushCookiesAsync()
+    onClose()
+  }
+  val navigateToDownloads: () -> Unit = {
+    tabManager.pauseAll()
+    tabManager.flushCookiesAsync()
+    onOpenDownloads()
+  }
+
+  BackHandler {
+    if (!tabManager.goBackActive()) {
+      exitBrowser()
+    }
+  }
+
+  val activeWebView = tabManager.getActiveWebView()
+
+  Column(modifier = modifier.fillMaxSize()) {
+    BrowserTopBarHost(
+      activeTab = activeTab,
+      tabCount = tabsState.tabs.size,
+      settings = snapshot.settings,
+      torEnabled = snapshot.torSocks5hEnabled,
+      viewModel = viewModel,
+      tabManager = tabManager,
+      onExitBrowser = exitBrowser,
+      onOpenTabSwitcher = { showTabSwitcher = true },
+    )
+
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+      BrowserWebViewStage(
+        activeWebView = activeWebView,
+        isHomePage = isHomePage,
+        isRefreshing = isPullRefreshing,
+        favorites = snapshot.settings.favorites,
+        orbotEnabled = snapshot.torSocks5hEnabled,
+        adblockEnabled = snapshot.settings.adblockGlobalEnabled,
+        adblockRulesCount = snapshot.adblockRulesLoaded,
+        onRefresh = {
+          if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
+            isPullRefreshing = true
+            tabManager.reloadActive()
+          } else {
+            isPullRefreshing = false
+          }
+        },
+        onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
+        onAddFavorite = viewModel::addFavorite,
+        onEditFavorite = viewModel::updateFavorite,
+        onRemoveFavorite = viewModel::removeFavorite,
+      )
+
+      // Brave-style top floating "Download started" banner (collects ONLY its own StateFlow).
+      BraveDownloadStartedBannerHost(
+        viewModel = viewModel,
+        onViewDownloads = navigateToDownloads,
+        modifier = Modifier.align(Alignment.TopCenter),
+      )
+
+      BrowserDownloadPillHost(
+        viewModel = viewModel,
+        visible = activeTab != null && !activeTab.isHomePage,
+        currentTabId = currentTabId,
+        currentUrl = currentUrl,
+        currentYtVideoId = currentYtVideoId,
+        isYouTubeVideoPage = isYouTubeVideoPage,
+        genericMediaResult = genericMediaResult,
+        isFetchingGenericMedia = isFetchingGenericMedia,
+        onOpenSheet = {
+          showMediaSheet = true
+          if (activeYouTubeVideoId != null) {
+            val yt = viewModel.browserYouTubeState.value
+            val hasCurrentResult = yt.videoId == activeYouTubeVideoId && yt.mediaResult != null
+            if (!hasCurrentResult && !yt.isDetecting) {
+              viewModel.onBrowserYouTubeUrlChanged(
+                youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+                videoId = activeYouTubeVideoId,
+                forceRefresh = true,
+              )
+            }
+          } else if (genericMediaResult == null && !isFetchingGenericMedia) {
+            val badge = viewModel.browserFabBadgeState.value
+            if (badge.directProbeResult?.ok != true) {
+              requestGenericMediaFetch(true)
+            }
+          }
+        },
+        modifier = Modifier.align(Alignment.BottomEnd),
+      )
+    }
+
+    BrowserBottomBarHost(
+      activeTab = activeTab,
+      favorites = snapshot.settings.favorites,
+      torEnabled = snapshot.torSocks5hEnabled,
+      viewModel = viewModel,
+      tabManager = tabManager,
+    )
+  }
+
+  if (showTabSwitcher) {
+    BrowserTabSwitcherSheet(
+      tabs = tabsState.tabs,
+      activeTabId = tabsState.activeTabId,
+      onDismiss = { showTabSwitcher = false },
+      onSelectTab = { id -> tabManager.selectTab(id) },
+      onCloseTab = { id -> tabManager.closeTab(context, id) },
+      onNewTab = { tabManager.createNewTab(context = context, initialUrl = null, select = true) },
+    )
+  }
+
+  if (showMediaSheet) {
+    BrowserMediaSheetHost(
+      viewModel = viewModel,
+      currentTabId = currentTabId,
+      currentUrl = currentUrl,
+      currentYtVideoId = currentYtVideoId,
+      activeYouTubeVideoId = activeYouTubeVideoId,
+      isYouTubeVideoPage = isYouTubeVideoPage,
+      genericMediaResult = genericMediaResult,
+      isFetchingGenericMedia = isFetchingGenericMedia,
+      defaultConnections = snapshot.settings.defaultConnections,
+      onDismiss = { showMediaSheet = false },
+      onRefreshGeneric = { requestGenericMediaFetch(true) },
+      onRequestNotificationPermission = onRequestNotificationPermission,
+    )
+  }
+}
+
+@Composable
+private fun BrowserFileChooserAndLifecycleEffect(
+  tabManager: BrowserTabManager,
+  lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+  viewModel: OneForAllViewModel,
+  defaultConnections: Int,
+  settings: AppSettingsDto,
+  initialized: Boolean,
+  onRequestNotificationPermission: () -> Unit,
+) {
+  val context = LocalContext.current
   var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
   val fileChooserLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -98,14 +328,13 @@ fun BrowserScreen(
       }
     }
 
-  // Lazy initialization strictly upon opening BrowserScreen; pause all WebViews upon exit
   LaunchedEffect(Unit) {
-    tabManager.ensureInitialized(context, snapshot.settings)
+    tabManager.ensureInitialized(context, settings)
   }
 
-  LaunchedEffect(snapshot.settings) {
-    if (tabsState.initialized) {
-      tabManager.syncSettings(snapshot.settings)
+  LaunchedEffect(settings, initialized) {
+    if (initialized) {
+      tabManager.syncSettings(settings)
     }
   }
 
@@ -121,8 +350,9 @@ fun BrowserScreen(
           viewModel.enqueueDownload(
             url = url,
             fileName = fileName,
-            maxConnections = snapshot.settings.defaultConnections,
+            maxConnections = defaultConnections,
             customHeaders = headers,
+            fromBrowser = true,
           )
         }
 
@@ -167,10 +397,22 @@ fun BrowserScreen(
       pendingFileCallback = null
     }
   }
+}
 
-  // Select-All-On-Focus Address Bar synced with active tab URL
+@Composable
+private fun BrowserTopBarHost(
+  activeTab: BrowserTabState?,
+  tabCount: Int,
+  settings: AppSettingsDto,
+  torEnabled: Boolean,
+  viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
+  onExitBrowser: () -> Unit,
+  onOpenTabSwitcher: () -> Unit,
+) {
+  val focusManager = LocalFocusManager.current
   val activeTabUrl = activeTab?.url.orEmpty()
-  val addressFieldState = rememberTextFieldState(initialText = activeTabUrl)
+  val addressFieldState: TextFieldState = rememberTextFieldState(initialText = activeTabUrl)
   var isAddressBarFocused by remember { mutableStateOf(false) }
   var pendingSelectAllOnTapUp by remember { mutableStateOf(false) }
   val addressFocusRequester = remember { FocusRequester() }
@@ -204,94 +446,128 @@ fun BrowserScreen(
     }
   }
 
-  // Stop pull-to-refresh spinner smoothly once page finishes loading
-  LaunchedEffect(activeTab?.isLoading) {
-    if (activeTab?.isLoading == false && isPullRefreshing) {
-      delay(150L)
-      isPullRefreshing = false
+  val currentDomain = remember(activeTabUrl) { BrowserTabManager.extractHostDomain(activeTabUrl) }
+  val isSiteAdblockActive =
+    remember(currentDomain, settings.adblockGlobalEnabled, settings.adblockDisabledDomains) {
+      settings.adblockGlobalEnabled &&
+        (currentDomain.isEmpty() || currentDomain !in settings.adblockDisabledDomains)
     }
-  }
 
-  val currentTabId = activeTab?.id
-  val currentUrl = activeTab?.url.orEmpty()
-  val currentYtVideoId =
-    remember(currentUrl) {
-      if (BrowserTabManager.isWatchOrShortsVideoUrl(currentUrl)) {
-        BrowserTabManager.extractYouTubeVideoId(currentUrl)
-      } else {
-        null
-      }
-    }
-  val activeYouTubeVideoId = if (activeTab?.isHomePage != true) currentYtVideoId else null
-  val isYouTubeVideoPage = activeYouTubeVideoId != null
-  val sniffedCount = activeTab?.sniffedMediaCount ?: 0
-  val sniffedRevision = activeTab?.sniffedRevision ?: 0
-  var genericFetchJob by remember { mutableStateOf<Job?>(null) }
-
-  LaunchedEffect(currentTabId, currentUrl.substringBefore('#')) {
-    genericFetchJob?.cancel()
-    genericFetchJob = null
-    genericMediaResult = null
-    isFetchingGenericMedia = false
-  }
-
-  fun requestGenericMediaFetch(force: Boolean = false) {
-    val tab = activeTab ?: return
-    if (currentUrl.isBlank() || tab.isHomePage || isYouTubeVideoPage) return
-    val tabId = tab.id
-    val sniffed = tabManager.getSniffedEntries(tabId)
-    if (!force && sniffed.isEmpty()) return
-
-    genericFetchJob?.cancel()
-    isFetchingGenericMedia = true
-    genericFetchJob =
-      coroutineScope.launch {
-        try {
-          val fetched = viewModel.fetchMediaFormats(currentUrl, sniffed)
-          val liveUrl = tabManager.state.value.activeTab?.url.orEmpty()
-          if (BrowserTabManager.isSameLogicalPage(liveUrl, currentUrl)) {
-            genericMediaResult = fetched
-            if (fetched != null) {
-              viewModel.updateFabBadgeFromMediaResult(tabId, currentUrl, fetched)
-            }
-          }
-        } finally {
-          isFetchingGenericMedia = false
+  BrowserTopAddressBar(
+    addressFieldState = addressFieldState,
+    activeTabUrl = activeTabUrl,
+    isLoading = activeTab?.isLoading == true,
+    loadProgress = activeTab?.progress ?: 0,
+    tabCount = tabCount,
+    blockedCount = activeTab?.blockedCount ?: 0,
+    torEnabled = torEnabled,
+    isSiteAdblockActive = isSiteAdblockActive,
+    isAddressBarFocused = isAddressBarFocused,
+    addressFocusRequester = addressFocusRequester,
+    onExitBrowser = onExitBrowser,
+    onFocusChanged = { focused ->
+      if (focused && !isAddressBarFocused) {
+        isAddressBarFocused = true
+        pendingSelectAllOnTapUp = true
+        addressFieldState.edit {
+          replace(0, length, activeTabUrl)
+          selectAll()
         }
+      } else if (!focused && isAddressBarFocused) {
+        isAddressBarFocused = false
+        pendingSelectAllOnTapUp = false
       }
-  }
+    },
+    onSubmitAddress = {
+      val queryToSubmit = addressFieldState.text.toString().trim()
+      isAddressBarFocused = false
+      pendingSelectAllOnTapUp = false
+      focusManager.clearFocus()
+      if (queryToSubmit.isNotEmpty()) {
+        tabManager.loadUrlOrSearch(queryToSubmit)
+      }
+    },
+    onClearAddress = { pendingSelectAllOnTapUp = false },
+    onToggleAdblock = {
+      if (currentDomain.isNotEmpty()) {
+        val nextEnabled = !isSiteAdblockActive
+        viewModel.setSiteAdblock(currentDomain, nextEnabled)
+        viewModel.showToast(
+          if (nextEnabled) "AdBlock enabled for $currentDomain"
+          else "AdBlock disabled permanently for $currentDomain"
+        )
+        tabManager.reloadActive()
+      } else {
+        val nextGlobal = !settings.adblockGlobalEnabled
+        viewModel.saveSettings(settings.copy(adblockGlobalEnabled = nextGlobal))
+      }
+    },
+    onOpenTabSwitcher = onOpenTabSwitcher,
+  )
+}
 
-  LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
-    if (isYouTubeVideoPage || currentUrl.isBlank() || activeTab?.isHomePage == true) return@LaunchedEffect
-    if (sniffedCount > 0) {
-      delay(250L)
-      requestGenericMediaFetch(force = false)
+@Composable
+private fun BrowserWebViewStage(
+  activeWebView: OneForAllWebView?,
+  isHomePage: Boolean,
+  isRefreshing: Boolean,
+  favorites: List<com.oneforall.oneforall.nativebridge.BrowserFavoriteDto>,
+  orbotEnabled: Boolean,
+  adblockEnabled: Boolean,
+  adblockRulesCount: Int,
+  onRefresh: () -> Unit,
+  onOpenUrl: (String) -> Unit,
+  onAddFavorite: (String, String) -> Unit,
+  onEditFavorite: (String, String, String) -> Unit,
+  onRemoveFavorite: (String) -> Unit,
+) {
+  Box(modifier = Modifier.fillMaxSize()) {
+    // Keep BrowserWebViewHost mounted stably across Home <-> Webpage transitions so Chromium
+    // never drops a GPU mailbox mid-frame (`SharedImageManager::ProduceSkia`).
+    BrowserWebViewHost(
+      activeWebView = activeWebView,
+      isVisible = !isHomePage,
+      isRefreshing = isRefreshing,
+      onRefresh = onRefresh,
+      modifier = Modifier.fillMaxSize(),
+    )
+    if (isHomePage) {
+      BrowserHomeScreen(
+        favorites = favorites,
+        orbotEnabled = orbotEnabled,
+        adblockEnabled = adblockEnabled,
+        adblockRulesCount = adblockRulesCount,
+        onOpenUrl = onOpenUrl,
+        onAddFavorite = onAddFavorite,
+        onEditFavorite = onEditFavorite,
+        onRemoveFavorite = onRemoveFavorite,
+      )
     }
   }
+}
 
-  val activeYouTubeState =
+@Composable
+private fun BrowserDownloadPillHost(
+  viewModel: OneForAllViewModel,
+  visible: Boolean,
+  currentTabId: String?,
+  currentUrl: String,
+  currentYtVideoId: String?,
+  isYouTubeVideoPage: Boolean,
+  genericMediaResult: MediaFetchResultDto?,
+  isFetchingGenericMedia: Boolean,
+  onOpenSheet: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val browserYouTubeState by viewModel.browserYouTubeState.collectAsStateWithLifecycle()
+  val fabBadgeState by viewModel.browserFabBadgeState.collectAsStateWithLifecycle()
+
+  val activeYt: BrowserYouTubeUiState? =
     browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
-
   val activeMediaResult: MediaFetchResultDto? =
-    if (isYouTubeVideoPage) {
-      activeYouTubeState?.mediaResult
-    } else {
-      genericMediaResult
-    }
-
-  val activeErrorMessage: String? =
-    if (isYouTubeVideoPage) {
-      activeYouTubeState?.errorMessage ?: activeYouTubeState?.mediaResult?.error
-    } else {
-      genericMediaResult?.error
-    }
-
-  val isDetectingActiveMedia: Boolean =
-    if (isYouTubeVideoPage) {
-      activeYouTubeState?.isDetecting == true
-    } else {
-      isFetchingGenericMedia
-    }
+    if (isYouTubeVideoPage) activeYt?.mediaResult else genericMediaResult
+  val isDetecting =
+    if (isYouTubeVideoPage) activeYt?.isDetecting == true else isFetchingGenericMedia
 
   val totalDetectedQualities =
     remember(activeMediaResult) {
@@ -299,13 +575,13 @@ fun BrowserScreen(
       r.adaptiveVideoStreams.size + r.progressiveStreams.size + r.adaptiveAudioStreams.size
     }
 
-  val activeBadge =
+  val activeBadge: BrowserFabBadgeUiState? =
     fabBadgeState.takeIf { badge ->
-      activeTab != null &&
-        !activeTab.isHomePage &&
+      visible &&
         (badge.tabId == null || badge.tabId == currentTabId) &&
         (badge.pageUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(badge.pageUrl, currentUrl))
     }
+
   val detectedFileExtension =
     Formatters.normalizeDotExtension(activeBadge?.detectedFileExtension)
       ?: activeBadge?.directProbeResult?.let { probe ->
@@ -319,232 +595,177 @@ fun BrowserScreen(
   val hasDetectedDownload =
     totalDetectedQualities > 0 || detectedFileExtension != null || detectedFileSizeText != null
 
-  val exitBrowser: () -> Unit = {
-    tabManager.pauseAll()
-    tabManager.flushCookiesAsync()
-    onClose()
-  }
+  BrowserFloatingDownloadPill(
+    visible = visible,
+    isYouTubeVideoPage = isYouTubeVideoPage,
+    isProbingAny = isDetecting || activeBadge?.isProbingDirectFile == true,
+    hasDetectedDownload = hasDetectedDownload,
+    totalDetectedQualities = totalDetectedQualities,
+    detectedFileExtension = detectedFileExtension,
+    detectedFileSizeText = detectedFileSizeText,
+    onOpenSheet = onOpenSheet,
+    modifier = modifier,
+  )
+}
 
-  BackHandler {
-    if (!tabManager.goBackActive()) {
-      exitBrowser()
-    }
-  }
-
+@Composable
+private fun BrowserBottomBarHost(
+  activeTab: BrowserTabState?,
+  favorites: List<com.oneforall.oneforall.nativebridge.BrowserFavoriteDto>,
+  torEnabled: Boolean,
+  viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
+) {
+  val currentUrl = activeTab?.url.orEmpty()
   val currentDomain = remember(currentUrl) { BrowserTabManager.extractHostDomain(currentUrl) }
-  val isSiteAdblockActive =
-    remember(currentDomain, snapshot.settings.adblockGlobalEnabled, snapshot.settings.adblockDisabledDomains) {
-      snapshot.settings.adblockGlobalEnabled &&
-        (currentDomain.isEmpty() || currentDomain !in snapshot.settings.adblockDisabledDomains)
-    }
   val isCurrentBookmarked =
-    remember(currentUrl, snapshot.settings.favorites) {
-      currentUrl.isNotBlank() &&
-        snapshot.settings.favorites.any { it.url.equals(currentUrl, ignoreCase = true) }
+    remember(currentUrl, favorites) {
+      currentUrl.isNotBlank() && favorites.any { it.url.equals(currentUrl, ignoreCase = true) }
     }
 
-  val openDownloadSheet: () -> Unit = {
-    showMediaSheet = true
-    if (activeYouTubeVideoId != null) {
-      if (activeMediaResult == null && !isDetectingActiveMedia) {
-        viewModel.onBrowserYouTubeUrlChanged(
-          youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
-          videoId = activeYouTubeVideoId,
-          forceRefresh = true,
-        )
-      }
-    } else if (
-      genericMediaResult == null &&
-        !isFetchingGenericMedia &&
-        activeBadge?.directProbeResult?.ok != true
-    ) {
-      requestGenericMediaFetch(force = true)
-    }
-  }
-
-  Column(modifier = modifier.fillMaxSize()) {
-    BrowserTopAddressBar(
-      addressFieldState = addressFieldState,
-      activeTabUrl = activeTabUrl,
-      isLoading = activeTab?.isLoading == true,
-      loadProgress = activeTab?.progress ?: 0,
-      tabCount = tabsState.tabs.size,
-      blockedCount = activeTab?.blockedCount ?: 0,
-      torEnabled = snapshot.torSocks5hEnabled,
-      isSiteAdblockActive = isSiteAdblockActive,
-      isAddressBarFocused = isAddressBarFocused,
-      addressFocusRequester = addressFocusRequester,
-      onExitBrowser = exitBrowser,
-      onFocusChanged = { focused ->
-        if (focused && !isAddressBarFocused) {
-          isAddressBarFocused = true
-          pendingSelectAllOnTapUp = true
-          addressFieldState.edit {
-            replace(0, length, activeTabUrl)
-            selectAll()
-          }
-        } else if (!focused && isAddressBarFocused) {
-          isAddressBarFocused = false
-          pendingSelectAllOnTapUp = false
-        }
-      },
-      onSubmitAddress = {
-        val queryToSubmit = addressFieldState.text.toString().trim()
-        isAddressBarFocused = false
-        pendingSelectAllOnTapUp = false
-        focusManager.clearFocus()
-        if (queryToSubmit.isNotEmpty()) {
-          tabManager.loadUrlOrSearch(queryToSubmit)
-        }
-      },
-      onClearAddress = { pendingSelectAllOnTapUp = false },
-      onToggleAdblock = {
-        if (currentDomain.isNotEmpty()) {
-          val nextEnabled = !isSiteAdblockActive
-          viewModel.setSiteAdblock(currentDomain, nextEnabled)
-          viewModel.showToast(
-            if (nextEnabled) "AdBlock enabled for $currentDomain"
-            else "AdBlock disabled permanently for $currentDomain"
-          )
-          tabManager.reloadActive()
+  BrowserBottomNavBar(
+    canGoBack = activeTab != null && (!activeTab.isHomePage || activeTab.canGoBack),
+    canGoForward = activeTab?.canGoForward == true,
+    canReload = activeTab != null && !activeTab.isHomePage,
+    canBookmark = currentUrl.isNotBlank(),
+    isLoading = activeTab?.isLoading == true,
+    isBookmarked = isCurrentBookmarked,
+    torEnabled = torEnabled,
+    onGoBack = { tabManager.goBackActive() },
+    onGoForward = { tabManager.goForwardActive() },
+    onGoHome = { tabManager.goHome() },
+    onToggleOrbot = { viewModel.setOrbotEnabled(!torEnabled) },
+    onToggleBookmark = {
+      if (currentUrl.isNotBlank()) {
+        if (isCurrentBookmarked) {
+          viewModel.removeFavorite(currentUrl)
         } else {
-          val nextGlobal = !snapshot.settings.adblockGlobalEnabled
-          viewModel.saveSettings(snapshot.settings.copy(adblockGlobalEnabled = nextGlobal))
+          viewModel.addFavorite(
+            activeTab?.title?.ifBlank { currentDomain } ?: currentUrl,
+            currentUrl,
+          )
         }
-      },
-      onOpenTabSwitcher = { showTabSwitcher = true },
-    )
-
-    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-      if (activeTab == null || activeTab.isHomePage) {
-        BrowserHomeScreen(
-          favorites = snapshot.settings.favorites,
-          orbotEnabled = snapshot.torSocks5hEnabled,
-          adblockEnabled = snapshot.settings.adblockGlobalEnabled,
-          adblockRulesCount = snapshot.adblockRulesLoaded,
-          onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
-          onAddFavorite = viewModel::addFavorite,
-          onEditFavorite = viewModel::updateFavorite,
-          onRemoveFavorite = viewModel::removeFavorite,
-        )
-      } else {
-        val activeWebView = tabManager.getActiveWebView()
-        BrowserWebViewHost(
-          activeWebView = activeWebView,
-          isRefreshing = isPullRefreshing,
-          onRefresh = {
-            if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
-              isPullRefreshing = true
-              tabManager.reloadActive()
-            } else {
-              isPullRefreshing = false
-            }
-          },
-        )
       }
+    },
+    onReloadOrStop = {
+      if (activeTab?.isLoading == true) tabManager.stopLoadingActive()
+      else tabManager.reloadActive()
+    },
+  )
+}
 
-      BrowserFloatingDownloadPill(
-        visible = activeTab != null && !activeTab.isHomePage,
-        isYouTubeVideoPage = isYouTubeVideoPage,
-        isProbingAny = isDetectingActiveMedia || activeBadge?.isProbingDirectFile == true,
-        hasDetectedDownload = hasDetectedDownload,
-        totalDetectedQualities = totalDetectedQualities,
-        detectedFileExtension = detectedFileExtension,
-        detectedFileSizeText = detectedFileSizeText,
-        onOpenSheet = openDownloadSheet,
-        modifier = Modifier.align(Alignment.BottomEnd),
+@Composable
+private fun BrowserTabSwitcherSheet(
+  tabs: List<BrowserTabState>,
+  activeTabId: String?,
+  onDismiss: () -> Unit,
+  onSelectTab: (String) -> Unit,
+  onCloseTab: (String) -> Unit,
+  onNewTab: () -> Unit,
+) {
+  TabSwitcherSheet(
+    tabs = tabs,
+    activeTabId = activeTabId,
+    onDismiss = onDismiss,
+    onSelectTab = onSelectTab,
+    onCloseTab = onCloseTab,
+    onNewTab = onNewTab,
+  )
+}
+
+@Composable
+private fun BrowserMediaSheetHost(
+  viewModel: OneForAllViewModel,
+  currentTabId: String?,
+  currentUrl: String,
+  currentYtVideoId: String?,
+  activeYouTubeVideoId: String?,
+  isYouTubeVideoPage: Boolean,
+  genericMediaResult: MediaFetchResultDto?,
+  isFetchingGenericMedia: Boolean,
+  defaultConnections: Int,
+  onDismiss: () -> Unit,
+  onRefreshGeneric: () -> Unit,
+  onRequestNotificationPermission: () -> Unit,
+) {
+  val browserYouTubeState by viewModel.browserYouTubeState.collectAsStateWithLifecycle()
+  val fabBadgeState by viewModel.browserFabBadgeState.collectAsStateWithLifecycle()
+
+  val activeYt =
+    browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
+  val activeMediaResult = if (isYouTubeVideoPage) activeYt?.mediaResult else genericMediaResult
+  val activeErrorMessage =
+    if (isYouTubeVideoPage) {
+      activeYt?.errorMessage ?: activeYt?.mediaResult?.error
+    } else {
+      genericMediaResult?.error
+    }
+  val isDetecting =
+    if (isYouTubeVideoPage) activeYt?.isDetecting == true else isFetchingGenericMedia
+  val activeBadge =
+    fabBadgeState.takeIf { badge ->
+      (badge.tabId == null || badge.tabId == currentTabId) &&
+        (badge.pageUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(badge.pageUrl, currentUrl))
+    }
+
+  val sheetState =
+    remember(activeMediaResult, isDetecting, activeBadge?.isProbingDirectFile, isYouTubeVideoPage, activeErrorMessage, activeBadge?.directProbeResult) {
+      MediaFetcherSheetState(
+        mediaResult = activeMediaResult,
+        isLoading = isDetecting || activeBadge?.isProbingDirectFile == true,
+        isYouTubePage = isYouTubeVideoPage,
+        errorMessage = activeErrorMessage,
+        directFileProbe = activeBadge?.directProbeResult,
       )
     }
 
-    BrowserBottomNavBar(
-      canGoBack = activeTab != null && (!activeTab.isHomePage || activeTab.canGoBack),
-      canGoForward = activeTab?.canGoForward == true,
-      canReload = activeTab != null && !activeTab.isHomePage,
-      canBookmark = currentUrl.isNotBlank(),
-      isLoading = activeTab?.isLoading == true,
-      isBookmarked = isCurrentBookmarked,
-      torEnabled = snapshot.torSocks5hEnabled,
-      onGoBack = { tabManager.goBackActive() },
-      onGoForward = { tabManager.goForwardActive() },
-      onGoHome = { tabManager.goHome() },
-      onToggleOrbot = { viewModel.setOrbotEnabled(!snapshot.torSocks5hEnabled) },
-      onToggleBookmark = {
-        if (currentUrl.isNotBlank()) {
-          if (isCurrentBookmarked) {
-            viewModel.removeFavorite(currentUrl)
-          } else {
-            viewModel.addFavorite(
-              activeTab?.title?.ifBlank { currentDomain } ?: currentUrl,
-              currentUrl,
+  val sheetActions =
+    remember(currentTabId, currentUrl, activeYouTubeVideoId, isYouTubeVideoPage, defaultConnections, activeMediaResult?.videoId, activeBadge?.directDownloadHeaders) {
+      MediaFetcherSheetActions(
+        onDismiss = onDismiss,
+        onRefresh = {
+          if (activeYouTubeVideoId != null) {
+            viewModel.onBrowserYouTubeUrlChanged(
+              youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+              videoId = activeYouTubeVideoId,
+              forceRefresh = true,
             )
+          } else {
+            onRefreshGeneric()
           }
-        }
-      },
-      onReloadOrStop = {
-        if (activeTab?.isLoading == true) tabManager.stopLoadingActive()
-        else tabManager.reloadActive()
-      },
-    )
-  }
-
-  if (showTabSwitcher) {
-    TabSwitcherSheet(
-      tabs = tabsState.tabs,
-      activeTabId = tabsState.activeTabId,
-      onDismiss = { showTabSwitcher = false },
-      onSelectTab = { id -> tabManager.selectTab(id) },
-      onCloseTab = { id -> tabManager.closeTab(context, id) },
-      onNewTab = { tabManager.createNewTab(context = context, initialUrl = null, select = true) },
-    )
-  }
-
-  if (showMediaSheet) {
-    MediaFetcherBottomSheet(
-      mediaResult = activeMediaResult,
-      isLoading = isDetectingActiveMedia || activeBadge?.isProbingDirectFile == true,
-      isYouTubePage = isYouTubeVideoPage,
-      errorMessage = activeErrorMessage,
-      onDismiss = { showMediaSheet = false },
-      onRefresh = {
-        if (activeYouTubeVideoId != null) {
-          viewModel.onBrowserYouTubeUrlChanged(
-            youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
-            videoId = activeYouTubeVideoId,
-            forceRefresh = true,
+        },
+        onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
+          onRequestNotificationPermission()
+          viewModel.enqueueMediaDownload(
+            format = fmt,
+            suggestedFilename = suggestedFilename,
+            maxConnections =
+              if (isYouTubeVideoPage) 16
+              else defaultConnections.takeIf { it > 0 } ?: 16,
+            videoId = activeMediaResult?.videoId ?: activeYouTubeVideoId,
+            originalExt = originalExt,
+            fromBrowser = true,
           )
-        } else {
-          requestGenericMediaFetch(force = true)
-        }
-      },
-      onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
-        onRequestNotificationPermission()
-        viewModel.enqueueMediaDownload(
-          format = fmt,
-          suggestedFilename = suggestedFilename,
-          maxConnections =
-            if (isYouTubeVideoPage) 16
-            else snapshot.settings.defaultConnections.takeIf { it > 0 } ?: 16,
-          videoId = activeMediaResult?.videoId ?: activeYouTubeVideoId,
-          originalExt = originalExt,
-        )
-      },
-      directFileProbe = activeBadge?.directProbeResult,
-      onFormatSelected = { fmt ->
-        viewModel.onBrowserMediaFormatSelected(currentTabId, currentUrl, fmt)
-      },
-      onDownloadDirectFile = { probe, finalName ->
-        onRequestNotificationPermission()
-        viewModel.enqueueDownload(
-          url = probe.resolvedUrl.ifBlank { currentUrl },
-          fileName = finalName,
-          maxConnections = snapshot.settings.defaultConnections,
-          customHeaders = activeBadge?.directDownloadHeaders.orEmpty(),
-          originalExt = probe.extension,
-          mimeType = probe.mimeType,
-          knownTotalBytes = probe.totalBytes.takeIf { it > 0L },
-          knownSupportsRange = probe.supportsRange,
-        )
-      },
-    )
-  }
+        },
+        onFormatSelected = { fmt ->
+          viewModel.onBrowserMediaFormatSelected(currentTabId, currentUrl, fmt)
+        },
+        onDownloadDirectFile = { probe, finalName ->
+          onRequestNotificationPermission()
+          viewModel.enqueueDownload(
+            url = probe.resolvedUrl.ifBlank { currentUrl },
+            fileName = finalName,
+            maxConnections = defaultConnections,
+            customHeaders = activeBadge?.directDownloadHeaders.orEmpty(),
+            originalExt = probe.extension,
+            mimeType = probe.mimeType,
+            knownTotalBytes = probe.totalBytes.takeIf { it > 0L },
+            knownSupportsRange = probe.supportsRange,
+            fromBrowser = true,
+          )
+        },
+      )
+    }
+
+  MediaFetcherBottomSheet(state = sheetState, actions = sheetActions)
 }
