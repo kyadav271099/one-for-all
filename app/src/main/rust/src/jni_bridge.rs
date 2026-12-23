@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -496,17 +497,18 @@ extern "system" fn native_write_downloads_snapshot_direct(
     result.unwrap_or(-1)
 }
 
-/// Executes `f(&str)` using a stack-allocated `[u8; 2048]` buffer via `GetStringUTFRegion`
-/// for zero-allocation reads of typical URLs, falling back to `env.get_string` only if the
-/// URL exceeds 2047 UTF-8 bytes or contains surrogate-pair CESU-8 sequences.
+/// Copies a Java `String` into the caller-owned `stack_buf` via `GetStringUTFRegion`
+/// for zero-allocation reads of typical URLs, returning `Cow::Borrowed` from `stack_buf`
+/// when the UTF-8 string fits. Falls back to `env.get_string` (`Cow::Owned`) only if the
+/// URL exceeds `stack_buf.len() - 1` bytes or contains surrogate-pair CESU-8 sequences.
 #[inline]
-fn with_jstring_stack_utf8<R>(
+fn extract_jstring_utf8_into<'a>(
     env: &mut JNIEnv,
     input: &JString,
-    f: impl FnOnce(&str) -> R,
-) -> R {
+    stack_buf: &'a mut [u8],
+) -> Option<Cow<'a, str>> {
     if input.is_null() {
-        return f("");
+        return Some(Cow::Borrowed(""));
     }
     let raw_env = env.get_raw();
     let raw_str = input.as_raw();
@@ -521,23 +523,22 @@ fn with_jstring_stack_utf8<R>(
             ) {
                 let utf_len = unsafe { get_utf_len(raw_env, raw_str) };
                 if utf_len == 0 {
-                    return f("");
+                    return Some(Cow::Borrowed(""));
                 }
-                if utf_len > 0 && (utf_len as usize) < ADBLOCK_STACK_BUF_CAP {
+                if utf_len > 0 && (utf_len as usize) < stack_buf.len() {
                     let utf16_len = unsafe { get_utf16_len(raw_env, raw_str) };
-                    let mut scratch = [0u8; ADBLOCK_STACK_BUF_CAP];
                     unsafe {
                         get_utf_region(
                             raw_env,
                             raw_str,
                             0,
                             utf16_len,
-                            scratch.as_mut_ptr() as *mut c_char,
+                            stack_buf.as_mut_ptr() as *mut c_char,
                         );
                     }
                     if !env.exception_check().unwrap_or(false) {
-                        if let Ok(s) = std::str::from_utf8(&scratch[..utf_len as usize]) {
-                            return f(s);
+                        if let Ok(s) = std::str::from_utf8(&stack_buf[..utf_len as usize]) {
+                            return Some(Cow::Borrowed(s));
                         }
                     } else {
                         let _ = env.exception_clear();
@@ -550,9 +551,9 @@ fn with_jstring_stack_utf8<R>(
     match env.get_string(input) {
         Ok(java_str) => {
             let owned: String = java_str.into();
-            f(&owned)
+            Some(Cow::Owned(owned))
         }
-        Err(_) => f(""),
+        Err(_) => Some(Cow::Borrowed("")),
     }
 }
 
@@ -571,15 +572,21 @@ extern "system" fn native_should_block_url_fast(
         if url.is_null() || !app.adblock.is_global_enabled() {
             return JNI_FALSE;
         }
-        let blocked = with_jstring_stack_utf8(&mut env, &url, |req_url| {
-            if req_url.is_empty() {
-                return false;
-            }
-            with_jstring_stack_utf8(&mut env, &source_url, |src_url| {
-                app.adblock
-                    .try_should_block_request_fast(req_url, src_url, resource_type)
-            })
-        });
+        let mut url_buf = [0u8; ADBLOCK_STACK_BUF_CAP];
+        let Some(req_url) = extract_jstring_utf8_into(&mut env, &url, &mut url_buf) else {
+            return JNI_FALSE;
+        };
+        if req_url.is_empty() {
+            return JNI_FALSE;
+        }
+        let mut src_buf = [0u8; ADBLOCK_STACK_BUF_CAP];
+        let src_url = extract_jstring_utf8_into(&mut env, &source_url, &mut src_buf)
+            .unwrap_or(Cow::Borrowed(""));
+        let blocked = app.adblock.try_should_block_request_fast(
+            req_url.as_ref(),
+            src_url.as_ref(),
+            resource_type,
+        );
         if blocked {
             JNI_TRUE
         } else {

@@ -1344,7 +1344,7 @@ impl MediaFetcher {
         }
 
         let mut best_result: Option<MediaFetchResult> = None;
-        let mut last_error: Option<String> = None;
+        let mut last_error: Option<String>;
 
         // --- Strategy 0: Fast Primary (skip slow HLS/DASH manifests) ---
         let use_pinned_proc =

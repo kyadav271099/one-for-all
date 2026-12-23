@@ -1809,9 +1809,10 @@ impl SegmentEngine {
             return Ok(HEADER_LEN);
         };
 
+        let initial_pos = HEADER_LEN.min(out.len());
         let mut cursor = DirectCursor {
             buf: out,
-            pos: HEADER_LEN.min(out.len()),
+            pos: initial_pos,
             required: HEADER_LEN,
         };
         let mut written_tasks: u32 = 0;
@@ -3132,10 +3133,11 @@ impl SegmentEngine {
                     && is_media_like_target(check_name, &active_url)
                 {
                     let mime_short = resp_ct.split(';').next().unwrap_or(resp_ct).trim();
-                    drop(resp);
-                    return Err(EngineError::InvalidState(format!(
+                    let err = EngineError::InvalidState(format!(
                         "Server returned an error page ({mime_short}) instead of the media file"
-                    )));
+                    ));
+                    drop(resp);
+                    return Err(err);
                 }
 
                 probe_integrity = parse_probe_integrity_headers(resp.headers(), &active_url);
@@ -6608,7 +6610,7 @@ fn write_and_account_slice(
         let next_healthy = prev_healthy.saturating_add(written_len);
         if (next_healthy / TOR_ONION_RAMP_BYTES_STEP) > (prev_healthy / TOR_ONION_RAMP_BYTES_STEP) {
             let max_for_task = state.task.read().max_connections.min(TOR_ONION_MAX_CONNECTIONS);
-            let _ = state.onion_allowed_conns.fetch_update(
+            let _ = state.onion_allowed_conns.try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 |cur| {
@@ -6932,7 +6934,7 @@ fn record_onion_error_stepdown(state: &TaskState) {
     } else {
         return;
     };
-    let _ = state.onion_allowed_conns.fetch_update(
+    let _ = state.onion_allowed_conns.try_update(
         Ordering::AcqRel,
         Ordering::Acquire,
         |cur| {

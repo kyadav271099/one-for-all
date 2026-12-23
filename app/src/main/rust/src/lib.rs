@@ -257,7 +257,7 @@ pub(crate) extern "system" fn native_init_jni(
             }
         };
 
-        let mut loaded_settings = storage.load_settings().unwrap_or_default();
+        let loaded_settings = storage.load_settings().unwrap_or_default();
         let network = match runtime.block_on(async { NetworkManager::new(&loaded_settings) }) {
             Ok(net) => net,
             Err(err) => {
