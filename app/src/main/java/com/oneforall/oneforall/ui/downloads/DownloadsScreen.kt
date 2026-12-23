@@ -650,7 +650,7 @@ private fun DownloadTaskCard(
           }
         }
         task.isCompleted -> Formatters.formatDuration(task.durationSecs)
-        task.isFailed -> task.errorMessage?.take(36) ?: statusLabel
+        task.isFailed -> statusLabel
         else -> "${(task.progressFraction * 100f).roundToInt()}%"
       }
     }
@@ -735,8 +735,8 @@ private fun DownloadTaskCard(
           }
         }
 
-        // Combined Pause / Resume icon button on active/paused/failed items
-        if (!task.isCompleted) {
+        // Combined Pause / Resume icon button on active/paused items (failed cards show Retry in error banner)
+        if (!task.isCompleted && !task.isFailed) {
           IconButton(
             onClick = onPauseResume,
             modifier = Modifier.testTag("task_pause_resume_${task.id}"),
@@ -931,6 +931,53 @@ private fun DownloadTaskCard(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+      }
+
+      if (task.isFailed) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = MaterialTheme.colorScheme.errorContainer,
+          modifier = Modifier.fillMaxWidth().testTag("task_error_banner_${task.id}"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.ErrorOutline,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.size(18.dp),
+            )
+            Text(
+              text =
+                task.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+                  ?: stringResource(R.string.error_download_failed_generic),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            TextButton(
+              onClick = onPauseResume,
+              colors =
+                ButtonDefaults.textButtonColors(
+                  contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ),
+              modifier = Modifier.heightIn(min = 48.dp).testTag("task_retry_button_${task.id}"),
+            ) {
+              Text(
+                text = stringResource(R.string.action_retry),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+              )
+            }
+          }
+        }
       }
     }
   }

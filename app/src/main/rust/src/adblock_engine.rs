@@ -142,6 +142,8 @@ pub struct CosmeticPayload {
 pub struct AdblockManager {
     engine: RwLock<BraveAdblockEngine>,
     whitelisted_domains: DashSet<String>,
+    whitelisted_snapshot: RwLock<Vec<String>>,
+    global_enabled: AtomicBool,
     rules_count: AtomicU32,
     cache_dir: PathBuf,
     legacy_cache_dir: PathBuf,
@@ -165,10 +167,11 @@ impl AdblockManager {
         let (compiled, count) = Self::compile_bundled_only();
 
         let whitelisted = DashSet::new();
+        let mut whitelisted_vec = Vec::with_capacity(initial_disabled_domains.len());
         for domain in initial_disabled_domains {
             let norm = normalize_domain(domain);
-            if !norm.is_empty() {
-                whitelisted.insert(norm);
+            if !norm.is_empty() && whitelisted.insert(norm.clone()) {
+                whitelisted_vec.push(norm);
             }
         }
 
@@ -180,6 +183,8 @@ impl AdblockManager {
         Arc::new(Self {
             engine: RwLock::new(compiled),
             whitelisted_domains: whitelisted,
+            whitelisted_snapshot: RwLock::new(whitelisted_vec),
+            global_enabled: AtomicBool::new(true),
             rules_count: AtomicU32::new(count),
             cache_dir: primary_dir,
             legacy_cache_dir: legacy_dir,
@@ -341,14 +346,26 @@ impl AdblockManager {
         self.rules_count.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn set_global_enabled(&self, enabled: bool) {
+        self.global_enabled.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_global_enabled(&self) -> bool {
+        self.global_enabled.load(Ordering::Acquire)
+    }
+
     pub fn sync_whitelist_from_settings(&self, disabled_domains: &[String]) {
         self.whitelisted_domains.clear();
+        let mut snap = Vec::with_capacity(disabled_domains.len());
         for d in disabled_domains {
             let norm = normalize_domain(d);
-            if !norm.is_empty() {
-                self.whitelisted_domains.insert(norm);
+            if !norm.is_empty() && self.whitelisted_domains.insert(norm.clone()) {
+                snap.push(norm);
             }
         }
+        *self.whitelisted_snapshot.write() = snap;
     }
 
     /// Checks whether AdBlock is currently disabled for `host_or_url` (matching exact host
@@ -413,6 +430,43 @@ impl AdblockManager {
             return false;
         };
         self.engine.read().check_network_request(&request).matched
+    }
+
+    /// Strictly non-blocking, zero-allocation fast path safe under `@FastNative`.
+    /// Uses `try_read()` on both the whitelist snapshot and Brave engine so it never stalls
+    /// ART GC safepoints during background EasyList hot-swaps.
+    pub fn try_should_block_request_fast(
+        &self,
+        url: &str,
+        source_url: &str,
+        resource_type_code: i32,
+    ) -> bool {
+        if !self.global_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(wl_guard) = self.whitelisted_snapshot.try_read() else {
+            return false;
+        };
+        if !wl_guard.is_empty() {
+            if !source_url.is_empty()
+                && is_host_slice_whitelisted(extract_host_slice(source_url), &wl_guard)
+            {
+                return false;
+            }
+            if is_host_slice_whitelisted(extract_host_slice(url), &wl_guard) {
+                return false;
+            }
+        }
+        drop(wl_guard);
+
+        let mapped_type = map_resource_type_code(resource_type_code);
+        let Ok(request) = Request::new(url, source_url, mapped_type) else {
+            return false;
+        };
+        let Some(engine_guard) = self.engine.try_read() else {
+            return false;
+        };
+        engine_guard.check_network_request(&request).matched
     }
 
     /// Returns CSS element-hiding selectors and scriptlets to inject into the page.
@@ -596,4 +650,76 @@ fn map_resource_type(raw: &str) -> &'static str {
         "object" => "object",
         _ => "other",
     }
+}
+
+#[inline]
+fn map_resource_type_code(code: i32) -> &'static str {
+    match code {
+        0 => "document",
+        1 => "subdocument",
+        2 => "script",
+        3 => "stylesheet",
+        4 => "image",
+        5 => "font",
+        6 => "media",
+        7 => "xmlhttprequest",
+        8 => "websocket",
+        9 => "ping",
+        10 => "object",
+        _ => "other",
+    }
+}
+
+/// Zero-allocation host slice extractor for the `@FastNative` AdBlock fast path.
+#[inline]
+fn extract_host_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or(after_scheme);
+    let after_userinfo = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    let host_no_port = if let Some(bracketed) = after_userinfo.strip_prefix('[') {
+        match bracketed.find(']') {
+            Some(end) => &bracketed[..end],
+            None => bracketed,
+        }
+    } else {
+        match after_userinfo.rfind(':') {
+            Some(colon) => &after_userinfo[..colon],
+            None => after_userinfo,
+        }
+    };
+    host_no_port.trim_matches('.')
+}
+
+#[inline]
+fn is_host_slice_whitelisted(host: &str, whitelist: &[String]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if whitelist.iter().any(|d| d.eq_ignore_ascii_case(host)) {
+        return true;
+    }
+    let mut remainder = host;
+    while let Some(dot_idx) = remainder.find('.') {
+        remainder = &remainder[dot_idx + 1..];
+        if !remainder.contains('.') {
+            break;
+        }
+        if whitelist.iter().any(|d| d.eq_ignore_ascii_case(remainder)) {
+            return true;
+        }
+    }
+    false
 }

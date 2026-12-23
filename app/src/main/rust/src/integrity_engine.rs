@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -268,6 +270,7 @@ pub struct IntegrityHints {
 #[derive(Debug, Clone, Default)]
 pub struct ProbeIntegrityHeaders {
     pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub digests: Vec<ParsedRfc9530Digest>,
     pub cloud_crc32c: Option<u32>,
     pub cloud_md5: Option<[u8; 16]>,
@@ -323,16 +326,33 @@ pub enum FinalVerificationOutcome {
 // HTTP Header & Metalink4 Parsers (RFC 9530, GCS, S3, RFC 5854/6249)
 // ============================================================================
 
+/// Returns `true` only for strong RFC 9110 ETags (`"..."`, never weak `W/"..."`).
+#[inline]
+pub fn is_strong_etag(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() >= 2
+        && !t.starts_with("W/")
+        && !t.starts_with("w/")
+        && t.starts_with('"')
+        && t.ends_with('"')
+}
+
 /// Extracts RFC 9530 `Repr-Digest`/`Content-Digest`, GCS `x-goog-hash`, S3 `x-amz-checksum-crc32c`,
-/// `ETag`, and safe `Link` sidecar descriptors (`.meta4` / `.bao` / duplicate mirrors).
+/// strong `ETag` / `Last-Modified`, and safe `Link` sidecar descriptors (`.meta4` / `.bao` / mirrors).
 pub fn parse_probe_integrity_headers(headers: &HeaderMap, base_url: &str) -> ProbeIntegrityHeaders {
     let mut out = ProbeIntegrityHeaders::default();
 
-    // 1. ETag for If-Range guard (strong or weak; prefer exact header token)
+    // 1. Strong ETag only for RFC 9110 If-Range guard (reject weak W/"..." validators)
     if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
         let trimmed = etag.trim();
-        if !trimmed.is_empty() {
+        if is_strong_etag(trimmed) {
             out.etag = Some(trimmed.to_string());
+        }
+    }
+    if let Some(lm) = headers.get("last-modified").and_then(|v| v.to_str().ok()) {
+        let trimmed = lm.trim();
+        if !trimmed.is_empty() {
+            out.last_modified = Some(trimmed.to_string());
         }
     }
 
@@ -840,6 +860,7 @@ pub struct IntegrityEngine {
     etag_guard_active: AtomicBool,
     zero_reread_crc32c_verified: AtomicBool,
     version_change_detected: AtomicBool,
+    if_range_last_modified: RwLock<Option<String>>,
 }
 
 impl IntegrityEngine {
@@ -866,14 +887,25 @@ impl IntegrityEngine {
             fetched_bao_outboard,
         );
 
-        let etag_active = etag_guard_enabled && probe.etag.is_some();
+        let has_strong_etag = probe
+            .etag
+            .as_deref()
+            .is_some_and(is_strong_etag);
+        let fallback_lm = probe
+            .last_modified
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let etag_active = etag_guard_enabled && (has_strong_etag || fallback_lm.is_some());
         let repair_unit = tier.repair_unit_bytes();
 
         info!(
-            "Negotiated integrity tier={} (repair_unit={} B, etag_guard={})",
+            "Negotiated integrity tier={} (repair_unit={} B, if_range_guard={}, strong_etag={}, lm={})",
             tier.protocol_display_name(),
             repair_unit,
-            etag_active
+            etag_active,
+            has_strong_etag,
+            fallback_lm.is_some()
         );
 
         Self {
@@ -891,6 +923,7 @@ impl IntegrityEngine {
             etag_guard_active: AtomicBool::new(etag_active),
             zero_reread_crc32c_verified: AtomicBool::new(false),
             version_change_detected: AtomicBool::new(false),
+            if_range_last_modified: RwLock::new(fallback_lm),
         }
     }
 
@@ -1062,16 +1095,28 @@ impl IntegrityEngine {
         }
     }
 
-    /// Returns the ETag to enforce in `If-Range: <ETag>` on every parallel HTTP Range request.
+    /// Returns the strong RFC 9110 ETag to enforce in `If-Range: <ETag>`.
+    /// Never emits weak `W/"..."` ETags.
     pub fn if_range_etag(&self) -> Option<String> {
         if !self.etag_guard_active.load(Ordering::Acquire) {
             return None;
         }
-        match &*self.tier.read() {
+        let raw = match &*self.tier.read() {
             IntegrityTier::Metalink4Cloud { etag, .. } => etag.clone(),
             IntegrityTier::UniversalHttpComposable { etag, .. } => etag.clone(),
             _ => None,
+        };
+        raw.filter(|t| is_strong_etag(t))
+    }
+
+    /// Returns the best RFC 9110 `If-Range` validator: strong ETag preferred,
+    /// falling back to `Last-Modified` when no strong ETag is present.
+    pub fn if_range_validator(&self) -> Option<String> {
+        if !self.etag_guard_active.load(Ordering::Acquire) {
+            return None;
         }
+        self.if_range_etag()
+            .or_else(|| self.if_range_last_modified.read().clone())
     }
 
     /// Records a remote file mutation detected when a Range request with `If-Range: <ETag>`
@@ -2280,4 +2325,247 @@ pub fn constant_time_hex_eq(a: &str, b: &str) -> bool {
         diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
     }
     diff == 0
+}
+
+// ============================================================================
+// Zero-Allocation Media Container Magic-Byte & Box Integrity Verification
+// ============================================================================
+
+fn extract_lower_ext(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let clean = base.split(['?', '#']).next().unwrap_or(base);
+    match clean.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 8 => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn looks_like_html_or_xml_prefix(header: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < header.len() && matches!(header[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let slice = &header[start..];
+    if slice.len() < 5 {
+        return false;
+    }
+    let mut lower = [0u8; 6];
+    let n = slice.len().min(6);
+    for i in 0..n {
+        lower[i] = slice[i].to_ascii_lowercase();
+    }
+    let prefix = &lower[..n];
+    prefix.starts_with(b"<html")
+        || prefix.starts_with(b"<!doc")
+        || prefix.starts_with(b"<?xml")
+        || prefix.starts_with(b"<head")
+        || prefix.starts_with(b"<body")
+        || prefix.starts_with(b"<scri")
+}
+
+fn looks_like_json_prefix(header: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < header.len() && matches!(header[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    matches!(header.get(start), Some(b'{' | b'['))
+}
+
+fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4" | "m4v" | "mov" | "m4a" | "3gp" | "f4v" | "webm" | "mkv" | "avi" | "flv" | "ts"
+            | "m2ts" | "mts"
+    )
+}
+
+fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
+    let mut offset = 0u64;
+    let mut seen_ftyp = false;
+    let mut seen_moov = false;
+    let mut box_count = 0u32;
+    let mut hdr = [0u8; 8];
+    let mut ext_buf = [0u8; 8];
+
+    while offset < file_len && box_count < 8192 {
+        let remaining = file_len - offset;
+        if remaining < 8 {
+            return Err(format!(
+                "Corrupt or truncated MP4/MOV: trailing {remaining} bytes at offset {offset}"
+            ));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("MP4/MOV seek failed at offset {offset}: {e}"))?;
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("MP4/MOV header read failed at offset {offset}: {e}"))?;
+
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if box_type == *b"ftyp" {
+            seen_ftyp = true;
+        } else if box_type == *b"moov" {
+            seen_moov = true;
+        }
+
+        let box_size = if size32 == 1 {
+            if remaining < 16 {
+                return Err("Corrupt or truncated MP4/MOV: incomplete 64-bit box header".to_string());
+            }
+            file.read_exact(&mut ext_buf)
+                .map_err(|e| format!("MP4/MOV largesize read failed at offset {offset}: {e}"))?;
+            let large = u64::from_be_bytes(ext_buf);
+            if large < 16 {
+                return Err(format!(
+                    "Corrupt MP4/MOV: invalid 64-bit box size {large} at offset {offset}"
+                ));
+            }
+            large
+        } else if size32 == 0 {
+            remaining
+        } else if size32 < 8 {
+            return Err(format!(
+                "Corrupt MP4/MOV: invalid box size {size32} at offset {offset}"
+            ));
+        } else {
+            size32
+        };
+
+        let next_offset = offset
+            .checked_add(box_size)
+            .ok_or_else(|| "Corrupt MP4/MOV: box size overflow".to_string())?;
+        if next_offset > file_len {
+            return Err(format!(
+                "Corrupt or truncated MP4/MOV: box extends past end of file ({next_offset} > {file_len})"
+            ));
+        }
+
+        // First box must be a recognizable ISO BMFF atom (`ftyp`, `wide`, `free`, `skip`, `moov`, `mdat`, `styp`)
+        if box_count == 0
+            && !matches!(
+                &box_type,
+                b"ftyp" | b"wide" | b"free" | b"skip" | b"moov" | b"mdat" | b"styp"
+            )
+        {
+            return Err("Downloaded file is not a valid MP4/MOV container (missing ftyp header)".to_string());
+        }
+
+        offset = next_offset;
+        box_count += 1;
+    }
+
+    if !seen_ftyp {
+        return Err("Corrupt MP4/MOV: missing ftyp container header".to_string());
+    }
+    if !seen_moov {
+        return Err("Corrupt or truncated MP4/MOV: missing moov metadata atom".to_string());
+    }
+    Ok(())
+}
+
+/// Zero-allocation sanity check executed on staged downloads after `fsync()` and before
+/// atomic publication into the public Downloads directory.
+/// Rejects HTML/XML/JSON error pages, truncated lengths, bad container magic bytes,
+/// and corrupt/truncated MP4/MOV atom layouts (missing `ftyp` or `moov`, boxes past EOF).
+pub fn verify_media_container_integrity(
+    path: &str,
+    expected_name: &str,
+    expected_total_bytes: u64,
+) -> Result<(), String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed to open staged file for verification: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat staged file for verification: {e}"))?
+        .len();
+
+    if file_len == 0 {
+        return Err("Download completed with 0 bytes on disk".to_string());
+    }
+    if expected_total_bytes > 0 && file_len != expected_total_bytes {
+        return Err(format!(
+            "File size mismatch after download (got {file_len} bytes, expected {expected_total_bytes} bytes)"
+        ));
+    }
+
+    let mut head = [0u8; 580];
+    let want = (file_len as usize).min(head.len());
+    let mut filled = 0usize;
+    while filled < want {
+        match file.read(&mut head[filled..want]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read header bytes for verification: {e}")),
+        }
+    }
+    let header = &head[..filled];
+
+    let ext = {
+        let from_name = extract_lower_ext(expected_name);
+        if !from_name.is_empty() {
+            from_name
+        } else {
+            extract_lower_ext(path)
+        }
+    };
+
+    if is_media_extension(&ext) {
+        if looks_like_html_or_xml_prefix(header) {
+            return Err(
+                "Server returned an HTML/XML error page instead of the video file".to_string(),
+            );
+        }
+        if looks_like_json_prefix(header) {
+            return Err(
+                "Server returned a JSON error response instead of the video file".to_string(),
+            );
+        }
+    } else if ext == "bin" && looks_like_html_or_xml_prefix(header) {
+        return Err("Server returned an HTML/XML error page instead of binary content".to_string());
+    }
+
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" | "m4a" | "3gp" | "f4v" => {
+            if header.len() < 12 {
+                return Err("Downloaded MP4/MOV file is too small to be valid".to_string());
+            }
+            verify_isobmff_boxes(&mut file, file_len)?;
+        }
+        "webm" | "mkv" => {
+            if header.len() < 4 || header[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return Err(
+                    "Corrupt WebM/MKV file: missing EBML container magic bytes".to_string(),
+                );
+            }
+        }
+        "avi" => {
+            if header.len() < 12 || &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+                return Err(
+                    "Corrupt AVI file: missing RIFF/AVI container magic bytes".to_string(),
+                );
+            }
+        }
+        "flv" => {
+            if header.len() < 4 || &header[0..3] != b"FLV" {
+                return Err("Corrupt FLV file: missing FLV container magic bytes".to_string());
+            }
+        }
+        "ts" | "m2ts" | "mts" => {
+            let sync_ts = header.first() == Some(&0x47)
+                && (header.len() <= 188 || header[188] == 0x47)
+                && (header.len() <= 376 || header[376] == 0x47);
+            let sync_m2ts = header.len() > 4
+                && header[4] == 0x47
+                && (header.len() <= 196 || header[196] == 0x47)
+                && (header.len() <= 388 || header[388] == 0x47);
+            if !sync_ts && !sync_m2ts {
+                return Err(
+                    "Corrupt MPEG-TS file: missing 0x47 transport stream sync cadence".to_string(),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
 }

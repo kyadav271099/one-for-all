@@ -452,12 +452,12 @@ data class BuiltinUserAgentOption(
 
 val BUILTIN_USER_AGENT_OPTIONS: List<BuiltinUserAgentOption> =
   listOf(
-    BuiltinUserAgentOption("chrome_android", "Chrome Android 134"),
-    BuiltinUserAgentOption("chrome_desktop", "Chrome Desktop"),
+    BuiltinUserAgentOption("chrome_android", "Chrome Android 159"),
+    BuiltinUserAgentOption("chrome_desktop", "Chrome Desktop 159"),
     BuiltinUserAgentOption("tor_browser", "Tor Browser"),
-    BuiltinUserAgentOption("firefox_android", "Firefox Android"),
-    BuiltinUserAgentOption("firefox_desktop", "Firefox Desktop"),
-    BuiltinUserAgentOption("brave", "Brave"),
-    BuiltinUserAgentOption("edge", "Microsoft Edge"),
-    BuiltinUserAgentOption("safari", "Safari"),
+    BuiltinUserAgentOption("firefox_android", "Firefox Android 162"),
+    BuiltinUserAgentOption("firefox_desktop", "Firefox Desktop 162"),
+    BuiltinUserAgentOption("brave", "Brave Android 159"),
+    BuiltinUserAgentOption("edge", "Edge Android 159"),
+    BuiltinUserAgentOption("safari", "Safari iOS 27.3"),
   )

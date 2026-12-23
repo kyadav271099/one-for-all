@@ -15,6 +15,7 @@ import com.oneforall.oneforall.nativebridge.EnqueueDownloadRequestDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.nativebridge.NativeSnapshotReader
 import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.service.DownloadForegroundService
@@ -165,6 +166,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val engineStarted = AtomicBoolean(false)
 
+  private val snapshotReader = NativeSnapshotReader()
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
 
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
@@ -715,10 +717,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     syncService: Boolean = false,
     checkMux: Boolean = false,
   ): EngineSnapshotDto {
-    val version = NativeRustBridge.safeGetStateVersion()
+    val version = NativeRustBridge.safeGetDownloadsVersion()
     val next = NativeRustBridge.safeGetSnapshot()
     if (version > 0L) {
       lastRenderedVersion = version
+      snapshotReader.markVersionSeen(version)
     }
     publishSnapshot(next, markInitialized = true)
     if (syncService) {
@@ -731,52 +734,109 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun startSnapshotLoop() {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(Dispatchers.Default) {
       val nativeReady =
-        (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+        withContext(Dispatchers.IO) {
+          (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
+        }
       if (!nativeReady) {
         publishSnapshot(_snapshot.value, markInitialized = true)
       } else {
-        val initialSnap = NativeRustBridge.safeGetSnapshot()
-        if (
-          (initialSnap.torSocks5hEnabled || initialSnap.settings.orbotEnabled) &&
-            !NativeRustBridge.safeIsOrbotReachable()
-        ) {
-          Log.w(
-            TAG,
-            "Persisted orbotEnabled=true at startup but Orbot is unreachable; clearing proxy override",
-          )
-          NativeRustBridge.safeSetOrbotEnabled(false)
-          YtDlpEngineBridge.setOrbotProxy(enabled = false)
-          browserTabManager?.applyOrbotProxy(
-            enabled = false,
-            host = initialSnap.settings.orbotSocksHost,
-            socksPort = initialSnap.settings.orbotSocksPort,
-            httpPort = initialSnap.settings.orbotHttpPort,
-          )
-          publishToast("Orbot not running — using direct connection")
-          fetchAndPublishSnapshot(syncService = true, checkMux = true)
+        withContext(Dispatchers.IO) {
+          val initialVersion = NativeRustBridge.safeGetDownloadsVersion()
+          val initialSnap = NativeRustBridge.safeGetSnapshot()
+          val migratedHttpUa =
+            BrowserTabManager.normalizeLegacyUaSelection(
+              initialSnap.settings.activeHttpUa,
+              initialSnap.settings.customUserAgents,
+            )
+          val migratedHttpsUa =
+            BrowserTabManager.normalizeLegacyUaSelection(
+              initialSnap.settings.activeHttpsUa,
+              initialSnap.settings.customUserAgents,
+            )
+          if (
+            migratedHttpUa != initialSnap.settings.activeHttpUa ||
+              migratedHttpsUa != initialSnap.settings.activeHttpsUa
+          ) {
+            NativeRustBridge.safeSaveSettings(
+              initialSnap.settings.copy(
+                activeHttpUa = migratedHttpUa,
+                activeHttpsUa = migratedHttpsUa,
+              )
+            )
+          }
+          if (
+            (initialSnap.torSocks5hEnabled || initialSnap.settings.orbotEnabled) &&
+              !NativeRustBridge.safeIsOrbotReachable()
+          ) {
+            Log.w(
+              TAG,
+              "Persisted orbotEnabled=true at startup but Orbot is unreachable; clearing proxy override",
+            )
+            NativeRustBridge.safeSetOrbotEnabled(false)
+            YtDlpEngineBridge.setOrbotProxy(enabled = false)
+            browserTabManager?.applyOrbotProxy(
+              enabled = false,
+              host = initialSnap.settings.orbotSocksHost,
+              socksPort = initialSnap.settings.orbotSocksPort,
+              httpPort = initialSnap.settings.orbotHttpPort,
+            )
+            publishToast("Orbot not running — using direct connection")
+            fetchAndPublishSnapshot(syncService = true, checkMux = true)
+          } else {
+            if (initialVersion > 0L) {
+              lastRenderedVersion = initialVersion
+              snapshotReader.markVersionSeen(initialVersion)
+            }
+            publishSnapshot(initialSnap, markInitialized = true)
+            syncForegroundService(hasActiveDownloads(initialSnap))
+            triggerPendingMuxTasksIfAny(initialSnap.tasks)
+          }
         }
       }
 
       while (isActive) {
-        val currentVersion = NativeRustBridge.safeGetStateVersion()
+        val currentVersion = NativeRustBridge.safeGetDownloadsVersion()
         val snap =
           if (
             currentVersion > 0L &&
-              currentVersion == lastRenderedVersion &&
+              currentVersion == snapshotReader.lastSeenVersion &&
               _uiState.value.isInitialized
           ) {
             _snapshot.value
-          } else if (currentVersion > 0L || !_uiState.value.isInitialized) {
-            val next = NativeRustBridge.safeGetSnapshot()
-            if (currentVersion > 0L) {
-              lastRenderedVersion = currentVersion
+          } else if (currentVersion > 0L) {
+            val frame = snapshotReader.readIfChanged(currentVersion)
+            when {
+              frame == null || frame.contendedRetry -> _snapshot.value
+              !_uiState.value.isInitialized -> {
+                withContext(Dispatchers.IO) {
+                  fetchAndPublishSnapshot(syncService = true, checkMux = true)
+                }
+              }
+              else -> {
+                val merged = snapshotReader.tryMergeIntoSnapshot(_snapshot.value, frame)
+                if (merged == null) {
+                  // Structural change (task added/removed/status/mux transition): fetch full DTO once
+                  // so pendingMux, checksums, segments, and settings stay completely in sync.
+                  withContext(Dispatchers.IO) {
+                    fetchAndPublishSnapshot(syncService = true, checkMux = true)
+                  }
+                } else if (merged !== _snapshot.value) {
+                  lastRenderedVersion = frame.versionSeq
+                  publishSnapshot(merged, markInitialized = true)
+                  syncForegroundService(hasActiveDownloads(merged))
+                  merged
+                } else {
+                  lastRenderedVersion = frame.versionSeq
+                  merged
+                }
+              }
             }
-            publishSnapshot(next, markInitialized = true)
-            syncForegroundService(hasActiveDownloads(next))
-            triggerPendingMuxTasksIfAny(next.tasks)
-            next
+          } else if (!_uiState.value.isInitialized) {
+            withContext(Dispatchers.IO) {
+              fetchAndPublishSnapshot(syncService = true, checkMux = true)
+            }
           } else {
             _snapshot.value
           }
@@ -939,6 +999,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     val resolvedOriginalExt =
       originalExt?.trim()?.trimStart('.')?.takeIf { it.isNotEmpty() }
         ?: cleanName?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
+    val sanitizedHeaders = BrowserTabManager.sanitizeMediaRequestHeaders(customHeaders)
     val request =
       EnqueueDownloadRequestDto(
         url = trimmed,
@@ -947,7 +1008,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         protocol = protocol,
         mimeType = mimeType?.trim()?.takeIf { it.isNotEmpty() },
         maxConnections = maxConnections,
-        customHeaders = customHeaders,
+        customHeaders = sanitizedHeaders,
         expectedChecksum = cleanChecksum,
         expectedChecksumAlgo = if (cleanChecksum != null) "auto" else "none",
         knownTotalBytes = knownTotalBytes?.takeIf { it > 0L },
@@ -1097,13 +1158,22 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.IO) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+      val activeIdsBefore =
+        _snapshot.value.tasks
+          .asSequence()
+          .filter { it.isActive }
+          .map { it.id }
+          .toHashSet()
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
+        val wasDeduplicated = response.taskId != null && response.taskId in activeIdsBefore
         DownloadForegroundService.startOrSync(getApplication<Application>())
-        if (browserBanner != null) {
-          publishBrowserDownloadBanner(browserBanner)
-        } else {
-          publishToast("Download started: $displayName")
+        if (!wasDeduplicated) {
+          if (browserBanner != null) {
+            publishBrowserDownloadBanner(browserBanner)
+          } else {
+            publishToast("Download started: $displayName")
+          }
         }
       } else {
         val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
@@ -1119,9 +1189,63 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun pauseOrResume(taskId: String) {
     AndroidMediaMuxerBridge.clearTerminalState(taskId)
+    val task = _snapshot.value.tasks.firstOrNull { it.id == taskId }
     viewModelScope.launch(Dispatchers.IO) {
-      NativeRustBridge.safePauseResume(taskId)
+      if (task != null && task.isFailed) {
+        retryFailedTaskInternal(task)
+      } else {
+        NativeRustBridge.safePauseResume(taskId)
+      }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)
+    }
+  }
+
+  private suspend fun retryFailedTaskInternal(task: DownloadTaskDto) {
+    val isOnion = BrowserTabManager.isOnionUrlHost(task.url)
+    if (isOnion) {
+      val currentSnap = _snapshot.value
+      val torOn = currentSnap.torSocks5hEnabled || currentSnap.settings.orbotEnabled
+      if (!torOn) {
+        val reachable = NativeRustBridge.safeIsOrbotReachable()
+        if (!reachable) {
+          publishToast(getApplication<Application>().getString(com.oneforall.oneforall.R.string.error_orbot_required_retry))
+          return
+        }
+        NativeRustBridge.safeSetOrbotEnabled(true)
+        val updatedSettings = currentSnap.settings.copy(orbotEnabled = true)
+        withContext(Dispatchers.Main.immediate) {
+          browserTabManager?.syncSettings(updatedSettings)
+        }
+      }
+    }
+
+    if (shouldRestartFromZeroOnRetry(task.errorMessage)) {
+      val cleanHeaders = BrowserTabManager.sanitizeMediaRequestHeaders(task.customHeaders)
+      val cleanExt =
+        task.name
+          .takeIf { it.isNotBlank() }
+          ?.let { Formatters.splitFilenameAndExtension(it).second.trimStart('.').takeIf(String::isNotEmpty) }
+      val freshReq =
+        EnqueueDownloadRequestDto(
+          url = task.url.trim(),
+          fileName = task.name.trim().takeIf { it.isNotEmpty() },
+          originalExt = cleanExt,
+          protocol = task.protocol.ifBlank { "http" },
+          maxConnections = task.maxConnections.takeIf { it > 0 },
+          customHeaders = cleanHeaders,
+          expectedChecksum = task.expectedChecksum?.trim()?.takeIf { it.isNotEmpty() },
+          expectedChecksumAlgo = task.expectedChecksumAlgo.ifBlank { "none" },
+        )
+      NativeRustBridge.safeDeleteTasks(listOf(task.id), deleteFiles = true)
+      val response = NativeRustBridge.safeEnqueueDownload(freshReq)
+      if (response.ok) {
+        DownloadForegroundService.startOrSync(getApplication<Application>())
+      } else {
+        publishToast(response.error?.takeIf { it.isNotBlank() } ?: "Unable to restart download")
+      }
+    } else {
+      NativeRustBridge.safePauseResume(task.id)
+      DownloadForegroundService.startOrSync(getApplication<Application>())
     }
   }
 
@@ -1129,7 +1253,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (taskIds.isEmpty()) return
     taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
-      taskIds.forEach { id -> NativeRustBridge.safePauseResume(id) }
+      val tasksById = _snapshot.value.tasks.associateBy { it.id }
+      taskIds.forEach { id ->
+        val task = tasksById[id]
+        if (task != null && task.isFailed) {
+          retryFailedTaskInternal(task)
+        } else {
+          NativeRustBridge.safePauseResume(id)
+        }
+      }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
   }
@@ -1219,16 +1351,32 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun saveSettings(updated: AppSettingsDto) {
+    val normalized =
+      updated.copy(
+        activeHttpUa =
+          BrowserTabManager.normalizeLegacyUaSelection(
+            updated.activeHttpUa,
+            updated.customUserAgents,
+          ),
+        activeHttpsUa =
+          BrowserTabManager.normalizeLegacyUaSelection(
+            updated.activeHttpsUa,
+            updated.customUserAgents,
+          ),
+      )
     publishSnapshot(
       _snapshot.value.copy(
-        quicEnabled = updated.quicEnabled,
-        torSocks5hEnabled = updated.orbotEnabled,
-        settings = updated,
+        quicEnabled = normalized.quicEnabled,
+        torSocks5hEnabled = normalized.orbotEnabled,
+        settings = normalized,
       ),
       markInitialized = false,
     )
+    viewModelScope.launch(Dispatchers.Main.immediate) {
+      browserTabManager?.syncSettings(normalized)
+    }
     viewModelScope.launch(Dispatchers.IO) {
-      NativeRustBridge.safeSaveSettings(updated)
+      NativeRustBridge.safeSaveSettings(normalized)
       fetchAndPublishSnapshot(syncService = true)
     }
   }
@@ -1358,5 +1506,31 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     private const val ACTIVE_POLL_INTERVAL_MS = 350L
     private const val IDLE_POLL_INTERVAL_MS = 2000L
     private const val URL_PROBE_DEBOUNCE_MS = 250L
+
+    private val RESTART_FROM_ZERO_KEYWORDS =
+      listOf(
+        "html",
+        "xml",
+        "json",
+        "corrupt",
+        "truncated",
+        "moov",
+        "ftyp",
+        "ebml",
+        "magic",
+        "content-range",
+        "missing byte gap",
+        "incomplete",
+        "size mismatch",
+        "integrity",
+        "invalid container",
+        "error page",
+        "split",
+      )
+
+    fun shouldRestartFromZeroOnRetry(errorMessage: String?): Boolean {
+      val lower = errorMessage?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+      return RESTART_FROM_ZERO_KEYWORDS.any { lower.contains(it) }
+    }
   }
 }

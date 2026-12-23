@@ -11,8 +11,14 @@
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
-# Required metadata attributes for Kotlinx Serialization & @JavascriptInterface annotations
--keepattributes RuntimeVisibleAnnotations,AnnotationDefault,Signature,InnerClasses,EnclosingMethod
+# Required metadata attributes for Kotlinx Serialization, @JavascriptInterface, and ART annotations
+-keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,AnnotationDefault,Signature,InnerClasses,EnclosingMethod
+
+# Preserve ART @CriticalNative / @FastNative optimization annotations (RetentionPolicy.CLASS)
+-keep class dalvik.annotation.optimization.CriticalNative
+-keep class dalvik.annotation.optimization.FastNative
+-dontwarn dalvik.annotation.optimization.CriticalNative
+-dontwarn dalvik.annotation.optimization.FastNative
 
 # Aggressive R8 Full Mode class merging & package flattening
 -repackageclasses 'o'
@@ -20,12 +26,14 @@
 
 # ------------------------------------------------------------------------------
 # 1. Surgical JNI Safety (Exact Native Bridge Classes & Native Methods Only)
-#    Preserves nativeOnNetworkAvailable, nativeParseAndCacheYtDlpJson,
-#    nativeClassifyFileBadge, nativeUpdateExternalTaskProgress, nativeCancelTask,
-#    nativeProbeDownloadUrl, nativeRenameTask, and Rust -> Kotlin yt-dlp callbacks.
+#    Preserves JNI_OnLoad RegisterNatives bindings, DirectByteBuffer snapshot
+#    writer, fast AdBlock hook, and Rust -> Kotlin yt-dlp callbacks.
 # ------------------------------------------------------------------------------
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
+    @dalvik.annotation.optimization.CriticalNative static native <methods>;
+    @dalvik.annotation.optimization.FastNative static native <methods>;
     native <methods>;
+    @androidx.annotation.Keep <methods>;
     public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
     public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
     public static void cancelYtDlpProcessFromNative(java.lang.String);

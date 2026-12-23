@@ -1889,7 +1889,16 @@ impl StorageDb {
             settings.custom_trackers = ct_rows;
         }
 
-        settings.sanitize();
+        let migrated_ua = settings.sanitize_and_report_ua_migration();
+        if migrated_ua {
+            if let Ok(json) = serde_json::to_string(&settings) {
+                let now = now_epoch_secs() as i64;
+                let _ = conn.execute(
+                    "UPDATE app_settings SET settings_json = ?1, updated_at_epoch = ?2 WHERE id = 1",
+                    params![json, now],
+                );
+            }
+        }
         Ok(settings)
     }
 

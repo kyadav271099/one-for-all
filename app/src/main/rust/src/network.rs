@@ -37,16 +37,71 @@ pub struct BuiltinUserAgent {
     pub value: &'static str,
 }
 
+pub const DEFAULT_CHROME_ANDROID_UA: &str =
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+pub const DEFAULT_CHROME_DESKTOP_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+pub const DEFAULT_FIREFOX_ANDROID_UA: &str =
+    "Mozilla/5.0 (Android 17; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0";
+pub const DEFAULT_FIREFOX_DESKTOP_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0";
+pub const DEFAULT_EDGE_ANDROID_UA: &str =
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36 EdgA/159.0.0.0";
+pub const DEFAULT_SAFARI_IOS_UA: &str =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
+
+pub const CHROME_159_SEC_CH_UA: &str =
+    "\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not?A_Brand\";v=\"24\"";
+pub const EDGE_159_SEC_CH_UA: &str =
+    "\"Microsoft Edge\";v=\"159\", \"Chromium\";v=\"159\", \"Not?A_Brand\";v=\"24\"";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientHints {
+    pub sec_ch_ua: &'static str,
+    pub sec_ch_ua_mobile: &'static str,
+    pub sec_ch_ua_platform: &'static str,
+}
+
+const CHROME_159_ANDROID_HINTS: ClientHints = ClientHints {
+    sec_ch_ua: CHROME_159_SEC_CH_UA,
+    sec_ch_ua_mobile: "?1",
+    sec_ch_ua_platform: "\"Android\"",
+};
+
+const CHROME_159_DESKTOP_HINTS: ClientHints = ClientHints {
+    sec_ch_ua: CHROME_159_SEC_CH_UA,
+    sec_ch_ua_mobile: "?0",
+    sec_ch_ua_platform: "\"Windows\"",
+};
+
+const EDGE_159_ANDROID_HINTS: ClientHints = ClientHints {
+    sec_ch_ua: EDGE_159_SEC_CH_UA,
+    sec_ch_ua_mobile: "?1",
+    sec_ch_ua_platform: "\"Android\"",
+};
+
+pub fn resolve_client_hints_for_ua(ua_str: &str) -> Option<ClientHints> {
+    if ua_str.contains("EdgA/159.") {
+        Some(EDGE_159_ANDROID_HINTS)
+    } else if ua_str.contains("Chrome/159.") && ua_str.contains("Mobile") && !ua_str.contains("Edg/") {
+        Some(CHROME_159_ANDROID_HINTS)
+    } else if ua_str.contains("Chrome/159.") && !ua_str.contains("Mobile") && !ua_str.contains("Edg/") {
+        Some(CHROME_159_DESKTOP_HINTS)
+    } else {
+        None
+    }
+}
+
 pub const BUILTIN_USER_AGENTS: &[BuiltinUserAgent] = &[
     BuiltinUserAgent {
         id: "chrome_android",
-        name: "Chrome Android 134",
-        value: "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36",
+        name: "Chrome Android 159",
+        value: DEFAULT_CHROME_ANDROID_UA,
     },
     BuiltinUserAgent {
         id: "chrome_desktop",
-        name: "Chrome Desktop",
-        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Safari/537.36",
+        name: "Chrome Desktop 159",
+        value: DEFAULT_CHROME_DESKTOP_UA,
     },
     BuiltinUserAgent {
         id: "tor_browser",
@@ -55,28 +110,28 @@ pub const BUILTIN_USER_AGENTS: &[BuiltinUserAgent] = &[
     },
     BuiltinUserAgent {
         id: "firefox_android",
-        name: "Firefox Android",
-        value: "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0",
+        name: "Firefox Android 162",
+        value: DEFAULT_FIREFOX_ANDROID_UA,
     },
     BuiltinUserAgent {
         id: "firefox_desktop",
-        name: "Firefox Desktop",
-        value: "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+        name: "Firefox Desktop 162",
+        value: DEFAULT_FIREFOX_DESKTOP_UA,
     },
     BuiltinUserAgent {
         id: "brave",
-        name: "Brave",
-        value: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+        name: "Brave Android 159",
+        value: DEFAULT_CHROME_ANDROID_UA,
     },
     BuiltinUserAgent {
         id: "edge",
-        name: "Microsoft Edge",
-        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+        name: "Edge Android 159",
+        value: DEFAULT_EDGE_ANDROID_UA,
     },
     BuiltinUserAgent {
         id: "safari",
-        name: "Safari",
-        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+        name: "Safari iOS 27.3",
+        value: DEFAULT_SAFARI_IOS_UA,
     },
 ];
 
@@ -97,7 +152,7 @@ pub fn lookup_user_agent(id_or_literal: &str, settings: &AppSettings) -> String 
     if !key.is_empty() && key.contains('/') {
         return key.to_string();
     }
-    BUILTIN_USER_AGENTS[0].value.to_string()
+    DEFAULT_CHROME_ANDROID_UA.to_string()
 }
 
 /// Resolves distinct User-Agent strings for HTTP vs HTTPS requests per user settings.
@@ -119,6 +174,73 @@ pub fn is_onion_url(url_str: &str) -> bool {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .map(|host| host.ends_with(".onion"))
         .unwrap_or(false)
+}
+
+#[inline]
+pub fn is_poisoned_browser_header_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "range" | "if-range" | "if-modified-since" | "if-none-match" | "content-range"
+    )
+}
+
+/// Strips partial-buffer / conditional browser headers (`Range`, `If-Range`,
+/// `If-Modified-Since`, `If-None-Match`, `Content-Range`) case-insensitively so
+/// poisoned WebView range state never leaks into probes or segment downloads.
+pub fn strip_poisoned_browser_headers(
+    headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut clean = HashMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        let trimmed_k = k.trim();
+        let trimmed_v = v.trim();
+        if trimmed_k.is_empty() || trimmed_v.is_empty() {
+            continue;
+        }
+        let lower_k = trimmed_k.to_ascii_lowercase();
+        if is_poisoned_browser_header_name(&lower_k) {
+            continue;
+        }
+        clean.insert(trimmed_k.to_string(), trimmed_v.to_string());
+    }
+    clean
+}
+
+/// Produces a canonical URL for duplicate-download detection by removing `#...`
+/// fragments and (for non-YouTube GVS URLs) transient seek/range/cache-bust query
+/// parameters so duplicate browser triggers coalesce onto one active task.
+pub fn canonicalize_media_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.split('#').next().unwrap_or(trimmed).to_string();
+    };
+    parsed.set_fragment(None);
+    let host_lower = parsed.host_str().map(|h| h.to_ascii_lowercase()).unwrap_or_default();
+    let is_gvs = host_lower == "googlevideo.com" || host_lower.ends_with(".googlevideo.com");
+    if !is_gvs {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                !matches!(
+                    kl.as_str(),
+                    "range" | "bytes" | "start" | "end" | "t" | "cb" | "_" | "cachebust"
+                )
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut serializer = parsed.query_pairs_mut();
+            serializer.clear();
+            for (k, v) in kept {
+                serializer.append_pair(&k, &v);
+            }
+            drop(serializer);
+        }
+    }
+    parsed.to_string()
 }
 
 fn bind_quic_udp_socket() -> std::io::Result<UdpSocket> {
@@ -283,8 +405,8 @@ fn build_tor_probe_client(socks_host: &str, socks_port: u16) -> Result<Client, N
         .pool_idle_timeout(Duration::from_secs(120))
         .tcp_keepalive(Duration::from_secs(30))
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(45))
+        .read_timeout(Duration::from_secs(45))
         .no_gzip()
         .no_brotli()
         .redirect(reqwest::redirect::Policy::limited(12))
@@ -565,6 +687,12 @@ impl NetworkManager {
         Ok(self.clearnet_probe_client())
     }
 
+    /// Returns the currently configured Orbot SOCKS5h host and port for diagnostics.
+    pub fn orbot_proxy_endpoint(&self) -> (String, u16) {
+        let state = self.orbot_state.read();
+        (state.host.clone(), state.port)
+    }
+
     /// Returns the pooled HTTP/2 + HTTP/3 ALPN client for metadata probes, trackers, favicons,
     /// YouTube GVS, and fallback when a server explicitly requires HTTP/2 or HTTP/3.
     /// `.onion` destinations ALWAYS require Orbot SOCKS5h so DNS never leaks.
@@ -658,10 +786,31 @@ impl NetworkManager {
             headers.insert(USER_AGENT, ua_val);
         }
 
+        let effective_ua = extra_headers
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(ua_str.as_str());
+        if let Some(hints) = resolve_client_hints_for_ua(effective_ua) {
+            if let Ok(val) = HeaderValue::from_str(hints.sec_ch_ua) {
+                headers.insert(HeaderName::from_static("sec-ch-ua"), val);
+            }
+            if let Ok(val) = HeaderValue::from_str(hints.sec_ch_ua_mobile) {
+                headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), val);
+            }
+            if let Ok(val) = HeaderValue::from_str(hints.sec_ch_ua_platform) {
+                headers.insert(HeaderName::from_static("sec-ch-ua-platform"), val);
+            }
+        }
+
         for (k, v) in extra_headers {
             let trimmed_key = k.trim().to_ascii_lowercase();
             let trimmed_val = v.trim();
-            if trimmed_key.is_empty() || trimmed_val.is_empty() {
+            if trimmed_key.is_empty()
+                || trimmed_val.is_empty()
+                || is_poisoned_browser_header_name(&trimmed_key)
+            {
                 continue;
             }
             if let (Ok(name), Ok(val)) = (

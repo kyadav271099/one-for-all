@@ -789,6 +789,14 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn sanitize(&mut self) {
+        let _ = self.sanitize_and_report_ua_migration();
+    }
+
+    /// Sanitizes settings and automatically migrates legacy built-in User-Agent entries
+    /// (e.g., Chrome Android/Desktop < 159 or old Firefox/Edge/Safari built-ins) to canonical
+    /// preset IDs while leaving every user-entered custom User-Agent untouched.
+    /// Returns `true` when `active_http_ua` or `active_https_ua` was migrated.
+    pub fn sanitize_and_report_ua_migration(&mut self) -> bool {
         self.default_connections = self
             .default_connections
             .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
@@ -811,13 +819,180 @@ impl AppSettings {
         if self.piece_size_bytes == 4 * 1024 * 1024 {
             self.piece_size_bytes = ADAPTIVE_PIECE_SIZE_AUTO;
         }
+        let http_migrated =
+            migrate_legacy_ua_selection(&mut self.active_http_ua, &self.custom_user_agents);
+        let https_migrated =
+            migrate_legacy_ua_selection(&mut self.active_https_ua, &self.custom_user_agents);
         self.adblock_disabled_domains.iter_mut().for_each(|d| {
             *d = d.trim().to_ascii_lowercase();
         });
         self.adblock_disabled_domains.retain(|d| !d.is_empty());
         self.adblock_disabled_domains.sort();
         self.adblock_disabled_domains.dedup();
+        http_migrated || https_migrated
     }
+}
+
+fn parse_trailing_major(s: &str, prefix: &str) -> Option<u32> {
+    let rest = s.strip_prefix(prefix)?.trim();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn parse_token_major(s: &str, token: &str) -> Option<u32> {
+    let start = s.find(token)? + token.len();
+    let digits: String = s[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn migrate_legacy_ua_selection(field: &mut String, custom_agents: &[CustomUserAgent]) -> bool {
+    const CANONICAL_IDS: &[&str] = &[
+        "chrome_android",
+        "chrome_desktop",
+        "tor_browser",
+        "firefox_android",
+        "firefox_desktop",
+        "brave",
+        "edge",
+        "safari",
+    ];
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        *field = "chrome_android".to_string();
+        return true;
+    }
+    if CANONICAL_IDS.contains(&trimmed) {
+        return false;
+    }
+    // Never overwrite any user-created custom User-Agent entry.
+    if custom_agents
+        .iter()
+        .any(|ua| ua.id == trimmed || ua.name.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let migrated_id: Option<&str> = if lower == "chrome android"
+        || parse_trailing_major(&lower, "chrome_android_")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "chrome android ")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "chrome_")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        Some("chrome_android")
+    } else if lower == "chrome desktop"
+        || parse_trailing_major(&lower, "chrome_desktop_")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "chrome desktop ")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        Some("chrome_desktop")
+    } else if lower == "firefox android"
+        || parse_trailing_major(&lower, "firefox_android_")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "firefox android ")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+    {
+        Some("firefox_android")
+    } else if lower == "firefox desktop"
+        || parse_trailing_major(&lower, "firefox_desktop_")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "firefox desktop ")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+    {
+        Some("firefox_desktop")
+    } else if lower == "microsoft edge"
+        || lower == "edge android"
+        || parse_trailing_major(&lower, "edge_android_")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "edge android ")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        Some("edge")
+    } else if lower == "brave"
+        || lower == "brave android"
+        || parse_trailing_major(&lower, "brave_android_")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+        || parse_trailing_major(&lower, "brave android ")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        Some("brave")
+    } else if lower == "safari"
+        || lower == "safari ios"
+        || parse_trailing_major(&lower, "safari_ios_")
+            .map(|v| v < 27)
+            .unwrap_or(false)
+    {
+        Some("safari")
+    } else if trimmed.contains("Android 15; Pixel 9")
+        && trimmed.contains("Mobile Safari/537.36")
+        && !trimmed.contains("Edg")
+        && parse_token_major(trimmed, "Chrome/")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        Some("chrome_android")
+    } else if trimmed.contains("Windows NT 10.0; Win64; x64")
+        && trimmed.contains("Safari/537.36")
+        && parse_token_major(trimmed, "Chrome/")
+            .map(|v| v < 159)
+            .unwrap_or(false)
+    {
+        if trimmed.contains("Edg/") {
+            Some("edge")
+        } else {
+            Some("chrome_desktop")
+        }
+    } else if trimmed.contains("Android 15; Mobile; rv:")
+        && parse_token_major(trimmed, "Firefox/")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+    {
+        Some("firefox_android")
+    } else if trimmed.contains("X11; Linux x86_64; rv:")
+        && parse_token_major(trimmed, "Firefox/")
+            .map(|v| v < 162)
+            .unwrap_or(false)
+    {
+        Some("firefox_desktop")
+    } else if trimmed.contains("Macintosh; Intel Mac OS X 14_7_4")
+        && trimmed.contains("Version/18.3 Safari/605.1.15")
+    {
+        Some("safari")
+    } else {
+        None
+    };
+
+    if let Some(target) = migrated_id {
+        if field.as_str() != target {
+            *field = target.to_string();
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

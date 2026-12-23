@@ -1,0 +1,863 @@
+use std::ffi::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JStaticMethodID, JString};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{
+    jboolean, jbyteArray, jint, jlong, jstring, jvalue, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6,
+};
+use jni::{JNIEnv, JavaVM, NativeMethod};
+use log::{error, info, warn, LevelFilter};
+
+use crate::ENGINE;
+
+/// Exact JVM binary class name for `com.oneforall.oneforall.nativebridge.NativeRustBridge`.
+const BRIDGE_CLASS_NAME: &str = "com/oneforall/oneforall/nativebridge/NativeRustBridge";
+
+/// Stack scratch buffer capacity for zero-allocation `@FastNative` AdBlock URL reads.
+const ADBLOCK_STACK_BUF_CAP: usize = 2048;
+
+/// Little-endian binary snapshot header magic (`"1AFO"` -> `0x4F464131`).
+pub const SNAPSHOT_MAGIC: u32 = 0x4F46_4131;
+pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
+pub const SNAPSHOT_FLAG_ENGINE_INITIALIZED: u16 = 1;
+pub const SNAPSHOT_FLAG_CONTENDED_RETRY: u16 = 2;
+
+/// Global cached JVM instance populated once in `JNI_OnLoad`.
+pub static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+
+/// Global reference to `NativeRustBridge` populated once in `JNI_OnLoad`.
+pub static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+
+/// Lock-free monotonic version counter bumped (`Ordering::Release`) on every download,
+/// progress, settings, tracker, favorite, or AdBlock state mutation.
+pub static DOWNLOADS_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Pre-resolved static Java callback method IDs cached once in `JNI_OnLoad`.
+/// Safe to share across threads because `jmethodID` handles remain valid for as long as
+/// the declaring class is kept alive by `BRIDGE_CLASS` (`GlobalRef`).
+struct CachedJavaCallbacks {
+    fetch_ytdlp_info_json: JStaticMethodID,
+    run_ytdlp_track_download: JStaticMethodID,
+    cancel_ytdlp_process: JStaticMethodID,
+    set_ytdlp_video_pinned: JStaticMethodID,
+}
+
+unsafe impl Send for CachedJavaCallbacks {}
+unsafe impl Sync for CachedJavaCallbacks {}
+
+static CACHED_CALLBACKS: OnceLock<CachedJavaCallbacks> = OnceLock::new();
+
+#[inline]
+pub fn bump_state_version() -> u64 {
+    DOWNLOADS_VERSION
+        .fetch_add(1, Ordering::Release)
+        .wrapping_add(1)
+}
+
+#[inline]
+pub fn current_state_version() -> u64 {
+    DOWNLOADS_VERSION.load(Ordering::Acquire)
+}
+
+/// Ensures `JAVA_VM` and `BRIDGE_CLASS` are populated if `JNI_OnLoad` was bypassed.
+pub(crate) fn ensure_jvm_cached(env: &JNIEnv, class: &JClass) {
+    if JAVA_VM.get().is_none() {
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JAVA_VM.set(vm);
+        }
+    }
+    if BRIDGE_CLASS.get().is_none() && !class.is_null() {
+        if let Ok(gref) = env.new_global_ref(class) {
+            let _ = BRIDGE_CLASS.set(gref);
+        }
+    }
+}
+
+/// Attaches the calling Tokio worker thread permanently to the cached `JavaVM` so
+/// Rust -> Kotlin callbacks never pay repeated attach/detach overhead.
+pub(crate) fn attach_worker_thread_permanently() {
+    if let Some(vm) = JAVA_VM.get() {
+        let _ = vm.attach_current_thread_permanently();
+    }
+}
+
+fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
+    let fetch_ytdlp_info_json = env.get_static_method_id(
+        bridge_class,
+        "fetchYtDlpInfoJsonFromNative",
+        "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+    )?;
+    let run_ytdlp_track_download = env.get_static_method_id(
+        bridge_class,
+        "runYtDlpTrackDownloadFromNative",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
+    )?;
+    let cancel_ytdlp_process = env.get_static_method_id(
+        bridge_class,
+        "cancelYtDlpProcessFromNative",
+        "(Ljava/lang/String;)V",
+    )?;
+    let set_ytdlp_video_pinned = env.get_static_method_id(
+        bridge_class,
+        "setYtDlpVideoPinnedFromNative",
+        "(Ljava/lang/String;Z)V",
+    )?;
+
+    let _ = CACHED_CALLBACKS.set(CachedJavaCallbacks {
+        fetch_ytdlp_info_json,
+        run_ytdlp_track_download,
+        cancel_ytdlp_process,
+        set_ytdlp_video_pinned,
+    });
+    Ok(())
+}
+
+/// Helper macro constructing a `jni::NativeMethod` entry without repeating casts.
+macro_rules! native_method {
+    ($name:expr, $sig:expr, $func:expr) => {
+        NativeMethod {
+            name: $name.into(),
+            sig: $sig.into(),
+            fn_ptr: $func as *mut c_void,
+        }
+    };
+}
+
+fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
+    let methods: [NativeMethod; 43] = [
+        // Zero-overhead snapshot & AdBlock fast paths
+        native_method!(
+            "nativeGetDownloadsVersion",
+            "()J",
+            native_get_downloads_version
+        ),
+        native_method!(
+            "nativeWriteDownloadsSnapshotDirect",
+            "(Ljava/nio/ByteBuffer;)I",
+            native_write_downloads_snapshot_direct
+        ),
+        native_method!(
+            "nativeShouldBlockUrlFast",
+            "(Ljava/lang/String;Ljava/lang/String;I)Z",
+            native_should_block_url_fast
+        ),
+        // Core lifecycle & snapshot APIs
+        native_method!(
+            "nativeInit",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_init_jni
+        ),
+        native_method!(
+            "nativeGetStateVersion",
+            "()J",
+            crate::native_get_state_version_jni
+        ),
+        native_method!(
+            "nativeGetSnapshotJson",
+            "()[B",
+            crate::native_get_snapshot_json_jni
+        ),
+        native_method!(
+            "nativeEnqueueDownload",
+            "(Ljava/lang/String;)[B",
+            crate::native_enqueue_download_jni
+        ),
+        native_method!(
+            "nativePauseResume",
+            "(Ljava/lang/String;)I",
+            crate::native_pause_resume_jni
+        ),
+        native_method!(
+            "nativeDeleteTasks",
+            "(Ljava/lang/String;Z)I",
+            crate::native_delete_tasks_jni
+        ),
+        native_method!(
+            "nativeUpdateTaskUrl",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_update_task_url_jni
+        ),
+        native_method!(
+            "nativeGetTaskDetailsJson",
+            "(Ljava/lang/String;)[B",
+            crate::native_get_task_details_json_jni
+        ),
+        native_method!(
+            "nativeSetExpectedChecksum",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+            crate::native_set_expected_checksum_jni
+        ),
+        native_method!(
+            "nativeTriggerChecksumVerifyAndRepair",
+            "(Ljava/lang/String;)Z",
+            crate::native_trigger_checksum_verify_and_repair_jni
+        ),
+        native_method!(
+            "nativeCompleteMux",
+            "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)I",
+            crate::native_complete_mux_jni
+        ),
+        native_method!(
+            "nativeSetOrbotEnabled",
+            "(Z)I",
+            crate::native_set_orbot_enabled_jni
+        ),
+        native_method!(
+            "nativeIsOrbotReachable",
+            "()Z",
+            crate::native_is_orbot_reachable_jni
+        ),
+        native_method!(
+            "nativeOnNetworkChanged",
+            "(I)I",
+            crate::native_on_network_changed_jni
+        ),
+        native_method!(
+            "nativeOnNetworkAvailable",
+            "()I",
+            crate::native_on_network_available_jni
+        ),
+        native_method!(
+            "nativeGetDownloadsJson",
+            "()[B",
+            crate::native_get_downloads_json_jni
+        ),
+        native_method!(
+            "nativeGetSettingsJson",
+            "()[B",
+            crate::native_get_settings_json_jni
+        ),
+        native_method!(
+            "nativeSaveSettingsJson",
+            "(Ljava/lang/String;)I",
+            crate::native_save_settings_json_jni
+        ),
+        native_method!(
+            "nativeUpdateSettingsJson",
+            "(Ljava/lang/String;)I",
+            crate::native_update_settings_json_jni
+        ),
+        native_method!(
+            "nativeAdblockShouldBlock",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+            crate::native_adblock_should_block_jni
+        ),
+        native_method!(
+            "nativeAdblockCosmetic",
+            "(Ljava/lang/String;)[B",
+            crate::native_adblock_cosmetic_jni
+        ),
+        native_method!(
+            "nativeSetSiteAdblock",
+            "(Ljava/lang/String;Z)I",
+            crate::native_set_site_adblock_jni
+        ),
+        native_method!(
+            "nativeRefreshAdblockFilters",
+            "()I",
+            crate::native_refresh_adblock_filters_jni
+        ),
+        native_method!(
+            "nativeFetchMediaFormats",
+            "(Ljava/lang/String;Ljava/lang/String;)[B",
+            crate::native_fetch_media_formats_jni
+        ),
+        native_method!(
+            "nativeIngestBrowserYouTubePlayerJson",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            crate::native_ingest_browser_yt_player_json_jni
+        ),
+        native_method!(
+            "nativeCancelActiveMediaFetch",
+            "(Ljava/lang/String;)I",
+            crate::native_cancel_active_media_fetch_jni
+        ),
+        native_method!(
+            "nativeProbeDownloadUrl",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            crate::native_probe_download_url_jni
+        ),
+        native_method!(
+            "nativeRenameTask",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_rename_task_jni
+        ),
+        native_method!(
+            "nativeParseAndCacheYtDlpJson",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            crate::native_parse_and_cache_ytdlp_json_jni
+        ),
+        native_method!(
+            "nativeClassifyFileBadge",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            crate::native_classify_file_badge_jni
+        ),
+        native_method!(
+            "nativeUpdateExternalTaskProgress",
+            "(Ljava/lang/String;JJ)V",
+            crate::native_update_external_task_progress_jni
+        ),
+        native_method!(
+            "nativeCancelTask",
+            "(Ljava/lang/String;)I",
+            crate::native_cancel_task_jni
+        ),
+        native_method!(
+            "nativeRefreshTrackers",
+            "()[B",
+            crate::native_refresh_trackers_jni
+        ),
+        native_method!(
+            "nativeAddTrackerSub",
+            "(Ljava/lang/String;)I",
+            crate::native_add_tracker_sub_jni
+        ),
+        native_method!(
+            "nativeRemoveTrackerSub",
+            "(Ljava/lang/String;)I",
+            crate::native_remove_tracker_sub_jni
+        ),
+        native_method!(
+            "nativeToggleTrackerSub",
+            "(Ljava/lang/String;Z)I",
+            crate::native_toggle_tracker_sub_jni
+        ),
+        native_method!(
+            "nativeSaveCustomTrackers",
+            "(Ljava/lang/String;)I",
+            crate::native_save_custom_trackers_jni
+        ),
+        native_method!(
+            "nativeAddFavorite",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_add_favorite_jni
+        ),
+        native_method!(
+            "nativeRemoveFavorite",
+            "(Ljava/lang/String;)I",
+            crate::native_remove_favorite_jni
+        ),
+        native_method!("nativeShutdown", "()I", crate::native_shutdown_jni),
+    ];
+
+    env.register_native_methods(bridge_class, &methods)
+}
+
+/// Primary ELF entry point invoked by ART immediately after `System.loadLibrary("oneforall_rust")`.
+/// Caches `JavaVM`, `NativeRustBridge` `GlobalRef`, all static callback `JStaticMethodID` handles,
+/// and registers every native method via `RegisterNatives` (zero runtime `dlsym`/`FindClass`).
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> jint {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(LevelFilter::Info)
+                .with_tag("OneForAllRust"),
+        );
+
+        if vm.is_null() {
+            return -1;
+        }
+        let Ok(java_vm) = (unsafe { JavaVM::from_raw(vm) }) else {
+            error!("JNI_OnLoad: JavaVM::from_raw failed");
+            return -2;
+        };
+
+        let mut env = match java_vm.get_env() {
+            Ok(e) => e,
+            Err(err) => {
+                error!("JNI_OnLoad: get_env failed: {err}");
+                return -3;
+            }
+        };
+
+        let local_class = match env.find_class(BRIDGE_CLASS_NAME) {
+            Ok(c) => c,
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                error!("JNI_OnLoad: find_class({BRIDGE_CLASS_NAME}) failed: {err}");
+                return -4;
+            }
+        };
+
+        if let Ok(gref) = env.new_global_ref(&local_class) {
+            let _ = BRIDGE_CLASS.set(gref);
+        } else {
+            error!("JNI_OnLoad: new_global_ref failed for {BRIDGE_CLASS_NAME}");
+            return -5;
+        }
+
+        if let Err(err) = cache_java_callbacks(&mut env, &local_class) {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            error!("JNI_OnLoad: caching Java callback method IDs failed: {err}");
+            return -6;
+        }
+
+        if let Err(err) = register_all_native_methods(&mut env, &local_class) {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            error!("JNI_OnLoad: RegisterNatives failed: {err}");
+            return -7;
+        }
+
+        let _ = JAVA_VM.set(java_vm);
+        info!("JNI_OnLoad: registered 43 NativeRustBridge methods and cached 4 callback IDs");
+        JNI_VERSION_1_6
+    }));
+
+    outcome.unwrap_or(-99)
+}
+
+/// Paired ELF unload hook kept exported alongside `JNI_OnLoad`.
+#[no_mangle]
+pub extern "system" fn JNI_OnUnload(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        info!("JNI_OnUnload: liboneforall_rust unloading");
+    }));
+}
+
+// ============================================================================
+// Zero-Overhead Version Counter, DirectByteBuffer Snapshot & AdBlock Fast Path
+// ============================================================================
+
+/// `@CriticalNative`-compatible lock-free sequence probe (NO `JNIEnv`, NO `jclass`, O(1)).
+#[no_mangle]
+pub extern "C" fn native_get_downloads_version_critical() -> jlong {
+    catch_unwind(AssertUnwindSafe(|| -> jlong {
+        current_state_version() as jlong
+    }))
+    .unwrap_or(0)
+}
+
+/// Standard JNI ABI trampoline registered for `NativeRustBridge.nativeGetDownloadsVersion()J`
+/// (public Android SDK 37 `android.jar` omits hidden `dalvik.annotation.optimization.CriticalNative`).
+extern "system" fn native_get_downloads_version(_env: JNIEnv, _class: JClass) -> jlong {
+    native_get_downloads_version_critical()
+}
+
+/// Non-blocking zero-copy binary snapshot writer into an off-heap `DirectByteBuffer`.
+/// Returns bytes written (`>= 0`), `-required_capacity` when the buffer must grow, or `-1` on invalid buffer.
+extern "system" fn native_write_downloads_snapshot_direct(
+    env: JNIEnv,
+    _class: JClass,
+    direct_buf: JByteBuffer,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jint {
+        if direct_buf.is_null() {
+            return -1;
+        }
+        let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+            return -1;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
+            return -1;
+        };
+        if ptr.is_null() {
+            return -1;
+        }
+        // SAFETY: `get_direct_buffer_address` and `get_direct_buffer_capacity` validated non-null
+        // direct buffer memory owned by the caller for the duration of this JNI call.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        let version_seq = current_state_version();
+
+        let Some(app) = ENGINE.get() else {
+            if cap < 20 {
+                return -20;
+            }
+            out_slice[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
+            out_slice[4..6].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+            out_slice[6..8].copy_from_slice(&0u16.to_le_bytes());
+            out_slice[8..16].copy_from_slice(&version_seq.to_le_bytes());
+            out_slice[16..20].copy_from_slice(&0u32.to_le_bytes());
+            return 20;
+        };
+
+        match app.segment_engine.write_downloads_snapshot_direct(
+            out_slice,
+            version_seq,
+            SNAPSHOT_FLAG_ENGINE_INITIALIZED,
+        ) {
+            Ok(written) => written.min(i32::MAX as usize) as jint,
+            Err(required) => {
+                let clamped = required.clamp(1, i32::MAX as usize) as jint;
+                -clamped
+            }
+        }
+    }));
+
+    result.unwrap_or(-1)
+}
+
+/// Executes `f(&str)` using a stack-allocated `[u8; 2048]` buffer via `GetStringUTFRegion`
+/// for zero-allocation reads of typical URLs, falling back to `env.get_string` only if the
+/// URL exceeds 2047 UTF-8 bytes or contains surrogate-pair CESU-8 sequences.
+#[inline]
+fn with_jstring_stack_utf8<R>(
+    env: &mut JNIEnv,
+    input: &JString,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    if input.is_null() {
+        return f("");
+    }
+    let raw_env = env.get_raw();
+    let raw_str = input.as_raw();
+    if !raw_env.is_null() {
+        let iface_ptr = unsafe { *raw_env };
+        if !iface_ptr.is_null() {
+            let env_table = unsafe { &*iface_ptr };
+            if let (Some(get_utf_len), Some(get_utf16_len), Some(get_utf_region)) = (
+                env_table.GetStringUTFLength,
+                env_table.GetStringLength,
+                env_table.GetStringUTFRegion,
+            ) {
+                let utf_len = unsafe { get_utf_len(raw_env, raw_str) };
+                if utf_len == 0 {
+                    return f("");
+                }
+                if utf_len > 0 && (utf_len as usize) < ADBLOCK_STACK_BUF_CAP {
+                    let utf16_len = unsafe { get_utf16_len(raw_env, raw_str) };
+                    let mut scratch = [0u8; ADBLOCK_STACK_BUF_CAP];
+                    unsafe {
+                        get_utf_region(
+                            raw_env,
+                            raw_str,
+                            0,
+                            utf16_len,
+                            scratch.as_mut_ptr() as *mut c_char,
+                        );
+                    }
+                    if !env.exception_check().unwrap_or(false) {
+                        if let Ok(s) = std::str::from_utf8(&scratch[..utf_len as usize]) {
+                            return f(s);
+                        }
+                    } else {
+                        let _ = env.exception_clear();
+                    }
+                }
+            }
+        }
+    }
+
+    match env.get_string(input) {
+        Ok(java_str) => {
+            let owned: String = java_str.into();
+            f(&owned)
+        }
+        Err(_) => f(""),
+    }
+}
+
+/// Strictly non-blocking, zero-allocation Brave AdBlock fast path for `shouldInterceptRequest`.
+extern "system" fn native_should_block_url_fast(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    source_url: JString,
+    resource_type: jint,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        let Some(app) = ENGINE.get() else {
+            return JNI_FALSE;
+        };
+        if url.is_null() || !app.adblock.is_global_enabled() {
+            return JNI_FALSE;
+        }
+        let blocked = with_jstring_stack_utf8(&mut env, &url, |req_url| {
+            if req_url.is_empty() {
+                return false;
+            }
+            with_jstring_stack_utf8(&mut env, &source_url, |src_url| {
+                app.adblock
+                    .try_should_block_request_fast(req_url, src_url, resource_type)
+            })
+        });
+        if blocked {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
+}
+
+// ============================================================================
+// Cached-MethodID Rust -> Kotlin Upcalls (Zero FindClass / GetStaticMethodID)
+// ============================================================================
+
+#[inline]
+fn get_cached_env_and_callbacks() -> Result<(jni::AttachGuard<'static>, &'static GlobalRef, &'static CachedJavaCallbacks), String> {
+    let Some(vm) = JAVA_VM.get() else {
+        return Err("JavaVM unavailable".to_string());
+    };
+    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
+        return Err("NativeRustBridge GlobalRef unavailable".to_string());
+    };
+    let Some(callbacks) = CACHED_CALLBACKS.get() else {
+        return Err("CachedJavaCallbacks unavailable".to_string());
+    };
+    let env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI attach failed: {e}"))?;
+    Ok((env, bridge_ref, callbacks))
+}
+
+/// Calls `NativeRustBridge.fetchYtDlpInfoJsonFromNative(url, processId, strategy)` using the
+/// pre-resolved `JStaticMethodID` inside `with_local_frame(16, ...)`.
+pub fn fetch_ytdlp_info_json_from_native(
+    url: &str,
+    process_id: &str,
+    strategy: i32,
+) -> Result<String, String> {
+    let (mut env, bridge_ref, callbacks) = get_cached_env_and_callbacks()?;
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_url = env.new_string(url)?;
+        let j_proc_id = env.new_string(process_id)?;
+        let args = [
+            jvalue { l: j_url.as_raw() },
+            jvalue { l: j_proc_id.as_raw() },
+            jvalue { i: strategy as jint },
+        ];
+        let call_res = unsafe {
+            env.call_static_method_unchecked(
+                &bridge_class,
+                callbacks.fetch_ytdlp_info_json,
+                ReturnType::Object,
+                &args,
+            )
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(Err(
+                "Java exception in fetchYtDlpInfoJsonFromNative".to_string(),
+            ));
+        }
+        let val = match call_res {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
+        };
+        let obj: JObject = match val.l() {
+            Ok(o) => o,
+            Err(err) => return Ok(Err(format!("JNI result cast failed: {err}"))),
+        };
+        if obj.is_null() {
+            return Ok(Err("yt-dlp returned null JSON".to_string()));
+        }
+        let jstr = JString::from(obj);
+        let out: String = env
+            .get_string(&jstr)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        let trimmed_out = out.trim();
+        if trimmed_out == "__YTDLP_CANCELLED__" {
+            return Ok(Err("__YTDLP_CANCELLED__".to_string()));
+        }
+        if let Some(err_detail) = trimmed_out.strip_prefix("__ERR__:") {
+            let detail = err_detail.trim();
+            if detail == "__YTDLP_CANCELLED__" {
+                return Ok(Err("__YTDLP_CANCELLED__".to_string()));
+            }
+            return Ok(Err(detail.to_string()));
+        }
+        if trimmed_out.is_empty() {
+            return Ok(Err("yt-dlp returned empty JSON output".to_string()));
+        }
+        Ok(Ok(out))
+    });
+
+    match outcome {
+        Ok(inner) => inner,
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Err(format!("JNI local frame failed: {err}"))
+        }
+    }
+}
+
+/// Calls `NativeRustBridge.runYtDlpTrackDownloadFromNative(...)` using the pre-resolved
+/// `JStaticMethodID` inside `with_local_frame(16, ...)`.
+pub fn run_ytdlp_track_download_from_native(
+    task_id: &str,
+    webpage_url: &str,
+    format_id: &str,
+    output_part_path: &str,
+    is_audio: bool,
+) -> Result<(), String> {
+    let (mut env, bridge_ref, callbacks) = get_cached_env_and_callbacks()?;
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<(), String>> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_task_id = env.new_string(task_id)?;
+        let j_webpage = env.new_string(webpage_url)?;
+        let j_format_id = env.new_string(format_id)?;
+        let j_out_path = env.new_string(output_part_path)?;
+        let j_is_audio: jboolean = if is_audio { JNI_TRUE } else { JNI_FALSE };
+        let args = [
+            jvalue { l: j_task_id.as_raw() },
+            jvalue { l: j_webpage.as_raw() },
+            jvalue { l: j_format_id.as_raw() },
+            jvalue { l: j_out_path.as_raw() },
+            jvalue { z: j_is_audio },
+        ];
+        let call_res = unsafe {
+            env.call_static_method_unchecked(
+                &bridge_class,
+                callbacks.run_ytdlp_track_download,
+                ReturnType::Primitive(Primitive::Boolean),
+                &args,
+            )
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(Err(
+                "Java exception in runYtDlpTrackDownloadFromNative".to_string(),
+            ));
+        }
+        let val = match call_res {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
+        };
+        match val.z() {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Ok(Err("yt-dlp track fallback returned false".to_string())),
+            Err(err) => Ok(Err(format!("JNI boolean cast failed: {err}"))),
+        }
+    });
+
+    match outcome {
+        Ok(inner) => inner,
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Err(format!("JNI local frame failed: {err}"))
+        }
+    }
+}
+
+/// Calls `NativeRustBridge.cancelYtDlpProcessFromNative(processId)` using the pre-resolved
+/// `JStaticMethodID` inside `with_local_frame(16, ...)`.
+pub fn cancel_ytdlp_download_from_native(task_id: &str) -> bool {
+    let Ok((mut env, bridge_ref, callbacks)) = get_cached_env_and_callbacks() else {
+        return false;
+    };
+
+    let process_id = if task_id.starts_with("dl_") {
+        task_id.to_string()
+    } else {
+        format!("dl_{task_id}")
+    };
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_proc_id = env.new_string(&process_id)?;
+        let args = [jvalue { l: j_proc_id.as_raw() }];
+        let call_res = unsafe {
+            env.call_static_method_unchecked(
+                &bridge_class,
+                callbacks.cancel_ytdlp_process,
+                ReturnType::Primitive(Primitive::Void),
+                &args,
+            )
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Ok(false);
+        }
+        Ok(call_res.is_ok())
+    });
+
+    match outcome {
+        Ok(ok) => ok,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            warn!("cancelYtDlpProcessFromNative local frame error for {process_id}");
+            false
+        }
+    }
+}
+
+/// Calls `NativeRustBridge.setYtDlpVideoPinnedFromNative(videoId, pinned)` using the pre-resolved
+/// `JStaticMethodID` inside `with_local_frame(16, ...)`.
+pub fn set_ytdlp_video_pinned_from_native(video_id: &str, pinned: bool) {
+    let clean_vid = video_id.trim();
+    if clean_vid.is_empty() {
+        return;
+    }
+    let Ok((mut env, bridge_ref, callbacks)) = get_cached_env_and_callbacks() else {
+        return;
+    };
+
+    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+        let bridge_class = JClass::from(local_obj);
+        let j_vid = env.new_string(clean_vid)?;
+        let j_pinned: jboolean = if pinned { JNI_TRUE } else { JNI_FALSE };
+        let args = [
+            jvalue { l: j_vid.as_raw() },
+            jvalue { z: j_pinned },
+        ];
+        let _ = unsafe {
+            env.call_static_method_unchecked(
+                &bridge_class,
+                callbacks.set_ytdlp_video_pinned,
+                ReturnType::Primitive(Primitive::Void),
+                &args,
+            )
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        Ok(())
+    });
+
+    if outcome.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+// ============================================================================
+// Shared JNI Conversion Helpers
+// ============================================================================
+
+#[inline]
+pub(crate) fn read_jstring(env: &mut JNIEnv, input: &JString) -> Option<String> {
+    if input.is_null() {
+        return None;
+    }
+    env.get_string(input).ok().map(|s| s.into())
+}
+
+#[inline]
+pub(crate) fn vec_to_jbyte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
+    match env.byte_array_from_slice(bytes) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[inline]
+pub(crate) fn str_to_jstring(env: &JNIEnv, text: &str) -> jstring {
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}

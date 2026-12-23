@@ -27,6 +27,20 @@ object NativeRustBridge {
   const val NETWORK_ETHERNET: Int = 3
   const val NETWORK_VPN: Int = 4
 
+  // Compact integer resource type codes matching Rust `adblock_engine.rs::map_resource_type_code`.
+  const val ADBLOCK_TYPE_DOCUMENT: Int = 0
+  const val ADBLOCK_TYPE_SUBDOCUMENT: Int = 1
+  const val ADBLOCK_TYPE_SCRIPT: Int = 2
+  const val ADBLOCK_TYPE_STYLESHEET: Int = 3
+  const val ADBLOCK_TYPE_IMAGE: Int = 4
+  const val ADBLOCK_TYPE_FONT: Int = 5
+  const val ADBLOCK_TYPE_MEDIA: Int = 6
+  const val ADBLOCK_TYPE_XHR: Int = 7
+  const val ADBLOCK_TYPE_WEBSOCKET: Int = 8
+  const val ADBLOCK_TYPE_PING: Int = 9
+  const val ADBLOCK_TYPE_OBJECT: Int = 10
+  const val ADBLOCK_TYPE_OTHER: Int = 11
+
   // Lazily initialized on first background JNI worker call (zero <clinit> work on main thread)
   val json: Json by lazy(LazyThreadSafetyMode.PUBLICATION) {
     Json {
@@ -74,6 +88,21 @@ object NativeRustBridge {
   @JvmStatic external fun nativeInit(dbPath: String, cacheDir: String, toolsDir: String): Int
 
   @JvmStatic external fun nativeGetStateVersion(): Long
+
+  // Registered via JNI_OnLoad -> RegisterNatives in `jni_bridge.rs`.
+  // Note: `dalvik.annotation.optimization.{CriticalNative,FastNative}` are omitted from the public
+  // Android 37 `android.jar`, and `nativeGetDownloadsVersion` is registered to a standard JNI ABI
+  // trampoline in Rust (`native_get_downloads_version`) to guarantee crash-free ART ABI parity.
+  @JvmStatic external fun nativeGetDownloadsVersion(): Long
+
+  @JvmStatic external fun nativeWriteDownloadsSnapshotDirect(directBuffer: java.nio.ByteBuffer): Int
+
+  @JvmStatic
+  external fun nativeShouldBlockUrlFast(
+    url: String,
+    sourceUrl: String,
+    resourceType: Int,
+  ): Boolean
 
   @JvmStatic external fun nativeGetSnapshotJson(): ByteArray?
 
@@ -195,6 +224,16 @@ object NativeRustBridge {
   fun safeGetStateVersion(): Long {
     if (!isLoaded) return -1L
     return runCatching { nativeGetStateVersion() }.getOrDefault(-1L)
+  }
+
+  fun safeGetDownloadsVersion(): Long {
+    if (!isLoaded) return -1L
+    return runCatching { nativeGetDownloadsVersion() }.getOrDefault(-1L)
+  }
+
+  fun safeWriteDownloadsSnapshotDirect(directBuffer: java.nio.ByteBuffer): Int {
+    if (!isLoaded) return -1
+    return runCatching { nativeWriteDownloadsSnapshotDirect(directBuffer) }.getOrDefault(-1)
   }
 
   fun safeGetSnapshot(): EngineSnapshotDto {
@@ -359,6 +398,13 @@ object NativeRustBridge {
     if (!isLoaded) return false
     return runCatching {
       nativeAdblockShouldBlock(url, sourceUrl, resourceType)
+    }.getOrDefault(false)
+  }
+
+  fun safeShouldBlockUrlFast(url: String, sourceUrl: String, resourceType: Int): Boolean {
+    if (!isLoaded) return false
+    return runCatching {
+      nativeShouldBlockUrlFast(url, sourceUrl, resourceType)
     }.getOrDefault(false)
   }
 

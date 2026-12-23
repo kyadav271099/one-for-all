@@ -36,6 +36,7 @@ import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
@@ -189,8 +190,11 @@ class BrowserTabManager {
   val youtubePlayerCaptures: SharedFlow<YouTubePlayerCapture> = _youtubePlayerCaptures.asSharedFlow()
 
   private val webViews = LinkedHashMap<String, OneForAllWebView>()
+  private val sniffedLock = Any()
   private val sniffedEntriesByTab =
-    LinkedHashMap<String, ConcurrentHashMap<String, SniffedMediaInputDto>>()
+    LinkedHashMap<String, LinkedHashMap<String, SniffedMediaInputDto>>()
+  private val sniffedTotalBytesByTab = LinkedHashMap<String, LinkedHashMap<String, Long>>()
+  private val lastDownloadStartMsByKey = ConcurrentHashMap<String, Long>()
   private val lastPageUrlByTab = LinkedHashMap<String, String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private var pendingPauseTimersRunnable: Runnable? = null
@@ -251,7 +255,26 @@ class BrowserTabManager {
   }
 
   fun getSniffedEntries(tabId: String): List<SniffedMediaInputDto> =
-    sniffedEntriesByTab[tabId]?.values?.toList().orEmpty()
+    synchronized(sniffedLock) {
+      sniffedEntriesByTab[tabId]?.values?.toList().orEmpty()
+    }
+
+  private fun getKnownSniffedTotalBytes(tabId: String, canonicalUrl: String): Long =
+    synchronized(sniffedLock) {
+      sniffedTotalBytesByTab[tabId]?.get(canonicalUrl) ?: 0L
+    }
+
+  private fun clearTabSniffedMedia(tabId: String) {
+    synchronized(sniffedLock) {
+      sniffedEntriesByTab[tabId]?.clear()
+      sniffedTotalBytesByTab[tabId]?.clear()
+    }
+  }
+
+  private fun getSniffedCount(tabId: String): Int =
+    synchronized(sniffedLock) {
+      sniffedEntriesByTab[tabId]?.size ?: 0
+    }
 
   fun resolveUserAgentForUrl(url: String): String =
     resolveCleanChromeUserAgent(url, currentSettings)
@@ -265,7 +288,10 @@ class BrowserTabManager {
     val appContext = context.applicationContext
     val webView = createConfiguredWebView(appContext, tabId)
     webViews[tabId] = webView
-    sniffedEntriesByTab[tabId] = ConcurrentHashMap()
+    synchronized(sniffedLock) {
+      sniffedEntriesByTab[tabId] = LinkedHashMap()
+      sniffedTotalBytesByTab[tabId] = LinkedHashMap()
+    }
     val cleanInitialUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
     val isHome = cleanInitialUrl == null
     lastPageUrlByTab[tabId] = cleanInitialUrl.orEmpty()
@@ -334,7 +360,10 @@ class BrowserTabManager {
     if (idx < 0) return
 
     webViews.remove(tabId)?.let { destroyWebViewSafely(it) }
-    sniffedEntriesByTab.remove(tabId)
+    synchronized(sniffedLock) {
+      sniffedEntriesByTab.remove(tabId)
+      sniffedTotalBytesByTab.remove(tabId)
+    }
     lastPageUrlByTab.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
@@ -714,20 +743,25 @@ class BrowserTabManager {
       if (isMediaHit && (extra.startsWith("http://", true) || extra.startsWith("https://", true))) {
         val referer = lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
         val ua = (view as? WebView)?.settings?.userAgentString
+        val canonUrl = canonicalizeMediaUrl(extra)
         ioScope.launch {
           val cookie = runCatching { CookieManager.getInstance().getCookie(extra) }.getOrNull()
-          val headers = buildMap {
+          val origin = extractOrigin(referer)
+          val rawHeaders = buildMap {
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
             if (!ua.isNullOrBlank()) put("User-Agent", ua)
             if (referer != null) put("Referer", referer)
+            if (origin != null) put("Origin", origin)
           }
+          val headers = sanitizeMediaRequestHeaders(rawHeaders)
+          val knownTotal = getKnownSniffedTotalBytes(tabId, canonUrl)
           mainHandler.post {
             updateTab(tabId) {
               it.copy(
                 detectedDownloadUrl = extra,
                 detectedDownloadFileName = null,
                 detectedDownloadMimeType = null,
-                detectedDownloadContentLength = 0L,
+                detectedDownloadContentLength = knownTotal,
                 detectedDownloadHeaders = headers,
               )
             }
@@ -739,20 +773,29 @@ class BrowserTabManager {
 
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
       val lower = url.lowercase(Locale.US)
-      val safeLength = contentLength.coerceAtLeast(0L)
       if (lower.startsWith("blob:") || lower.startsWith("data:")) {
         val suggested = sanitizeFileName(URLUtil.guessFileName(url, contentDisposition, mimetype))
         triggerJsBlobCapture(webView, url, suggested, mimetype.orEmpty())
       } else {
+        val canonUrl = canonicalizeMediaUrl(url)
+        if (!shouldAcceptDownloadStart(canonUrl)) {
+          Log.d(TAG, "Debounced duplicate onDownloadStart for $canonUrl")
+          return@setDownloadListener
+        }
+        val knownTotal = getKnownSniffedTotalBytes(tabId, canonUrl)
+        val safeLength = maxOf(contentLength.coerceAtLeast(0L), knownTotal)
         val suggested = URLUtil.guessFileName(url, contentDisposition, mimetype)
         val referer = lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
         ioScope.launch {
           val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-          val headers = buildMap {
+          val origin = extractOrigin(referer)
+          val rawHeaders = buildMap {
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
             if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
             if (referer != null) put("Referer", referer)
+            if (origin != null) put("Origin", origin)
           }
+          val headers = sanitizeMediaRequestHeaders(rawHeaders)
           mainHandler.post {
             updateTab(tabId) {
               it.copy(
@@ -824,11 +867,11 @@ class BrowserTabManager {
           val prevUrl = lastPageUrlByTab[tabId].orEmpty()
           val changedLogicalPage = safeUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, safeUrl)
           if (changedLogicalPage) {
-            sniffedEntriesByTab[tabId]?.clear()
+            clearTabSniffedMedia(tabId)
             (view as? OneForAllWebView)?.resetScrollTopState()
           }
           lastPageUrlByTab[tabId] = safeUrl
-          val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
+          val retainedCount = getSniffedCount(tabId)
           val ytVid = extractYouTubeVideoId(safeUrl)
           updateTab(tabId) {
             it.copy(
@@ -859,10 +902,10 @@ class BrowserTabManager {
             val prevUrl = lastPageUrlByTab[tabId].orEmpty()
             val changedLogicalPage = !isSameLogicalPage(prevUrl, safeUrl)
             if (changedLogicalPage) {
-              sniffedEntriesByTab[tabId]?.clear()
+              clearTabSniffedMedia(tabId)
             }
             lastPageUrlByTab[tabId] = safeUrl
-            val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
+            val retainedCount = getSniffedCount(tabId)
             val ytVid = extractYouTubeVideoId(safeUrl)
             updateTab(tabId) {
               it.copy(
@@ -946,9 +989,9 @@ class BrowserTabManager {
             )
           }
 
-          // Brave AdBlock (brave/adblock-rust) network request filter + per-site whitelist
-          val resType = inferResourceType(request, reqUrl)
-          if (NativeRustBridge.safeAdblockShouldBlock(reqUrl, pageUrl, resType)) {
+          // Brave AdBlock (brave/adblock-rust) zero-allocation stack-buffered fast path + per-site whitelist
+          val resTypeCode = inferResourceTypeCode(request, reqUrl)
+          if (NativeRustBridge.safeShouldBlockUrlFast(reqUrl, pageUrl, resTypeCode)) {
             mainHandler.post {
               updateTab(tabId) { it.copy(blockedCount = it.blockedCount + 1) }
             }
@@ -1113,46 +1156,101 @@ class BrowserTabManager {
     }
   }
 
+  private fun shouldAcceptDownloadStart(canonicalUrl: String): Boolean {
+    val nowMs = SystemClock.uptimeMillis()
+    val prevMs = lastDownloadStartMsByKey.put(canonicalUrl, nowMs)
+    if (lastDownloadStartMsByKey.size > MAX_DOWNLOAD_DEBOUNCE_ENTRIES) {
+      val cutoff = nowMs - (DOWNLOAD_START_DEBOUNCE_MS * 2L)
+      lastDownloadStartMsByKey.entries.removeIf { it.value < cutoff }
+    }
+    return prevMs == null || (nowMs - prevMs) >= DOWNLOAD_START_DEBOUNCE_MS
+  }
+
   private fun recordSniffedGenericMedia(
     tabId: String,
     reqUrl: String,
     reqHeaders: Map<String, String>,
   ) {
-    val map = sniffedEntriesByTab[tabId] ?: return
-    val dedupKey = reqUrl.substringBefore('#')
-    if (map.size >= MAX_SNIFFED_ENTRIES_PER_TAB && !map.containsKey(dedupKey)) return
+    // Extract full total size after '/' from Content-Range BEFORE stripping poisoned headers.
+    val contentRangeTotal =
+      parseContentRangeTotalBytes(findHeaderIgnoreCase(reqHeaders, "Content-Range"))
+    val cleanHeaders = sanitizeMediaRequestHeaders(reqHeaders)
+    val dedupKey = canonicalizeMediaUrl(reqUrl)
     val pageUrl = lastPageUrlByTab[tabId].orEmpty()
-    val referer =
-      reqHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-        ?.takeIf { it.isNotBlank() } ?: pageUrl.takeIf { it.isNotBlank() }
-    val origin =
-      reqHeaders.entries.firstOrNull { it.key.equals("Origin", true) }?.value
-        ?.takeIf { it.isNotBlank() } ?: extractOrigin(referer)
-    val userAgent =
-      reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-        ?.takeIf { it.isNotBlank() } ?: resolveCleanChromeUserAgent(reqUrl, currentSettings)
-    val cookie =
-      reqHeaders.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
-        ?.takeIf { it.isNotBlank() }
-        ?: runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
-          ?.takeIf { it.isNotBlank() }
 
-    val entry =
-      SniffedMediaInputDto(
-        url = reqUrl,
-        referer = referer,
-        origin = origin,
-        cookie = cookie,
-        userAgent = userAgent,
-      )
-    val prev = map.put(dedupKey, entry)
-    if (prev == null) {
-      val count = map.size
+    val freshReferer = findHeaderIgnoreCase(cleanHeaders, "Referer")
+    val freshOrigin = findHeaderIgnoreCase(cleanHeaders, "Origin")
+    val freshUserAgent = findHeaderIgnoreCase(cleanHeaders, "User-Agent")
+    val freshCookie = findHeaderIgnoreCase(cleanHeaders, "Cookie")
+
+    val shouldNotify: Boolean
+    val updatedCount: Int
+    val isNewEntry: Boolean
+    val bestTotal: Long
+    val resolvedHeaders: Map<String, String>
+    synchronized(sniffedLock) {
+      val map = sniffedEntriesByTab[tabId] ?: return
+      val sizeMap = sniffedTotalBytesByTab.getOrPut(tabId) { LinkedHashMap() }
+      val prev = map[dedupKey]
+      if (prev == null && map.size >= MAX_SNIFFED_ENTRIES_PER_TAB) return
+
+      val referer = freshReferer ?: prev?.referer ?: pageUrl.takeIf { it.isNotBlank() }
+      val origin = freshOrigin ?: prev?.origin ?: extractOrigin(referer)
+      val userAgent =
+        freshUserAgent ?: prev?.userAgent ?: resolveCleanChromeUserAgent(dedupKey, currentSettings)
+      val cookie =
+        freshCookie
+          ?: prev?.cookie
+          ?: runCatching { CookieManager.getInstance().getCookie(dedupKey) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
+      val entry =
+        SniffedMediaInputDto(
+          url = dedupKey,
+          mimeType = prev?.mimeType,
+          referer = referer,
+          origin = origin,
+          cookie = cookie,
+          userAgent = userAgent,
+        )
+      map[dedupKey] = entry
+      isNewEntry = prev == null
+      val prevTotal = sizeMap[dedupKey] ?: 0L
+      bestTotal = maxOf(prevTotal, contentRangeTotal)
+      if (bestTotal > 0L) {
+        sizeMap[dedupKey] = bestTotal
+      }
+      updatedCount = map.size
+      shouldNotify = isNewEntry || bestTotal > prevTotal
+      resolvedHeaders =
+        sanitizeMediaRequestHeaders(
+          buildMap {
+            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (!origin.isNullOrBlank()) put("Origin", origin)
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+            findHeaderIgnoreCase(cleanHeaders, "Accept")?.let { put("Accept", it) }
+          }
+        )
+    }
+
+    if (shouldNotify) {
       mainHandler.post {
-        updateTab(tabId) {
-          it.copy(
-            sniffedMediaCount = count,
-            sniffedRevision = it.sniffedRevision + 1,
+        updateTab(tabId) { tab ->
+          val matchesDetected =
+            tab.detectedDownloadUrl != null &&
+              canonicalizeMediaUrl(tab.detectedDownloadUrl) == dedupKey
+          tab.copy(
+            sniffedMediaCount = updatedCount,
+            sniffedRevision = if (isNewEntry) tab.sniffedRevision + 1 else tab.sniffedRevision,
+            detectedDownloadContentLength =
+              if (matchesDetected && bestTotal > 0L) {
+                maxOf(tab.detectedDownloadContentLength, bestTotal)
+              } else {
+                tab.detectedDownloadContentLength
+              },
+            detectedDownloadHeaders =
+              if (matchesDetected) resolvedHeaders else tab.detectedDownloadHeaders,
           )
         }
       }
@@ -1170,9 +1268,9 @@ class BrowserTabManager {
       val sameLogical = isSameLogicalPage(prevUrl, trimmed)
       lastPageUrlByTab[tabId] = trimmed
       if (!sameLogical) {
-        sniffedEntriesByTab[tabId]?.clear()
+        clearTabSniffedMedia(tabId)
       }
-      val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
+      val retainedCount = getSniffedCount(tabId)
       val ytVid = extractYouTubeVideoId(trimmed)
       mainHandler.post {
         val wv = webViews[tabId]
@@ -1366,8 +1464,25 @@ class BrowserTabManager {
     private const val MAX_PLAYER_RESPONSE_CHARS = 4_000_000
     private const val MAX_BLOB_BASE64_CHARS = 80 * 1024 * 1024 // ~60 MB decoded safeguard
     private const val MAX_SNIFFED_ENTRIES_PER_TAB = 64
+    private const val DOWNLOAD_START_DEBOUNCE_MS = 2000L
+    private const val MAX_DOWNLOAD_DEBOUNCE_ENTRIES = 64
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
     private const val COOKIE_FLUSH_DEBOUNCE_MS = 1000L
+
+    private val POISONED_MEDIA_HEADERS =
+      setOf("range", "if-range", "if-modified-since", "if-none-match", "content-range")
+    private val SAFE_MEDIA_HEADERS =
+      mapOf(
+        "cookie" to "Cookie",
+        "referer" to "Referer",
+        "origin" to "Origin",
+        "user-agent" to "User-Agent",
+        "accept" to "Accept",
+      )
+    private val TRANSIENT_MEDIA_QUERY_PARAMS =
+      setOf("range", "bytes", "start", "end", "t", "cb", "_", "cachebust")
+    private val CONTENT_RANGE_TOTAL_REGEX =
+      Regex("""bytes\s+(?:\d+-\d+|\*)/(\d+)""", RegexOption.IGNORE_CASE)
 
     private const val PAUSE_MEDIA_JS =
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();"
@@ -1663,40 +1778,115 @@ class BrowserTabManager {
     private val BUILTIN_UA_MAP =
       mapOf(
         "chrome_android" to
-          "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Mobile Safari/537.36",
+          "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
         "chrome_desktop" to
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.135 Safari/537.36",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         "tor_browser" to
           "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
         "firefox_android" to
-          "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0",
+          "Mozilla/5.0 (Android 17; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0",
         "firefox_desktop" to
-          "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
         "brave" to
-          "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+          "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
         "edge" to
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+          "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36 EdgA/159.0.0.0",
         "safari" to
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1",
       )
 
     private val VERSION_MARKER_REGEX = Regex("""Version/\d+(\.\d+)*\s*""")
+    private val TRAILING_MAJOR_DIGITS = Regex("""(\d+)""")
+
+    private fun parseTrailingMajor(value: String, prefix: String): Int? {
+      if (!value.startsWith(prefix)) return null
+      return TRAILING_MAJOR_DIGITS.find(value.removePrefix(prefix).trim())?.value?.toIntOrNull()
+    }
+
+    private fun parseTokenMajor(value: String, token: String): Int? {
+      val idx = value.indexOf(token)
+      if (idx < 0) return null
+      return TRAILING_MAJOR_DIGITS.find(value.substring(idx + token.length))?.value?.toIntOrNull()
+    }
+
+    /**
+     * Thin preset-key normalizer matching Rust `models.rs::migrate_legacy_ua_selection` so stale
+     * saved built-in keys/labels upgrade seamlessly to December 2026 presets without ever touching
+     * user-entered Custom User-Agents.
+     */
+    fun normalizeLegacyUaSelection(
+      rawKey: String,
+      customUserAgents: List<com.oneforall.oneforall.nativebridge.CustomUserAgentDto>,
+    ): String {
+      val trimmed = rawKey.trim()
+      if (trimmed.isEmpty()) return "chrome_android"
+      if (BUILTIN_UA_MAP.containsKey(trimmed)) return trimmed
+      if (customUserAgents.any { it.id == trimmed || it.name.equals(trimmed, true) }) {
+        return trimmed
+      }
+      val lower = trimmed.lowercase(Locale.US)
+      return when {
+        lower == "chrome android" ||
+          (parseTrailingMajor(lower, "chrome_android_") ?: Int.MAX_VALUE) < 159 ||
+          (parseTrailingMajor(lower, "chrome android ") ?: Int.MAX_VALUE) < 159 ||
+          (parseTrailingMajor(lower, "chrome_") ?: Int.MAX_VALUE) < 159 -> "chrome_android"
+        lower == "chrome desktop" ||
+          (parseTrailingMajor(lower, "chrome_desktop_") ?: Int.MAX_VALUE) < 159 ||
+          (parseTrailingMajor(lower, "chrome desktop ") ?: Int.MAX_VALUE) < 159 -> "chrome_desktop"
+        lower == "firefox android" ||
+          (parseTrailingMajor(lower, "firefox_android_") ?: Int.MAX_VALUE) < 162 ||
+          (parseTrailingMajor(lower, "firefox android ") ?: Int.MAX_VALUE) < 162 -> "firefox_android"
+        lower == "firefox desktop" ||
+          (parseTrailingMajor(lower, "firefox_desktop_") ?: Int.MAX_VALUE) < 162 ||
+          (parseTrailingMajor(lower, "firefox desktop ") ?: Int.MAX_VALUE) < 162 -> "firefox_desktop"
+        lower == "microsoft edge" ||
+          lower == "edge android" ||
+          (parseTrailingMajor(lower, "edge_android_") ?: Int.MAX_VALUE) < 159 ||
+          (parseTrailingMajor(lower, "edge android ") ?: Int.MAX_VALUE) < 159 -> "edge"
+        lower == "brave" ||
+          lower == "brave android" ||
+          (parseTrailingMajor(lower, "brave_android_") ?: Int.MAX_VALUE) < 159 ||
+          (parseTrailingMajor(lower, "brave android ") ?: Int.MAX_VALUE) < 159 -> "brave"
+        lower == "safari" ||
+          lower == "safari ios" ||
+          (parseTrailingMajor(lower, "safari_ios_") ?: Int.MAX_VALUE) < 27 -> "safari"
+        trimmed.contains("Android 15; Pixel 9") &&
+          trimmed.contains("Mobile Safari/537.36") &&
+          !trimmed.contains("Edg") &&
+          (parseTokenMajor(trimmed, "Chrome/") ?: Int.MAX_VALUE) < 159 -> "chrome_android"
+        trimmed.contains("Windows NT 10.0; Win64; x64") &&
+          trimmed.contains("Safari/537.36") &&
+          (parseTokenMajor(trimmed, "Chrome/") ?: Int.MAX_VALUE) < 159 ->
+          if (trimmed.contains("Edg/")) "edge" else "chrome_desktop"
+        trimmed.contains("Android 15; Mobile; rv:") &&
+          (parseTokenMajor(trimmed, "Firefox/") ?: Int.MAX_VALUE) < 162 -> "firefox_android"
+        trimmed.contains("X11; Linux x86_64; rv:") &&
+          (parseTokenMajor(trimmed, "Firefox/") ?: Int.MAX_VALUE) < 162 -> "firefox_desktop"
+        trimmed.contains("Macintosh; Intel Mac OS X 14_7_4") &&
+          trimmed.contains("Version/18.3 Safari/605.1.15") -> "safari"
+        else -> trimmed
+      }
+    }
 
     fun resolveCleanChromeUserAgent(url: String, settings: AppSettingsDto): String {
       val isHttps = !url.lowercase(Locale.US).startsWith("http://")
-      val key = (if (isHttps) settings.activeHttpsUa else settings.activeHttpUa).trim()
+      val rawKey = if (isHttps) settings.activeHttpsUa else settings.activeHttpUa
+      val key = normalizeLegacyUaSelection(rawKey, settings.customUserAgents)
       val rawUa =
         BUILTIN_UA_MAP[key]
           ?: settings.customUserAgents.firstOrNull { it.id == key || it.name.equals(key, true) }?.value
           ?: key.takeIf { it.contains('/') }
           ?: BUILTIN_UA_MAP.getValue("chrome_android")
 
-      return rawUa
-        .replace("; wv)", ")")
-        .replace(";wv)", ")")
-        .replace(VERSION_MARKER_REGEX, "")
-        .replace(Regex("""\s{2,}"""), " ")
-        .trim()
+      val withoutWv = rawUa.replace("; wv)", ")").replace(";wv)", ")")
+      // Only strip Android WebView's Version/4.0 marker on Chromium/WebView strings so Safari keeps Version/27.3.
+      val withoutWvVersion =
+        if (withoutWv.contains("Chrome/") || rawUa.contains("; wv)") || rawUa.contains(";wv)")) {
+          withoutWv.replace(VERSION_MARKER_REGEX, "")
+        } else {
+          withoutWv
+        }
+      return withoutWvVersion.replace(Regex("""\s{2,}"""), " ").trim()
     }
 
     fun normalizeUrlOrSearch(rawInput: String): String {
@@ -1747,7 +1937,97 @@ class BrowserTabManager {
       }.getOrNull()
     }
 
-    fun isOnionHost(url: String): Boolean = extractHostDomain(url).endsWith(".onion")
+    private fun findHeaderIgnoreCase(headers: Map<String, String>, name: String): String? =
+      headers.entries
+        .firstOrNull { it.key.equals(name, ignoreCase = true) }
+        ?.value
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Strips partial-buffer and conditional headers (`Range`, `If-Range`, `If-Modified-Since`,
+     * `If-None-Match`, `Content-Range`) case-insensitively and retains only safe auth/context
+     * headers (`Cookie`, `Referer`, `Origin`, `User-Agent`, `Accept`).
+     */
+    fun sanitizeMediaRequestHeaders(raw: Map<String, String>): Map<String, String> {
+      if (raw.isEmpty()) return emptyMap()
+      val clean = LinkedHashMap<String, String>(raw.size.coerceAtMost(SAFE_MEDIA_HEADERS.size))
+      for ((rawKey, rawVal) in raw) {
+        val trimmedKey = rawKey.trim()
+        val trimmedVal = rawVal.trim()
+        if (trimmedKey.isEmpty() || trimmedVal.isEmpty()) continue
+        val lowerKey = trimmedKey.lowercase(Locale.US)
+        if (lowerKey in POISONED_MEDIA_HEADERS) continue
+        val canonicalKey = SAFE_MEDIA_HEADERS[lowerKey] ?: continue
+        clean[canonicalKey] = trimmedVal
+      }
+      return clean
+    }
+
+    /**
+     * Extracts the full entity length after `/` from a `Content-Range` header (e.g.
+     * `bytes 0-10485759/52428800` -> `52428800`). Returns `0L` for unknown (`*`) or invalid values.
+     */
+    fun parseContentRangeTotalBytes(raw: String?): Long {
+      val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+      val match = CONTENT_RANGE_TOTAL_REGEX.find(trimmed) ?: return 0L
+      return match.groupValues.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+    }
+
+    /**
+     * Normalizes media URLs matching Rust `network.rs::canonicalize_media_url`: removes `#...`
+     * fragments and (for non-YouTube GVS URLs) transient seek/range/cache-bust query params so
+     * multi-range playback requests coalesce onto a single entry per tab.
+     */
+    fun canonicalizeMediaUrl(raw: String): String {
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty()) return ""
+      val withoutFragment = trimmed.substringBefore('#')
+      val parsed = runCatching { URI(withoutFragment) }.getOrNull()
+      val hostLower = parsed?.host?.lowercase(Locale.US).orEmpty()
+      val isGvs =
+        hostLower == "googlevideo.com" || hostLower.endsWith(".googlevideo.com")
+      val qIdx = withoutFragment.indexOf('?')
+      if (qIdx < 0 || isGvs) {
+        return withoutFragment
+      }
+      val base = withoutFragment.substring(0, qIdx)
+      val rawQuery = withoutFragment.substring(qIdx + 1)
+      if (rawQuery.isEmpty()) return base
+      val kept =
+        rawQuery.split('&').filter { pair ->
+          if (pair.isEmpty()) return@filter false
+          val key = pair.substringBefore('=').lowercase(Locale.US)
+          key !in TRANSIENT_MEDIA_QUERY_PARAMS
+        }
+      return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+    }
+
+    /**
+     * Pure-JVM `.onion` host detector usable in both Android runtime and unit tests.
+     */
+    fun isOnionUrlHost(url: String): Boolean {
+      val trimmed = url.trim()
+      if (trimmed.isEmpty()) return false
+      val uriHost =
+        runCatching { URI(trimmed.substringBefore('#')).host?.lowercase(Locale.US) }.getOrNull()
+      if (!uriHost.isNullOrEmpty()) {
+        return uriHost.endsWith(".onion")
+      }
+      val afterScheme =
+        if (trimmed.contains("://")) trimmed.substringAfter("://") else trimmed
+      val authority =
+        afterScheme
+          .substringBefore('/')
+          .substringBefore('?')
+          .substringBefore('#')
+          .substringAfterLast('@')
+          .substringBefore(':')
+          .lowercase(Locale.US)
+      return authority.endsWith(".onion")
+    }
+
+    fun isOnionHost(url: String): Boolean = isOnionUrlHost(url)
 
     fun isYouTubeUrl(url: String): Boolean {
       if (url.isBlank()) return false
@@ -1858,26 +2138,63 @@ class BrowserTabManager {
         path.endsWith(".iso")
     }
 
-    private fun inferResourceType(request: WebResourceRequest, url: String): String {
-      if (request.isForMainFrame) return "main_frame"
-      val accept = request.requestHeaders["Accept"]?.lowercase(Locale.US).orEmpty()
-      val lower = url.lowercase(Locale.US)
+    private fun inferResourceTypeCode(request: WebResourceRequest, url: String): Int {
+      if (request.isForMainFrame) return NativeRustBridge.ADBLOCK_TYPE_DOCUMENT
+      val accept = request.requestHeaders?.get("Accept")
+      val pathEnd =
+        url.indexOf('?').let { q ->
+          val h = url.indexOf('#')
+          when {
+            q >= 0 && h >= 0 -> minOf(q, h)
+            q >= 0 -> q
+            h >= 0 -> h
+            else -> url.length
+          }
+        }
       return when {
-        accept.contains("text/css") || lower.endsWith(".css") -> "stylesheet"
-        accept.contains("image/") ||
-          lower.endsWith(".png") ||
-          lower.endsWith(".jpg") ||
-          lower.endsWith(".jpeg") ||
-          lower.endsWith(".webp") ||
-          lower.endsWith(".gif") ||
-          lower.endsWith(".svg") -> "image"
-        lower.endsWith(".js") || lower.contains(".js?") -> "script"
-        isSniffableGenericMediaUrl(lower) -> "media"
-        accept.contains("application/json") ||
-          request.requestHeaders["X-Requested-With"] != null -> "xmlhttprequest"
-        accept.contains("text/html") -> "sub_frame"
-        else -> "other"
+        accept != null && accept.contains("text/css", ignoreCase = true) ->
+          NativeRustBridge.ADBLOCK_TYPE_STYLESHEET
+        endsWithIgnoreCase(url, pathEnd, ".css") ->
+          NativeRustBridge.ADBLOCK_TYPE_STYLESHEET
+        accept != null && accept.contains("image/", ignoreCase = true) ->
+          NativeRustBridge.ADBLOCK_TYPE_IMAGE
+        endsWithIgnoreCase(url, pathEnd, ".png") ||
+          endsWithIgnoreCase(url, pathEnd, ".jpg") ||
+          endsWithIgnoreCase(url, pathEnd, ".jpeg") ||
+          endsWithIgnoreCase(url, pathEnd, ".webp") ||
+          endsWithIgnoreCase(url, pathEnd, ".gif") ||
+          endsWithIgnoreCase(url, pathEnd, ".svg") ->
+          NativeRustBridge.ADBLOCK_TYPE_IMAGE
+        endsWithIgnoreCase(url, pathEnd, ".js") ->
+          NativeRustBridge.ADBLOCK_TYPE_SCRIPT
+        endsWithIgnoreCase(url, pathEnd, ".woff2") ||
+          endsWithIgnoreCase(url, pathEnd, ".woff") ||
+          endsWithIgnoreCase(url, pathEnd, ".ttf") ->
+          NativeRustBridge.ADBLOCK_TYPE_FONT
+        endsWithIgnoreCase(url, pathEnd, ".m3u8") ||
+          endsWithIgnoreCase(url, pathEnd, ".mpd") ||
+          endsWithIgnoreCase(url, pathEnd, ".mp4") ||
+          endsWithIgnoreCase(url, pathEnd, ".webm") ||
+          endsWithIgnoreCase(url, pathEnd, ".mkv") ||
+          endsWithIgnoreCase(url, pathEnd, ".mov") ||
+          endsWithIgnoreCase(url, pathEnd, ".m4a") ||
+          endsWithIgnoreCase(url, pathEnd, ".mp3") ||
+          endsWithIgnoreCase(url, pathEnd, ".flac") ||
+          endsWithIgnoreCase(url, pathEnd, ".opus") ->
+          NativeRustBridge.ADBLOCK_TYPE_MEDIA
+        (accept != null && accept.contains("application/json", ignoreCase = true)) ||
+          request.requestHeaders?.get("X-Requested-With") != null ->
+          NativeRustBridge.ADBLOCK_TYPE_XHR
+        accept != null && accept.contains("text/html", ignoreCase = true) ->
+          NativeRustBridge.ADBLOCK_TYPE_SUBDOCUMENT
+        else -> NativeRustBridge.ADBLOCK_TYPE_OTHER
       }
+    }
+
+    private fun endsWithIgnoreCase(url: String, endIndex: Int, suffix: String): Boolean {
+      val sLen = suffix.length
+      if (endIndex < sLen) return false
+      return url.regionMatches(endIndex - sLen, suffix, 0, sLen, ignoreCase = true)
     }
 
     private fun emptyBlockedResponse(): WebResourceResponse =

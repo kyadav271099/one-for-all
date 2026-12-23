@@ -20,8 +20,12 @@ use tokio::sync::{watch, Notify};
 use url::Url;
 
 use crate::hls_downloader::{is_hls_mime, is_hls_url, probe_hls_playlist};
+use crate::integrity_engine::is_strong_etag;
 use crate::models::{AppSettings, DownloadProtocol};
-use crate::network::{is_onion_url, resolve_user_agent_for_url, NetworkManager};
+use crate::network::{
+    is_onion_url, is_poisoned_browser_header_name, resolve_client_hints_for_ua,
+    resolve_user_agent_for_url, strip_poisoned_browser_headers, NetworkManager,
+};
 use crate::protocols::{parse_ed2k_uri, run_supervised_tool, ProtocolError};
 pub use crate::storage::{resolve_display_extension, resolve_display_extension_with_size};
 use crate::storage::{
@@ -2027,9 +2031,10 @@ impl MediaFetcher {
             })
             .unwrap_or_default();
 
+        let custom_headers = strip_poisoned_browser_headers(&custom_headers);
         let is_onion = is_onion_url(trimmed);
         let probe_timeout = if is_onion || self.network.is_orbot_enabled() {
-            Duration::from_secs(20)
+            Duration::from_secs(45)
         } else {
             Duration::from_secs(15)
         };
@@ -2042,20 +2047,49 @@ impl MediaFetcher {
         let has_custom_ua = custom_headers
             .keys()
             .any(|k| k.trim().eq_ignore_ascii_case("user-agent"));
+        let has_custom_sec_ch_ua = custom_headers
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua"));
+        let has_custom_sec_ch_mobile = custom_headers
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-mobile"));
+        let has_custom_sec_ch_platform = custom_headers
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-platform"));
+        let effective_ua_for_hints = custom_headers
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(resolved_ua.as_str());
+        let client_hints = resolve_client_hints_for_ua(effective_ua_for_hints);
         let apply_headers = |mut builder: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
             if !has_custom_ua {
                 if let Ok(ua_val) = HeaderValue::from_str(&resolved_ua) {
                     builder = builder.header(USER_AGENT, ua_val);
                 }
             }
+            if let Some(hints) = client_hints {
+                if !has_custom_sec_ch_ua {
+                    builder = builder.header("sec-ch-ua", hints.sec_ch_ua);
+                }
+                if !has_custom_sec_ch_mobile {
+                    builder = builder.header("sec-ch-ua-mobile", hints.sec_ch_ua_mobile);
+                }
+                if !has_custom_sec_ch_platform {
+                    builder = builder.header("sec-ch-ua-platform", hints.sec_ch_ua_platform);
+                }
+            }
             for (k, v) in &custom_headers {
+                let lower_k = k.trim().to_ascii_lowercase();
+                if is_poisoned_browser_header_name(&lower_k) {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.trim().as_bytes()),
+                    HeaderName::from_bytes(lower_k.as_bytes()),
                     HeaderValue::from_str(v.trim()),
                 ) {
-                    if !name.as_str().eq_ignore_ascii_case("range") {
-                        builder = builder.header(name, val);
-                    }
+                    builder = builder.header(name, val);
                 }
             }
             builder
@@ -2094,7 +2128,19 @@ impl MediaFetcher {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         continue;
                     }
-                    return make_err(format!("Probe request failed: {e}"));
+                    let err_msg = e.to_string();
+                    let err_lower = err_msg.to_ascii_lowercase();
+                    if is_onion
+                        && (err_lower.contains("connection refused")
+                            || err_lower.contains("socks")
+                            || err_lower.contains("proxy"))
+                    {
+                        let (host, port) = self.network.orbot_proxy_endpoint();
+                        return make_err(format!(
+                            "Orbot Tor proxy unreachable on {host}:{port} ({err_msg})"
+                        ));
+                    }
+                    return make_err(format!("Probe request failed: {err_msg}"));
                 }
                 Err(_) => {
                     if attempt < max_attempts {
@@ -2116,15 +2162,6 @@ impl MediaFetcher {
             let status = resp.status();
             final_url = resp.url().to_string();
             if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
-                if status == StatusCode::PARTIAL_CONTENT {
-                    supports_range = true;
-                } else if let Some(ar) = resp
-                    .headers()
-                    .get("accept-ranges")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    supports_range = ar.to_ascii_lowercase().contains("bytes");
-                }
                 if let Some(ct) = resp
                     .headers()
                     .get(CONTENT_TYPE)
@@ -2149,7 +2186,7 @@ impl MediaFetcher {
                 }
                 if let Some(et) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
                     let t = et.trim();
-                    if !t.is_empty() {
+                    if is_strong_etag(t) {
                         etag = Some(t.to_string());
                     }
                 }
@@ -2163,14 +2200,27 @@ impl MediaFetcher {
                         last_modified = Some(t.to_string());
                     }
                 }
-                if let Some(cr) = resp
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range_total)
-                {
-                    total_bytes = cr;
-                } else if status != StatusCode::PARTIAL_CONTENT {
+                if status == StatusCode::PARTIAL_CONTENT {
+                    if mime_type == "multipart/byteranges" {
+                        supports_range = false;
+                        total_bytes = 0;
+                    } else if let Some(cr) = resp
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                    {
+                        supports_range = true;
+                        total_bytes = cr;
+                    } else {
+                        // Missing Content-Range or `bytes 0-0/*`: never fall back to Content-Length (1 byte!)
+                        supports_range = false;
+                        total_bytes = 0;
+                    }
+                } else {
+                    // Server answered 200 OK to an explicit `Range: bytes=0-0` probe:
+                    // do NOT trust Accept-Ranges: bytes; force single-connection sequential download.
+                    supports_range = false;
                     if let Some(cl) = resp
                         .headers()
                         .get(CONTENT_LENGTH)
@@ -2179,6 +2229,21 @@ impl MediaFetcher {
                     {
                         total_bytes = cl;
                     }
+                }
+
+                let check_name = content_disp_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&final_url);
+                let is_error_page_mime = matches!(
+                    mime_type.as_str(),
+                    "text/html" | "application/xhtml+xml" | "text/plain"
+                );
+                if is_error_page_mime && looks_like_media_target(check_name, &final_url) {
+                    drop(resp);
+                    return make_err(format!(
+                        "Server returned an error page ({mime_type}) instead of the media file"
+                    ));
                 }
 
                 let prelim_name = content_disp_name
@@ -2238,13 +2303,8 @@ impl MediaFetcher {
                 if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
                     final_url = resp.url().to_string();
                     if need_plain_get_fallback {
-                        if let Some(ar) = resp
-                            .headers()
-                            .get("accept-ranges")
-                            .and_then(|v| v.to_str().ok())
-                        {
-                            supports_range = ar.to_ascii_lowercase().contains("bytes");
-                        }
+                        // Server rejected Range: bytes=0-0 with 416; force single-connection sequential GET
+                        supports_range = false;
                         if let Some(ct) = resp
                             .headers()
                             .get(CONTENT_TYPE)
@@ -2284,7 +2344,7 @@ impl MediaFetcher {
                                 resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
                             {
                                 let t = et.trim();
-                                if !t.is_empty() {
+                                if is_strong_etag(t) {
                                     etag = Some(t.to_string());
                                 }
                             }
@@ -4238,12 +4298,40 @@ fn extract_magnet_display_name(magnet: &str) -> Option<String> {
     None
 }
 
+fn looks_like_media_target(name: &str, url: &str) -> bool {
+    let check = |s: &str| -> bool {
+        let base = s.split(['?', '#']).next().unwrap_or(s);
+        let lower = base.to_ascii_lowercase();
+        [
+            ".mp4", ".m4v", ".mov", ".m4a", ".mkv", ".webm", ".avi", ".flv", ".ts", ".m2ts",
+            ".mts", ".3gp", ".f4v", ".mp3", ".ogg", ".opus", ".flac", ".wav", ".zip", ".rar",
+            ".7z", ".tar", ".gz", ".iso", ".apk", ".pdf",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    };
+    check(name) || check(url)
+}
+
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
-    let total_part = header_val.rsplit('/').next()?.trim();
-    if total_part == "*" {
+    let trimmed = header_val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
         return None;
     }
-    total_part.parse::<u64>().ok().filter(|&n| n > 0)
+    let body = trimmed[6..].trim();
+    let (range_part, total_part) = body.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let r_start = start_s.trim().parse::<u64>().ok()?;
+    let r_end = end_s.trim().parse::<u64>().ok()?;
+    if r_start > r_end {
+        return None;
+    }
+    let total_trimmed = total_part.trim();
+    if total_trimmed == "*" {
+        return None;
+    }
+    let total = total_trimmed.parse::<u64>().ok()?;
+    (total > 0 && total > r_end).then_some(total)
 }
 
 fn parse_content_disposition_filename(header_val: &str) -> Option<String> {

@@ -1,6 +1,7 @@
 pub mod adblock_engine;
 pub mod hls_downloader;
 pub mod integrity_engine;
+pub mod jni_bridge;
 pub mod media_fetcher;
 pub mod models;
 pub mod network;
@@ -13,19 +14,18 @@ pub mod torrent_trackers;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use jni::objects::{GlobalRef, JClass, JString, JValue};
+use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
 use log::{error, info, warn, LevelFilter};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::adblock_engine::AdblockManager;
-use crate::integrity_engine::IntegrityHints;
+use crate::integrity_engine::{is_strong_etag, IntegrityHints};
 use crate::media_fetcher::{
     extract_youtube_video_id, is_googlevideo_url, is_youtube_audio_stream_url,
     is_ytdlp_resolve_uri, parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers, MediaFetcher,
@@ -36,7 +36,7 @@ use crate::models::{
     DownloadProtocol, DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux,
     PendingMuxStatus, PieceHashManifest, DEFAULT_MAX_FILENAME_STEM_CHARS,
 };
-use crate::network::NetworkManager;
+use crate::network::{is_onion_url, strip_poisoned_browser_headers, NetworkManager};
 use crate::protocols::{
     build_ed2k_task, cancel_all_native_tools, fetch_and_cache_favicon, parse_ed2k_uri,
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
@@ -66,283 +66,17 @@ pub struct AppEngine {
     mux_staging_dir: PathBuf,
 }
 
-static ENGINE: OnceLock<AppEngine> = OnceLock::new();
-static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
-static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
-static STATE_VERSION: AtomicU64 = AtomicU64::new(1);
+pub(crate) static ENGINE: OnceLock<AppEngine> = OnceLock::new();
 
-/// Calls `NativeRustBridge.fetchYtDlpInfoJsonFromNative(url, processId, strategy)` using RAII
-/// thread attach, `with_local_frame(16, ...)`, and pending-exception clearing to execute a single
-/// Rust-selected `yt-dlp --dump-single-json` strategy (`0` = fast `android_vr,web_safari`,
-/// `1` = `yt-dlp` default clients, `2` = clean cache + WebView cookies + default clients).
-pub fn fetch_ytdlp_info_json_from_native(
-    url: &str,
-    process_id: &str,
-    strategy: i32,
-) -> Result<String, String> {
-    let Some(vm) = JAVA_VM.get() else {
-        return Err("JavaVM unavailable".to_string());
-    };
-    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
-        return Err("NativeRustBridge GlobalRef unavailable".to_string());
-    };
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("JNI attach failed: {e}"))?;
-
-    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
-        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
-        let bridge_class = JClass::from(local_obj);
-        let j_url = env.new_string(url)?;
-        let j_proc_id = env.new_string(process_id)?;
-        let call_res = env.call_static_method(
-            &bridge_class,
-            "fetchYtDlpInfoJsonFromNative",
-            "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
-            &[
-                JValue::Object(&j_url),
-                JValue::Object(&j_proc_id),
-                JValue::Int(strategy as jint),
-            ],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return Ok(Err(
-                "Java exception in fetchYtDlpInfoJsonFromNative".to_string(),
-            ));
-        }
-        let val = match call_res {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
-        };
-        let obj = match val.l() {
-            Ok(o) => o,
-            Err(err) => return Ok(Err(format!("JNI result cast failed: {err}"))),
-        };
-        if obj.is_null() {
-            return Ok(Err("yt-dlp returned null JSON".to_string()));
-        }
-        let jstr = JString::from(obj);
-        let out: String = env
-            .get_string(&jstr)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let trimmed_out = out.trim();
-        if trimmed_out == "__YTDLP_CANCELLED__" {
-            return Ok(Err("__YTDLP_CANCELLED__".to_string()));
-        }
-        if let Some(err_detail) = trimmed_out.strip_prefix("__ERR__:") {
-            let detail = err_detail.trim();
-            if detail == "__YTDLP_CANCELLED__" {
-                return Ok(Err("__YTDLP_CANCELLED__".to_string()));
-            }
-            return Ok(Err(detail.to_string()));
-        }
-        if trimmed_out.is_empty() {
-            return Ok(Err("yt-dlp returned empty JSON output".to_string()));
-        }
-        Ok(Ok(out))
-    });
-
-    match outcome {
-        Ok(inner) => inner,
-        Err(err) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            Err(format!("JNI local frame failed: {err}"))
-        }
-    }
-}
-
-/// Calls `NativeRustBridge.runYtDlpTrackDownloadFromNative(taskId, webpageUrl, formatId, outputPartPath, isAudio)`
-/// as automatic fallback when direct Rust HTTP encounters HTTP 403/410 or HLS/SABR on YouTube.
-pub fn run_ytdlp_track_download_from_native(
-    task_id: &str,
-    webpage_url: &str,
-    format_id: &str,
-    output_part_path: &str,
-    is_audio: bool,
-) -> Result<(), String> {
-    let Some(vm) = JAVA_VM.get() else {
-        return Err("JavaVM unavailable".to_string());
-    };
-    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
-        return Err("NativeRustBridge GlobalRef unavailable".to_string());
-    };
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("JNI attach failed: {e}"))?;
-
-    let outcome = env.with_local_frame(24, |env| -> jni::errors::Result<Result<(), String>> {
-        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
-        let bridge_class = JClass::from(local_obj);
-        let j_task_id = env.new_string(task_id)?;
-        let j_webpage = env.new_string(webpage_url)?;
-        let j_format_id = env.new_string(format_id)?;
-        let j_out_path = env.new_string(output_part_path)?;
-        let j_is_audio: jboolean = if is_audio { JNI_TRUE } else { JNI_FALSE };
-        let call_res = env.call_static_method(
-            &bridge_class,
-            "runYtDlpTrackDownloadFromNative",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
-            &[
-                JValue::Object(&j_task_id),
-                JValue::Object(&j_webpage),
-                JValue::Object(&j_format_id),
-                JValue::Object(&j_out_path),
-                JValue::Bool(j_is_audio),
-            ],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return Ok(Err(
-                "Java exception in runYtDlpTrackDownloadFromNative".to_string(),
-            ));
-        }
-        let val = match call_res {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
-        };
-        match val.z() {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(Err("yt-dlp track fallback returned false".to_string())),
-            Err(err) => Ok(Err(format!("JNI boolean cast failed: {err}"))),
-        }
-    });
-
-    match outcome {
-        Ok(inner) => inner,
-        Err(err) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            Err(format!("JNI local frame failed: {err}"))
-        }
-    }
-}
-
-/// Calls `NativeRustBridge.cancelYtDlpProcessFromNative(processId)` to immediately terminate
-/// any running embedded `yt-dlp` fallback process for `task_id`.
-pub fn cancel_ytdlp_download_from_native(task_id: &str) -> bool {
-    let Some(vm) = JAVA_VM.get() else {
-        return false;
-    };
-    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
-        return false;
-    };
-    let Ok(mut env) = vm.attach_current_thread() else {
-        return false;
-    };
-
-    let process_id = if task_id.starts_with("dl_") {
-        task_id.to_string()
-    } else {
-        format!("dl_{task_id}")
-    };
-
-    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
-        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
-        let bridge_class = JClass::from(local_obj);
-        let j_proc_id = env.new_string(&process_id)?;
-        let call_res = env.call_static_method(
-            &bridge_class,
-            "cancelYtDlpProcessFromNative",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&j_proc_id)],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return Ok(false);
-        }
-        Ok(call_res.is_ok())
-    });
-
-    match outcome {
-        Ok(ok) => ok,
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            false
-        }
-    }
-}
-
-/// Calls `NativeRustBridge.setYtDlpVideoPinnedFromNative(videoId, pinned)` to synchronize Rust's
-/// ref-counted download-pinned YouTube video IDs into `YtDlpEngineBridge` so speculative browser
-/// probes never kill an active download's `yt-dlp` resolution process.
-///
-/// Exact JNI signature: `(Ljava/lang/String;Z)V`.
-pub fn set_ytdlp_video_pinned_from_native(video_id: &str, pinned: bool) {
-    let clean_vid = video_id.trim();
-    if clean_vid.is_empty() {
-        return;
-    }
-    let Some(vm) = JAVA_VM.get() else {
-        return;
-    };
-    let Some(bridge_ref) = BRIDGE_CLASS.get() else {
-        return;
-    };
-    let Ok(mut env) = vm.attach_current_thread() else {
-        return;
-    };
-
-    let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-        let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
-        let bridge_class = JClass::from(local_obj);
-        let j_vid = env.new_string(clean_vid)?;
-        let j_pinned: jboolean = if pinned { JNI_TRUE } else { JNI_FALSE };
-        let _ = env.call_static_method(
-            &bridge_class,
-            "setYtDlpVideoPinnedFromNative",
-            "(Ljava/lang/String;Z)V",
-            &[JValue::Object(&j_vid), JValue::Bool(j_pinned)],
-        );
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-        Ok(())
-    });
-
-    if outcome.is_err() && env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-}
-
-/// Monotonically increments the lock-free snapshot version counter whenever downloads,
-/// progress, settings, trackers, favorites, or AdBlock rules change.
-#[inline]
-pub fn bump_state_version() -> u64 {
-    STATE_VERSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
-}
-
-#[inline]
-pub fn current_state_version() -> u64 {
-    STATE_VERSION.load(Ordering::Relaxed)
-}
-
-fn read_jstring(env: &mut JNIEnv, input: &JString) -> Option<String> {
-    if input.is_null() {
-        return None;
-    }
-    env.get_string(input).ok().map(|s| s.into())
-}
-
-fn vec_to_jbyte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
-    match env.byte_array_from_slice(bytes) {
-        Ok(arr) => arr.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-fn str_to_jstring(env: &JNIEnv, text: &str) -> jstring {
-    match env.new_string(text) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
+pub use crate::jni_bridge::{
+    bump_state_version, cancel_ytdlp_download_from_native, current_state_version,
+    fetch_ytdlp_info_json_from_native, run_ytdlp_track_download_from_native,
+    set_ytdlp_video_pinned_from_native, DOWNLOADS_VERSION,
+};
+use crate::jni_bridge::{
+    attach_worker_thread_permanently, ensure_jvm_cached, read_jstring, str_to_jstring,
+    vec_to_jbyte_array,
+};
 
 fn resolve_enqueue_original_ext(
     explicit_ext: Option<&str>,
@@ -461,8 +195,7 @@ fn default_algo_none() -> ChecksumAlgorithm {
 // Unified Panic-Safe JNI Bridge for com.oneforall.oneforall.nativebridge.NativeRustBridge
 // ============================================================================
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeInit(
+pub(crate) extern "system" fn native_init_jni(
     mut env: JNIEnv,
     class: JClass,
     db_path: JString,
@@ -476,16 +209,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
                 .with_tag("OneForAllRust"),
         );
 
-        if JAVA_VM.get().is_none() {
-            if let Ok(vm) = env.get_java_vm() {
-                let _ = JAVA_VM.set(vm);
-            }
-        }
-        if BRIDGE_CLASS.get().is_none() && !class.is_null() {
-            if let Ok(gref) = env.new_global_ref(&class) {
-                let _ = BRIDGE_CLASS.set(gref);
-            }
-        }
+        ensure_jvm_cached(&env, &class);
 
         if ENGINE.get().is_some() {
             return 0;
@@ -513,6 +237,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(worker_threads)
             .max_blocking_threads(8)
+            .on_thread_start(attach_worker_thread_permanently)
             .enable_all()
             .thread_name("oneforall-rust")
             .build()
@@ -570,6 +295,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
             &cache_pb,
             &loaded_settings.adblock_disabled_domains,
         );
+        adblock.set_global_enabled(loaded_settings.adblock_global_enabled);
         adblock.spawn_background_bootstrap(
             runtime.handle(),
             Arc::clone(&network),
@@ -611,8 +337,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
 
 /// Zero-allocation version probe enabling Kotlin UI polling to skip JSON serialization
 /// and JNI byte-array copies completely whenever native engine state has not changed.
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetStateVersion(
+pub(crate) extern "system" fn native_get_state_version_jni(
     _env: JNIEnv,
     _class: JClass,
 ) -> jlong {
@@ -622,8 +347,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetSnapshotJson(
+pub(crate) extern "system" fn native_get_snapshot_json_jni(
     env: JNIEnv,
     _class: JClass,
 ) -> jbyteArray {
@@ -669,8 +393,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeEnqueueDownload(
+pub(crate) extern "system" fn native_enqueue_download_jni(
     mut env: JNIEnv,
     _class: JClass,
     request_json: JString,
@@ -768,7 +491,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let mut primary_headers = if is_googlevideo_url(url_trimmed) {
             sanitize_youtube_stream_headers(url_trimmed, &merged_headers)
         } else {
-            merged_headers.clone()
+            strip_poisoned_browser_headers(&merged_headers)
         };
 
         let source_video_id = payload
@@ -998,7 +721,10 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         //    Non-YouTube `.m3u8` playlists go directly to `hls_downloader.rs`; YouTube `m3u8_native`
         //    adaptive pairs delegate their HLS track to embedded `yt-dlp` staging and still mux with
         //    their paired audio track into `MuxingReady`.
-        let resolved_audio_url = if normalized_protocol == DownloadProtocol::Hls && !has_yt_context {
+        let resolved_audio_url = if (normalized_protocol == DownloadProtocol::Hls
+            || is_onion_url(url_trimmed))
+            && !has_yt_context
+        {
             None
         } else {
             payload
@@ -1744,8 +1470,13 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
         let known_etag = payload
             .etag
             .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| cached_probe.as_ref().and_then(|p| p.etag.clone()));
+            .filter(|s| is_strong_etag(s))
+            .or_else(|| {
+                cached_probe
+                    .as_ref()
+                    .and_then(|p| p.etag.clone())
+                    .filter(|s| is_strong_etag(s))
+            });
         let known_last_modified = payload
             .last_modified
             .clone()
@@ -1864,8 +1595,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativePauseResume(
+pub(crate) extern "system" fn native_pause_resume_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -1900,8 +1630,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeDeleteTasks(
+pub(crate) extern "system" fn native_delete_tasks_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_ids_json: JString,
@@ -1927,8 +1656,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateTaskUrl(
+pub(crate) extern "system" fn native_update_task_url_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -1964,8 +1692,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetTaskDetailsJson(
+pub(crate) extern "system" fn native_get_task_details_json_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -1989,8 +1716,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetOrbotEnabled(
+pub(crate) extern "system" fn native_set_orbot_enabled_jni(
     _env: JNIEnv,
     _class: JClass,
     enabled: jboolean,
@@ -2020,8 +1746,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeIsOrbotReachable(
+pub(crate) extern "system" fn native_is_orbot_reachable_jni(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
@@ -2039,8 +1764,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(JNI_FALSE)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeOnNetworkChanged(
+pub(crate) extern "system" fn native_on_network_changed_jni(
     _env: JNIEnv,
     _class: JClass,
     network_type: jint,
@@ -2061,8 +1785,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeOnNetworkAvailable(
+pub(crate) extern "system" fn native_on_network_available_jni(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
@@ -2082,8 +1805,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetDownloadsJson(
+pub(crate) extern "system" fn native_get_downloads_json_jni(
     env: JNIEnv,
     _class: JClass,
 ) -> jbyteArray {
@@ -2101,8 +1823,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeGetSettingsJson(
+pub(crate) extern "system" fn native_get_settings_json_jni(
     env: JNIEnv,
     _class: JClass,
 ) -> jbyteArray {
@@ -2142,14 +1863,15 @@ fn apply_settings_json_impl(mut env: JNIEnv, settings_json: JString) -> i32 {
     app.segment_engine
         .update_concurrency_limit(parsed.max_concurrent_downloads);
     app.adblock
+        .set_global_enabled(parsed.adblock_global_enabled);
+    app.adblock
         .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
     *app.settings.write() = parsed;
     bump_state_version();
     0
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveSettingsJson(
+pub(crate) extern "system" fn native_save_settings_json_jni(
     env: JNIEnv,
     _class: JClass,
     settings_json: JString,
@@ -2157,8 +1879,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     catch_unwind(AssertUnwindSafe(|| apply_settings_json_impl(env, settings_json))).unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateSettingsJson(
+pub(crate) extern "system" fn native_update_settings_json_jni(
     env: JNIEnv,
     _class: JClass,
     settings_json: JString,
@@ -2166,8 +1887,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     catch_unwind(AssertUnwindSafe(|| apply_settings_json_impl(env, settings_json))).unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAdblockShouldBlock(
+pub(crate) extern "system" fn native_adblock_should_block_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2198,8 +1918,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(JNI_FALSE)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAdblockCosmetic(
+pub(crate) extern "system" fn native_adblock_cosmetic_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2224,8 +1943,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetSiteAdblock(
+pub(crate) extern "system" fn native_set_site_adblock_jni(
     mut env: JNIEnv,
     _class: JClass,
     domain: JString,
@@ -2254,8 +1972,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRefreshAdblockFilters(
+pub(crate) extern "system" fn native_refresh_adblock_filters_jni(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
@@ -2279,8 +1996,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeFetchMediaFormats(
+pub(crate) extern "system" fn native_fetch_media_formats_jni(
     mut env: JNIEnv,
     _class: JClass,
     page_url: JString,
@@ -2338,8 +2054,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeIngestBrowserYouTubePlayerJson(
+pub(crate) extern "system" fn native_ingest_browser_yt_player_json_jni(
     mut env: JNIEnv,
     _class: JClass,
     video_id: JString,
@@ -2378,8 +2093,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCancelActiveMediaFetch(
+pub(crate) extern "system" fn native_cancel_active_media_fetch_jni(
     mut env: JNIEnv,
     _class: JClass,
     tab_id: JString,
@@ -2397,8 +2111,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeProbeDownloadUrl(
+pub(crate) extern "system" fn native_probe_download_url_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2434,8 +2147,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRenameTask(
+pub(crate) extern "system" fn native_rename_task_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2466,8 +2178,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeParseAndCacheYtDlpJson(
+pub(crate) extern "system" fn native_parse_and_cache_ytdlp_json_jni(
     mut env: JNIEnv,
     _class: JClass,
     source_url: JString,
@@ -2502,8 +2213,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeClassifyFileBadge(
+pub(crate) extern "system" fn native_classify_file_badge_jni(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -2538,8 +2248,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeUpdateExternalTaskProgress(
+pub(crate) extern "system" fn native_update_external_task_progress_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2567,8 +2276,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     }));
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCancelTask(
+pub(crate) extern "system" fn native_cancel_task_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2592,8 +2300,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRefreshTrackers(
+pub(crate) extern "system" fn native_refresh_trackers_jni(
     env: JNIEnv,
     _class: JClass,
 ) -> jbyteArray {
@@ -2626,8 +2333,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(std::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAddTrackerSub(
+pub(crate) extern "system" fn native_add_tracker_sub_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2650,8 +2356,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRemoveTrackerSub(
+pub(crate) extern "system" fn native_remove_tracker_sub_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2674,8 +2379,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeToggleTrackerSub(
+pub(crate) extern "system" fn native_toggle_tracker_sub_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2703,8 +2407,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSaveCustomTrackers(
+pub(crate) extern "system" fn native_save_custom_trackers_jni(
     mut env: JNIEnv,
     _class: JClass,
     trackers_text: JString,
@@ -2725,8 +2428,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeAddFavorite(
+pub(crate) extern "system" fn native_add_favorite_jni(
     mut env: JNIEnv,
     _class: JClass,
     title: JString,
@@ -2790,8 +2492,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeRemoveFavorite(
+pub(crate) extern "system" fn native_remove_favorite_jni(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -2818,8 +2519,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeSetExpectedChecksum(
+pub(crate) extern "system" fn native_set_expected_checksum_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2852,8 +2552,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(JNI_FALSE)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeTriggerChecksumVerifyAndRepair(
+pub(crate) extern "system" fn native_trigger_checksum_verify_and_repair_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2878,8 +2577,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(JNI_FALSE)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeCompleteMux(
+pub(crate) extern "system" fn native_complete_mux_jni(
     mut env: JNIEnv,
     _class: JClass,
     task_id: JString,
@@ -2913,8 +2611,7 @@ pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridg
     result.unwrap_or(-99)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_oneforall_oneforall_nativebridge_NativeRustBridge_nativeShutdown(
+pub(crate) extern "system" fn native_shutdown_jni(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {

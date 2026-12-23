@@ -30,7 +30,7 @@ class NativeBridgeTest {
         id = "custom_wv",
         name = "Dirty WebView",
         value =
-          "Mozilla/5.0 (Linux; Android 15; Pixel 9; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/134.0.6998.135 Mobile Safari/537.36",
+          "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/159.0.0.0 Mobile Safari/537.36",
       )
     val settings =
       AppSettingsDto(
@@ -41,7 +41,76 @@ class NativeBridgeTest {
       BrowserTabManager.resolveCleanChromeUserAgent("https://drive.proton.me/u/1", settings)
     assertFalse(resolved.contains("; wv)"))
     assertFalse(resolved.contains("Version/4.0"))
-    assertTrue(resolved.contains("Chrome/134.0.6998.135"))
+    assertTrue(resolved.contains("Chrome/159.0.0.0"))
+  }
+
+  @Test
+  fun december2026UserAgentPresetsResolveAndPreserveSafariVersion() {
+    val mobile =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "chrome_android"),
+      )
+    assertEquals(
+      "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+      mobile,
+    )
+
+    val desktop =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "chrome_desktop"),
+      )
+    assertEquals(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+      desktop,
+    )
+
+    val edge =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "edge"),
+      )
+    assertTrue(edge.contains("Chrome/159.0.0.0"))
+    assertTrue(edge.contains("EdgA/159.0.0.0"))
+
+    val ffMobile =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "firefox_android"),
+      )
+    assertTrue(ffMobile.contains("Firefox/162.0"))
+
+    val ffDesktop =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "firefox_desktop"),
+      )
+    assertTrue(ffDesktop.contains("Firefox/162.0"))
+
+    val safari =
+      BrowserTabManager.resolveCleanChromeUserAgent(
+        "https://example.com",
+        AppSettingsDto(activeHttpsUa = "safari"),
+      )
+    assertTrue(safari.contains("Version/27.3"))
+  }
+
+  @Test
+  fun legacyUserAgentMigratesWhileCustomUserAgentStaysUntouched() {
+    val custom =
+      CustomUserAgentDto(
+        id = "my_custom_1",
+        name = "Custom Browser",
+        value = "MyCustomClient/2.1 (Android)",
+      )
+    val migrated =
+      BrowserTabManager.normalizeLegacyUaSelection("Chrome Android " + 134, listOf(custom))
+    assertEquals("chrome_android", migrated)
+
+    val preserved =
+      BrowserTabManager.normalizeLegacyUaSelection("my_custom_1", listOf(custom))
+    assertEquals("my_custom_1", preserved)
   }
 
   @Test
@@ -224,5 +293,106 @@ class NativeBridgeTest {
       "CRC32 / CRC32C",
       com.oneforall.oneforall.ui.Formatters.hintChecksumFormatLabel("e3069283"),
     )
+  }
+
+  @Test
+  fun binarySnapshotReaderDecodesLittleEndianFrameAndMergesProgress() {
+    val reader = com.oneforall.oneforall.nativebridge.NativeSnapshotReader()
+    val buf = java.nio.ByteBuffer.allocateDirect(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+
+    fun writeStr(s: String) {
+      val bytes = s.toByteArray(Charsets.UTF_8)
+      buf.putShort(bytes.size.toShort())
+      buf.put(bytes)
+    }
+
+    // Header (20 bytes)
+    buf.putInt(com.oneforall.oneforall.nativebridge.NativeSnapshotReader.SNAPSHOT_MAGIC)
+    buf.putShort(com.oneforall.oneforall.nativebridge.NativeSnapshotReader.SNAPSHOT_FORMAT_VERSION.toShort())
+    buf.putShort(com.oneforall.oneforall.nativebridge.NativeSnapshotReader.FLAG_ENGINE_INITIALIZED.toShort())
+    buf.putLong(42L)
+    buf.putInt(1)
+
+    // Task record (46 fixed bytes + 5 u16-length UTF-8 strings)
+    buf.put(0.toByte()) // downloading
+    buf.put(2.toByte()) // youtube
+    buf.putShort(16.toShort()) // active conns
+    buf.putLong(50_000_000L) // downloaded
+    buf.putLong(100_000_000L) // total
+    buf.putLong(12_500_000L) // speed_bps
+    buf.putLong(4L) // eta_secs
+    buf.putLong(1_700_000_000_000L) // created_at_ms
+    buf.put(0.toByte()) // is_hidden_child
+    buf.put(0.toByte()) // is_muxing
+    writeStr("vid_123")
+    writeStr("4K Sample — 日本語.mkv")
+    writeStr("/storage/emulated/0/Download/One for all/4K Sample.mkv")
+    writeStr("https://www.youtube.com/watch?v=Mmw-PpWhKFg")
+    writeStr("")
+    buf.flip()
+
+    val frame = reader.decodeFromBuffer(buf)
+    assertTrue(frame != null)
+    assertTrue(frame!!.initialized)
+    assertFalse(frame.contendedRetry)
+    assertEquals(42L, frame.versionSeq)
+    assertEquals(1, frame.tasks.size)
+    val rec = frame.tasks.first()
+    assertEquals("vid_123", rec.id)
+    assertEquals("4K Sample — 日本語.mkv", rec.name)
+    assertEquals("downloading", rec.status)
+    assertEquals("youtube", rec.protocol)
+    assertEquals(16, rec.activeConnections)
+    assertEquals(50_000_000L, rec.downloadedBytes)
+    assertEquals(100_000_000L, rec.totalBytes)
+    assertEquals(12_500_000L, rec.speedBps)
+    assertEquals(4L, rec.etaSeconds)
+    assertEquals(1_700_000_000L, rec.createdAtEpoch)
+    assertEquals(null, rec.errorMessage)
+
+    // Verify merge preserves segment & checksum fields without JSON parsing
+    val existingSegment =
+      com.oneforall.oneforall.nativebridge.SegmentProgressDto(connectionIndex = 0, status = "active")
+    val existing =
+      EngineSnapshotDto(
+        initialized = true,
+        tasks =
+          listOf(
+            com.oneforall.oneforall.nativebridge.DownloadTaskDto(
+              id = "vid_123",
+              name = "4K Sample — 日本語.mkv",
+              url = rec.url,
+              finalPath = rec.finalPath,
+              protocol = "youtube",
+              status = "downloading",
+              totalBytes = 100_000_000L,
+              downloadedBytes = 10_000_000L,
+              segments = listOf(existingSegment),
+            )
+          ),
+      )
+    val merged = reader.tryMergeIntoSnapshot(existing, frame)
+    assertTrue(merged != null)
+    assertEquals(1, merged!!.activeDownloads)
+    assertEquals(12_500_000L, merged.totalSpeedBps)
+    assertEquals(50_000_000L, merged.tasks.first().downloadedBytes)
+    assertEquals(1, merged.tasks.first().segments.size)
+
+    // Structural change (status flip) returns null to trigger a single full snapshot sync
+    val completedFrame = frame.copy(tasks = listOf(rec.copy(status = "completed")))
+    assertEquals(null, reader.tryMergeIntoSnapshot(merged, completedFrame))
+  }
+
+  @Test
+  fun binarySnapshotReaderRejectsInvalidMagic() {
+    val reader = com.oneforall.oneforall.nativebridge.NativeSnapshotReader()
+    val buf = java.nio.ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    buf.putInt(0xDEADBEEF.toInt())
+    buf.putShort(1.toShort())
+    buf.putShort(1.toShort())
+    buf.putLong(1L)
+    buf.putInt(0)
+    buf.flip()
+    assertEquals(null, reader.decodeFromBuffer(buf))
   }
 }
