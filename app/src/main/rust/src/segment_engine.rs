@@ -2100,7 +2100,13 @@ impl SegmentEngine {
             }
         };
 
-        let enforced_name = enforce_preserved_extension(requested_name, &original_ext);
+        let sanitized_request = sanitize_filename(requested_name);
+        let safe_request = if sanitized_request.is_empty() {
+            requested_name
+        } else {
+            &sanitized_request
+        };
+        let enforced_name = enforce_preserved_extension(safe_request, &original_ext);
         if enforced_name == task.name {
             return Ok(enforced_name);
         }
@@ -7099,6 +7105,7 @@ fn derive_filename_from_url(url: &Url) -> String {
     format!("download_{}.bin", now_epoch_secs())
 }
 
+/// Delegates to the authoritative clean 140-char word-boundary sanitizer in `models.rs`.
 fn sanitize_filename(raw: &str) -> String {
     sanitize_download_filename(raw, DEFAULT_MAX_FILENAME_STEM_CHARS)
 }

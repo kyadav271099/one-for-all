@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -62,6 +63,7 @@ fun BrowserScreen(
   onRequestNotificationPermission: () -> Unit,
   onClose: () -> Unit,
   onOpenDownloads: () -> Unit = onClose,
+  isVisible: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -101,13 +103,20 @@ fun BrowserScreen(
     defaultConnections = snapshot.settings.defaultConnections,
     settings = snapshot.settings,
     initialized = tabsState.initialized,
+    isVisible = isVisible,
     onRequestNotificationPermission = onRequestNotificationPermission,
   )
 
-  // Toggle WebView visibility & pause cleanly when switching between Home and a live webpage.
-  LaunchedEffect(tabsState.initialized, currentTabId, isHomePage) {
+  // Toggle WebView visibility & pause cleanly when switching between Browser, Downloads, and Home
+  // while keeping AndroidView mounted to prevent `SharedImageManager::ProduceSkia` mailbox errors.
+  LaunchedEffect(tabsState.initialized, isVisible, currentTabId, isHomePage) {
     if (!tabsState.initialized) return@LaunchedEffect
-    if (isHomePage) {
+    if (!isVisible) {
+      showTabSwitcher = false
+      showMediaSheet = false
+      tabManager.pauseAll()
+      tabManager.flushCookiesAsync()
+    } else if (isHomePage) {
       tabManager.pauseActiveForHome()
     } else {
       tabManager.resumeActive()
@@ -165,17 +174,21 @@ fun BrowserScreen(
   }
 
   val exitBrowser: () -> Unit = {
+    showTabSwitcher = false
+    showMediaSheet = false
     tabManager.pauseAll()
     tabManager.flushCookiesAsync()
     onClose()
   }
   val navigateToDownloads: () -> Unit = {
+    showTabSwitcher = false
+    showMediaSheet = false
     tabManager.pauseAll()
     tabManager.flushCookiesAsync()
     onOpenDownloads()
   }
 
-  BackHandler {
+  BackHandler(enabled = isVisible) {
     if (!tabManager.goBackActive()) {
       exitBrowser()
     }
@@ -198,6 +211,7 @@ fun BrowserScreen(
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
       BrowserWebViewStage(
         activeWebView = activeWebView,
+        isScreenVisible = isVisible,
         isHomePage = isHomePage,
         isRefreshing = isPullRefreshing,
         favorites = snapshot.settings.favorites,
@@ -266,7 +280,7 @@ fun BrowserScreen(
     )
   }
 
-  if (showTabSwitcher) {
+  if (isVisible && showTabSwitcher) {
     BrowserTabSwitcherSheet(
       tabs = tabsState.tabs,
       activeTabId = tabsState.activeTabId,
@@ -277,7 +291,7 @@ fun BrowserScreen(
     )
   }
 
-  if (showMediaSheet) {
+  if (isVisible && showMediaSheet) {
     BrowserMediaSheetHost(
       viewModel = viewModel,
       currentTabId = currentTabId,
@@ -303,9 +317,11 @@ private fun BrowserFileChooserAndLifecycleEffect(
   defaultConnections: Int,
   settings: AppSettingsDto,
   initialized: Boolean,
+  isVisible: Boolean,
   onRequestNotificationPermission: () -> Unit,
 ) {
   val context = LocalContext.current
+  val currentIsVisible by rememberUpdatedState(isVisible)
   var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
   val fileChooserLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -382,7 +398,11 @@ private fun BrowserFileChooserAndLifecycleEffect(
       when (event) {
         Lifecycle.Event.ON_PAUSE -> tabManager.pauseForBackground()
         Lifecycle.Event.ON_STOP -> tabManager.flushCookiesAsync()
-        Lifecycle.Event.ON_RESUME -> tabManager.resumeActive()
+        Lifecycle.Event.ON_RESUME -> {
+          if (currentIsVisible) {
+            tabManager.resumeActive()
+          }
+        }
         else -> Unit
       }
     }
@@ -509,6 +529,7 @@ private fun BrowserTopBarHost(
 @Composable
 private fun BrowserWebViewStage(
   activeWebView: OneForAllWebView?,
+  isScreenVisible: Boolean,
   isHomePage: Boolean,
   isRefreshing: Boolean,
   favorites: List<com.oneforall.oneforall.nativebridge.BrowserFavoriteDto>,
@@ -522,11 +543,11 @@ private fun BrowserWebViewStage(
   onRemoveFavorite: (String) -> Unit,
 ) {
   Box(modifier = Modifier.fillMaxSize()) {
-    // Keep BrowserWebViewHost mounted stably across Home <-> Webpage transitions so Chromium
-    // never drops a GPU mailbox mid-frame (`SharedImageManager::ProduceSkia`).
+    // Keep BrowserWebViewHost mounted stably across Home <-> Webpage and Browser <-> Downloads
+    // transitions so Chromium never drops a GPU mailbox mid-frame (`SharedImageManager::ProduceSkia`).
     BrowserWebViewHost(
       activeWebView = activeWebView,
-      isVisible = !isHomePage,
+      isVisible = isScreenVisible && !isHomePage,
       isRefreshing = isRefreshing,
       onRefresh = onRefresh,
       modifier = Modifier.fillMaxSize(),

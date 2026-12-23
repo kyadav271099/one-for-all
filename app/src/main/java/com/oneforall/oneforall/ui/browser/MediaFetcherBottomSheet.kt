@@ -63,8 +63,7 @@ import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.ui.Formatters
 import java.util.Locale
 
-private val INVALID_FILENAME_CHARS = Regex("""[^A-Za-z0-9._\- ()]""")
-private val MULTI_UNDERSCORE_REGEX = Regex("""_+""")
+private val CONTROL_AND_WHITESPACE_REGEX = Regex("""[\u0000-\u001F\u007F\s]+""")
 
 private enum class MediaFilterTab(val label: String) {
   ALL("All"),
@@ -98,20 +97,23 @@ data class MediaFetcherSheetActions(
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
   Formatters.resolveFormatDotExtension(format)
 
+/**
+ * Builds the default editable media base name without duplicating Rust's OS-safe character
+ * sanitization or 140-char smart truncation.
+ */
 fun buildDefaultMediaBaseName(title: String, format: MediaStreamFormatDto?): String {
-  val safeBase =
+  val cleanBase =
     title
-      .replace(INVALID_FILENAME_CHARS, "_")
-      .replace(MULTI_UNDERSCORE_REGEX, "_")
+      .replace(CONTROL_AND_WHITESPACE_REGEX, " ")
       .trim()
-      .trim('.', '_')
-      .take(80)
+      .trim('.')
+      .trim()
       .ifBlank { "media" }
   val qualityTag = Formatters.buildQualityFilenameTag(format)
-  return if (qualityTag.isNotEmpty() && !safeBase.endsWith("_$qualityTag", ignoreCase = true)) {
-    "${safeBase}_$qualityTag"
+  return if (qualityTag.isNotEmpty() && !cleanBase.endsWith("_$qualityTag", ignoreCase = true)) {
+    "${cleanBase}_$qualityTag"
   } else {
-    safeBase
+    cleanBase
   }
 }
 

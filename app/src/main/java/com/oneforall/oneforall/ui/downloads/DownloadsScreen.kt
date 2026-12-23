@@ -88,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -474,53 +475,48 @@ fun DownloadsScreen(
               },
             ) { task ->
               val isSelected = task.id in selectedIds
-              val onCardClick =
-                remember(task.id, selectionMode, isSelected, onOpenTaskDetails) {
-                  {
-                    if (selectionMode) {
-                      val updated =
-                        if (isSelected) selectedIds - task.id else selectedIds + task.id
-                      selectedIds = updated
-                      if (updated.isEmpty()) selectionMode = false
-                    } else {
-                      onOpenTaskDetails(task.id)
-                    }
-                  }
+              val cardActions =
+                remember(
+                  task,
+                  selectionMode,
+                  isSelected,
+                  pageTab,
+                  onOpenTaskDetails,
+                  onPauseResumeTask,
+                ) {
+                  DownloadTaskCardActions(
+                    onClick = {
+                      if (selectionMode) {
+                        val updated =
+                          if (isSelected) selectedIds - task.id else selectedIds + task.id
+                        selectedIds = updated
+                        if (updated.isEmpty()) selectionMode = false
+                      } else {
+                        onOpenTaskDetails(task.id)
+                      }
+                    },
+                    onSelectAll = {
+                      selectionMode = true
+                      val activeList = currentTabTasks
+                      selectedIds = activeList.mapTo(LinkedHashSet(activeList.size)) { it.id }
+                    },
+                    onSelectSingle = {
+                      selectionMode = true
+                      selectedIds = selectedIds + task.id
+                    },
+                    onRename = { pendingRenameTask = task },
+                    onDelete = { pendingDeleteIds = listOf(task.id) },
+                    onUpdateUrl = { pendingUpdateUrlTask = task },
+                    onDetails = { onOpenTaskDetails(task.id) },
+                    onPauseResume = { onPauseResumeTask(task.id) },
+                  )
                 }
-              val onSelectAll =
-                remember(pageTab) {
-                  {
-                    selectionMode = true
-                    val activeList = currentTabTasks
-                    selectedIds = activeList.mapTo(LinkedHashSet(activeList.size)) { it.id }
-                  }
-                }
-              val onSelectSingle =
-                remember(task.id) {
-                  {
-                    selectionMode = true
-                    selectedIds = selectedIds + task.id
-                  }
-                }
-              val onDelete = remember(task.id) { { pendingDeleteIds = listOf(task.id) } }
-              val onRename = remember(task) { { pendingRenameTask = task } }
-              val onUpdateUrl = remember(task) { { pendingUpdateUrlTask = task } }
-              val onDetails = remember(task.id, onOpenTaskDetails) { { onOpenTaskDetails(task.id) } }
-              val onPauseResume =
-                remember(task.id, onPauseResumeTask) { { onPauseResumeTask(task.id) } }
 
               DownloadTaskCard(
                 task = task,
                 selectionMode = selectionMode,
                 isSelected = isSelected,
-                onClick = onCardClick,
-                onSelectAll = onSelectAll,
-                onSelectSingle = onSelectSingle,
-                onRename = onRename,
-                onDelete = onDelete,
-                onUpdateUrl = onUpdateUrl,
-                onDetails = onDetails,
-                onPauseResume = onPauseResume,
+                actions = cardActions,
                 modifier = Modifier.animateItem(),
               )
             }
@@ -570,35 +566,90 @@ fun DownloadsScreen(
   }
 }
 
-@OptIn(
-  ExperimentalFoundationApi::class,
-  ExperimentalMaterial3ExpressiveApi::class,
-  ExperimentalLayoutApi::class,
+@Immutable
+private data class DownloadTaskCardActions(
+  val onClick: () -> Unit,
+  val onSelectAll: () -> Unit,
+  val onSelectSingle: () -> Unit,
+  val onRename: () -> Unit,
+  val onDelete: () -> Unit,
+  val onUpdateUrl: () -> Unit,
+  val onDetails: () -> Unit,
+  val onPauseResume: () -> Unit,
 )
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DownloadTaskCard(
   task: DownloadTaskDto,
   selectionMode: Boolean,
   isSelected: Boolean,
-  onClick: () -> Unit,
-  onSelectAll: () -> Unit,
-  onSelectSingle: () -> Unit,
-  onRename: () -> Unit,
-  onDelete: () -> Unit,
-  onUpdateUrl: () -> Unit,
-  onDetails: () -> Unit,
-  onPauseResume: () -> Unit,
+  actions: DownloadTaskCardActions,
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
   var showContextMenu by remember { mutableStateOf(false) }
 
+  val cardContainerColor =
+    if (isSelected) {
+      MaterialTheme.colorScheme.secondaryContainer
+    } else {
+      MaterialTheme.colorScheme.surfaceContainerLow
+    }
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = cardContainerColor),
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .testTag("download_task_card_${task.id}")
+        .combinedClickable(
+          onClick = actions.onClick,
+          onLongClick = { showContextMenu = true },
+        ),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding)) {
+      DownloadCardHeader(
+        task = task,
+        selectionMode = selectionMode,
+        isSelected = isSelected,
+        showContextMenu = showContextMenu,
+        onShowContextMenuChange = { showContextMenu = it },
+        actions = actions,
+      )
+
+      Spacer(modifier = Modifier.height(8.dp))
+
+      DownloadCardProgressSection(task = task)
+
+      if (task.isFailed) {
+        Spacer(modifier = Modifier.height(8.dp))
+        DownloadCardErrorBanner(
+          taskId = task.id,
+          errorMessage = task.errorMessage,
+          onRetry = actions.onPauseResume,
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadCardHeader(
+  task: DownloadTaskDto,
+  selectionMode: Boolean,
+  isSelected: Boolean,
+  showContextMenu: Boolean,
+  onShowContextMenuChange: (Boolean) -> Unit,
+  actions: DownloadTaskCardActions,
+) {
   val protocolLabel = remember(task.protocol) { Formatters.formatProtocolLabel(task.protocol) }
   val statusLabel =
     remember(task.status, task.isMuxing) {
       if (task.isMuxing) "Merging" else Formatters.formatStatusLabel(task.status)
     }
-  val mergingLabel = stringResource(R.string.status_merging_tracks)
   val activeSegmentCount =
     remember(task.isActive, task.isMuxing, task.segments) {
       if (task.isActive && !task.isMuxing && task.segments.isNotEmpty()) {
@@ -607,6 +658,212 @@ private fun DownloadTaskCard(
         -1
       }
     }
+
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    if (selectionMode) {
+      Icon(
+        imageVector = if (isSelected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(22.dp),
+      )
+      Spacer(modifier = Modifier.width(8.dp))
+    }
+
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = task.name.ifBlank { task.url },
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Spacer(modifier = Modifier.height(4.dp))
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Surface(
+          shape = MaterialTheme.shapes.extraSmall,
+          color = MaterialTheme.colorScheme.primaryContainer,
+        ) {
+          Text(
+            text = protocolLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+          )
+        }
+        Text(
+          text = statusLabel,
+          style = MaterialTheme.typography.labelMedium,
+          color =
+            when {
+              task.isFailed -> MaterialTheme.colorScheme.error
+              task.isCompleted -> MaterialTheme.colorScheme.tertiary
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        if (activeSegmentCount >= 0) {
+          Text(
+            text = "• $activeSegmentCount/${task.maxConnections} conn",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        PostChecksumStatusPill(task = task)
+      }
+    }
+
+    DownloadCardActionRow(
+      task = task,
+      showContextMenu = showContextMenu,
+      onShowContextMenuChange = onShowContextMenuChange,
+      actions = actions,
+    )
+  }
+}
+
+@Composable
+private fun DownloadCardActionRow(
+  task: DownloadTaskDto,
+  showContextMenu: Boolean,
+  onShowContextMenuChange: (Boolean) -> Unit,
+  actions: DownloadTaskCardActions,
+) {
+  // Combined Pause / Resume icon button on active/paused items (failed cards show Retry in error banner)
+  if (!task.isCompleted && !task.isFailed) {
+    IconButton(
+      onClick = actions.onPauseResume,
+      modifier = Modifier.testTag("task_pause_resume_${task.id}"),
+    ) {
+      Icon(
+        imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+        contentDescription =
+          stringResource(if (task.isActive) R.string.action_pause else R.string.action_resume),
+        tint = MaterialTheme.colorScheme.primary,
+      )
+    }
+  }
+
+  // Context menu anchor (also opened by long-pressing anywhere on the card)
+  Box {
+    IconButton(
+      onClick = { onShowContextMenuChange(true) },
+      modifier = Modifier.testTag("task_menu_${task.id}"),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.MoreVert,
+        contentDescription = stringResource(R.string.action_more_options),
+      )
+    }
+
+    DropdownMenu(
+      expanded = showContextMenu,
+      onDismissRequest = { onShowContextMenuChange(false) },
+      modifier = Modifier.testTag("task_context_menu_${task.id}"),
+    ) {
+      DropdownMenuItem(
+        text = { Text(stringResource(R.string.action_select_all)) },
+        leadingIcon = { Icon(Icons.Filled.SelectAll, contentDescription = null) },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onSelectAll()
+        },
+        modifier = Modifier.testTag("ctx_select_all"),
+      )
+      DropdownMenuItem(
+        text = { Text(stringResource(R.string.action_select)) },
+        leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onSelectSingle()
+        },
+        modifier = Modifier.testTag("ctx_select"),
+      )
+      if (!task.isCompleted) {
+        DropdownMenuItem(
+          text = {
+            Text(
+              stringResource(if (task.isActive) R.string.action_pause else R.string.action_resume)
+            )
+          },
+          leadingIcon = {
+            Icon(
+              imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              contentDescription = null,
+            )
+          },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onPauseResume()
+          },
+          modifier = Modifier.testTag("ctx_pause_resume"),
+        )
+      }
+      DropdownMenuItem(
+        text = { Text(stringResource(R.string.action_rename)) },
+        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onRename()
+        },
+        modifier = Modifier.testTag("ctx_rename"),
+      )
+      DropdownMenuItem(
+        text = { Text(stringResource(R.string.action_update_url)) },
+        leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onUpdateUrl()
+        },
+        modifier = Modifier.testTag("ctx_update_url"),
+      )
+      DropdownMenuItem(
+        text = { Text(stringResource(R.string.action_details)) },
+        leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onDetails()
+        },
+        modifier = Modifier.testTag("ctx_details"),
+      )
+      HorizontalDivider()
+      DropdownMenuItem(
+        text = {
+          Text(
+            text = stringResource(R.string.action_delete),
+            color = MaterialTheme.colorScheme.error,
+          )
+        },
+        leadingIcon = {
+          Icon(
+            imageVector = Icons.Filled.Delete,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+          )
+        },
+        onClick = {
+          onShowContextMenuChange(false)
+          actions.onDelete()
+        },
+        modifier = Modifier.testTag("ctx_delete"),
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun DownloadCardProgressSection(task: DownloadTaskDto) {
+  val statusLabel =
+    remember(task.status, task.isMuxing) {
+      if (task.isMuxing) "Merging" else Formatters.formatStatusLabel(task.status)
+    }
+  val mergingLabel = stringResource(R.string.status_merging_tracks)
   val sizeText =
     remember(task.downloadedBytes, task.totalBytes) {
       if (task.totalBytes > 0L) {
@@ -624,7 +881,7 @@ private fun DownloadTaskCard(
       task.downloadedBytes,
       task.totalBytes,
       task.durationSecs,
-      task.errorMessage,
+      statusLabel,
       mergingLabel,
     ) {
       when {
@@ -655,329 +912,116 @@ private fun DownloadTaskCard(
       }
     }
 
-  val cardContainerColor =
-    if (isSelected) {
-      MaterialTheme.colorScheme.secondaryContainer
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = if (task.isCompleted) 1f else task.progressFraction.coerceIn(0f, 1f),
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "download_task_progress_${task.id}",
+    )
+
+  if (task.isMuxing) {
+    LinearWavyProgressIndicator(
+      modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
+    )
+  } else if (task.isActive) {
+    if (task.totalBytes > 0L) {
+      LinearWavyProgressIndicator(
+        progress = { animatedProgress },
+        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
+      )
     } else {
-      MaterialTheme.colorScheme.surfaceContainerLow
+      LinearWavyProgressIndicator(
+        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
+      )
     }
+  } else {
+    LinearProgressIndicator(
+      progress = { animatedProgress },
+      modifier = Modifier.fillMaxWidth(),
+      color =
+        when {
+          task.isFailed -> MaterialTheme.colorScheme.error
+          task.isCompleted -> MaterialTheme.colorScheme.tertiary
+          else -> MaterialTheme.colorScheme.outline
+        },
+    )
+  }
 
-  Card(
-    shape = MaterialTheme.shapes.medium,
-    colors = CardDefaults.cardColors(containerColor = cardContainerColor),
-    modifier =
-      modifier
-        .fillMaxWidth()
-        .testTag("download_task_card_${task.id}")
-        .combinedClickable(
-          onClick = onClick,
-          onLongClick = { showContextMenu = true },
-        ),
+  Spacer(modifier = Modifier.height(6.dp))
+
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    Column(modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        if (selectionMode) {
-          Icon(
-            imageVector =
-              if (isSelected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(22.dp),
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-        }
+    Text(
+      text = sizeText,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = task.name.ifBlank { task.url },
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-          Spacer(modifier = Modifier.height(4.dp))
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-              Text(
-                text = protocolLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-              )
-            }
-            Text(
-              text = statusLabel,
-              style = MaterialTheme.typography.labelMedium,
-              color =
-                when {
-                  task.isFailed -> MaterialTheme.colorScheme.error
-                  task.isCompleted -> MaterialTheme.colorScheme.tertiary
-                  else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-            if (activeSegmentCount >= 0) {
-              Text(
-                text = "• $activeSegmentCount/${task.maxConnections} conn",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            PostChecksumStatusPill(task = task)
-          }
-        }
-
-        // Combined Pause / Resume icon button on active/paused items (failed cards show Retry in error banner)
-        if (!task.isCompleted && !task.isFailed) {
-          IconButton(
-            onClick = onPauseResume,
-            modifier = Modifier.testTag("task_pause_resume_${task.id}"),
-          ) {
-            Icon(
-              imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-              contentDescription =
-                stringResource(
-                  if (task.isActive) R.string.action_pause else R.string.action_resume
-                ),
-              tint = MaterialTheme.colorScheme.primary,
-            )
-          }
-        }
-
-        // Context menu anchor (also opened by long-pressing anywhere on the card)
-        Box {
-          IconButton(
-            onClick = { showContextMenu = true },
-            modifier = Modifier.testTag("task_menu_${task.id}"),
-          ) {
-            Icon(
-              imageVector = Icons.Filled.MoreVert,
-              contentDescription = stringResource(R.string.action_more_options),
-            )
-          }
-
-          DropdownMenu(
-            expanded = showContextMenu,
-            onDismissRequest = { showContextMenu = false },
-            modifier = Modifier.testTag("task_context_menu_${task.id}"),
-          ) {
-            // 1. Select All
-            DropdownMenuItem(
-              text = { Text(stringResource(R.string.action_select_all)) },
-              leadingIcon = { Icon(Icons.Filled.SelectAll, contentDescription = null) },
-              onClick = {
-                showContextMenu = false
-                onSelectAll()
-              },
-              modifier = Modifier.testTag("ctx_select_all"),
-            )
-            // 2. Select
-            DropdownMenuItem(
-              text = { Text(stringResource(R.string.action_select)) },
-              leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
-              onClick = {
-                showContextMenu = false
-                onSelectSingle()
-              },
-              modifier = Modifier.testTag("ctx_select"),
-            )
-            // 3. Combined Pause / Resume
-            if (!task.isCompleted) {
-              DropdownMenuItem(
-                text = {
-                  Text(
-                    stringResource(
-                      if (task.isActive) R.string.action_pause else R.string.action_resume
-                    )
-                  )
-                },
-                leadingIcon = {
-                  Icon(
-                    imageVector =
-                      if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = null,
-                  )
-                },
-                onClick = {
-                  showContextMenu = false
-                  onPauseResume()
-                },
-                modifier = Modifier.testTag("ctx_pause_resume"),
-              )
-            }
-            // 4. Rename (extension locked)
-            DropdownMenuItem(
-              text = { Text(stringResource(R.string.action_rename)) },
-              leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-              onClick = {
-                showContextMenu = false
-                onRename()
-              },
-              modifier = Modifier.testTag("ctx_rename"),
-            )
-            // 5. Update URL
-            DropdownMenuItem(
-              text = { Text(stringResource(R.string.action_update_url)) },
-              leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
-              onClick = {
-                showContextMenu = false
-                onUpdateUrl()
-              },
-              modifier = Modifier.testTag("ctx_update_url"),
-            )
-            // 6. Details
-            DropdownMenuItem(
-              text = { Text(stringResource(R.string.action_details)) },
-              leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
-              onClick = {
-                showContextMenu = false
-                onDetails()
-              },
-              modifier = Modifier.testTag("ctx_details"),
-            )
-            HorizontalDivider()
-            // 7. Delete
-            DropdownMenuItem(
-              text = {
-                Text(
-                  text = stringResource(R.string.action_delete),
-                  color = MaterialTheme.colorScheme.error,
-                )
-              },
-              leadingIcon = {
-                Icon(
-                  imageVector = Icons.Filled.Delete,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.error,
-                )
-              },
-              onClick = {
-                showContextMenu = false
-                onDelete()
-              },
-              modifier = Modifier.testTag("ctx_delete"),
-            )
-          }
-        }
-      }
-
-      Spacer(modifier = Modifier.height(8.dp))
-
-      // Material 3 Expressive wavy indicator with 120 FPS spring interpolation for active downloads
-      val animatedProgress by
-        animateFloatAsState(
-          targetValue = if (task.isCompleted) 1f else task.progressFraction.coerceIn(0f, 1f),
-          animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-          label = "download_task_progress_${task.id}",
-        )
-      if (task.isMuxing) {
-        LinearWavyProgressIndicator(
-          modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-        )
-      } else if (task.isActive) {
-        if (task.totalBytes > 0L) {
-          LinearWavyProgressIndicator(
-            progress = { animatedProgress },
-            modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-          )
+    Text(
+      text = rightLabel,
+      style = MaterialTheme.typography.labelMedium,
+      color =
+        if (task.isFailed) {
+          MaterialTheme.colorScheme.error
         } else {
-          LinearWavyProgressIndicator(
-            modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-          )
-        }
-      } else {
-        LinearProgressIndicator(
-          progress = { animatedProgress },
-          modifier = Modifier.fillMaxWidth(),
-          color =
-            when {
-              task.isFailed -> MaterialTheme.colorScheme.error
-              task.isCompleted -> MaterialTheme.colorScheme.tertiary
-              else -> MaterialTheme.colorScheme.outline
-            },
-        )
-      }
+          MaterialTheme.colorScheme.primary
+        },
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
 
-      Spacer(modifier = Modifier.height(6.dp))
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+@Composable
+private fun DownloadCardErrorBanner(
+  taskId: String,
+  errorMessage: String?,
+  onRetry: () -> Unit,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.small,
+    color = MaterialTheme.colorScheme.errorContainer,
+    modifier = Modifier.fillMaxWidth().testTag("task_error_banner_$taskId"),
+  ) {
+    Row(
+      modifier =
+        Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Filled.ErrorOutline,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onErrorContainer,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text =
+          errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+            ?: stringResource(R.string.error_download_failed_generic),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onErrorContainer,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f),
+      )
+      TextButton(
+        onClick = onRetry,
+        colors =
+          ButtonDefaults.textButtonColors(
+            contentColor = MaterialTheme.colorScheme.onErrorContainer
+          ),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("task_retry_button_$taskId"),
       ) {
         Text(
-          text = sizeText,
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Text(
-          text = rightLabel,
-          style = MaterialTheme.typography.labelMedium,
-          color =
-            if (task.isFailed) {
-              MaterialTheme.colorScheme.error
-            } else {
-              MaterialTheme.colorScheme.primary
-            },
+          text = stringResource(R.string.action_retry),
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
           maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
         )
-      }
-
-      if (task.isFailed) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.errorContainer,
-          modifier = Modifier.fillMaxWidth().testTag("task_error_banner_${task.id}"),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Filled.ErrorOutline,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.size(18.dp),
-            )
-            Text(
-              text =
-                task.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
-                  ?: stringResource(R.string.error_download_failed_generic),
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer,
-              maxLines = 2,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.weight(1f),
-            )
-            TextButton(
-              onClick = onPauseResume,
-              colors =
-                ButtonDefaults.textButtonColors(
-                  contentColor = MaterialTheme.colorScheme.onErrorContainer
-                ),
-              modifier = Modifier.heightIn(min = 48.dp).testTag("task_retry_button_${task.id}"),
-            ) {
-              Text(
-                text = stringResource(R.string.action_retry),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-              )
-            }
-          }
-        }
       }
     }
   }

@@ -2,8 +2,10 @@ package com.oneforall.oneforall
 
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import com.oneforall.oneforall.ui.browser.buildDefaultMediaBaseName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -113,5 +115,42 @@ class BrowserSnifferTest {
     )
     assertFalse(OneForAllViewModel.shouldRestartFromZeroOnRetry("Connection reset by peer"))
     assertFalse(OneForAllViewModel.shouldRestartFromZeroOnRetry(null))
+  }
+
+  @Test
+  fun blockedCorsHeadersEchoConcreteOriginCaseInsensitively() {
+    val origin =
+      BrowserTabManager.findRequestHeaderIgnoreCase(
+        mapOf("origin" to "https://www.youtube.com"),
+        "Origin",
+      )
+    assertEquals("https://www.youtube.com", origin)
+
+    val headers = BrowserTabManager.buildBlockedCorsHeaders(origin)
+    assertEquals("https://www.youtube.com", headers["Access-Control-Allow-Origin"])
+    assertEquals("true", headers["Access-Control-Allow-Credentials"])
+    assertEquals("GET, POST, OPTIONS, HEAD", headers["Access-Control-Allow-Methods"])
+    assertEquals("*", headers["Access-Control-Allow-Headers"])
+    assertEquals("no-store", headers["Cache-Control"])
+  }
+
+  @Test
+  fun blockedCorsHeadersFallbackToWildcardWithoutCredentials() {
+    for (missing in listOf(null, "", "   ", "null", "NULL")) {
+      val headers = BrowserTabManager.buildBlockedCorsHeaders(missing)
+      assertEquals("*", headers["Access-Control-Allow-Origin"])
+      assertNull(headers["Access-Control-Allow-Credentials"])
+      assertEquals("GET, POST, OPTIONS, HEAD", headers["Access-Control-Allow-Methods"])
+      assertEquals("*", headers["Access-Control-Allow-Headers"])
+      assertEquals("no-store", headers["Cache-Control"])
+    }
+  }
+
+  @Test
+  fun buildDefaultMediaBaseNamePreservesPunctuationAndLongTitles() {
+    val title =
+      "K/DA - POP/STARS (ft. Madison Beer, (G)I-DLE, Jaira Burns) | Official Music Video: Don't Stop the Beat [Extended Remastered Version 2026]"
+    assertTrue(title.length > 100)
+    assertEquals(title, buildDefaultMediaBaseName("  $title.\n", null))
   }
 }

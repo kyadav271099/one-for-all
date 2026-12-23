@@ -57,12 +57,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.ui.browser.BrowserScreen
@@ -116,82 +118,73 @@ fun AppScaffold(
   var selectedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
   var selectedSettingsCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
   var isBrowserOpen by rememberSaveable { mutableStateOf(false) }
+  var browserMounted by rememberSaveable { mutableStateOf(false) }
   var showAddDownloadDialog by rememberSaveable { mutableStateOf(false) }
 
-  // 1. On-demand lazy Browser overlay (completely uninitialized until user taps Browser icon)
-  if (isBrowserOpen) {
-    if (browserContent != null) {
-      browserContent { isBrowserOpen = false }
-    } else {
-      BrowserScreen(
-        viewModel = viewModel,
-        onRequestNotificationPermission = onRequestNotificationPermission,
-        onClose = { isBrowserOpen = false },
-        onOpenDownloads = {
-          activeRoot = RootDestination.DOWNLOADS
-          isBrowserOpen = false
-        },
-      )
+  LaunchedEffect(isBrowserOpen) {
+    if (isBrowserOpen && !browserMounted) {
+      browserMounted = true
     }
-    return
   }
 
-  // 2. Full-screen Task Details / Files / Statistics sub-screen
+  val shouldMountBrowser = browserMounted || isBrowserOpen
+  val useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact
   val inspectedTask =
     selectedTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
-  if (selectedTaskId != null && inspectedTask != null) {
-    TaskDetailsScreen(
-      task = inspectedTask,
-      snapshot = snapshot,
-      onBack = { selectedTaskId = null },
-      onPauseResume = viewModel::pauseOrResume,
-      onSetExpectedChecksum = viewModel::setExpectedChecksum,
-      onTriggerVerifyAndRepair = viewModel::triggerChecksumVerifyAndRepair,
-    )
-    return
-  } else if (selectedTaskId != null && inspectedTask == null) {
+  val openCategory = selectedSettingsCategory
+
+  if (!isBrowserOpen && selectedTaskId != null && inspectedTask == null) {
     selectedTaskId = null
   }
 
-  // 3. Dedicated Settings Sub-Screen
-  val openCategory = selectedSettingsCategory
-  if (openCategory != null) {
-    SettingsSubScreenHost(
-      category = openCategory,
-      snapshot = snapshot,
-      isRefreshingTrackers = isRefreshingTrackers,
-      isRefreshingFilters = isRefreshingFilters,
-      onBack = { selectedSettingsCategory = null },
-      onSaveSettings = viewModel::saveSettings,
-      onRefreshTrackers = viewModel::refreshTrackers,
-      onAddTrackerSub = viewModel::addTrackerSub,
-      onRemoveTrackerSub = viewModel::removeTrackerSub,
-      onToggleTrackerSub = viewModel::toggleTrackerSub,
-      onSaveCustomTrackers = viewModel::saveCustomTrackers,
-      onSetSiteAdblock = viewModel::setSiteAdblock,
-      onRefreshAdblockFilters = viewModel::refreshAdblockFilters,
-    )
-    return
-  }
-
-  val useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact
-
-  Scaffold(
-    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-    topBar = {
-      CompactMainTopBar(
-        title =
-          when (activeRoot) {
-            RootDestination.DOWNLOADS -> stringResource(R.string.app_name)
-            RootDestination.SETTINGS -> stringResource(R.string.nav_settings)
+  Box(modifier = Modifier.fillMaxSize()) {
+    // Primary app content (kept above hidden BrowserScreen so touches and semantics route cleanly)
+    Box(modifier = Modifier.fillMaxSize().zIndex(if (isBrowserOpen) -1f else 0f)) {
+      if (!isBrowserOpen && selectedTaskId != null && inspectedTask != null) {
+        TaskDetailsScreen(
+          task = inspectedTask,
+          snapshot = snapshot,
+          onBack = { selectedTaskId = null },
+          onPauseResume = viewModel::pauseOrResume,
+          onSetExpectedChecksum = viewModel::setExpectedChecksum,
+          onTriggerVerifyAndRepair = viewModel::triggerChecksumVerifyAndRepair,
+        )
+      } else if (!isBrowserOpen && openCategory != null) {
+        SettingsSubScreenHost(
+          category = openCategory,
+          snapshot = snapshot,
+          isRefreshingTrackers = isRefreshingTrackers,
+          isRefreshingFilters = isRefreshingFilters,
+          onBack = { selectedSettingsCategory = null },
+          onSaveSettings = viewModel::saveSettings,
+          onRefreshTrackers = viewModel::refreshTrackers,
+          onAddTrackerSub = viewModel::addTrackerSub,
+          onRemoveTrackerSub = viewModel::removeTrackerSub,
+          onToggleTrackerSub = viewModel::toggleTrackerSub,
+          onSaveCustomTrackers = viewModel::saveCustomTrackers,
+          onSetSiteAdblock = viewModel::setSiteAdblock,
+          onRefreshAdblockFilters = viewModel::refreshAdblockFilters,
+        )
+      } else if (!isBrowserOpen) {
+        Scaffold(
+          snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+          contentWindowInsets = WindowInsets(0, 0, 0, 0),
+          topBar = {
+            CompactMainTopBar(
+              title =
+                when (activeRoot) {
+                  RootDestination.DOWNLOADS -> stringResource(R.string.app_name)
+                  RootDestination.SETTINGS -> stringResource(R.string.nav_settings)
+                },
+              showDownloadActions = activeRoot == RootDestination.DOWNLOADS,
+              orbotEnabled = snapshot.torSocks5hEnabled,
+              onToggleOrbot = { viewModel.setOrbotEnabled(!snapshot.torSocks5hEnabled) },
+              onOpenBrowser = {
+                browserMounted = true
+                isBrowserOpen = true
+              },
+            )
           },
-        showDownloadActions = activeRoot == RootDestination.DOWNLOADS,
-        orbotEnabled = snapshot.torSocks5hEnabled,
-        onToggleOrbot = { viewModel.setOrbotEnabled(!snapshot.torSocks5hEnabled) },
-        onOpenBrowser = { isBrowserOpen = true },
-      )
-    },
     bottomBar = {
       if (!useNavigationRail) {
         CompactBottomNavBar(
@@ -280,8 +273,9 @@ fun AppScaffold(
       }
     }
   }
+      }
 
-  if (showAddDownloadDialog) {
+  if (!isBrowserOpen && showAddDownloadDialog) {
     AddDownloadBottomSheet(
       probeState = urlProbeState,
       defaultConnections = snapshot.settings.defaultConnections,
@@ -331,6 +325,36 @@ fun AppScaffold(
         showAddDownloadDialog = false
       },
     )
+  }
+    }
+
+    // On-demand lazy Browser overlay: stays uninitialized until first Browser tap, then remains
+    // mounted (hidden & paused) so hardware AV1 WebView surfaces are never torn down mid-frame.
+    if (shouldMountBrowser) {
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .zIndex(if (isBrowserOpen) 1f else -1f)
+            .graphicsLayer { alpha = if (isBrowserOpen) 1f else 0f },
+      ) {
+        if (browserContent != null) {
+          if (isBrowserOpen) {
+            browserContent { isBrowserOpen = false }
+          }
+        } else {
+          BrowserScreen(
+            viewModel = viewModel,
+            isVisible = isBrowserOpen,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            onClose = { isBrowserOpen = false },
+            onOpenDownloads = {
+              activeRoot = RootDestination.DOWNLOADS
+              isBrowserOpen = false
+            },
+          )
+        }
+      }
+    }
   }
 }
 

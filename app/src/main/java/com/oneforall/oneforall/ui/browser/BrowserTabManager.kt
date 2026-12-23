@@ -977,11 +977,13 @@ class BrowserTabManager {
 
           // Hard DNS-leak guard: never let .onion sub-requests resolve if Orbot is OFF
           if (isOnionHost(reqUrl) && !currentSettings.orbotEnabled) {
-            return emptyBlockedResponse()
+            return blockedCorsResponse(request)
           }
 
+          val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
+
           // Sniff generic downloadable media streams (HLS/DASH/MP4/WebM) on non-YouTube pages
-          if (!isYouTubeUrl(pageUrl) && isSniffableGenericMediaUrl(reqUrl)) {
+          if (!isOptionsPreflight && !isYouTubeUrl(pageUrl) && isSniffableGenericMediaUrl(reqUrl)) {
             recordSniffedGenericMedia(
               tabId = tabId,
               reqUrl = reqUrl,
@@ -992,10 +994,12 @@ class BrowserTabManager {
           // Brave AdBlock (brave/adblock-rust) zero-allocation stack-buffered fast path + per-site whitelist
           val resTypeCode = inferResourceTypeCode(request, reqUrl)
           if (NativeRustBridge.safeShouldBlockUrlFast(reqUrl, pageUrl, resTypeCode)) {
-            mainHandler.post {
-              updateTab(tabId) { it.copy(blockedCount = it.blockedCount + 1) }
+            if (!isOptionsPreflight) {
+              mainHandler.post {
+                updateTab(tabId) { it.copy(blockedCount = it.blockedCount + 1) }
+              }
             }
-            return emptyBlockedResponse()
+            return blockedCorsResponse(request)
           }
 
           return super.shouldInterceptRequest(view, request)
@@ -1772,8 +1776,14 @@ class BrowserTabManager {
       })();
       """
 
-    private val BLOCKED_RESPONSE_HEADERS = mapOf("Cache-Control" to "no-store")
     private val EMPTY_BYTES = ByteArray(0)
+    private val DEFAULT_BLOCKED_CORS_HEADERS =
+      mapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Methods" to "GET, POST, OPTIONS, HEAD",
+        "Access-Control-Allow-Headers" to "*",
+        "Cache-Control" to "no-store",
+      )
 
     private val BUILTIN_UA_MAP =
       mapOf(
@@ -2197,15 +2207,45 @@ class BrowserTabManager {
       return url.regionMatches(endIndex - sLen, suffix, 0, sLen, ignoreCase = true)
     }
 
-    private fun emptyBlockedResponse(): WebResourceResponse =
-      WebResourceResponse(
+    internal fun findRequestHeaderIgnoreCase(
+      headers: Map<String, String>?,
+      targetName: String,
+    ): String? {
+      if (headers.isNullOrEmpty()) return null
+      headers[targetName]?.let { return it }
+      for ((key, value) in headers) {
+        if (key.equals(targetName, ignoreCase = true)) {
+          return value
+        }
+      }
+      return null
+    }
+
+    internal fun buildBlockedCorsHeaders(origin: String?): Map<String, String> {
+      val cleanOrigin = origin?.trim()
+      if (!cleanOrigin.isNullOrEmpty() && !cleanOrigin.equals("null", ignoreCase = true)) {
+        return mapOf(
+          "Access-Control-Allow-Origin" to cleanOrigin,
+          "Access-Control-Allow-Credentials" to "true",
+          "Access-Control-Allow-Methods" to "GET, POST, OPTIONS, HEAD",
+          "Access-Control-Allow-Headers" to "*",
+          "Cache-Control" to "no-store",
+        )
+      }
+      return DEFAULT_BLOCKED_CORS_HEADERS
+    }
+
+    private fun blockedCorsResponse(request: WebResourceRequest?): WebResourceResponse {
+      val origin = findRequestHeaderIgnoreCase(request?.requestHeaders, "Origin")
+      return WebResourceResponse(
         "text/plain",
         "utf-8",
-        204,
-        "No Content",
-        BLOCKED_RESPONSE_HEADERS,
+        200,
+        "OK",
+        buildBlockedCorsHeaders(origin),
         ByteArrayInputStream(EMPTY_BYTES),
       )
+    }
 
     private fun sanitizeFileName(raw: String): String {
       val base = File(raw.ifBlank { "download_${System.currentTimeMillis()}.bin" }).name

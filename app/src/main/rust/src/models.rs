@@ -12,7 +12,7 @@ pub const ADAPTIVE_PIECE_SIZE_AUTO: u64 = 0;
 pub const DEFAULT_ORBOT_SOCKS_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ORBOT_SOCKS_PORT: u16 = 9050;
 pub const DEFAULT_ORBOT_HTTP_PORT: u16 = 8118;
-pub const DEFAULT_MAX_FILENAME_STEM_CHARS: usize = 100;
+pub const DEFAULT_MAX_FILENAME_STEM_CHARS: usize = 140;
 
 pub fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -21,50 +21,67 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Sanitizes and cleanly truncates a download filename while preserving valid extensions
-/// (including `.video.part` / `.audio.part`), collapsing illegal path characters into `_`,
-/// and removing unclosed parentheses/brackets (including when an upstream caller already
-/// appended a quality suffix such as `_2160p.mp4` after a truncated title).
+/// Authoritative filename sanitizer and word-boundary truncator for all downloads.
+/// Preserves commas, apostrophes, parentheses, brackets, hyphens, periods, `+`, `&`, and spaces;
+/// maps `|` and `:` to `" - "` (collapsing `" - - "` -> `" - "`); maps `/` and `\` to `"-"` when
+/// sandwiched between alphanumeric characters (e.g. `K/DA` -> `K-DA`, `POP/STARS` -> `POP-STARS`)
+/// or space otherwise; strips double quotes `"` and illegal filesystem/control characters;
+/// preserves quality suffixes (`_2160p`) and extensions (`.mp4`/`.webm`/`.m4a`/`.video.part`).
 pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
     let trimmed_raw = raw.trim();
     if trimmed_raw.is_empty() {
         return String::new();
     }
 
-    // Replace illegal filename characters (such as '/' in "K/DA") with '_'
-    // rather than stripping path prefixes before knowing if '/' was part of a title.
-    let mut cleaned = String::with_capacity(trimmed_raw.len());
-    let mut prev_was_underscore = false;
-    let mut prev_was_space = false;
+    let chars: Vec<char> = trimmed_raw.chars().collect();
+    let mut cleaned = String::with_capacity(trimmed_raw.len() + 16);
 
-    for ch in trimmed_raw.chars() {
+    for (idx, &ch) in chars.iter().enumerate() {
         if ch == '\0' || ch.is_control() {
             continue;
         }
-        let mapped = match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c => c,
-        };
-        if mapped == '_' {
-            if !prev_was_underscore {
-                cleaned.push('_');
+        match ch {
+            '"' | '*' | '?' | '<' | '>' => continue,
+            '|' | ':' => cleaned.push_str(" - "),
+            '/' | '\\' => {
+                let prev_alnum = idx > 0 && chars[idx - 1].is_alphanumeric();
+                let next_alnum = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
+                if prev_alnum && next_alnum {
+                    cleaned.push('-');
+                } else {
+                    cleaned.push(' ');
+                }
             }
-            prev_was_underscore = true;
-            prev_was_space = false;
-        } else if mapped.is_whitespace() {
-            if !prev_was_space {
-                cleaned.push(' ');
+            c if c.is_whitespace() => {
+                if !cleaned.ends_with(' ') {
+                    cleaned.push(' ');
+                }
             }
-            prev_was_space = true;
-            prev_was_underscore = false;
-        } else {
-            cleaned.push(mapped);
-            prev_was_underscore = false;
-            prev_was_space = false;
+            c => cleaned.push(c),
         }
     }
 
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    // Collapse runs of whitespace and repeated " - - " dash separators cleanly.
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut prev_space = false;
+    for ch in cleaned.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    while collapsed.contains(" - - ") {
+        collapsed = collapsed.replace(" - - ", " - ");
+    }
+    collapsed = collapsed.replace(" - ,", ",");
+    collapsed = collapsed.replace(" ,", ",");
+
+    let cleaned = collapsed.trim().trim_matches('.').to_string();
     if cleaned.is_empty() {
         return String::new();
     }
@@ -75,12 +92,16 @@ pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
     let max_base = max_stem_chars
         .saturating_sub(quality_suffix.chars().count())
         .max(12);
-    let truncated_base = truncate_utf8_clean(base_part, max_base);
+    let max_base_bytes = 240usize
+        .saturating_sub(ext_suffix.len())
+        .saturating_sub(quality_suffix.len())
+        .max(24);
+    let truncated_base = truncate_utf8_clean(base_part, max_base, max_base_bytes);
     let balanced_base = strip_unclosed_delimiters(&truncated_base);
 
     let final_base = balanced_base
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.' | ','))
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
 
     let mut out = String::with_capacity(
         final_base.len() + quality_suffix.len() + ext_suffix.len(),
@@ -159,20 +180,34 @@ fn looks_like_quality_token(token: &str) -> bool {
     matches!(lower.as_str(), "4k" | "8k" | "hd" | "fhd" | "uhd" | "audio" | "hls")
 }
 
-fn truncate_utf8_clean(input: &str, max_chars: usize) -> String {
+fn truncate_utf8_clean(input: &str, max_chars: usize, max_bytes: usize) -> String {
     let char_count = input.chars().count();
-    if char_count <= max_chars {
+    if char_count <= max_chars && input.len() <= max_bytes {
         return input.to_string();
     }
-    let cut_byte = input
+    let char_cut_byte = input
         .char_indices()
         .nth(max_chars)
         .map(|(i, _)| i)
         .unwrap_or(input.len());
+    let mut cut_byte = char_cut_byte.min(max_bytes).min(input.len());
+    while cut_byte > 0 && !input.is_char_boundary(cut_byte) {
+        cut_byte -= 1;
+    }
     let slice = &input[..cut_byte];
 
-    // Prefer snapping back to a clean word separator within the last 25% of the window
-    let min_keep_bytes = (cut_byte * 3) / 4;
+    // If the cut already lands on a clean word boundary, preserve the full word.
+    let ends_on_word_boundary = input[cut_byte..]
+        .chars()
+        .next()
+        .map(|c| c.is_whitespace() || c == '-' || c == '_')
+        .unwrap_or(true);
+    if ends_on_word_boundary {
+        return slice.to_string();
+    }
+
+    // Snap back cleanly to a space or hyphen within the back half to avoid mid-word cuts.
+    let min_keep_bytes = cut_byte / 2;
     if let Some(sep_idx) = slice.rfind(|c: char| c.is_whitespace() || c == '-' || c == '_') {
         if sep_idx >= min_keep_bytes {
             return slice[..sep_idx].to_string();
