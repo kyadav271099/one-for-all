@@ -954,28 +954,20 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 ))
             } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
                 Some(if audio_known_bytes.unwrap_or(0) > 4 * 1024 * 1024 {
-                    (user_conns / 4).clamp(1, 4)
+                    2
                 } else {
                     1
                 })
             } else {
                 Some((user_conns / 4).clamp(1, 4))
             };
+            // Always grant the YouTube video parent the full user connection budget
+            // (never subtract audio_max_conns) so 16-connection downloads stay 16/16.
             let video_max_conns = if is_googlevideo_url(&effective_video_url) {
                 let cap = gvs_connection_cap(&effective_video_url);
-                let budget = if serialize_gvs_pair {
-                    user_conns
-                } else {
-                    user_conns.saturating_sub(audio_max_conns.unwrap_or(1))
-                };
-                Some(budget.clamp(1, cap))
+                Some(user_conns.clamp(1, cap))
             } else if video_needs_resolve || is_ytdlp_resolve_uri(&effective_video_url) {
-                let budget = if serialize_gvs_pair {
-                    user_conns
-                } else {
-                    user_conns.saturating_sub(audio_max_conns.unwrap_or(1))
-                };
-                Some(budget.clamp(1, 16))
+                Some(user_conns.clamp(1, 16))
             } else {
                 payload.max_connections
             };
@@ -2165,6 +2157,26 @@ pub(crate) extern "system" fn native_ingest_browser_yt_player_json_jni(
     }));
 
     result.unwrap_or(std::ptr::null_mut())
+}
+
+pub(crate) extern "system" fn native_update_youtube_session_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    visitor_data: JString,
+    po_token: JString,
+    cookies: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let vid = read_jstring(&mut env, &video_id).unwrap_or_default();
+        let visitor = read_jstring(&mut env, &visitor_data).unwrap_or_default();
+        let pot = read_jstring(&mut env, &po_token).unwrap_or_default();
+        let cookie = read_jstring(&mut env, &cookies).unwrap_or_default();
+        crate::youtube_innertube::update_youtube_session(&vid, &visitor, &pot, &cookie);
+        0
+    }));
+
+    result.unwrap_or(-99)
 }
 
 pub(crate) extern "system" fn native_cancel_active_media_fetch_jni(

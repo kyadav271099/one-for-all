@@ -34,6 +34,7 @@
     @dalvik.annotation.optimization.FastNative static native <methods>;
     native <methods>;
     @androidx.annotation.Keep <methods>;
+    public static native int nativeUpdateYoutubeSession(java.lang.String, java.lang.String, java.lang.String, java.lang.String);
     public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
     public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
     public static void cancelYtDlpProcessFromNative(java.lang.String);

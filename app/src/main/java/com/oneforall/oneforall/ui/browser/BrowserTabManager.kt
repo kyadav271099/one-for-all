@@ -196,6 +196,8 @@ class BrowserTabManager {
   private val sniffedTotalBytesByTab = LinkedHashMap<String, LinkedHashMap<String, Long>>()
   private val lastDownloadStartMsByKey = ConcurrentHashMap<String, Long>()
   private val lastPageUrlByTab = LinkedHashMap<String, String>()
+  private val latestYtVisitorData = ConcurrentHashMap<String, String>()
+  private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private var pendingPauseTimersRunnable: Runnable? = null
 
@@ -330,10 +332,7 @@ class BrowserTabManager {
     val prevId = _state.value.activeTabId
     if (prevId != null && prevId != tabId) {
       webViews[prevId]?.let { prev ->
-        runCatching {
-          prev.visibility = View.INVISIBLE
-          prev.onPause()
-        }
+        runCatching { prev.evaluateJavascript(PAUSE_MEDIA_JS, null) }
       }
     }
     _state.value = _state.value.copy(activeTabId = tabId)
@@ -342,10 +341,10 @@ class BrowserTabManager {
       val nextIsHome = _state.value.activeTab?.isHomePage == true
       webViews[tabId]?.let { wv ->
         runCatching {
-          wv.visibility = if (nextIsHome) View.INVISIBLE else View.VISIBLE
           if (nextIsHome) {
-            wv.onPause()
+            wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
           } else {
+            wv.visibility = View.VISIBLE
             wv.onResume()
             wv.resumeTimers()
           }
@@ -514,9 +513,9 @@ class BrowserTabManager {
   }
 
   /**
-   * Pauses all WebViews when navigating out of the browser screen back to Downloads/Settings.
-   * Marks WebViews `INVISIBLE` and defers `webView.pauseTimers()` past the transition frame so
-   * Chromium Viz stops flushing mailboxes and UI animations stay at 120 FPS.
+   * Pauses HTML5 playback across WebViews when switching from Browser to Downloads/Settings.
+   * Avoids mid-frame `View.INVISIBLE` / destructive `webView.onPause()` so Chromium Viz keeps
+   * its GPU mailboxes intact (Compose handles visibility via `alpha(0f)` + `zIndex` + touch gate).
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
@@ -524,22 +523,9 @@ class BrowserTabManager {
     if (!isPausedState) {
       isPausedState = true
       webViews.values.forEach { wv ->
-        runCatching {
-          wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
-          wv.visibility = View.INVISIBLE
-          wv.onPause()
-        }
+        runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
       }
     }
-    val runnable = Runnable {
-      pendingPauseTimersRunnable = null
-      if (!isPausedState || !_state.value.initialized) return@Runnable
-      webViews.values.forEach { wv ->
-        runCatching { wv.pauseTimers() }
-      }
-    }
-    pendingPauseTimersRunnable = runnable
-    mainHandler.postDelayed(runnable, DEFERRED_PAUSE_TIMERS_MS)
   }
 
   /**
@@ -561,11 +547,7 @@ class BrowserTabManager {
   fun pauseActiveForHome() {
     val activeId = _state.value.activeTab?.id ?: return
     webViews[activeId]?.let { wv ->
-      runCatching {
-        wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
-        wv.visibility = View.INVISIBLE
-        wv.onPause()
-      }
+      runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
     }
   }
 
@@ -595,7 +577,10 @@ class BrowserTabManager {
       webViews.values.forEach { destroyWebViewSafely(it) }
       webViews.clear()
       sniffedEntriesByTab.clear()
+      sniffedTotalBytesByTab.clear()
       lastPageUrlByTab.clear()
+      latestYtVisitorData.clear()
+      lastDispatchedYtSession.clear()
       _state.value = BrowserTabsUiState()
       _currentYouTubeUrl.value = null
       _currentYouTubeVideoId.value = null
@@ -981,6 +966,40 @@ class BrowserTabManager {
           }
 
           val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
+
+          // Capture YouTube visitorData & PO token (`pot=`) passively and forward to Rust off-thread
+          if (!isOptionsPreflight) {
+            if (
+              reqUrl.contains("googlevideo.com/videoplayback", ignoreCase = true) &&
+                reqUrl.contains("pot=", ignoreCase = true)
+            ) {
+              val ytVid = extractYouTubeVideoId(pageUrl)
+              val pot = runCatching { request.url?.getQueryParameter("pot") }.getOrNull().orEmpty()
+              val visitorHdr =
+                findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id").orEmpty()
+              if (!ytVid.isNullOrBlank() && pot.isNotBlank()) {
+                dispatchYoutubeSessionUpdate(
+                  videoId = ytVid,
+                  visitorData = visitorHdr,
+                  poToken = pot,
+                )
+              }
+            } else if (reqUrl.contains("youtube.com/youtubei/v1/player", ignoreCase = true)) {
+              val visitorHdr =
+                findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id").orEmpty()
+              if (visitorHdr.isNotBlank()) {
+                latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
+                val ytVid = extractYouTubeVideoId(pageUrl)
+                if (!ytVid.isNullOrBlank()) {
+                  dispatchYoutubeSessionUpdate(
+                    videoId = ytVid,
+                    visitorData = visitorHdr,
+                    poToken = "",
+                  )
+                }
+              }
+            }
+          }
 
           // Sniff generic downloadable media streams (HLS/DASH/MP4/WebM) on non-YouTube pages
           if (!isOptionsPreflight && !isYouTubeUrl(pageUrl) && isSniffableGenericMediaUrl(reqUrl)) {
@@ -1377,6 +1396,17 @@ class BrowserTabManager {
       val canonicalUrl = cleanPageUrl ?: "https://www.youtube.com/watch?v=$cleanVid"
 
       ioScope.launch {
+        val visitorData =
+          runCatching {
+            JSONObject(cleanJson).optJSONObject("responseContext")?.optString("visitorData").orEmpty()
+          }.getOrDefault("")
+        if (visitorData.isNotBlank()) {
+          dispatchYoutubeSessionUpdate(
+            videoId = cleanVid,
+            visitorData = visitorData,
+            poToken = "",
+          )
+        }
         val preview =
           if (NativeRustBridge.isLoaded) {
             NativeRustBridge.safeIngestBrowserYouTubePlayerJson(
@@ -1395,6 +1425,41 @@ class BrowserTabManager {
             ingestedPreview = preview,
           )
         )
+      }
+    }
+  }
+
+  private fun dispatchYoutubeSessionUpdate(
+    videoId: String,
+    visitorData: String,
+    poToken: String,
+  ) {
+    val cleanVid = videoId.trim()
+    if (cleanVid.isEmpty()) return
+    val cleanVisitor = visitorData.trim()
+    val cleanPot = poToken.trim()
+    if (cleanVisitor.isNotEmpty()) {
+      latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
+      latestYtVisitorData[cleanVid] = cleanVisitor
+    }
+    val effectiveVisitor =
+      cleanVisitor
+        .ifEmpty { latestYtVisitorData[cleanVid].orEmpty() }
+        .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
+    if (effectiveVisitor.isEmpty() && cleanPot.isEmpty()) return
+    val dedupeKey = "$effectiveVisitor|$cleanPot"
+    if (lastDispatchedYtSession.put(cleanVid, dedupeKey) == dedupeKey) return
+    ioScope.launch {
+      runCatching {
+        val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
+        NativeRustBridge.safeUpdateYoutubeSession(
+          videoId = cleanVid,
+          visitorData = effectiveVisitor,
+          poToken = cleanPot,
+          cookies = cookies,
+        )
+      }.onFailure { err ->
+        Log.w(TAG, "YouTube session token bridge failed for $cleanVid: ${err.message}")
       }
     }
   }
@@ -1658,10 +1723,18 @@ class BrowserTabManager {
             var prVid = (pr.videoDetails && pr.videoDetails.videoId) ? String(pr.videoDetails.videoId) : '';
             if (!prVid || prVid !== pageVid) return false;
             if (window.__ofaSentYtVids[prVid]) return true;
-            var compact = JSON.stringify({
+            var vd = (pr.responseContext && pr.responseContext.visitorData) ? String(pr.responseContext.visitorData) : '';
+            if (!vd && window.ytcfg && typeof window.ytcfg.get === 'function') {
+              try { vd = String(window.ytcfg.get('VISITOR_DATA') || ''); } catch (_vd) {}
+            }
+            var payloadObj = {
               videoDetails: pr.videoDetails || { videoId: prVid },
               streamingData: pr.streamingData
-            });
+            };
+            if (vd) {
+              payloadObj.responseContext = { visitorData: vd };
+            }
+            var compact = JSON.stringify(payloadObj);
             window.__ofaSentYtVids[prVid] = true;
             window.OneForAllYtHook.onPlayerResponse(prVid, href, compact);
             return true;
@@ -1776,12 +1849,17 @@ class BrowserTabManager {
       })();
       """
 
+    private const val GLOBAL_VISITOR_KEY = "__global__"
+    private const val DEFAULT_ALLOWED_CORS_HEADERS =
+      "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser"
     private val EMPTY_BYTES = ByteArray(0)
     private val DEFAULT_BLOCKED_CORS_HEADERS =
       mapOf(
         "Access-Control-Allow-Origin" to "*",
         "Access-Control-Allow-Methods" to "GET, POST, OPTIONS, HEAD",
-        "Access-Control-Allow-Headers" to "*",
+        "Access-Control-Allow-Headers" to DEFAULT_ALLOWED_CORS_HEADERS,
+        "Access-Control-Max-Age" to "86400",
+        "Vary" to "Origin, Access-Control-Request-Headers",
         "Cache-Control" to "no-store",
       )
 
@@ -2221,28 +2299,49 @@ class BrowserTabManager {
       return null
     }
 
-    internal fun buildBlockedCorsHeaders(origin: String?): Map<String, String> {
+    internal fun buildBlockedCorsHeaders(
+      origin: String?,
+      requestHeaders: String? = null,
+    ): Map<String, String> {
       val cleanOrigin = origin?.trim()
+      val cleanReqHeaders = requestHeaders?.trim()?.takeIf { it.isNotEmpty() }
+      val allowHeaders = cleanReqHeaders ?: DEFAULT_ALLOWED_CORS_HEADERS
       if (!cleanOrigin.isNullOrEmpty() && !cleanOrigin.equals("null", ignoreCase = true)) {
         return mapOf(
           "Access-Control-Allow-Origin" to cleanOrigin,
           "Access-Control-Allow-Credentials" to "true",
           "Access-Control-Allow-Methods" to "GET, POST, OPTIONS, HEAD",
-          "Access-Control-Allow-Headers" to "*",
+          "Access-Control-Allow-Headers" to allowHeaders,
+          "Access-Control-Max-Age" to "86400",
+          "Vary" to "Origin, Access-Control-Request-Headers",
           "Cache-Control" to "no-store",
         )
       }
-      return DEFAULT_BLOCKED_CORS_HEADERS
+      return if (cleanReqHeaders == null) {
+        DEFAULT_BLOCKED_CORS_HEADERS
+      } else {
+        mapOf(
+          "Access-Control-Allow-Origin" to "*",
+          "Access-Control-Allow-Methods" to "GET, POST, OPTIONS, HEAD",
+          "Access-Control-Allow-Headers" to allowHeaders,
+          "Access-Control-Max-Age" to "86400",
+          "Vary" to "Origin, Access-Control-Request-Headers",
+          "Cache-Control" to "no-store",
+        )
+      }
     }
 
     private fun blockedCorsResponse(request: WebResourceRequest?): WebResourceResponse {
-      val origin = findRequestHeaderIgnoreCase(request?.requestHeaders, "Origin")
+      val reqHeaders = request?.requestHeaders
+      val origin = findRequestHeaderIgnoreCase(reqHeaders, "Origin")
+      val allowReqHeaders =
+        findRequestHeaderIgnoreCase(reqHeaders, "Access-Control-Request-Headers")
       return WebResourceResponse(
         "text/plain",
         "utf-8",
         200,
         "OK",
-        buildBlockedCorsHeaders(origin),
+        buildBlockedCorsHeaders(origin = origin, requestHeaders = allowReqHeaders),
         ByteArrayInputStream(EMPTY_BYTES),
       )
     }

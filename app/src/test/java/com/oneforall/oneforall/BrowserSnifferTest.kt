@@ -130,8 +130,20 @@ class BrowserSnifferTest {
     assertEquals("https://www.youtube.com", headers["Access-Control-Allow-Origin"])
     assertEquals("true", headers["Access-Control-Allow-Credentials"])
     assertEquals("GET, POST, OPTIONS, HEAD", headers["Access-Control-Allow-Methods"])
-    assertEquals("*", headers["Access-Control-Allow-Headers"])
+    assertEquals(
+      "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser",
+      headers["Access-Control-Allow-Headers"],
+    )
+    assertEquals("86400", headers["Access-Control-Max-Age"])
+    assertEquals("Origin, Access-Control-Request-Headers", headers["Vary"])
     assertEquals("no-store", headers["Cache-Control"])
+
+    val echoed =
+      BrowserTabManager.buildBlockedCorsHeaders(
+        origin = origin,
+        requestHeaders = "x-goog-visitor-id, x-custom-header",
+      )
+    assertEquals("x-goog-visitor-id, x-custom-header", echoed["Access-Control-Allow-Headers"])
   }
 
   @Test
@@ -141,7 +153,12 @@ class BrowserSnifferTest {
       assertEquals("*", headers["Access-Control-Allow-Origin"])
       assertNull(headers["Access-Control-Allow-Credentials"])
       assertEquals("GET, POST, OPTIONS, HEAD", headers["Access-Control-Allow-Methods"])
-      assertEquals("*", headers["Access-Control-Allow-Headers"])
+      assertEquals(
+        "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser",
+        headers["Access-Control-Allow-Headers"],
+      )
+      assertEquals("86400", headers["Access-Control-Max-Age"])
+      assertEquals("Origin, Access-Control-Request-Headers", headers["Vary"])
       assertEquals("no-store", headers["Cache-Control"])
     }
   }

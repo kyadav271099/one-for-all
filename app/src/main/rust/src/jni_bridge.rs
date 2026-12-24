@@ -128,7 +128,7 @@ macro_rules! native_method {
 }
 
 fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
-    let methods: [NativeMethod; 43] = [
+    let methods: [NativeMethod; 44] = [
         // Zero-overhead snapshot & AdBlock fast paths
         native_method!(
             "nativeGetDownloadsVersion",
@@ -272,6 +272,11 @@ fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::
             crate::native_ingest_browser_yt_player_json_jni
         ),
         native_method!(
+            "nativeUpdateYoutubeSession",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_update_youtube_session_jni
+        ),
+        native_method!(
             "nativeCancelActiveMediaFetch",
             "(Ljava/lang/String;)I",
             crate::native_cancel_active_media_fetch_jni
@@ -410,7 +415,7 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_v
         }
 
         let _ = JAVA_VM.set(java_vm);
-        info!("JNI_OnLoad: registered 43 NativeRustBridge methods and cached 4 callback IDs");
+        info!("JNI_OnLoad: registered 44 NativeRustBridge methods and cached 4 callback IDs");
         JNI_VERSION_1_6
     }));
 

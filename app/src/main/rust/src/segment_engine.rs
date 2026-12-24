@@ -79,13 +79,13 @@ const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 const GVS_PROBE_RANGE_END: u64 = 65_535;
 const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
 const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
-const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 1_048_576; // 1 MiB dynamic GVS range floor
+const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 524_288; // 512 KiB dynamic GVS range floor
 const YT_VIDEO_CHUNK_MAX_BYTES: u64 = 4_194_304; // 4 MiB dynamic GVS range ceiling
 const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
 const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
-const YT_VIDEO_WORKER_STAGGER_MS: u64 = 15; // 15ms stagger (Worker 0 @ 0ms, all 16 active in 225ms)
+const YT_VIDEO_WORKER_STAGGER_MS: u64 = 10; // 10ms stagger (Worker 0 @ 0ms, all 16 active in 150ms)
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
-const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 4;
+const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 2;
 const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold for parallel audio
 const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// Tor `.onion` hidden services start conservatively (`4` sockets) and ramp smoothly up to `12`
@@ -155,13 +155,14 @@ fn is_transient_tor_error(err: &EngineError) -> bool {
         || msg.contains("error sending request")
 }
 
-/// Selects a dynamic 1–4 MiB GVS `&range=` chunk size aligned to 256 KiB boundaries so YouTube
-/// video files >= 2 MiB saturate up to 16 parallel HTTP/1.1 connections cleanly while remaining
-/// well below YouTube's 10 MiB throttle threshold.
-fn compute_yt_video_chunk_bytes(total_bytes: u64) -> u64 {
-    let target = total_bytes / u64::from(YT_VIDEO_PARALLEL_CONNS);
+/// Selects a dynamic 512 KiB–4 MiB GVS `&range=` chunk size aligned to 64 KiB boundaries
+/// sized to give each active worker ~2 chunks so all `conns` parallel HTTP/1.1 sockets stay
+/// saturated while remaining well below YouTube's 10 MiB throttle threshold.
+fn compute_yt_video_chunk_bytes(total_bytes: u64, conns: u8) -> u64 {
+    let divisor = u64::from(conns.max(1)).saturating_mul(2);
+    let target = total_bytes / divisor;
     let clamped = target.clamp(YT_VIDEO_CHUNK_MIN_BYTES, YT_VIDEO_CHUNK_MAX_BYTES);
-    let align = 262_144u64; // 256 KiB
+    let align = 65_536u64; // 64 KiB
     clamped.div_ceil(align) * align
 }
 
@@ -188,11 +189,11 @@ pub fn gvs_connection_cap(url: &str) -> u8 {
     }
 }
 
-/// Computes the adaptive GVS connection cap for an audio stream using known size and user setting.
-/// Hidden adaptive audio children > 4 MiB may use `min(4, max(1, user_conns / 4))` connections.
-pub fn gvs_audio_connection_cap(url: &str, total_bytes: u64, user_conns: u8) -> u8 {
+/// Computes the adaptive GVS connection cap for an audio stream using known size.
+/// Hidden adaptive audio children > 4 MiB use `2` connections; smaller or unknown use `1`.
+pub fn gvs_audio_connection_cap(url: &str, total_bytes: u64, _user_conns: u8) -> u8 {
     if is_youtube_audio_stream_url(url) && total_bytes > YT_AUDIO_PARALLEL_MIN_BYTES {
-        (user_conns / 4).clamp(1, YT_AUDIO_PARALLEL_MAX_CONNS)
+        YT_AUDIO_PARALLEL_MAX_CONNS
     } else {
         YT_AUDIO_MAX_CONNECTIONS
     }
@@ -1988,7 +1989,13 @@ impl SegmentEngine {
                                 })
                                 .count()
                                 .min(u16::MAX as usize) as u16;
-                            active_conns = active_conns.saturating_add(c_active);
+                            let parent_cap = u16::from(task.max_connections.max(1));
+                            let video_active = active_conns.min(parent_cap);
+                            active_conns = if video_active > 0 || status != DownloadStatus::Completed {
+                                video_active
+                            } else {
+                                c_active.min(parent_cap)
+                            };
                         }
                         if child_task.status == DownloadStatus::Failed
                             && status != DownloadStatus::Failed
@@ -3034,7 +3041,10 @@ impl SegmentEngine {
             }
 
             let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
-            let video_chunk_bytes = compute_yt_video_chunk_bytes(known_clen);
+            let video_chunk_bytes = compute_yt_video_chunk_bytes(
+                known_clen,
+                initial_task.max_connections.clamp(1, YT_VIDEO_PARALLEL_CONNS),
+            );
             let effective_conns = if is_parallel_youtube_gvs_eligible(
                 &active_url,
                 known_clen,
@@ -4574,10 +4584,16 @@ impl SegmentEngine {
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<ParallelGvsOutcome, EngineError> {
         let is_audio_stream = is_youtube_audio_stream_url(active_url);
+        let max_cap = if is_audio_stream {
+            YT_AUDIO_PARALLEL_MAX_CONNS
+        } else {
+            YT_VIDEO_PARALLEL_CONNS
+        };
+        let configured_conns = state.task.read().max_connections.clamp(1, max_cap) as usize;
         let chunk_size = if is_audio_stream {
             YT_AUDIO_CHUNK_BYTES
         } else {
-            compute_yt_video_chunk_bytes(total_bytes)
+            compute_yt_video_chunk_bytes(total_bytes, configured_conns as u8)
         };
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         if num_chunks == 0 {
@@ -4599,12 +4615,6 @@ impl SegmentEngine {
             *flag = true;
         }
 
-        let max_cap = if is_audio_stream {
-            YT_AUDIO_PARALLEL_MAX_CONNS
-        } else {
-            YT_VIDEO_PARALLEL_CONNS
-        };
-        let configured_conns = state.task.read().max_connections.clamp(1, max_cap) as usize;
         let worker_count = configured_conns
             .min(num_chunks - precompleted_count)
             .max(1);
@@ -4891,10 +4901,10 @@ impl SegmentEngine {
                                         }
                                         w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
                                         w_slot.set_status(SegmentStatus::Retrying);
-                                        if retries > 4 {
+                                        if retries > 6 {
                                             return Err(err);
                                         }
-                                        let backoff = (250u64 << retries.min(5)).min(6_000);
+                                        let backoff = (150u64 << retries.min(4)).min(3_000);
                                         tokio::select! {
                                             _ = w_cancel.changed() => return Ok(()),
                                             _ = w_net_rx.changed() => {}
@@ -4916,13 +4926,13 @@ impl SegmentEngine {
                                     retries += 1;
                                     w_slot.retry_count.fetch_add(1, Ordering::AcqRel);
                                     w_slot.set_status(SegmentStatus::Retrying);
-                                    if retries > 4 {
+                                    if retries > 6 {
                                         return Err(EngineError::InvalidState(format!(
                                             "YouTube parallel chunk transient HTTP {}",
                                             code.as_u16()
                                         )));
                                     }
-                                    let backoff = (300u64 << retries.min(5)).min(6_000);
+                                    let backoff = (150u64 << retries.min(4)).min(3_000);
                                     tokio::select! {
                                         _ = w_cancel.changed() => return Ok(()),
                                         _ = w_net_rx.changed() => {}
@@ -4942,10 +4952,10 @@ impl SegmentEngine {
                                     tried_h2_fallback = true;
                                     w_client = w_h2_client.clone();
                                 }
-                                if retries > 4 {
+                                if retries > 6 {
                                     return Err(EngineError::Http(err));
                                 }
-                                let backoff = (300u64 << retries.min(5)).min(6_000);
+                                let backoff = (150u64 << retries.min(4)).min(3_000);
                                 tokio::select! {
                                     _ = w_cancel.changed() => return Ok(()),
                                     _ = w_net_rx.changed() => {}
@@ -5074,7 +5084,12 @@ impl SegmentEngine {
                 YT_AUDIO_CHUNK_BYTES
             }
         } else {
-            compute_yt_video_chunk_bytes(total_bytes)
+            let conns = state
+                .task
+                .read()
+                .max_connections
+                .clamp(1, YT_VIDEO_PARALLEL_CONNS);
+            compute_yt_video_chunk_bytes(total_bytes, conns)
         };
         let mut active_sub_chunk_bytes = chunk_size;
 

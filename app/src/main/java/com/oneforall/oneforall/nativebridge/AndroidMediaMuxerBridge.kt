@@ -184,37 +184,22 @@ object AndroidMediaMuxerBridge {
 
     return try {
       val muxStartMs = SystemClock.elapsedRealtime()
-      val vExtractor = MediaExtractor()
-      videoExtractor = vExtractor
-      ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-        vExtractor.setDataSource(pfd.fileDescriptor)
-      }
-
-      val aExtractor = MediaExtractor()
-      audioExtractor = aExtractor
-      ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-        aExtractor.setDataSource(pfd.fileDescriptor)
-      }
-
-      val (_, videoFormat) =
-        selectFirstTrack(vExtractor, "video/")
-          ?: return MuxOutcome(
-            ok = false,
-            outputPath = pending.outputPath,
-            errorMessage = "No video track found in adaptive stream",
+      val initialSpec =
+        if (requestedOutputFile.name.endsWith(".webm", ignoreCase = true)) {
+          MuxContainerSpec(
+            outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM,
+            extension = "webm",
+            mimeType = "video/webm",
           )
-      val (_, audioFormat) =
-        selectFirstTrack(aExtractor, "audio/")
-          ?: return MuxOutcome(
-            ok = false,
-            outputPath = pending.outputPath,
-            errorMessage = "No audio track found in adaptive stream",
+        } else {
+          MuxContainerSpec(
+            outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+            extension = "mp4",
+            mimeType = "video/mp4",
           )
-
-      val vMime = videoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-      val aMime = audioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-      val containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
-      val finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+        }
+      var containerSpec = initialSpec
+      var finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
 
       // Stage muxing on fast app-internal ext4/f2fs storage instead of writing tens of thousands
       // of small frames directly over /storage/emulated/0 FUSE.
@@ -229,20 +214,14 @@ object AndroidMediaMuxerBridge {
       }
       tmpOutput = internalMuxOut
 
-      Log.i(
-        TAG,
-        "Muxing adaptive tracks on internal storage (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
-      )
-
-      // Release lightweight track-inspection extractors before handing FDs to C++20 libmediandk.
       val isWebm = containerSpec.outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
       var usedCppMuxer = false
       var nativeRc = -1
       if (NativeCppBridge.ensureLoaded()) {
-        runCatching { vExtractor.release() }
-        videoExtractor = null
-        runCatching { aExtractor.release() }
-        audioExtractor = null
+        Log.i(
+          TAG,
+          "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
+        )
         nativeRc =
           NativeCppBridge.safeMuxAdaptiveFiles(
             videoPath = videoFile.absolutePath,
@@ -262,21 +241,19 @@ object AndroidMediaMuxerBridge {
           runCatching { internalMuxOut.delete() }
         }
         val fbVideoExtractor =
-          videoExtractor
-            ?: MediaExtractor().also { ext ->
-              videoExtractor = ext
-              ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                ext.setDataSource(pfd.fileDescriptor)
-              }
+          MediaExtractor().also { ext ->
+            videoExtractor = ext
+            ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+              ext.setDataSource(pfd.fileDescriptor)
             }
+          }
         val fbAudioExtractor =
-          audioExtractor
-            ?: MediaExtractor().also { ext ->
-              audioExtractor = ext
-              ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                ext.setDataSource(pfd.fileDescriptor)
-              }
+          MediaExtractor().also { ext ->
+            audioExtractor = ext
+            ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+              ext.setDataSource(pfd.fileDescriptor)
             }
+          }
         val (fbVideoTrackIdx, fbVideoFormat) =
           selectFirstTrack(fbVideoExtractor, "video/")
             ?: return MuxOutcome(
@@ -291,6 +268,15 @@ object AndroidMediaMuxerBridge {
               outputPath = pending.outputPath,
               errorMessage = "No audio track found in adaptive stream",
             )
+
+        val vMime = fbVideoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+        val aMime = fbAudioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+        containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
+        finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+        Log.i(
+          TAG,
+          "Fallback Kotlin MediaMuxer (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
+        )
 
         val activeMuxer = MediaMuxer(internalMuxOut.absolutePath, containerSpec.outputFormat)
         muxer = activeMuxer

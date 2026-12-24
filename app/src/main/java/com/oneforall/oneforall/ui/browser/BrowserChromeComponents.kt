@@ -78,6 +78,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -318,27 +319,31 @@ internal fun BrowserWebViewHost(
         setOnRefreshListener { onRefresh() }
         setOnChildScrollUpCallback { _, _ ->
           val wv = attachedWebView
-          !(wv != null && wv.visibility == View.VISIBLE && wv.isReadyForPullRefresh())
+          !(isHostVisible && wv != null && wv.isReadyForPullRefresh())
         }
       }
     },
     update = { swipeLayout ->
       swipeLayout.setColorSchemeColors(spinnerPrimary)
       swipeLayout.setProgressBackgroundColorSchemeColor(spinnerBg)
-      swipeLayout.attachWebView(activeWebView, isVisible = isVisible)
-      val targetVisibility = if (isVisible && activeWebView != null) View.VISIBLE else View.INVISIBLE
-      if (swipeLayout.visibility != targetVisibility) {
-        swipeLayout.visibility = targetVisibility
-      }
+      swipeLayout.isHostVisible = isVisible && activeWebView != null
+      swipeLayout.isEnabled = isVisible && activeWebView != null
+      swipeLayout.attachWebView(activeWebView)
       if (swipeLayout.isRefreshing != (isVisible && isRefreshing)) {
         swipeLayout.isRefreshing = isVisible && isRefreshing
       }
     },
     onRelease = { swipeLayout ->
       swipeLayout.setOnRefreshListener(null)
+      swipeLayout.isHostVisible = false
       swipeLayout.hideWebViewSafely()
     },
-    modifier = modifier.fillMaxSize().testTag("browser_pull_to_refresh"),
+    modifier =
+      modifier
+        .fillMaxSize()
+        .zIndex(if (isVisible) 0f else -1f)
+        .graphicsLayer { alpha = if (isVisible) 1f else 0f }
+        .testTag("browser_pull_to_refresh"),
   )
 }
 
@@ -658,6 +663,8 @@ internal class TopOnlySwipeRefreshLayout(context: Context) : SwipeRefreshLayout(
   private val container = FrameLayout(context)
   private var downY: Float = 0f
 
+  @Volatile var isHostVisible: Boolean = true
+
   var attachedWebView: OneForAllWebView? = null
     private set
 
@@ -671,29 +678,22 @@ internal class TopOnlySwipeRefreshLayout(context: Context) : SwipeRefreshLayout(
     )
   }
 
-  fun attachWebView(webView: OneForAllWebView?, isVisible: Boolean) {
+  fun attachWebView(webView: OneForAllWebView?) {
     if (webView == null) {
       hideWebViewSafely()
       return
     }
     val currentChild = container.getChildAt(0)
-    val nextVis = if (isVisible) View.VISIBLE else View.INVISIBLE
     if (currentChild === webView) {
       attachedWebView = webView
-      if (webView.visibility != nextVis) {
-        webView.visibility = nextVis
+      if (webView.visibility != View.VISIBLE) {
+        webView.visibility = View.VISIBLE
       }
       return
     }
-    attachedWebView?.let { prev ->
-      runCatching {
-        prev.visibility = View.INVISIBLE
-        prev.onPause()
-      }
-    }
     container.removeAllViews()
     (webView.parent as? ViewGroup)?.removeView(webView)
-    webView.visibility = nextVis
+    webView.visibility = View.VISIBLE
     container.addView(
       webView,
       FrameLayout.LayoutParams(
@@ -705,20 +705,15 @@ internal class TopOnlySwipeRefreshLayout(context: Context) : SwipeRefreshLayout(
   }
 
   /**
-   * Pauses and hides the attached WebView cleanly during navigation away from the Browser screen
-   * without ripping its GPU surface out mid-frame (`SharedImageManager::ProduceSkia` safe).
+   * Detaches reference cleanly without toggling `View.INVISIBLE` or calling destructive
+   * `webView.onPause()` mid-frame (`SharedImageManager::ProduceSkia` mailbox safe).
    */
   fun hideWebViewSafely() {
-    attachedWebView?.let { wv ->
-      runCatching {
-        wv.visibility = View.INVISIBLE
-        wv.onPause()
-      }
-    }
     attachedWebView = null
   }
 
   override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    if (!isHostVisible) return false
     val wv = attachedWebView
     if (wv != null) {
       when (ev.actionMasked) {

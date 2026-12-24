@@ -655,14 +655,18 @@ impl MediaFetcher {
 
     /// Spawns a lightweight pure-Rust InnerTube background pre-warm (zero Python) when a new
     /// YouTube video is detected and neither cache nor an in-flight request exists.
+    /// If all InnerTube profiles fail or are rejected by the 1 MiB PO-token preflight, waits
+    /// 300ms (checking generation/pin/cache) and launches a single urgent Strategy 0 `yt-dlp`
+    /// fallback so the user does not wait for Python startup after tapping Download.
     pub fn prewarm_innertube_bg(
         self: &Arc<Self>,
         video_id: &str,
         webpage_url: &str,
+        expected_gen: u64,
         rt_handle: &tokio::runtime::Handle,
     ) {
         let clean_vid = video_id.trim();
-        if !is_valid_youtube_id(clean_vid) || self.is_innertube_blocked(clean_vid) {
+        if !is_valid_youtube_id(clean_vid) {
             return;
         }
         if self.lookup_cached_innertube(clean_vid).is_some()
@@ -677,9 +681,36 @@ impl MediaFetcher {
         let fetcher = Arc::clone(self);
         let vid_owned = clean_vid.to_string();
         let wp_owned = webpage_url.trim().to_string();
+        let already_blocked = self.is_innertube_blocked(clean_vid);
         rt_handle.spawn(async move {
+            if !already_blocked
+                && fetcher
+                    .resolve_via_innertube_coalesced(&vid_owned, &wp_owned)
+                    .await
+                    .is_ok()
+            {
+                return;
+            }
+            // All InnerTube profiles failed (or video is on InnerTube cooldown).
+            // Run a 300ms debounce check before launching a single Strategy 0 `yt-dlp` pre-warm.
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !fetcher.should_continue_yt_fetch(Some(&vid_owned), &wp_owned, expected_gen)
+                    && !fetcher.is_video_pinned(Some(&vid_owned), &wp_owned)
+                {
+                    return;
+                }
+                if fetcher.lookup_cached_innertube(&vid_owned).is_some()
+                    || fetcher
+                        .lookup_cached_ytdlp_with_mode(&vid_owned, true)
+                        .is_some()
+                {
+                    return;
+                }
+            }
+            fetcher.notify_video_wakeup(Some(&vid_owned), &wp_owned, true);
             let _ = fetcher
-                .resolve_via_innertube_coalesced(&vid_owned, &wp_owned)
+                .fetch_youtube_via_ytdlp(&wp_owned, expected_gen, false, true, false)
                 .await;
         });
     }
@@ -778,6 +809,12 @@ impl MediaFetcher {
             }
             Err(err) => {
                 let msg = err.to_string();
+                let vk = format!("yt:{clean_vid}");
+                if self.innertube_blocked_vids.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                    self.innertube_blocked_vids
+                        .retain(|_, ts| ts.elapsed() < INNERTUBE_403_COOLDOWN);
+                }
+                self.innertube_blocked_vids.insert(vk, Instant::now());
                 guard.finish(Err(msg.clone()));
                 Err(msg)
             }
@@ -1162,8 +1199,7 @@ impl MediaFetcher {
         // Streams lacked direct unciphered URLs -> kick off lightweight pure-Rust InnerTube
         // pre-warm (~250–450ms, zero Python!) instead of spawning a 25s speculative `yt-dlp`.
         if let Some(ref vid) = preview.video_id {
-            let _ = expected_gen;
-            self.prewarm_innertube_bg(vid, &canonical_url, rt_handle);
+            self.prewarm_innertube_bg(vid, &canonical_url, expected_gen, rt_handle);
         }
 
         Ok(preview)

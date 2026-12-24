@@ -39,8 +39,8 @@ import kotlinx.coroutines.withContext
  *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
  *   signature extraction errors.
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: `youtube:player_client=android_vr,ios,mweb;skip=hls,dash,translated_subs,configs`
- *     + `--no-check-formats` + persistent `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS
+ *   - Strategy 0: Pure `yt-dlp` default clients (`youtube:skip=translated_subs`, preserving DASH
+ *     formats) + `--no-check-formats` + persistent `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS
  *     (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Pure `yt-dlp` default clients (`youtube:skip=translated_subs`, NO `player_client`
  *     override) + persistent `--cache-dir` + QuickJS.
@@ -55,8 +55,6 @@ object YtDlpEngineBridge {
   private const val YTDLP_CACHE_DIR_NAME = "ytdlp_cache"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val FAST_STRATEGY_EXTRACTOR_ARGS =
-    "youtube:player_client=android_vr,ios,mweb;skip=hls,dash,translated_subs,configs"
   private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
 
   private val LOGIN_COOKIE_NAMES =
@@ -594,15 +592,7 @@ object YtDlpEngineBridge {
           else -> exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         }
       val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(cleanUrl)
-      val extractorArgs =
-        if (!isYouTubeTarget) {
-          null
-        } else {
-          when (strategy) {
-            0 -> FAST_STRATEGY_EXTRACTOR_ARGS
-            else -> DEFAULT_CLIENTS_EXTRACTOR_ARGS
-          }
-        }
+      val extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null
       if (mySeq != activeFetchSeq.get()) {
         return "__YTDLP_CANCELLED__"
       }
@@ -779,7 +769,7 @@ object YtDlpEngineBridge {
     val cacheDir = resolveYtDlpCacheDir(ctx)
 
     val isYouTubeTarget = isYouTubeUrl(cleanUrl)
-    // Attempt 1: exact requested single-track format ID prioritizing cipher-free YouTube clients
+    // Attempt 1: exact requested single-track format ID using working default YouTube clients
     val attempt1ProcId = allocateDownloadProcessId(taskKey)
     val attempt1 =
       executeDownloadTrackAttempt(
@@ -792,7 +782,7 @@ object YtDlpEngineBridge {
         cacheDir = cacheDir,
         qjsFile = qjsFile,
         cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx),
-        extractorArgs = if (isYouTubeTarget) FAST_STRATEGY_EXTRACTOR_ARGS else null,
+        extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null,
         isAudio = isAudio,
       )
     if (attempt1.succeeded) {

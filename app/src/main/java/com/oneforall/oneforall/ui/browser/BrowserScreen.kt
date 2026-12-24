@@ -15,6 +15,8 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.selectAll
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,8 +57,9 @@ import kotlinx.coroutines.launch
  * `BrowserTabSwitcherSheet`, `BrowserMediaSheetHost`) so:
  * - Banner visibility, download progress, and address-bar typing NEVER recompose `BrowserWebViewHost`.
  * - Each composable compiles quickly under ART JIT (eliminating the ~7 MB compilation spike).
- * - `BrowserWebViewHost` stays mounted stably with `INVISIBLE`/`onPause()` on Home transitions so
- *   Chromium Viz never emits `SharedImageManager::ProduceSkia` mailbox errors.
+ * - `BrowserWebViewHost` stays mounted stably with `alpha(0f)` + `zIndex` + JS media pause on
+ *   Home/tab transitions (no mid-frame `onPause()` / `View.GONE`) so Chromium Viz never emits
+ *   `SharedImageManager::ProduceSkia` mailbox errors.
  */
 @Composable
 fun BrowserScreen(
@@ -553,16 +557,21 @@ private fun BrowserWebViewStage(
       modifier = Modifier.fillMaxSize(),
     )
     if (isHomePage) {
-      BrowserHomeScreen(
-        favorites = favorites,
-        orbotEnabled = orbotEnabled,
-        adblockEnabled = adblockEnabled,
-        adblockRulesCount = adblockRulesCount,
-        onOpenUrl = onOpenUrl,
-        onAddFavorite = onAddFavorite,
-        onEditFavorite = onEditFavorite,
-        onRemoveFavorite = onRemoveFavorite,
-      )
+      Surface(
+        color = MaterialTheme.colorScheme.background,
+        modifier = Modifier.fillMaxSize().zIndex(1f),
+      ) {
+        BrowserHomeScreen(
+          favorites = favorites,
+          orbotEnabled = orbotEnabled,
+          adblockEnabled = adblockEnabled,
+          adblockRulesCount = adblockRulesCount,
+          onOpenUrl = onOpenUrl,
+          onAddFavorite = onAddFavorite,
+          onEditFavorite = onEditFavorite,
+          onRemoveFavorite = onRemoveFavorite,
+        )
+      }
     }
   }
 }
