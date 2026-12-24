@@ -1,4 +1,5 @@
 #include "hash_engine.hpp"
+#include "media_muxer.hpp"
 #include "storage_allocator.hpp"
 #include "tool_supervisor.hpp"
 
@@ -427,6 +428,20 @@ OFA_EXPORT int64_t ofa_get_page_size(void) {
     return static_cast<int64_t>(::sysconf(_SC_PAGESIZE));
   } catch (...) {
     return 4096;
+  }
+}
+
+OFA_EXPORT int32_t ofa_mux_adaptive_files(const char* video_path, const char* audio_path,
+                                          const char* output_path, int32_t is_webm) {
+  try {
+    if (video_path == nullptr || video_path[0] == '\0' || audio_path == nullptr ||
+        audio_path[0] == '\0' || output_path == nullptr || output_path[0] == '\0') {
+      return -EINVAL;
+    }
+    return oneforall::MediaMuxerEngine::MuxAdaptiveFiles(
+        std::string(video_path), std::string(audio_path), std::string(output_path), is_webm != 0);
+  } catch (...) {
+    return -EIO;
   }
 }
 
@@ -888,6 +903,35 @@ Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeGetPageSizeBytes
     return static_cast<jlong>(::sysconf(_SC_PAGESIZE));
   } catch (...) {
     return 4096;
+  }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeMuxAdaptiveFiles(
+    JNIEnv* env, jclass /*clazz*/, jstring jvideo_path, jstring jaudio_path, jstring joutput_path,
+    jboolean is_webm) {
+  try {
+    if (env == nullptr || jvideo_path == nullptr || jaudio_path == nullptr ||
+        joutput_path == nullptr) {
+      return -EINVAL;
+    }
+    ScopedLocalFrame frame(env, 8);
+    if (!frame.ok()) {
+      return -ENOMEM;
+    }
+
+    ScopedUtf8String video_path(env, jvideo_path);
+    ScopedUtf8String audio_path(env, jaudio_path);
+    ScopedUtf8String output_path(env, joutput_path);
+    if (!video_path.non_empty() || !audio_path.non_empty() || !output_path.non_empty()) {
+      return -EINVAL;
+    }
+
+    return static_cast<jint>(oneforall::MediaMuxerEngine::MuxAdaptiveFiles(
+        video_path.ToString(), audio_path.ToString(), output_path.ToString(), is_webm == JNI_TRUE));
+  } catch (...) {
+    __android_log_print(ANDROID_LOG_ERROR, kTag, "Exception in nativeMuxAdaptiveFiles");
+    return -EIO;
   }
 }
 

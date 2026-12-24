@@ -154,6 +154,33 @@ object NativeCppBridge {
 
   @JvmStatic external fun nativeGetPageSizeBytes(): Long
 
+  @JvmStatic
+  external fun nativeMuxAdaptiveFiles(
+    videoPath: String,
+    audioPath: String,
+    outputPath: String,
+    isWebm: Boolean,
+  ): Int
+
+  fun safeMuxAdaptiveFiles(
+    videoPath: String,
+    audioPath: String,
+    outputPath: String,
+    isWebm: Boolean,
+  ): Int {
+    if (!ensureLoaded()) return -1
+    return runCatching {
+      nativeMuxAdaptiveFiles(
+        videoPath = videoPath,
+        audioPath = audioPath,
+        outputPath = outputPath,
+        isWebm = isWebm,
+      )
+    }.onFailure {
+      runCatching { Log.w(TAG, "nativeMuxAdaptiveFiles failed: ${it.message}") }
+    }.getOrDefault(-1)
+  }
+
   fun safePageSizeBytes(): Long {
     if (!isLoaded) return 4096L
     return runCatching { nativeGetPageSizeBytes() }.getOrDefault(4096L)

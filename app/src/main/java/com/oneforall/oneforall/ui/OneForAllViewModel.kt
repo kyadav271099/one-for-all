@@ -238,7 +238,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             val matchesActive =
               cur.videoId == cap.videoId ||
                 (cur.videoId == null && manager.currentYouTubeVideoId.value == cap.videoId)
-            if (matchesActive && cur.mediaResult?.extractor != "yt-dlp") {
+            if (
+              matchesActive &&
+                cur.mediaResult?.extractor != "yt-dlp" &&
+                cur.mediaResult?.extractor != "youtube-innertube"
+            ) {
               cur.copy(
                 videoId = cap.videoId,
                 url = cur.url ?: cap.webpageUrl,
@@ -533,11 +537,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     val cur = _browserYouTubeState.value
-    val hasFinalYtDlp =
+    val hasFinalResolved =
       cur.videoId == cleanVid &&
-        cur.mediaResult?.extractor == "yt-dlp" &&
+        (cur.mediaResult?.extractor == "yt-dlp" || cur.mediaResult?.extractor == "youtube-innertube") &&
         cur.detectedQualityCount > 0
-    if (!forceRefresh && hasFinalYtDlp) {
+    if (!forceRefresh && hasFinalResolved) {
       return
     }
     if (!forceRefresh && cur.videoId == cleanVid && ytFetchJob?.isActive == true) {
@@ -733,6 +737,33 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     return next
   }
 
+  private fun refreshSnapshotImmediate(
+    syncService: Boolean = false,
+    checkMux: Boolean = false,
+  ): EngineSnapshotDto {
+    val currentVersion = NativeRustBridge.safeGetDownloadsVersion()
+    if (currentVersion > 0L && _uiState.value.isInitialized) {
+      val frame = snapshotReader.readIfChanged(currentVersion)
+      if (frame != null && !frame.contendedRetry) {
+        val merged = snapshotReader.tryMergeIntoSnapshot(_snapshot.value, frame)
+        if (merged != null) {
+          lastRenderedVersion = frame.versionSeq
+          if (merged !== _snapshot.value) {
+            publishSnapshot(merged, markInitialized = true)
+          }
+          if (syncService) {
+            syncForegroundService(hasActiveDownloads(merged))
+          }
+          if (checkMux) {
+            triggerPendingMuxTasksIfAny(merged.tasks)
+          }
+          return merged
+        }
+      }
+    }
+    return fetchAndPublishSnapshot(syncService = syncService, checkMux = checkMux)
+  }
+
   private fun startSnapshotLoop() {
     viewModelScope.launch(Dispatchers.Default) {
       val nativeReady =
@@ -893,14 +924,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  private fun publishBrowserDownloadBanner(info: PendingBannerInfo) {
+  private fun publishBrowserDownloadBanner(info: PendingBannerInfo): Long {
+    val bannerId = bannerSeq.incrementAndGet()
     _browserDownloadBanner.value =
       BrowserDownloadBannerState(
-        id = bannerSeq.incrementAndGet(),
+        id = bannerId,
         fileName = info.fileName.trim().ifEmpty { "download" },
         detailText = info.detailText.trim(),
         isAudioOnly = info.isAudioOnly,
       )
+    return bannerId
   }
 
   /**
@@ -1155,6 +1188,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     displayName: String,
     browserBanner: PendingBannerInfo? = null,
   ) {
+    val optimisticBannerId =
+      if (browserBanner != null) publishBrowserDownloadBanner(browserBanner) else null
     viewModelScope.launch(Dispatchers.IO) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
@@ -1167,15 +1202,18 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       val response = NativeRustBridge.safeEnqueueDownload(request)
       if (response.ok) {
         val wasDeduplicated = response.taskId != null && response.taskId in activeIdsBefore
-        DownloadForegroundService.startOrSync(getApplication<Application>())
-        if (!wasDeduplicated) {
-          if (browserBanner != null) {
-            publishBrowserDownloadBanner(browserBanner)
-          } else {
-            publishToast("Download started: $displayName")
+        if (wasDeduplicated) {
+          if (optimisticBannerId != null) {
+            dismissBrowserDownloadBanner(optimisticBannerId)
           }
+        } else if (browserBanner == null) {
+          publishToast("Download started: $displayName")
         }
+        DownloadForegroundService.startOrSync(getApplication<Application>())
       } else {
+        if (optimisticBannerId != null) {
+          dismissBrowserDownloadBanner(optimisticBannerId)
+        }
         val errMsg = response.error?.takeIf { it.isNotBlank() } ?: "Unable to start download"
         Log.e(
           TAG,
@@ -1183,7 +1221,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         )
         publishToast(errMsg)
       }
-      fetchAndPublishSnapshot(syncService = response.ok, checkMux = true)
+      refreshSnapshotImmediate(syncService = response.ok, checkMux = true)
     }
   }
 

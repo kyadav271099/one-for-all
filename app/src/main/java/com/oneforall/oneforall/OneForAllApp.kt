@@ -6,6 +6,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Process
 import android.util.Log
+import android.webkit.WebSettings
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewOutcomeReceiver
+import androidx.webkit.WebViewStartUpConfig
+import androidx.webkit.WebViewStartUpResult
+import androidx.webkit.WebViewStartupException
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import java.io.File
@@ -14,6 +20,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -37,6 +44,7 @@ class OneForAllApp : Application() {
 
   private val rustInitStarted = AtomicBoolean(false)
   private val ytDlpWarmupStarted = AtomicBoolean(false)
+  private val webViewPrewarmStarted = AtomicBoolean(false)
   private val networkCallbackRegistered = AtomicBoolean(false)
   private val nativeReadyDeferred = CompletableDeferred<Boolean>()
 
@@ -105,6 +113,51 @@ class OneForAllApp : Application() {
   suspend fun awaitNativeCoreReady(): Boolean {
     ensureNativeCoreInitialized()
     return nativeReadyDeferred.await()
+  }
+
+  /**
+   * One-shot post-first-frame idle prewarm of Chromium's `WebViewFactory` via
+   * `androidx.webkit` [WebViewCompat.startUpWebView] on a background executor so tapping the
+   * Browser tab never stalls Choreographer by 30+ frames.
+   *
+   * Never invoked from [onCreate], and never constructs a `WebView` or `BrowserTabManager`
+   * instance until the user explicitly opens the Browser.
+   */
+  fun prewarmWebViewAsync() {
+    if (!webViewPrewarmStarted.compareAndSet(false, true)) return
+    val appCtx = applicationContext
+    runCatching {
+      val config =
+        WebViewStartUpConfig.Builder(Dispatchers.IO.asExecutor())
+          .setShouldRunUiThreadStartUpTasks(false)
+          .build()
+      WebViewCompat.startUpWebView(
+        appCtx,
+        config,
+        object : WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException> {
+          override fun onResult(result: WebViewStartUpResult) {
+            Log.i(
+              TAG,
+              "WebView async prewarm ready (uiBlockingMs=${result.totalTimeInUiThreadMillis ?: 0})",
+            )
+          }
+
+          override fun onError(error: WebViewStartupException) {
+            Log.w(TAG, "WebView async prewarm error: ${error.message}")
+          }
+        },
+      )
+    }.onFailure { err ->
+      Log.w(TAG, "WebViewCompat.startUpWebView unavailable, falling back to IO UA warmup: ${err.message}")
+      appScope.launch {
+        runCatching {
+          Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+          WebSettings.getDefaultUserAgent(appCtx)
+        }.onFailure { uaErr ->
+          Log.w(TAG, "Fallback WebView warmup skipped: ${uaErr.message}")
+        }
+      }
+    }
   }
 
   private fun registerQuicNetworkMigrationCallback() {

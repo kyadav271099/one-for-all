@@ -21,7 +21,8 @@ use url::Url;
 
 use crate::hls_downloader::{is_hls_mime, is_hls_url, probe_hls_playlist};
 use crate::integrity_engine::is_strong_etag;
-use crate::models::{AppSettings, DownloadProtocol};
+use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
+use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME};
 use crate::network::{
     is_onion_url, is_poisoned_browser_header_name, resolve_client_hints_for_ua,
     resolve_user_agent_for_url, strip_poisoned_browser_headers, NetworkManager,
@@ -40,6 +41,8 @@ const YTDLP_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const DIRECT_PROBE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_YTDLP_CACHE_ENTRIES: usize = 64;
 const MAX_DIRECT_PROBE_ENTRIES: usize = 128;
+/// Cooldown after a video's InnerTube stream URL returns HTTP 403/410 so retries go straight to yt-dlp.
+const INNERTUBE_403_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SniffedMediaInput {
@@ -177,6 +180,13 @@ pub struct CachedProbe {
     pub cached_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedInnerTube {
+    pub result: MediaFetchResult,
+    pub expires_at_epoch_secs: u64,
+    pub client_name: String,
+}
+
 /// Lookup context associating a direct stream URL with its YouTube `webpage_url` and `format_id`
 /// so `SegmentEngine` can seamlessly fall back to `yt-dlp` if direct HTTP encounters HTTP 403/410.
 #[derive(Debug, Clone)]
@@ -270,7 +280,6 @@ impl<'a> YtDlpPinGuard<'a> {
         notifies: &'a DashMap<String, Arc<Notify>>,
         vid: Option<&str>,
         fallback_url: &str,
-        coalesced_promotion: bool,
     ) -> Self {
         let raw_vid = vid
             .map(str::trim)
@@ -294,13 +303,11 @@ impl<'a> YtDlpPinGuard<'a> {
                 notify.notify_waiters();
             }
         }
-        if count == 1 || coalesced_promotion {
+        // Transition 0 -> 1 only: avoids duplicate nested JNI pin calls & log spam.
+        if count == 1 {
             if let Some(ref v) = raw_vid {
                 crate::set_ytdlp_video_pinned_from_native(v, true);
-                info!(
-                    "Pinned YouTube video '{}' for active download (refs={})",
-                    v, count
-                );
+                info!("Pinned YouTube video '{}' for active download (refs=1)", v);
             }
         }
         Self { map, key, raw_vid }
@@ -349,6 +356,14 @@ pub struct MediaFetcher {
     /// concurrent browser/FAB/paste probes share ONE embedded `yt-dlp` invocation instead of
     /// spawning overlapping processes that kill each other mid-flight.
     inflight_yt_fetches: DashMap<String, YtInflightRx>,
+    /// Per-video pure-Rust InnerTube cache keyed by `yt:<video_id>` with expiry derived from the
+    /// earliest stream `expire=` query parameter minus a 120s safety margin.
+    innertube_cache: DashMap<String, CachedInnerTube>,
+    /// Single-flight coalescing table for pure-Rust InnerTube requests keyed by `yt:<video_id>`.
+    inflight_innertube: DashMap<String, YtInflightRx>,
+    /// Short cooldown map for videos whose InnerTube stream returned HTTP 403/410 so recovery
+    /// routes directly to pinned `yt-dlp` (Strategy 0) without repeating the failing InnerTube URL.
+    innertube_blocked_vids: DashMap<String, Instant>,
     /// Per-video wake-up signals so download pinning, user sheet taps, or video supersession
     /// wake a 500ms debounced speculative fetch immediately with 0ms remaining delay.
     yt_wakeup_notifies: DashMap<String, Arc<Notify>>,
@@ -375,6 +390,9 @@ impl MediaFetcher {
             probed_metadata_cache: DashMap::new(),
             browser_preview_cache: DashMap::new(),
             inflight_yt_fetches: DashMap::new(),
+            innertube_cache: DashMap::new(),
+            inflight_innertube: DashMap::new(),
+            innertube_blocked_vids: DashMap::new(),
             yt_wakeup_notifies: DashMap::new(),
             yt_urgent_keys: DashMap::new(),
             stream_context_cache: DashMap::new(),
@@ -529,6 +547,240 @@ impl MediaFetcher {
         }
         if let Some(vid) = video_id.filter(|v| !v.trim().is_empty()) {
             self.probed_metadata_cache.remove(&format!("yt:{vid}"));
+        }
+    }
+
+    fn is_innertube_blocked(&self, video_id: &str) -> bool {
+        let key = format!("yt:{}", video_id.trim());
+        if let Some(blocked_at) = self.innertube_blocked_vids.get(&key) {
+            if blocked_at.elapsed() < INNERTUBE_403_COOLDOWN {
+                return true;
+            }
+            drop(blocked_at);
+            self.innertube_blocked_vids.remove(&key);
+        }
+        false
+    }
+
+    /// Looks up a fresh (unexpired, non-blocked) pure-Rust InnerTube entry by `video_id` or URL.
+    pub fn lookup_cached_innertube(&self, key: &str) -> Option<MediaFetchResult> {
+        let vid = if is_valid_youtube_id(key.trim()) {
+            key.trim().to_string()
+        } else {
+            extract_youtube_video_id(key)?
+        };
+        if self.is_innertube_blocked(&vid) {
+            return None;
+        }
+        let cache_key = format!("yt:{vid}");
+        let now = now_epoch_secs();
+        if let Some(entry) = self.innertube_cache.get(&cache_key) {
+            if now < entry.expires_at_epoch_secs {
+                return Some(entry.result.clone());
+            }
+            drop(entry);
+            self.innertube_cache.remove(&cache_key);
+        }
+        None
+    }
+
+    /// Evicts any InnerTube cache entry for a video (and strips `youtube-innertube` rows from
+    /// `probed_metadata_cache`), placing the video on a short cooldown so subsequent recovery
+    /// falls back directly to pinned `yt-dlp` (Strategy 0).
+    pub fn evict_innertube_cache(&self, video_id: Option<&str>, fallback_url: &str) {
+        let vid_opt = video_id
+            .map(str::trim)
+            .filter(|v| is_valid_youtube_id(v))
+            .map(str::to_string)
+            .or_else(|| extract_youtube_video_id(fallback_url));
+        if let Some(ref vid) = vid_opt {
+            let vk = format!("yt:{vid}");
+            self.innertube_cache.remove(&vk);
+            if self.innertube_blocked_vids.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                self.innertube_blocked_vids
+                    .retain(|_, ts| ts.elapsed() < INNERTUBE_403_COOLDOWN);
+            }
+            self.innertube_blocked_vids
+                .insert(vk.clone(), Instant::now());
+            let canonical = format!("https://www.youtube.com/watch?v={vid}");
+            for k in [vk, normalize_cache_key(&canonical), normalize_cache_key(fallback_url)] {
+                if k.is_empty() {
+                    continue;
+                }
+                let is_it = self
+                    .probed_metadata_cache
+                    .get(&k)
+                    .is_some_and(|e| e.result.extractor == INNERTUBE_EXTRACTOR_NAME);
+                if is_it {
+                    self.probed_metadata_cache.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `url` matches a stream currently cached from pure-Rust InnerTube.
+    pub fn is_innertube_stream_url(&self, video_id: Option<&str>, url: &str) -> bool {
+        let clean = strip_gvs_transient_params(url);
+        let vid_opt = video_id
+            .map(str::trim)
+            .filter(|v| is_valid_youtube_id(v))
+            .map(str::to_string)
+            .or_else(|| self.lookup_video_id_for_url(url));
+        let Some(vid) = vid_opt else {
+            return false;
+        };
+        let vk = format!("yt:{vid}");
+        if let Some(entry) = self.innertube_cache.get(&vk) {
+            let r = &entry.result;
+            let matched = r
+                .adaptive_video_streams
+                .iter()
+                .chain(r.progressive_streams.iter())
+                .chain(r.adaptive_audio_streams.iter())
+                .any(|f| {
+                    strip_gvs_transient_params(&f.url) == clean
+                        || f.audio_url
+                            .as_deref()
+                            .is_some_and(|u| strip_gvs_transient_params(u) == clean)
+                        || f.paired_audio_url
+                            .as_deref()
+                            .is_some_and(|u| strip_gvs_transient_params(u) == clean)
+                });
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Spawns a lightweight pure-Rust InnerTube background pre-warm (zero Python) when a new
+    /// YouTube video is detected and neither cache nor an in-flight request exists.
+    pub fn prewarm_innertube_bg(
+        self: &Arc<Self>,
+        video_id: &str,
+        webpage_url: &str,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
+        let clean_vid = video_id.trim();
+        if !is_valid_youtube_id(clean_vid) || self.is_innertube_blocked(clean_vid) {
+            return;
+        }
+        if self.lookup_cached_innertube(clean_vid).is_some()
+            || self.lookup_cached_ytdlp_with_mode(clean_vid, true).is_some()
+        {
+            return;
+        }
+        let flight_key = format!("yt:{clean_vid}");
+        if self.inflight_innertube.contains_key(&flight_key) {
+            return;
+        }
+        let fetcher = Arc::clone(self);
+        let vid_owned = clean_vid.to_string();
+        let wp_owned = webpage_url.trim().to_string();
+        rt_handle.spawn(async move {
+            let _ = fetcher
+                .resolve_via_innertube_coalesced(&vid_owned, &wp_owned)
+                .await;
+        });
+    }
+
+    /// Single-flight coalesced pure-Rust InnerTube resolver (zero Python, ~250–450ms).
+    /// Reuses the app's persistent clearnet HTTP/2 + TLS `reqwest::Client`.
+    pub async fn resolve_via_innertube_coalesced(
+        &self,
+        video_id: &str,
+        webpage_url: &str,
+    ) -> Result<MediaFetchResult, String> {
+        let clean_vid = video_id.trim();
+        if !is_valid_youtube_id(clean_vid) {
+            return Err(format!("Invalid YouTube video ID: '{clean_vid}'"));
+        }
+        if self.is_innertube_blocked(clean_vid) {
+            return Err(format!(
+                "InnerTube temporarily bypassed after 403 for '{clean_vid}'"
+            ));
+        }
+        if let Some(cached) = self.lookup_cached_innertube(clean_vid) {
+            return Ok(cached);
+        }
+
+        let canonical_url = format!("https://www.youtube.com/watch?v={clean_vid}");
+        let flight_key = format!("yt:{clean_vid}");
+
+        enum Role {
+            Leader(YtInflightTx),
+            Waiter(YtInflightRx),
+        }
+
+        let role = match self.inflight_innertube.entry(flight_key.clone()) {
+            DashEntry::Occupied(occ) => Role::Waiter(occ.get().clone()),
+            DashEntry::Vacant(vac) => {
+                let (tx, rx) = watch::channel(None);
+                vac.insert(rx);
+                Role::Leader(tx)
+            }
+        };
+
+        let tx = match role {
+            Role::Waiter(mut rx) => loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    return self
+                        .lookup_cached_innertube(clean_vid)
+                        .ok_or_else(|| "In-flight InnerTube resolution closed".to_string());
+                }
+            },
+            Role::Leader(tx) => tx,
+        };
+
+        let guard = InflightYtGuard {
+            map: &self.inflight_innertube,
+            key: flight_key.clone(),
+            tx: Some(tx),
+        };
+
+        // Double-check cache inside leader
+        if let Some(cached) = self.lookup_cached_innertube(clean_vid) {
+            guard.finish(Ok(cached.clone()));
+            return Ok(cached);
+        }
+
+        let client = self.network.clearnet_client();
+        match youtube_innertube::resolve_youtube_formats(&client, clean_vid, webpage_url).await {
+            Ok(resolved) => {
+                let now_secs = now_epoch_secs();
+                if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                    self.innertube_cache
+                        .retain(|_, v| now_secs < v.expires_at_epoch_secs);
+                    if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                        self.innertube_cache.clear();
+                    }
+                }
+                let final_res = resolved.result;
+                self.innertube_cache.insert(
+                    flight_key,
+                    CachedInnerTube {
+                        result: final_res.clone(),
+                        expires_at_epoch_secs: resolved.expires_at_epoch_secs,
+                        client_name: resolved.client_name.to_string(),
+                    },
+                );
+                // Populate general metadata cache + reverse URL context index so enqueue hits 0ms.
+                self.cache_ytdlp_result(&canonical_url, &final_res);
+                if normalize_cache_key(webpage_url) != normalize_cache_key(&canonical_url) {
+                    self.cache_ytdlp_result(webpage_url, &final_res);
+                }
+                self.notify_video_wakeup(Some(clean_vid), &canonical_url, false);
+                guard.finish(Ok(final_res.clone()));
+                Ok(final_res)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                guard.finish(Err(msg.clone()));
+                Err(msg)
+            }
         }
     }
 
@@ -907,31 +1159,21 @@ impl MediaFetcher {
 
         self.index_ytdlp_stream_contexts(&canonical_url, &preview, now);
 
-        // Streams lacked direct unciphered URLs -> kick off single-flight background `yt-dlp`
-        // for ONLY this current foreground video if not already in flight.
-        let flight_key = preview
-            .video_id
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .map(|v| format!("yt:{v}"))
-            .unwrap_or_else(|| normalize_cache_key(&canonical_url));
-        if !flight_key.is_empty() && !self.inflight_yt_fetches.contains_key(&flight_key) {
-            let fetcher = Arc::clone(self);
-            let bg_url = canonical_url.clone();
-            rt_handle.spawn(async move {
-                let _ = fetcher
-                    .fetch_youtube_via_ytdlp(&bg_url, expected_gen, false, true)
-                    .await;
-            });
+        // Streams lacked direct unciphered URLs -> kick off lightweight pure-Rust InnerTube
+        // pre-warm (~250–450ms, zero Python!) instead of spawning a 25s speculative `yt-dlp`.
+        if let Some(ref vid) = preview.video_id {
+            let _ = expected_gen;
+            self.prewarm_innertube_bg(vid, &canonical_url, rt_handle);
         }
 
         Ok(preview)
     }
 
-    /// Returns a concrete resolved `MediaStreamFormat` (including fresh signed HTTP/GVS URLs and
-    /// headers) for either a `ytdlp://resolve/<vid>/<format_id>` placeholder or a direct browser
-    /// URL that encountered HTTP 403/410. Pins `video_id` for top priority so browser navigation
-    /// never cancels an active DownloadTask's resolution.
+    /// 3-tier YouTube stream resolver:
+    /// - Tier 0 (0ms): Return fresh cached pure-Rust InnerTube or `yt-dlp` direct format.
+    /// - Tier 1 (~300ms): Run/await pure-Rust InnerTube (`ANDROID_VR` -> `IOS` -> `ANDROID`).
+    /// - Tier 2 (Fallback): Pin `video_id` and run embedded `yt-dlp` (Strategy 0) ONLY if
+    ///   InnerTube fails, lacks the requested format, or after a GVS URL returned HTTP 403/410.
     pub async fn await_resolved_youtube_format(
         &self,
         video_id: Option<&str>,
@@ -965,16 +1207,115 @@ impl MediaFetcher {
             })
             .ok_or_else(|| "Missing YouTube video URL for deferred resolution".to_string())?;
 
+        let preview_hint = self.lookup_browser_preview(resolved_vid.as_deref(), &canonical_url);
+        let hint_is_gvs = !is_ytdlp_resolve_uri(hint_url) && is_googlevideo_url(hint_url);
+        let clean_hint_gvs = hint_is_gvs.then(|| strip_gvs_transient_params(hint_url));
+        let hint_came_from_innertube =
+            hint_is_gvs && self.is_innertube_stream_url(resolved_vid.as_deref(), hint_url);
+
+        if hint_came_from_innertube {
+            // An InnerTube-resolved GVS URL just hit HTTP 403/410 -> evict it and fall straight
+            // through to Tier 2 pinned `yt-dlp` (Strategy 0).
+            warn!(
+                "InnerTube GVS URL hit HTTP 403/410 for vid={:?}; evicting InnerTube cache and escalating to yt-dlp",
+                resolved_vid
+            );
+            self.evict_innertube_cache(resolved_vid.as_deref(), &canonical_url);
+        }
+
+        // Helper: accept a format only when it carries a direct non-placeholder URL that does NOT
+        // repeat the exact `hint_url` that just returned HTTP 403/410.
+        let pick_usable_direct = |res: &MediaFetchResult| -> Option<MediaStreamFormat> {
+            let fmt = select_resolved_format(
+                res,
+                target_format_id.as_deref(),
+                is_audio,
+                preview_hint.as_ref(),
+            )?;
+            let selected_url = if is_audio {
+                fmt.audio_url
+                    .as_deref()
+                    .or(fmt.paired_audio_url.as_deref())
+                    .unwrap_or(&fmt.url)
+            } else {
+                &fmt.url
+            };
+            if fmt.needs_ytdlp_url_resolve || is_ytdlp_resolve_uri(selected_url) {
+                return None;
+            }
+            if hint_is_gvs
+                && clean_hint_gvs.as_deref() == Some(strip_gvs_transient_params(selected_url).as_str())
+            {
+                return None;
+            }
+            Some(fmt)
+        };
+
+        // --- Tier 0 (0ms): fresh InnerTube cache or yt-dlp cache ---
+        if !hint_came_from_innertube {
+            if let Some(ref vid) = resolved_vid {
+                if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                    if let Some(fmt) = pick_usable_direct(&cached_it) {
+                        info!(
+                            "Tier 0 InnerTube cache hit for vid={} fid={:?} (audio={})",
+                            vid, target_format_id, is_audio
+                        );
+                        return Ok(fmt);
+                    }
+                }
+            }
+        }
+        if !hint_is_gvs {
+            if let Some(cached_ytdlp) = self
+                .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                .or_else(|| {
+                    resolved_vid
+                        .as_deref()
+                        .and_then(|v| self.lookup_cached_ytdlp_with_mode(v, true))
+                })
+            {
+                if let Some(fmt) = pick_usable_direct(&cached_ytdlp) {
+                    return Ok(fmt);
+                }
+            }
+        }
+
+        // --- Tier 1 (~300ms): pure-Rust InnerTube (zero Python) ---
+        if !hint_came_from_innertube {
+            if let Some(ref vid) = resolved_vid {
+                if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+                    match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
+                        Ok(it_res) => {
+                            if let Some(fmt) = pick_usable_direct(&it_res) {
+                                info!(
+                                    "Tier 1 Rust InnerTube resolved vid={} fid={:?} (audio={}) with zero Python",
+                                    vid, target_format_id, is_audio
+                                );
+                                return Ok(fmt);
+                            }
+                            warn!(
+                                "Rust InnerTube succeeded for {} but lacked usable direct format fid={:?} (audio={}); falling back to yt-dlp",
+                                vid, target_format_id, is_audio
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Rust InnerTube failed for {} ({}); falling back to pinned yt-dlp",
+                                vid, err
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Tier 2 (Fallback): pinned embedded `yt-dlp` (Strategy 0) ---
         let _pin_guard = YtDlpPinGuard::pin(
             &self.pinned_download_vids,
             &self.yt_wakeup_notifies,
             resolved_vid.as_deref(),
             &canonical_url,
-            false,
         );
-        let preview_hint = self.lookup_browser_preview(resolved_vid.as_deref(), &canonical_url);
-        let hint_is_gvs = !is_ytdlp_resolve_uri(hint_url) && is_googlevideo_url(hint_url);
-        let clean_hint_gvs = hint_is_gvs.then(|| strip_gvs_transient_params(hint_url));
 
         for attempt in 0..2u8 {
             if attempt == 0 && hint_is_gvs {
@@ -1017,7 +1358,7 @@ impl MediaFetcher {
 
             let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
             let fetched = self
-                .fetch_youtube_via_ytdlp(&canonical_url, expected_gen, true, true)
+                .fetch_youtube_via_ytdlp(&canonical_url, expected_gen, true, true, true)
                 .await;
 
             if let Some(ref err_msg) = fetched.error {
@@ -1081,8 +1422,10 @@ impl MediaFetcher {
                     .map(|v| format!("https://www.youtube.com/watch?v={v}"))
             })?;
 
-        let cached = self
-            .lookup_cached_ytdlp(&canonical_url)
+        let cached = vid
+            .as_deref()
+            .and_then(|v| self.lookup_cached_innertube(v))
+            .or_else(|| self.lookup_cached_ytdlp(&canonical_url))
             .or_else(|| vid.as_deref().and_then(|v| self.lookup_cached_ytdlp(v)))?;
         let preview_hint = self.lookup_browser_preview(vid.as_deref(), &canonical_url);
         select_resolved_format(
@@ -1117,8 +1460,9 @@ impl MediaFetcher {
         None
     }
 
-    /// Fetches all playable media formats for a page URL (YouTube via embedded `yt-dlp` + QuickJS,
-    /// or non-YouTube pages via sniffed HLS/direct stream probing).
+    /// Fetches all playable media formats for a page URL (YouTube via pure-Rust InnerTube first,
+    /// falling back to embedded `yt-dlp` + QuickJS only when needed; non-YouTube pages via sniffed
+    /// HLS/direct stream probing).
     pub async fn fetch_media_formats(
         &self,
         page_url: &str,
@@ -1127,25 +1471,46 @@ impl MediaFetcher {
     ) -> MediaFetchResult {
         let trimmed = page_url.trim();
 
-        if is_youtube_url(trimmed) {
-            let vid = extract_youtube_video_id(trimmed);
-            let my_gen = self.note_active_browser_video(vid.as_deref());
-            // Keep `pinned = false` subject to the mandatory 500ms speculative debounce so
-            // `youtube-instant` arrives first and rapid scroll/hover previews never spawn yt-dlp.
-            return self
-                .fetch_youtube_via_ytdlp(trimmed, my_gen, false, false)
-                .await;
-        }
+        let target_yt_url = if is_youtube_url(trimmed) {
+            Some((trimmed.to_string(), extract_youtube_video_id(trimmed)))
+        } else {
+            sniffed
+                .iter()
+                .find_map(|s| s.video_id.as_deref().filter(|v| is_valid_youtube_id(v)))
+                .map(|vid| (format!("https://www.youtube.com/watch?v={vid}"), Some(vid.to_string())))
+        };
 
-        // Also check if any sniffed entry points to a YouTube video_id
-        if let Some(vid) = sniffed
-            .iter()
-            .find_map(|s| s.video_id.as_deref().filter(|v| is_valid_youtube_id(v)))
-        {
-            let yt_url = format!("https://www.youtube.com/watch?v={vid}");
-            let my_gen = self.note_active_browser_video(Some(vid));
+        if let Some((yt_url, vid_opt)) = target_yt_url {
+            let my_gen = self.note_active_browser_video(vid_opt.as_deref());
+            // Tier 0: instant cache hit from pure-Rust InnerTube or previous yt-dlp probe
+            if let Some(ref vid) = vid_opt {
+                if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                    return cached_it;
+                }
+            }
+            if let Some(cached) = self.lookup_cached_ytdlp_with_mode(&yt_url, true) {
+                return cached;
+            }
+            // Tier 1: pure-Rust InnerTube direct resolver (~250–450ms, zero Python!)
+            if let Some(ref vid) = vid_opt {
+                if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+                    match self.resolve_via_innertube_coalesced(vid, &yt_url).await {
+                        Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
+                            return it_res;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                "fetch_media_formats: Rust InnerTube failed for {} ({}); falling back to yt-dlp",
+                                vid, err
+                            );
+                        }
+                    }
+                }
+            }
+            // Tier 2: fallback to debounced embedded yt-dlp (handles age-gate / login / bot-check)
             return self
-                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false)
+                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false, false)
                 .await;
         }
 
@@ -1159,6 +1524,7 @@ impl MediaFetcher {
         expected_gen: u64,
         is_pinned_download: bool,
         require_signed_ytdlp: bool,
+        caller_holds_pin: bool,
     ) -> MediaFetchResult {
         let video_id = extract_youtube_video_id(page_url);
         let canonical_url = match video_id.as_deref() {
@@ -1224,14 +1590,13 @@ impl MediaFetcher {
         let tx = match role {
             InflightRole::Waiter(mut rx) => {
                 // Promote any in-flight speculative (`pinned=false`) fetch immediately when a
-                // download waiter coalesces onto it so tab navigation can never kill it mid-flight.
-                let _waiter_pin = if is_pinned_download {
+                // download waiter coalesces onto it (unless caller already holds the pin).
+                let _waiter_pin = if is_pinned_download && !caller_holds_pin {
                     Some(YtDlpPinGuard::pin(
                         &self.pinned_download_vids,
                         &self.yt_wakeup_notifies,
                         video_id.as_deref(),
                         &canonical_url,
-                        true,
                     ))
                 } else {
                     None
@@ -2558,36 +2923,36 @@ impl MediaFetcher {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-struct RawYtDlpFormat {
-    format_id: String,
-    itag: Option<u32>,
-    url: String,
-    ext: String,
-    vcodec: String,
-    acodec: String,
-    width: Option<u32>,
-    height: Option<u32>,
-    fps: Option<f64>,
-    tbr_kbps: f64,
-    abr_kbps: f64,
-    total_bytes: u64,
-    protocol: String,
-    is_hls: bool,
-    has_video: bool,
-    has_audio: bool,
-    needs_ytdlp_url_resolve: bool,
-    http_headers: HashMap<String, String>,
+pub(crate) struct RawYtDlpFormat {
+    pub(crate) format_id: String,
+    pub(crate) itag: Option<u32>,
+    pub(crate) url: String,
+    pub(crate) ext: String,
+    pub(crate) vcodec: String,
+    pub(crate) acodec: String,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) fps: Option<f64>,
+    pub(crate) tbr_kbps: f64,
+    pub(crate) abr_kbps: f64,
+    pub(crate) total_bytes: u64,
+    pub(crate) protocol: String,
+    pub(crate) is_hls: bool,
+    pub(crate) has_video: bool,
+    pub(crate) has_audio: bool,
+    pub(crate) needs_ytdlp_url_resolve: bool,
+    pub(crate) http_headers: HashMap<String, String>,
 }
 
-struct ParsedYouTubeMeta {
-    extractor: String,
-    video_id: Option<String>,
-    webpage_url: String,
-    title: String,
-    author: Option<String>,
-    thumbnail_url: Option<String>,
-    duration_secs: u64,
-    strategy: i32,
+pub(crate) struct ParsedYouTubeMeta {
+    pub(crate) extractor: String,
+    pub(crate) video_id: Option<String>,
+    pub(crate) webpage_url: String,
+    pub(crate) title: String,
+    pub(crate) author: Option<String>,
+    pub(crate) thumbnail_url: Option<String>,
+    pub(crate) duration_secs: u64,
+    pub(crate) strategy: i32,
 }
 
 /// Parses raw `yt-dlp --dump-single-json` output into our unified `MediaFetchResult`, returning
@@ -2903,21 +3268,21 @@ pub fn parse_ytdlp_info_json_with_strategy(
     )
 }
 
-fn parse_json_u64(val: Option<&Value>) -> Option<u64> {
+pub(crate) fn parse_json_u64(val: Option<&Value>) -> Option<u64> {
     let v = val?;
     v.as_u64()
         .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
-fn parse_json_f64(val: Option<&Value>) -> Option<f64> {
+pub(crate) fn parse_json_f64(val: Option<&Value>) -> Option<f64> {
     let v = val?;
     v.as_f64()
         .or_else(|| v.as_u64().map(|n| n as f64))
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
-fn split_mime_and_codecs(mime_raw: &str) -> (String, String, String) {
+pub(crate) fn split_mime_and_codecs(mime_raw: &str) -> (String, String, String) {
     let mime_base = mime_raw
         .split(';')
         .next()
@@ -3269,7 +3634,7 @@ pub fn parse_browser_player_response_json(
     )
 }
 
-fn build_youtube_media_result(
+pub(crate) fn build_youtube_media_result(
     meta: ParsedYouTubeMeta,
     raw_formats: Vec<RawYtDlpFormat>,
 ) -> Result<MediaFetchResult, String> {
@@ -3840,7 +4205,7 @@ fn clean_codec_value(val: Option<&Value>) -> String {
 
 /// Extracts a video pixel height (144..=8640) from `yt-dlp` `resolution` (`"1920x1080"`)
 /// or `format_note` (`"1080p60"`, `"2160p HDR"`).
-fn parse_height_from_text(text: &str) -> Option<u32> {
+pub(crate) fn parse_height_from_text(text: &str) -> Option<u32> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -3882,7 +4247,7 @@ fn parse_height_from_text(text: &str) -> Option<u32> {
 }
 
 /// Extracts frame rate from `format_note` suffixes like `"1080p60"` or `"720p50"`.
-fn parse_fps_from_note(note: &str) -> Option<f64> {
+pub(crate) fn parse_fps_from_note(note: &str) -> Option<f64> {
     let bytes = note.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if (b == b'p' || b == b'P') && idx + 2 <= bytes.len() {
@@ -4023,7 +4388,7 @@ fn has_rich_youtube_formats(res: &MediaFetchResult) -> bool {
 
 /// Maps `(width, height)` — including 21:9 ultrawide (`height >= 72 || width >= 128`) and 9:16
 /// vertical Shorts — to the canonical YouTube resolution tier (`4320p`..`144p`).
-fn resolve_youtube_standard_tier(width: Option<u32>, height: Option<u32>) -> Option<u32> {
+pub(crate) fn resolve_youtube_standard_tier(width: Option<u32>, height: Option<u32>) -> Option<u32> {
     let w = width.unwrap_or(0);
     let h = height.unwrap_or(0);
     if h < 72 && w < 128 {
@@ -4262,13 +4627,15 @@ pub fn set_gvs_range_rn_query(base_url: &str, start: u64, end: u64, rn: u32) -> 
     format!("{clean}{sep}range={start}-{end}&rn={rn}&rbuf=0")
 }
 
-/// Preserves exact `yt-dlp` `http_headers` verbatim while stripping any conflicting HTTP `Range`
-/// header (GVS uses `&range=` query params) and ensuring `Accept-Encoding: identity` for exact offsets.
+/// Preserves exact InnerTube / `yt-dlp` `http_headers` verbatim (deduplicating case-insensitive
+/// keys such as `User-Agent` vs `user-agent`, so an InnerTube client UA is never shadowed by a
+/// stale lowercase browser header), stripping any conflicting HTTP `Range` header (GVS uses
+/// `&range=` query params), and ensuring `Accept-Encoding: identity` for exact byte offsets.
 pub fn sanitize_youtube_stream_headers(
     _url: &str,
     headers: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::new();
     let mut has_accept = false;
     for (k, v) in headers {
         let key_trim = k.trim();
@@ -4283,6 +4650,9 @@ pub fn sanitize_youtube_stream_headers(
         if kl == "accept" {
             has_accept = true;
         }
+        // Remove any prior case-variant duplicate before inserting so Title-Case `"User-Agent"`
+        // from InnerTube never collides with lowercase `"user-agent"`.
+        out.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(key_trim));
         out.insert(key_trim.to_string(), val_trim.to_string());
     }
     if !has_accept {

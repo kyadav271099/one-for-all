@@ -10,6 +10,7 @@ pub mod protocols;
 pub mod segment_engine;
 pub mod storage;
 pub mod torrent_trackers;
+pub mod youtube_innertube;
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -42,7 +43,8 @@ use crate::protocols::{
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
 };
 use crate::segment_engine::{
-    gvs_connection_cap, normalize_download_protocol, CreateTaskRequest, SegmentEngine,
+    gvs_audio_connection_cap, gvs_connection_cap, normalize_download_protocol, CreateTaskRequest,
+    SegmentEngine,
 };
 use crate::storage::{
     enforce_preserved_extension, is_downloadable_file_badge, normalize_extension,
@@ -480,15 +482,27 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             if !trimmed_h.is_empty() {
                 if let Ok(parsed_h) = serde_json::from_str::<HashMap<String, String>>(trimmed_h) {
                     for (k, v) in parsed_h {
-                        merged_headers.entry(k).or_insert(v);
+                        if !merged_headers.keys().any(|ek| ek.eq_ignore_ascii_case(&k)) {
+                            merged_headers.insert(k, v);
+                        }
                     }
                 }
             }
         }
+        let req_is_gvs = is_googlevideo_url(url_trimmed);
         for (k, v) in payload.custom_headers {
+            if req_is_gvs
+                && k.eq_ignore_ascii_case("user-agent")
+                && merged_headers
+                    .keys()
+                    .any(|ek| ek.eq_ignore_ascii_case("user-agent"))
+            {
+                continue;
+            }
+            merged_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
             merged_headers.insert(k, v);
         }
-        let mut primary_headers = if is_googlevideo_url(url_trimmed) {
+        let mut primary_headers = if req_is_gvs {
             sanitize_youtube_stream_headers(url_trimmed, &merged_headers)
         } else {
             strip_poisoned_browser_headers(&merged_headers)
@@ -817,12 +831,26 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     if res_v.content_length_bytes > 0 {
                         video_resolved_bytes = Some(res_v.content_length_bytes);
                     }
-                    for (k, v) in res_v.required_headers {
-                        primary_headers.insert(k, v);
-                    }
-                    if is_googlevideo_url(&effective_video_url) {
-                        primary_headers =
-                            sanitize_youtube_stream_headers(&effective_video_url, &primary_headers);
+                    let res_has_ua = res_v
+                        .required_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("user-agent"));
+                    if is_googlevideo_url(&effective_video_url) && res_has_ua {
+                        primary_headers = sanitize_youtube_stream_headers(
+                            &effective_video_url,
+                            &res_v.required_headers,
+                        );
+                    } else {
+                        for (k, v) in res_v.required_headers {
+                            primary_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
+                            primary_headers.insert(k, v);
+                        }
+                        if is_googlevideo_url(&effective_video_url) {
+                            primary_headers = sanitize_youtube_stream_headers(
+                                &effective_video_url,
+                                &primary_headers,
+                            );
+                        }
                     }
                     video_needs_resolve = false;
                 }
@@ -853,8 +881,17 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     if ab > 0 {
                         audio_resolved_bytes = Some(ab);
                     }
-                    for (k, v) in res_a.required_headers {
-                        audio_extra_headers.insert(k, v);
+                    let res_has_ua = res_a
+                        .required_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("user-agent"));
+                    if is_googlevideo_url(&audio_trimmed_str) && res_has_ua {
+                        audio_extra_headers = res_a.required_headers;
+                    } else {
+                        for (k, v) in res_a.required_headers {
+                            audio_extra_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
+                            audio_extra_headers.insert(k, v);
+                        }
                     }
                     audio_needs_resolve = false;
                 }
@@ -883,21 +920,6 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 audio_trimmed,
                 None,
             );
-            let video_max_conns = if is_googlevideo_url(&effective_video_url) {
-                Some(gvs_connection_cap(&effective_video_url))
-            } else if video_needs_resolve || is_ytdlp_resolve_uri(&effective_video_url) {
-                Some(16)
-            } else {
-                payload.max_connections
-            };
-            let audio_max_conns = if is_googlevideo_url(audio_trimmed) {
-                Some(gvs_connection_cap(audio_trimmed))
-            } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
-                Some(1)
-            } else {
-                Some(4)
-            };
-
             let v_ctx = app
                 .media_fetcher
                 .lookup_ytdlp_stream_context(&effective_video_url);
@@ -918,6 +940,45 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                         }
                     })
                 });
+
+            let user_conns = payload
+                .max_connections
+                .unwrap_or_else(|| app.settings.read().default_connections)
+                .clamp(1, 32);
+            let serialize_gvs_pair = is_gvs_pair && app.segment_engine.should_serialize_gvs_pair();
+            let audio_max_conns = if is_googlevideo_url(audio_trimmed) {
+                Some(gvs_audio_connection_cap(
+                    audio_trimmed,
+                    audio_known_bytes.unwrap_or(0),
+                    user_conns,
+                ))
+            } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
+                Some(if audio_known_bytes.unwrap_or(0) > 4 * 1024 * 1024 {
+                    (user_conns / 4).clamp(1, 4)
+                } else {
+                    1
+                })
+            } else {
+                Some((user_conns / 4).clamp(1, 4))
+            };
+            let video_max_conns = if is_googlevideo_url(&effective_video_url) {
+                let cap = gvs_connection_cap(&effective_video_url);
+                let budget = if serialize_gvs_pair {
+                    user_conns
+                } else {
+                    user_conns.saturating_sub(audio_max_conns.unwrap_or(1))
+                };
+                Some(budget.clamp(1, cap))
+            } else if video_needs_resolve || is_ytdlp_resolve_uri(&effective_video_url) {
+                let budget = if serialize_gvs_pair {
+                    user_conns
+                } else {
+                    user_conns.saturating_sub(audio_max_conns.unwrap_or(1))
+                };
+                Some(budget.clamp(1, 16))
+            } else {
+                payload.max_connections
+            };
 
             // Parent visible task: shows clean non-colliding public `final_path` in UI,
             // writes raw video stream into private `mux_staging/<v_id>.video.part`
@@ -977,9 +1038,10 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 needs_ytdlp_resolve: audio_needs_resolve,
             };
 
-            // For YouTube `googlevideo.com` adaptive pairs: serialize audio (~3 MB, conns=1)
-            // BEFORE starting video (conns=1) so we never burst parallel GVS sockets!
-            let v_task = if is_gvs_pair {
+            // Run adaptive video parent and hidden audio child concurrently so byte-1 progress
+            // starts immediately (<500ms). Step back to serialized mode automatically if GVS
+            // recently responded with HTTP 429 rate-limiting.
+            let v_task = if serialize_gvs_pair {
                 match app.segment_engine.create_task_deferred(v_req) {
                     Ok(t) => t,
                     Err(err) => {
@@ -1018,7 +1080,7 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 "nativeEnqueueDownload enqueued single logical adaptive task: parent_id={} (conns={}, serialized_gvs={}) hidden_audio_child={} (conns={}) protocol={:?} final_path='{}' staging_v='{}' staging_a='{}' (fallback_dir={})",
                 v_task.id,
                 v_task.max_connections,
-                is_gvs_pair,
+                serialize_gvs_pair,
                 a_task.id,
                 a_task.max_connections,
                 v_task.protocol,
@@ -1040,10 +1102,10 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             let video_done_rx = app.segment_engine.subscribe_task_completion(&v_id);
 
             app.runtime.spawn(async move {
-                // Phase 1: Deterministic handoff for serialized YouTube GVS adaptive pairs
-                // (await hidden audio child's oneshot directly — ZERO polling, ZERO blind sleep).
+                // Phase 1: Deterministic handoff for serialized GVS adaptive pairs (only when
+                // recently rate-limited with HTTP 429); otherwise video & audio run concurrently!
                 let video_outcome: Result<Result<(), String>, tokio::sync::oneshot::error::RecvError> =
-                    if is_gvs_pair {
+                    if serialize_gvs_pair {
                         tokio::pin!(audio_done_rx);
                         tokio::pin!(video_done_rx);
                         let audio_res = tokio::select! {
@@ -1457,12 +1519,24 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     known_total_bytes = Some(rb);
                 }
                 known_supports_range = Some(!res_s.is_hls);
-                for (k, v) in res_s.required_headers {
-                    primary_headers.insert(k, v);
-                }
-                if is_googlevideo_url(&effective_single_url) {
-                    primary_headers =
-                        sanitize_youtube_stream_headers(&effective_single_url, &primary_headers);
+                let res_has_ua = res_s
+                    .required_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("user-agent"));
+                if is_googlevideo_url(&effective_single_url) && res_has_ua {
+                    primary_headers = sanitize_youtube_stream_headers(
+                        &effective_single_url,
+                        &res_s.required_headers,
+                    );
+                } else {
+                    for (k, v) in res_s.required_headers {
+                        primary_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
+                        primary_headers.insert(k, v);
+                    }
+                    if is_googlevideo_url(&effective_single_url) {
+                        primary_headers =
+                            sanitize_youtube_stream_headers(&effective_single_url, &primary_headers);
+                    }
                 }
                 single_needs_resolve = false;
             }

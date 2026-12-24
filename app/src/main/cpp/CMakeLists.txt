@@ -7,13 +7,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Force 64-bit file offsets (pwrite64 / pread64 / fallocate64 / ftruncate64 / fstat64)
-# for >4 GB downloads across both arm64-v8a and 32-bit armeabi-v7a.
+# for >4 GB downloads and media muxing across both arm64-v8a and 32-bit armeabi-v7a.
 add_compile_definitions(_FILE_OFFSET_BITS=64 _LARGEFILE64_SOURCE)
 
 add_library(oneforall_cpp SHARED
     storage_allocator.cpp
     hash_engine.cpp
     tool_supervisor.cpp
+    media_muxer.cpp
     jni_cpp_bridge.cpp
 )
 
@@ -45,8 +46,10 @@ target_link_options(oneforall_cpp PRIVATE
 
 find_library(LOG_LIB log REQUIRED)
 find_library(ANDROID_LIB android REQUIRED)
+find_library(MEDIANDK_LIB mediandk REQUIRED)
 
 target_link_libraries(oneforall_cpp PRIVATE
     ${LOG_LIB}
     ${ANDROID_LIB}
+    ${MEDIANDK_LIB}
 )

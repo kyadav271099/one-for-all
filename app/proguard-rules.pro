@@ -41,6 +41,7 @@
 }
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
+    public static native int nativeMuxAdaptiveFiles(java.lang.String, java.lang.String, java.lang.String, boolean);
 }
 
 # Surgical youtubedl-android library rules (embedded CPython + yt-dlp + QuickJS only)

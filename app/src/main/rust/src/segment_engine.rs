@@ -85,6 +85,9 @@ const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
 const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const YT_VIDEO_WORKER_STAGGER_MS: u64 = 15; // 15ms stagger (Worker 0 @ 0ms, all 16 active in 225ms)
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
+const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 4;
+const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold for parallel audio
+const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// Tor `.onion` hidden services start conservatively (`4` sockets) and ramp smoothly up to `12`
 /// independent HTTP/1.1 sockets over Orbot `socks5h://` when circuits are healthy, stepping down
 /// `2 -> 1` on repeated Tor errors so hidden services never melt down or serve corrupt splits.
@@ -175,7 +178,7 @@ fn truncate_staging_file(path: &str) {
 }
 
 /// Connection cap for YouTube `googlevideo.com` URLs:
-/// - `audio/*`: strictly `conns = 1`
+/// - `audio/*`: strictly `conns = 1` when size is unknown or <= 4 MiB
 /// - `video/*`: up to `conns = 16` (parallel 1–4 MiB `&range=` with 15ms stagger and 403 downgrade)
 pub fn gvs_connection_cap(url: &str) -> u8 {
     if is_youtube_audio_stream_url(url) {
@@ -183,6 +186,25 @@ pub fn gvs_connection_cap(url: &str) -> u8 {
     } else {
         YT_VIDEO_PARALLEL_CONNS
     }
+}
+
+/// Computes the adaptive GVS connection cap for an audio stream using known size and user setting.
+/// Hidden adaptive audio children > 4 MiB may use `min(4, max(1, user_conns / 4))` connections.
+pub fn gvs_audio_connection_cap(url: &str, total_bytes: u64, user_conns: u8) -> u8 {
+    if is_youtube_audio_stream_url(url) && total_bytes > YT_AUDIO_PARALLEL_MIN_BYTES {
+        (user_conns / 4).clamp(1, YT_AUDIO_PARALLEL_MAX_CONNS)
+    } else {
+        YT_AUDIO_MAX_CONNECTIONS
+    }
+}
+
+/// Returns `true` when a YouTube GVS video or large audio stream (> 4 MiB) should use parallel
+/// ranged HTTP/1.1 downloads (with instant zero-loss downgrade to `conns = 1` on HTTP 403/429).
+pub fn is_parallel_youtube_gvs_eligible(url: &str, total_bytes: u64, max_connections: u8) -> bool {
+    (is_parallel_youtube_video_gvs_url(url) && total_bytes >= YT_VIDEO_PARALLEL_MIN_BYTES)
+        || (is_youtube_audio_stream_url(url)
+            && total_bytes > YT_AUDIO_PARALLEL_MIN_BYTES
+            && max_connections > 1)
 }
 
 enum GvsFallbackOutcome {
@@ -468,6 +490,7 @@ struct TaskState {
     yt_is_hls_or_dash: AtomicBool,
     needs_ytdlp_resolve: AtomicBool,
     yt_refreshed_from_ytdlp: AtomicBool,
+    serialized_gvs_pair: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
     /// read BEFORE disk write coalescing so real-time speed and progress update smoothly at 250ms.
@@ -560,6 +583,7 @@ impl TaskState {
             yt_is_hls_or_dash: AtomicBool::new(yt_is_hls_or_dash),
             needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
             yt_refreshed_from_ytdlp: AtomicBool::new(false),
+            serialized_gvs_pair: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
@@ -705,9 +729,28 @@ pub struct SegmentEngine {
     running_task_ids: Arc<DashSet<String>>,
     concurrency_limit: RwLock<Arc<Semaphore>>,
     next_id_seq: AtomicU64,
+    /// When a GVS endpoint rejects concurrent requests with HTTP 429, temporarily fall back to
+    /// serialized audio-then-video scheduling for adaptive pairs.
+    gvs_prefer_serialized_until: Mutex<Option<Instant>>,
 }
 
 impl SegmentEngine {
+    pub fn should_serialize_gvs_pair(&self) -> bool {
+        let mut guard = self.gvs_prefer_serialized_until.lock();
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+        }
+        false
+    }
+
+    pub fn note_gvs_rate_limited(&self) {
+        let mut guard = self.gvs_prefer_serialized_until.lock();
+        *guard = Some(Instant::now() + GVS_SERIALIZED_COOLDOWN);
+    }
+
     pub fn new(
         storage: Arc<StorageDb>,
         network: Arc<NetworkManager>,
@@ -729,6 +772,7 @@ impl SegmentEngine {
             running_task_ids: Arc::new(DashSet::new()),
             concurrency_limit: RwLock::new(Arc::new(Semaphore::new(max_conc))),
             next_id_seq: AtomicU64::new(1),
+            gvs_prefer_serialized_until: Mutex::new(None),
         });
 
         let restored = storage.load_all_tasks()?;
@@ -975,7 +1019,14 @@ impl SegmentEngine {
             .as_ref()
             .map(|c| c.headers.clone())
             .unwrap_or_default();
+        let ctx_has_ua = merged_custom_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("user-agent"));
         for (k, v) in req.custom_headers {
+            if is_gvs && ctx_has_ua && k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
+            merged_custom_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
             merged_custom_headers.insert(k, v);
         }
         let sanitized_headers = if is_gvs {
@@ -1129,7 +1180,8 @@ impl SegmentEngine {
     /// Creates and persists a task in `Downloading` state without immediately spawning its socket
     /// worker (used to serialize YouTube adaptive audio -> video so we never burst parallel GVS sockets).
     pub fn create_task_deferred(&self, req: CreateTaskRequest) -> Result<DownloadTask, EngineError> {
-        let (task, _state, _reused) = self.create_task_internal(req)?;
+        let (task, state, _reused) = self.create_task_internal(req)?;
+        state.serialized_gvs_pair.store(true, Ordering::Release);
         Ok(task)
     }
 
@@ -1271,15 +1323,21 @@ impl SegmentEngine {
             }
         };
 
-        // For serialized YouTube adaptive pairs: if hidden audio child is not yet Completed,
-        // resume the audio child FIRST and keep video parent deferred until audio finishes!
+        // For serialized YouTube adaptive pairs ONLY: if hidden audio child is not yet Completed,
+        // resume the audio child FIRST and keep video parent deferred until audio finishes.
+        // Concurrent adaptive pairs resume both video parent and audio child immediately.
         let mut defer_parent_for_audio = false;
-        if let Some(ref child_id) = child_to_resume {
-            if child_id != task_id {
-                if let Some(child_state) = self.tasks.get(child_id).map(|e| Arc::clone(e.value())) {
-                    let child_status = child_state.task.read().status;
-                    if is_gvs_parent && child_status != DownloadStatus::Completed {
-                        defer_parent_for_audio = true;
+        let is_serialized_gvs = is_gvs_parent && state.serialized_gvs_pair.load(Ordering::Acquire);
+        if is_serialized_gvs {
+            if let Some(ref child_id) = child_to_resume {
+                if child_id != task_id {
+                    if let Some(child_state) =
+                        self.tasks.get(child_id).map(|e| Arc::clone(e.value()))
+                    {
+                        let child_status = child_state.task.read().status;
+                        if child_status != DownloadStatus::Completed {
+                            defer_parent_for_audio = true;
+                        }
                     }
                 }
             }
@@ -2268,6 +2326,9 @@ impl SegmentEngine {
             .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
         let state = Arc::clone(entry.value());
         let mut task = state.task.write();
+        if task.pending_mux.is_some() {
+            return Ok(());
+        }
         task.pending_mux = Some(pending_mux);
         self.storage.upsert_task(&task)?;
         crate::bump_state_version();
@@ -2745,7 +2806,12 @@ impl SegmentEngine {
             }
             state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
             state.needs_ytdlp_resolve.store(false, Ordering::Release);
-            state.yt_refreshed_from_ytdlp.store(true, Ordering::Release);
+            let came_from_innertube = self
+                .media_fetcher
+                .is_innertube_stream_url(vid_opt.as_deref(), &final_resolved_url);
+            state
+                .yt_refreshed_from_ytdlp
+                .store(!came_from_innertube, Ordering::Release);
 
             {
                 let mut task = state.task.write();
@@ -2969,12 +3035,17 @@ impl SegmentEngine {
 
             let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
             let video_chunk_bytes = compute_yt_video_chunk_bytes(known_clen);
-            let effective_conns = if is_parallel_youtube_video_gvs_url(&active_url)
-                && known_clen >= YT_VIDEO_PARALLEL_MIN_BYTES
-            {
-                initial_task
-                    .max_connections
-                    .clamp(1, YT_VIDEO_PARALLEL_CONNS)
+            let effective_conns = if is_parallel_youtube_gvs_eligible(
+                &active_url,
+                known_clen,
+                initial_task.max_connections,
+            ) {
+                let cap = if is_audio_gvs {
+                    YT_AUDIO_PARALLEL_MAX_CONNS
+                } else {
+                    YT_VIDEO_PARALLEL_CONNS
+                };
+                initial_task.max_connections.clamp(1, cap)
             } else {
                 1u8
             };
@@ -4221,7 +4292,12 @@ impl SegmentEngine {
             resolved_url_raw
         };
 
-        state.yt_refreshed_from_ytdlp.store(true, Ordering::Release);
+        let refreshed_from_innertube = self
+            .media_fetcher
+            .is_innertube_stream_url(vid_opt.as_deref(), &next_url);
+        state
+            .yt_refreshed_from_ytdlp
+            .store(!refreshed_from_innertube, Ordering::Release);
         state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
 
         let next_fid = if is_audio {
@@ -4258,7 +4334,12 @@ impl SegmentEngine {
             task.url = next_url.clone();
             task.custom_headers = next_headers;
             task.supports_range = true;
-            task.max_connections = gvs_connection_cap(&next_url);
+            task.max_connections = if is_youtube_audio_stream_url(&next_url) {
+                let cur_user_conns = self.settings.read().default_connections.clamp(1, 32);
+                gvs_audio_connection_cap(&next_url, resolved_bytes, cur_user_conns)
+            } else {
+                gvs_connection_cap(&next_url)
+            };
             if resolved_bytes > 0 {
                 task.total_bytes = resolved_bytes;
                 if let Some(f0) = task.files.first_mut() {
@@ -4332,12 +4413,12 @@ impl SegmentEngine {
             let can_use_ytdlp = state.yt_webpage_url.read().is_some()
                 || state.source_video_id.read().is_some();
 
-            // Level 1.5: If the current URL came from browser `playerResponse` (not yet resolved by
-            // `yt-dlp` + QuickJS), refresh the signed URL in-place with top-priority pinning and
-            // immediately resume 16-connection HTTP/1.1 GVS downloading.
+            // Level 1.5: If the current URL came from InnerTube or browser `playerResponse` (not
+            // yet resolved by `yt-dlp` + QuickJS), evict any failing InnerTube entry and refresh
+            // the signed URL in-place with top-priority pinning, then resume parallel GVS download.
             if can_use_ytdlp && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
                 warn!(
-                    "Task {} browser GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place via pinned yt-dlp",
+                    "Task {} GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place (InnerTube -> yt-dlp fallback)",
                     task_id, contiguous_resume_offset, current_total
                 );
                 match self
@@ -4359,7 +4440,7 @@ impl SegmentEngine {
                             current_total = new_total;
                         }
                         info!(
-                            "Task {} in-place yt-dlp refresh succeeded (total={}); resuming 16-connection HTTP/1.1 GVS download",
+                            "Task {} in-place GVS refresh succeeded (total={}); resuming parallel HTTP/1.1 GVS download",
                             task_id, current_total
                         );
                         continue;
@@ -4418,9 +4499,8 @@ impl SegmentEngine {
             state.sync_downloaded_bytes(0);
         }
 
-        if is_parallel_youtube_video_gvs_url(active_url)
-            && total_bytes >= YT_VIDEO_PARALLEL_MIN_BYTES
-        {
+        let cur_max_conns = state.task.read().max_connections;
+        if is_parallel_youtube_gvs_eligible(active_url, total_bytes, cur_max_conns) {
             match self
                 .run_gvs_parallel_ranged(
                     state,
@@ -4493,7 +4573,12 @@ impl SegmentEngine {
         settings: &AppSettings,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<ParallelGvsOutcome, EngineError> {
-        let chunk_size = compute_yt_video_chunk_bytes(total_bytes);
+        let is_audio_stream = is_youtube_audio_stream_url(active_url);
+        let chunk_size = if is_audio_stream {
+            YT_AUDIO_CHUNK_BYTES
+        } else {
+            compute_yt_video_chunk_bytes(total_bytes)
+        };
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         if num_chunks == 0 {
             return Ok(ParallelGvsOutcome::Done);
@@ -4514,11 +4599,12 @@ impl SegmentEngine {
             *flag = true;
         }
 
-        let configured_conns = state
-            .task
-            .read()
-            .max_connections
-            .clamp(1, YT_VIDEO_PARALLEL_CONNS) as usize;
+        let max_cap = if is_audio_stream {
+            YT_AUDIO_PARALLEL_MAX_CONNS
+        } else {
+            YT_VIDEO_PARALLEL_CONNS
+        };
+        let configured_conns = state.task.read().max_connections.clamp(1, max_cap) as usize;
         let worker_count = configured_conns
             .min(num_chunks - precompleted_count)
             .max(1);
@@ -4563,6 +4649,7 @@ impl SegmentEngine {
         let completed_chunks = Arc::new(Mutex::new(completed_init));
         let hit_403 = Arc::new(AtomicBool::new(false));
         let hit_410 = Arc::new(AtomicBool::new(false));
+        let hit_429 = Arc::new(AtomicBool::new(false));
 
         let (phase_cancel_tx, phase_cancel_rx) = watch::channel(*cancel_rx.borrow());
         let forward_tx = phase_cancel_tx.clone();
@@ -4595,6 +4682,7 @@ impl SegmentEngine {
             let w_completed = Arc::clone(&completed_chunks);
             let w_hit_403 = Arc::clone(&hit_403);
             let w_hit_410 = Arc::clone(&hit_410);
+            let w_hit_429 = Arc::clone(&hit_429);
             let w_phase_tx = phase_cancel_tx.clone();
             let mut w_cancel = phase_cancel_rx.clone();
             let mut w_net_rx = self.network.subscribe_network_changes();
@@ -4655,13 +4743,18 @@ impl SegmentEngine {
                                     w_client = w_h2_client.clone();
                                     continue;
                                 }
-                                if code == StatusCode::FORBIDDEN || code == StatusCode::GONE {
+                                if code == StatusCode::FORBIDDEN
+                                    || code == StatusCode::GONE
+                                    || code == StatusCode::TOO_MANY_REQUESTS
+                                {
                                     warn!(
                                         "YouTube parallel worker {} hit HTTP {} on chunk #{} [&range={}-{}&rn={}]",
                                         w_slot.connection_index, code.as_u16(), chunk_idx, offset, chunk_end, rn
                                     );
                                     if code == StatusCode::GONE {
                                         w_hit_410.store(true, Ordering::Release);
+                                    } else if code == StatusCode::TOO_MANY_REQUESTS {
+                                        w_hit_429.store(true, Ordering::Release);
                                     }
                                     w_hit_403.store(true, Ordering::Release);
                                     let _ = w_phase_tx.send(true);
@@ -4911,6 +5004,14 @@ impl SegmentEngine {
 
         if hit_410.load(Ordering::Acquire) {
             return Ok(ParallelGvsOutcome::FallbackToYtDlp);
+        }
+
+        if hit_429.load(Ordering::Acquire) {
+            self.note_gvs_rate_limited();
+            return Ok(ParallelGvsOutcome::DowngradeToSequential(
+                completed_snapshot,
+                chunk_size,
+            ));
         }
 
         if hit_403.load(Ordering::Acquire) {

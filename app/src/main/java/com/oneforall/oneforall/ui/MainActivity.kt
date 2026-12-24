@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
+import android.os.MessageQueue
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,6 +29,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.ui.theme.OneForAllTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -78,6 +81,15 @@ class MainActivity : ComponentActivity() {
           LaunchedEffect(viewModel) {
             withFrameNanos { }
             delay(FIRST_FRAME_SETTLE_MS)
+            val app = application as? OneForAllApp
+            Looper.myQueue().addIdleHandler(
+              object : MessageQueue.IdleHandler {
+                override fun queueIdle(): Boolean {
+                  app?.prewarmWebViewAsync()
+                  return false
+                }
+              }
+            )
             withContext(Dispatchers.IO) {
               viewModel.startEngineAfterFirstFrame()
             }

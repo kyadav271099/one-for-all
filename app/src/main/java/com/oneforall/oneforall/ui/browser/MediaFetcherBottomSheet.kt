@@ -299,17 +299,25 @@ private fun MediaFetcherSheetContent(
       }
     }
 
+  var downloadDispatched by remember(sheetIdentityKey) { mutableStateOf(false) }
+  var directDispatched by remember(directProbe?.resolvedUrl, directProbe?.filename) {
+    mutableStateOf(false)
+  }
+
   val dispatchFormatDownload: (MediaStreamFormatDto) -> Unit = { format ->
-    val fmtExt = resolveLockedExtensionForFormat(format)
-    val cleanBase =
-      if (userEditedName) {
-        editableBaseName.trim().ifEmpty { buildDefaultMediaBaseName(mediaTitle, format) }
-      } else {
-        buildDefaultMediaBaseName(mediaTitle, format)
-      }
-    val finalName = Formatters.combineFilenameWithLockedExtension(cleanBase, fmtExt)
-    actions.onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
-    actions.onDismiss()
+    if (!downloadDispatched) {
+      downloadDispatched = true
+      val fmtExt = resolveLockedExtensionForFormat(format)
+      val cleanBase =
+        if (userEditedName) {
+          editableBaseName.trim().ifEmpty { buildDefaultMediaBaseName(mediaTitle, format) }
+        } else {
+          buildDefaultMediaBaseName(mediaTitle, format)
+        }
+      val finalName = Formatters.combineFilenameWithLockedExtension(cleanBase, fmtExt)
+      actions.onDismiss()
+      actions.onDownloadFormat(finalName, fmtExt.trimStart('.'), format)
+    }
   }
 
   Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
@@ -343,8 +351,11 @@ private fun MediaFetcherSheetContent(
           baseName = directFileBaseName,
           onBaseNameChange = { directFileBaseName = it },
           onDownload = { finalName ->
-            onDownloadDirect(validDirectProbe, finalName)
-            actions.onDismiss()
+            if (!directDispatched) {
+              directDispatched = true
+              actions.onDismiss()
+              onDownloadDirect(validDirectProbe, finalName)
+            }
           },
         )
       }

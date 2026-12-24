@@ -196,14 +196,14 @@ object AndroidMediaMuxerBridge {
         aExtractor.setDataSource(pfd.fileDescriptor)
       }
 
-      val (videoTrackIdx, videoFormat) =
+      val (_, videoFormat) =
         selectFirstTrack(vExtractor, "video/")
           ?: return MuxOutcome(
             ok = false,
             outputPath = pending.outputPath,
             errorMessage = "No video track found in adaptive stream",
           )
-      val (audioTrackIdx, audioFormat) =
+      val (_, audioFormat) =
         selectFirstTrack(aExtractor, "audio/")
           ?: return MuxOutcome(
             ok = false,
@@ -234,27 +234,86 @@ object AndroidMediaMuxerBridge {
         "Muxing adaptive tracks on internal storage (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
       )
 
-      val activeMuxer = MediaMuxer(internalMuxOut.absolutePath, containerSpec.outputFormat)
-      muxer = activeMuxer
+      // Release lightweight track-inspection extractors before handing FDs to C++20 libmediandk.
+      val isWebm = containerSpec.outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+      var usedCppMuxer = false
+      var nativeRc = -1
+      if (NativeCppBridge.ensureLoaded()) {
+        runCatching { vExtractor.release() }
+        videoExtractor = null
+        runCatching { aExtractor.release() }
+        audioExtractor = null
+        nativeRc =
+          NativeCppBridge.safeMuxAdaptiveFiles(
+            videoPath = videoFile.absolutePath,
+            audioPath = audioFile.absolutePath,
+            outputPath = internalMuxOut.absolutePath,
+            isWebm = isWebm,
+          )
+        usedCppMuxer = (nativeRc == 0)
+      }
 
-      val muxVideoTrack = activeMuxer.addTrack(videoFormat)
-      val muxAudioTrack = activeMuxer.addTrack(audioFormat)
-      activeMuxer.start()
-      muxerStarted = true
+      if (!usedCppMuxer) {
+        if (nativeRc != -1) {
+          Log.w(
+            TAG,
+            "C++20 nativeMuxAdaptiveFiles returned $nativeRc; falling back to Kotlin MediaMuxer",
+          )
+          runCatching { internalMuxOut.delete() }
+        }
+        val fbVideoExtractor =
+          videoExtractor
+            ?: MediaExtractor().also { ext ->
+              videoExtractor = ext
+              ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                ext.setDataSource(pfd.fileDescriptor)
+              }
+            }
+        val fbAudioExtractor =
+          audioExtractor
+            ?: MediaExtractor().also { ext ->
+              audioExtractor = ext
+              ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                ext.setDataSource(pfd.fileDescriptor)
+              }
+            }
+        val (fbVideoTrackIdx, fbVideoFormat) =
+          selectFirstTrack(fbVideoExtractor, "video/")
+            ?: return MuxOutcome(
+              ok = false,
+              outputPath = pending.outputPath,
+              errorMessage = "No video track found in adaptive stream",
+            )
+        val (fbAudioTrackIdx, fbAudioFormat) =
+          selectFirstTrack(fbAudioExtractor, "audio/")
+            ?: return MuxOutcome(
+              ok = false,
+              outputPath = pending.outputPath,
+              errorMessage = "No audio track found in adaptive stream",
+            )
 
-      val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
-      copyTrackSamples(vExtractor, videoTrackIdx, activeMuxer, muxVideoTrack, buffer)
-      runCatching { vExtractor.release() }
-      videoExtractor = null
+        val activeMuxer = MediaMuxer(internalMuxOut.absolutePath, containerSpec.outputFormat)
+        muxer = activeMuxer
 
-      copyTrackSamples(aExtractor, audioTrackIdx, activeMuxer, muxAudioTrack, buffer)
-      runCatching { aExtractor.release() }
-      audioExtractor = null
+        val muxVideoTrack = activeMuxer.addTrack(fbVideoFormat)
+        val muxAudioTrack = activeMuxer.addTrack(fbAudioFormat)
+        activeMuxer.start()
+        muxerStarted = true
 
-      activeMuxer.stop()
-      muxerStarted = false
-      activeMuxer.release()
-      muxer = null
+        val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
+        copyTrackSamples(fbVideoExtractor, fbVideoTrackIdx, activeMuxer, muxVideoTrack, buffer)
+        runCatching { fbVideoExtractor.release() }
+        videoExtractor = null
+
+        copyTrackSamples(fbAudioExtractor, fbAudioTrackIdx, activeMuxer, muxAudioTrack, buffer)
+        runCatching { fbAudioExtractor.release() }
+        audioExtractor = null
+
+        activeMuxer.stop()
+        muxerStarted = false
+        activeMuxer.release()
+        muxer = null
+      }
 
       val muxElapsedMs = (SystemClock.elapsedRealtime() - muxStartMs).coerceAtLeast(0L)
       val copyStartMs = SystemClock.elapsedRealtime()
@@ -283,7 +342,7 @@ object AndroidMediaMuxerBridge {
 
       Log.i(
         TAG,
-        "Muxed adaptive tracks cleanly (mux=${muxElapsedMs}ms, copy=${copyElapsedMs}ms, bytes=${finalOutputFile.length()}) -> ${finalOutputFile.absolutePath}",
+        "Muxed adaptive tracks cleanly (engine=${if (usedCppMuxer) "cpp20_mediandk" else "kotlin_fallback"}, mux=${muxElapsedMs}ms, copy=${copyElapsedMs}ms, bytes=${finalOutputFile.length()}) -> ${finalOutputFile.absolutePath}",
       )
       MuxOutcome(ok = true, outputPath = finalOutputFile.absolutePath)
     } catch (err: Throwable) {
