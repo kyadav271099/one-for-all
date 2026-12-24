@@ -2757,7 +2757,7 @@ impl MediaFetcher {
             || page_lower.starts_with("ed2k://")
             || page_lower.starts_with("ftp://")
         {
-            let probe = self.probe_download_url(page_url, None, settings).await;
+            let probe = self.probe_download_url_core(page_url, None, settings).await;
             let proto = if page_lower.starts_with("magnet:") {
                 "magnet"
             } else if page_lower.starts_with("ed2k://") {
@@ -2910,112 +2910,10 @@ impl MediaFetcher {
         }
 
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("magnet:") {
-            let dn = extract_magnet_display_name(trimmed)
-                .unwrap_or_else(|| "torrent_download".to_string());
-            let name_ext = resolve_display_extension(Some(&dn), "", None);
-            let filename = enforce_preserved_extension(&dn, &name_ext);
-            let base_name = strip_extension_suffix(&filename, &name_ext);
-            let display_ext = if !name_ext.is_empty() {
-                name_ext
-            } else {
-                ".torrent".to_string()
-            };
-            return UrlProbeResult {
-                ok: true,
-                is_media_page: false,
-                title: dn,
-                filename,
-                base_name,
-                extension: display_ext,
-                mime_type: "application/x-bittorrent".to_string(),
-                total_bytes: 0,
-                supports_range: true,
-                resolved_url: trimmed.to_string(),
-                formats: Vec::new(),
-                error: None,
-            };
-        }
-
-        if lower.starts_with("ed2k://") {
-            match parse_ed2k_uri(trimmed) {
-                Ok(uri) => {
-                    let ext = resolve_display_extension_with_size(
-                        Some(&uri.file_name),
-                        "",
-                        Some("application/octet-stream"),
-                        uri.file_size,
-                    );
-                    let filename = enforce_preserved_extension(&uri.file_name, &ext);
-                    let base_name = strip_extension_suffix(&filename, &ext);
-                    let ed2k_mime = upgrade_generic_mime("application/octet-stream", &ext);
-                    return UrlProbeResult {
-                        ok: true,
-                        is_media_page: false,
-                        title: uri.file_name.clone(),
-                        filename,
-                        base_name,
-                        extension: ext,
-                        mime_type: ed2k_mime,
-                        total_bytes: uri.file_size,
-                        supports_range: !uri.http_mirrors.is_empty(),
-                        resolved_url: trimmed.to_string(),
-                        formats: Vec::new(),
-                        error: None,
-                    };
-                }
-                Err(e) => return make_err(format!("Invalid eD2k link: {e}")),
-            }
-        }
-
-        if lower.starts_with("ftp://") {
-            let raw_name = extract_url_path_basename(trimmed)
-                .filter(|s| !is_generic_basename(s))
-                .unwrap_or_else(|| "ftp_download".to_string());
-            let ext = resolve_display_extension_with_size(Some(&raw_name), trimmed, None, 0);
-            let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, &ext);
-            let effective_mime = upgrade_generic_mime("", &dot_ext);
-            let hdrs: HashMap<String, String> = HashMap::new();
-            let fmt = build_direct_stream_format(
-                trimmed,
-                trimmed,
-                &filename,
-                &effective_mime,
-                &dot_ext,
-                0,
-                "ftp",
-                "Direct · FTP",
-                &hdrs,
-            );
-            return UrlProbeResult {
-                ok: true,
-                is_media_page: false,
-                title: base_name.clone(),
-                filename,
-                base_name,
-                extension: dot_ext,
-                mime_type: effective_mime,
-                total_bytes: 0,
-                supports_range: false,
-                resolved_url: trimmed.to_string(),
-                formats: vec![fmt],
-                error: None,
-            };
-        }
-
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return make_err(
-                "Unsupported URL scheme (expected http://, https://, ftp://, magnet:, or ed2k://)"
-                    .to_string(),
-            );
-        }
-
-        if Url::parse(trimmed).is_err() {
-            return make_err("Malformed URL".to_string());
-        }
+        let is_http_like = lower.starts_with("http://") || lower.starts_with("https://");
 
         // YouTube URLs -> 10-minute TTL cached 3-strategy yt-dlp extraction (ALL qualities 2160p..144p + codecs + Audio)
-        if is_youtube_url(trimmed) {
+        if is_http_like && Url::parse(trimmed).is_ok() && is_youtube_url(trimmed) {
             let media = self.fetch_media_formats(trimmed, &[], settings).await;
             let mut formats: Vec<MediaStreamFormat> = Vec::new();
             let mut seen_buckets: HashSet<(u32, bool, VideoCodecFamily)> = HashSet::new();
@@ -3130,6 +3028,147 @@ impl MediaFetcher {
             };
         }
 
+        self.probe_download_url_core(trimmed, headers_json, settings)
+            .await
+    }
+
+    /// Non-re-entrant core probe for `magnet:`, `ed2k://`, `ftp://`, and HTTP/HTTPS/`.onion` URLs.
+    /// NEVER calls `fetch_media_formats`, keeping the async call graph strictly acyclic (`E0733`-free).
+    async fn probe_download_url_core(
+        &self,
+        raw_url: &str,
+        headers_json: Option<&str>,
+        settings: &AppSettings,
+    ) -> UrlProbeResult {
+        let trimmed = raw_url.trim();
+        let make_err = |msg: String| UrlProbeResult {
+            ok: false,
+            is_media_page: false,
+            title: String::new(),
+            filename: String::new(),
+            base_name: String::new(),
+            extension: String::new(),
+            mime_type: String::new(),
+            total_bytes: 0,
+            supports_range: false,
+            resolved_url: trimmed.to_string(),
+            formats: Vec::new(),
+            error: Some(msg),
+        };
+
+        if trimmed.is_empty() {
+            return make_err("URL cannot be empty".to_string());
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("magnet:") {
+            let dn = extract_magnet_display_name(trimmed)
+                .unwrap_or_else(|| "torrent_download".to_string());
+            let name_ext = resolve_display_extension(Some(&dn), "", None);
+            let filename = enforce_preserved_extension(&dn, &name_ext);
+            let base_name = strip_extension_suffix(&filename, &name_ext);
+            let display_ext = if !name_ext.is_empty() {
+                name_ext
+            } else {
+                ".torrent".to_string()
+            };
+            return UrlProbeResult {
+                ok: true,
+                is_media_page: false,
+                title: dn,
+                filename,
+                base_name,
+                extension: display_ext,
+                mime_type: "application/x-bittorrent".to_string(),
+                total_bytes: 0,
+                supports_range: true,
+                resolved_url: trimmed.to_string(),
+                formats: Vec::new(),
+                error: None,
+            };
+        }
+
+        if lower.starts_with("ed2k://") {
+            match parse_ed2k_uri(trimmed) {
+                Ok(uri) => {
+                    let ext = resolve_display_extension_with_size(
+                        Some(&uri.file_name),
+                        "",
+                        Some("application/octet-stream"),
+                        uri.file_size,
+                    );
+                    let filename = enforce_preserved_extension(&uri.file_name, &ext);
+                    let base_name = strip_extension_suffix(&filename, &ext);
+                    let ed2k_mime = upgrade_generic_mime("application/octet-stream", &ext);
+                    return UrlProbeResult {
+                        ok: true,
+                        is_media_page: false,
+                        title: uri.file_name.clone(),
+                        filename,
+                        base_name,
+                        extension: ext,
+                        mime_type: ed2k_mime,
+                        total_bytes: uri.file_size,
+                        supports_range: !uri.http_mirrors.is_empty(),
+                        resolved_url: trimmed.to_string(),
+                        formats: Vec::new(),
+                        error: None,
+                    };
+                }
+                Err(e) => return make_err(format!("Invalid eD2k link: {e}")),
+            }
+        }
+
+        if lower.starts_with("ftp://") {
+            let raw_name = extract_url_path_basename(trimmed)
+                .filter(|s| !is_generic_basename(s))
+                .unwrap_or_else(|| "ftp_download".to_string());
+            let ext = resolve_display_extension_with_size(Some(&raw_name), trimmed, None, 0);
+            let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, &ext);
+            let effective_mime = upgrade_generic_mime("", &dot_ext);
+            let hdrs: HashMap<String, String> = HashMap::new();
+            let fmt = build_direct_stream_format(
+                trimmed,
+                trimmed,
+                &filename,
+                &effective_mime,
+                &dot_ext,
+                0,
+                "ftp",
+                "Direct · FTP",
+                &hdrs,
+            );
+            return UrlProbeResult {
+                ok: true,
+                is_media_page: false,
+                title: base_name.clone(),
+                filename,
+                base_name,
+                extension: dot_ext,
+                mime_type: effective_mime,
+                total_bytes: 0,
+                supports_range: false,
+                resolved_url: trimmed.to_string(),
+                formats: vec![fmt],
+                error: None,
+            };
+        }
+
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return make_err(
+                "Unsupported URL scheme (expected http://, https://, ftp://, magnet:, or ed2k://)"
+                    .to_string(),
+            );
+        }
+
+        if Url::parse(trimmed).is_err() {
+            return make_err("Malformed URL".to_string());
+        }
+
+        if is_youtube_url(trimmed) {
+            return make_err("YouTube URL requires media extraction".to_string());
+        }
+
         // Check 10-minute direct probe cache before hitting the network again
         if let Some(cached) = self.lookup_probed_metadata(trimmed) {
             let ext = if !cached.extension.trim().is_empty() {
@@ -3217,9 +3256,9 @@ impl MediaFetcher {
     ) -> UniversalProbeOutcome {
         let forwarded_headers = strip_poisoned_browser_headers(incoming_headers);
         let mut current_url = initial_url.trim().to_string();
-        let mut followed_meta_refresh = false;
 
-        loop {
+        for hop in 0..=1 {
+            let followed_meta_refresh = hop > 0;
             let is_onion = is_onion_url(&current_url);
             let probe_timeout = if is_onion || self.network.is_orbot_enabled() {
                 UNIVERSAL_PROBE_TIMEOUT_ONION
@@ -3266,88 +3305,17 @@ impl MediaFetcher {
                 .keys()
                 .any(|k| k.trim().eq_ignore_ascii_case("referer"));
 
-            // Helper to send a single request with exact forwarded headers + optional overrides.
-            let send_pass = |target: &str,
-                             use_range: bool,
-                             add_origin_referer: bool| async {
-                let mut builder = probe_client.get(target);
-                if use_range {
-                    builder = builder.header("Range", "bytes=0-65535");
-                }
-                let mut eff_headers = forwarded_headers.clone();
-                if add_origin_referer {
-                    if let Ok(parsed) = Url::parse(target) {
-                        if let Some(host) = parsed.host_str() {
-                            let origin = format!("{}://{host}", parsed.scheme());
-                            let referer = format!("{origin}/");
-                            eff_headers
-                                .entry("Origin".to_string())
-                                .or_insert_with(|| origin.clone());
-                            eff_headers
-                                .entry("Referer".to_string())
-                                .or_insert_with(|| referer.clone());
-                        }
-                    }
-                    eff_headers
-                        .entry("User-Agent".to_string())
-                        .or_insert_with(|| CHROME_MOBILE_FALLBACK_UA.to_string());
-                }
-
-                let has_ua = eff_headers
-                    .keys()
-                    .any(|k| k.trim().eq_ignore_ascii_case("user-agent"));
-                let has_ch_ua = eff_headers
-                    .keys()
-                    .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua"));
-                let has_ch_mob = eff_headers
-                    .keys()
-                    .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-mobile"));
-                let has_ch_plat = eff_headers
-                    .keys()
-                    .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-platform"));
-                let eff_ua = eff_headers
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
-                    .map(|(_, v)| v.trim())
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(resolved_ua.as_str());
-                let hints = resolve_client_hints_for_ua(eff_ua);
-                if !has_ua {
-                    if let Ok(val) = HeaderValue::from_str(&resolved_ua) {
-                        builder = builder.header(USER_AGENT, val);
-                    }
-                }
-                if let Some(h) = hints {
-                    if !has_ch_ua {
-                        builder = builder.header("sec-ch-ua", h.sec_ch_ua);
-                    }
-                    if !has_ch_mob {
-                        builder = builder.header("sec-ch-ua-mobile", h.sec_ch_ua_mobile);
-                    }
-                    if !has_ch_plat {
-                        builder = builder.header("sec-ch-ua-platform", h.sec_ch_ua_platform);
-                    }
-                }
-                for (k, v) in &eff_headers {
-                    let lk = k.trim().to_ascii_lowercase();
-                    if is_poisoned_browser_header_name(&lk) {
-                        continue;
-                    }
-                    if let (Ok(name), Ok(val)) = (
-                        HeaderName::from_bytes(lk.as_bytes()),
-                        HeaderValue::from_str(v.trim()),
-                    ) {
-                        builder = builder.header(name, val);
-                    }
-                }
-                (
-                    tokio::time::timeout(probe_timeout, builder.send()).await,
-                    eff_headers,
-                )
-            };
-
             // Pass 1: GET Range: bytes=0-65535
-            let (mut send_res, mut effective_hdrs) = send_pass(&current_url, true, false).await;
+            let (mut send_res, mut effective_hdrs) = execute_probe_pass(
+                &probe_client,
+                &current_url,
+                &forwarded_headers,
+                &resolved_ua,
+                probe_timeout,
+                true,
+                false,
+            )
+            .await;
 
             // Pass 2: On 400/405/416/501 retry plain GET without Range header
             if let Ok(Ok(ref resp)) = send_res {
@@ -3356,7 +3324,16 @@ impl MediaFetcher {
                     info!(
                         "Universal probe Pass 1 hit HTTP {code} for {current_url}; retrying Pass 2 plain GET without Range"
                     );
-                    let (r2, h2) = send_pass(&current_url, false, false).await;
+                    let (r2, h2) = execute_probe_pass(
+                        &probe_client,
+                        &current_url,
+                        &forwarded_headers,
+                        &resolved_ua,
+                        probe_timeout,
+                        false,
+                        false,
+                    )
+                    .await;
                     send_res = r2;
                     effective_hdrs = h2;
                 }
@@ -3370,7 +3347,16 @@ impl MediaFetcher {
                         info!(
                             "Universal probe hit HTTP {code} without Referer for {current_url}; retrying Pass 3 with Referer/Origin/Chrome Mobile UA"
                         );
-                        let (r3, h3) = send_pass(&current_url, true, true).await;
+                        let (r3, h3) = execute_probe_pass(
+                            &probe_client,
+                            &current_url,
+                            &forwarded_headers,
+                            &resolved_ua,
+                            probe_timeout,
+                            true,
+                            true,
+                        )
+                        .await;
                         send_res = r3;
                         effective_hdrs = h3;
                     }
@@ -3677,7 +3663,6 @@ impl MediaFetcher {
                     if refresh_url != final_url {
                         info!("Universal probe following 1-hop meta refresh: {final_url} -> {refresh_url}");
                         current_url = refresh_url;
-                        followed_meta_refresh = true;
                         continue;
                     }
                 }
@@ -3767,6 +3752,9 @@ impl MediaFetcher {
                 "Direct File / Page Download",
             );
         }
+
+        // Unreachable in normal flow (hop 1 always returns), retained as a non-panicking fallback.
+        build_auto_detect_outcome(&current_url, &forwarded_headers, "Direct File / Page Download")
     }
 
     /// Triggers native `ffmpeg` stream-copy muxing (`-c copy -movflags +faststart`) when bundled.
@@ -3801,6 +3789,96 @@ impl MediaFetcher {
         info!("ffmpeg lossless mux completed: {output_path}");
         Ok(())
     }
+}
+
+/// Executes a single HTTP/HTTPS/`.onion` probe pass with forwarded auth/context headers,
+/// optional `Range: bytes=0-65535`, and optional anti-hotlink `Origin`/`Referer`/UA overrides.
+async fn execute_probe_pass(
+    probe_client: &reqwest::Client,
+    target: &str,
+    forwarded_headers: &HashMap<String, String>,
+    resolved_ua: &str,
+    probe_timeout: Duration,
+    use_range: bool,
+    add_origin_referer: bool,
+) -> (
+    Result<Result<reqwest::Response, reqwest::Error>, tokio::time::error::Elapsed>,
+    HashMap<String, String>,
+) {
+    let mut builder = probe_client.get(target);
+    if use_range {
+        builder = builder.header("Range", "bytes=0-65535");
+    }
+    let mut eff_headers = forwarded_headers.clone();
+    if add_origin_referer {
+        if let Ok(parsed) = Url::parse(target) {
+            if let Some(host) = parsed.host_str() {
+                let origin = format!("{}://{host}", parsed.scheme());
+                let referer = format!("{origin}/");
+                eff_headers
+                    .entry("Origin".to_string())
+                    .or_insert_with(|| origin.clone());
+                eff_headers
+                    .entry("Referer".to_string())
+                    .or_insert_with(|| referer.clone());
+            }
+        }
+        eff_headers
+            .entry("User-Agent".to_string())
+            .or_insert_with(|| CHROME_MOBILE_FALLBACK_UA.to_string());
+    }
+
+    let has_ua = eff_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("user-agent"));
+    let has_ch_ua = eff_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua"));
+    let has_ch_mob = eff_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-mobile"));
+    let has_ch_plat = eff_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("sec-ch-ua-platform"));
+    let eff_ua = eff_headers
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(resolved_ua);
+    let hints = resolve_client_hints_for_ua(eff_ua);
+    if !has_ua {
+        if let Ok(val) = HeaderValue::from_str(resolved_ua) {
+            builder = builder.header(USER_AGENT, val);
+        }
+    }
+    if let Some(h) = hints {
+        if !has_ch_ua {
+            builder = builder.header("sec-ch-ua", h.sec_ch_ua);
+        }
+        if !has_ch_mob {
+            builder = builder.header("sec-ch-ua-mobile", h.sec_ch_ua_mobile);
+        }
+        if !has_ch_plat {
+            builder = builder.header("sec-ch-ua-platform", h.sec_ch_ua_platform);
+        }
+    }
+    for (k, v) in &eff_headers {
+        let lk = k.trim().to_ascii_lowercase();
+        if is_poisoned_browser_header_name(&lk) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(lk.as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    (
+        tokio::time::timeout(probe_timeout, builder.send()).await,
+        eff_headers,
+    )
 }
 
 // ============================================================================

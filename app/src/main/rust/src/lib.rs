@@ -43,8 +43,8 @@ use crate::protocols::{
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
 };
 use crate::segment_engine::{
-    compute_yt_audio_conns_for_size, gvs_audio_connection_cap, gvs_connection_cap,
-    normalize_download_protocol, CreateTaskRequest, SegmentEngine,
+    compute_yt_audio_conns_for_size, gvs_audio_connection_cap, normalize_download_protocol,
+    CreateTaskRequest, SegmentEngine,
 };
 use crate::storage::{
     enforce_preserved_extension, is_downloadable_file_badge, normalize_extension,
