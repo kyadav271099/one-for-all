@@ -154,6 +154,16 @@
     <string name="stats_segments_title">Live Connections (%1$d)</string>
     <string name="stats_segment_label">Conn #%1$d</string>
     <string name="stats_no_segments">Waiting for segment allocation from Rust engine…</string>
+    <string name="stats_avg_speed">Avg</string>
+    <string name="stats_eta">ETA</string>
+    <string name="stats_progress">Progress</string>
+    <string name="stats_speed_graph_title">Live Throughput</string>
+    <string name="stats_peak_speed">Peak %1$s</string>
+    <string name="stats_retries_badge">%1$d retries</string>
+    <string name="stats_downloaded_total">Downloaded</string>
+    <string name="stats_overall_summary">Session Summary</string>
+    <string name="probe_inspecting_link">Inspecting link…</string>
+    <string name="label_browser_sniffed_assets">Detected in Browser (%1$d)</string>
 
     <!-- Settings Hub Categories -->
     <string name="settings_category_engine">Download Engine</string>

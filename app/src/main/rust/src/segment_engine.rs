@@ -62,6 +62,8 @@ const SQLITE_CHECKPOINT_TICKS: u32 = 6;
 const SPEED_WINDOW_MAX_SAMPLES: usize = 9;
 const SPEED_WINDOW_SECS: f64 = 2.0;
 const SPEED_EWMA_ALPHA: f64 = 0.35;
+/// Rolling 60-sample (15s @ 250ms) aggregate speed ring buffer for live Statistics graphs.
+const SPEED_HISTORY_MAX_SAMPLES: usize = 60;
 const ETA_NONE_SENTINEL: u64 = u64::MAX;
 const MAX_SEGMENT_RETRIES: u32 = 12;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
@@ -417,6 +419,10 @@ struct WorkerSlot {
     end_byte: AtomicU64,
     cursor_byte: AtomicU64,
     downloaded_bytes: AtomicU64,
+    /// Bytes received on the socket and buffered in the per-worker write coalescing buffer
+    /// (not yet flushed via `pwrite64`). Added to `downloaded_bytes` and `cursor_byte` in
+    /// `snapshot()` so live per-connection progress advances on EVERY chunk read with zero locks.
+    pending_bytes: AtomicU64,
     cumulative_written_bytes: AtomicU64,
     live_received_bytes: AtomicU64,
     speed_bps: AtomicU64,
@@ -440,6 +446,7 @@ impl WorkerSlot {
             end_byte: AtomicU64::new(end_byte),
             cursor_byte: AtomicU64::new(start_byte),
             downloaded_bytes: AtomicU64::new(0),
+            pending_bytes: AtomicU64::new(0),
             cumulative_written_bytes: AtomicU64::new(0),
             live_received_bytes: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
@@ -464,11 +471,20 @@ impl WorkerSlot {
             end_byte: AtomicU64::new(seg.end_byte),
             cursor_byte: AtomicU64::new(cursor),
             downloaded_bytes: AtomicU64::new(seg.downloaded_bytes),
-            cumulative_written_bytes: AtomicU64::new(seg.downloaded_bytes),
-            live_received_bytes: AtomicU64::new(seg.downloaded_bytes),
+            pending_bytes: AtomicU64::new(0),
+            cumulative_written_bytes: AtomicU64::new(
+                seg.cumulative_downloaded_bytes.max(seg.downloaded_bytes),
+            ),
+            live_received_bytes: AtomicU64::new(
+                seg.cumulative_downloaded_bytes.max(seg.downloaded_bytes),
+            ),
             speed_bps: AtomicU64::new(0),
-            last_sample_bytes: AtomicU64::new(seg.downloaded_bytes),
-            speed_estimator: Mutex::new(SpeedEstimator::new(seg.downloaded_bytes)),
+            last_sample_bytes: AtomicU64::new(
+                seg.cumulative_downloaded_bytes.max(seg.downloaded_bytes),
+            ),
+            speed_estimator: Mutex::new(SpeedEstimator::new(
+                seg.cumulative_downloaded_bytes.max(seg.downloaded_bytes),
+            )),
             status: AtomicU8::new(seg.status.as_u8()),
             retry_count: AtomicU32::new(seg.retry_count),
             last_error: RwLock::new(seg.last_error.clone()),
@@ -495,15 +511,40 @@ impl WorkerSlot {
     }
 
     fn snapshot(&self) -> SegmentProgress {
+        let start_byte = self.start_byte.load(Ordering::Acquire);
+        let end_byte = self.end_byte.load(Ordering::Acquire);
+        let durable_dl = self.downloaded_bytes.load(Ordering::Acquire);
+        let pending = self.pending_bytes.load(Ordering::Acquire);
+        let durable_cursor = self.cursor_byte.load(Ordering::Acquire);
+        let (live_dl, live_cursor) = if end_byte != u64::MAX && end_byte >= start_byte {
+            let max_span = end_byte.saturating_sub(start_byte).saturating_add(1);
+            (
+                durable_dl.saturating_add(pending).min(max_span),
+                durable_cursor
+                    .saturating_add(pending)
+                    .min(end_byte.saturating_add(1)),
+            )
+        } else {
+            (
+                durable_dl.saturating_add(pending),
+                durable_cursor.saturating_add(pending),
+            )
+        };
+        let cumulative = self
+            .live_received_bytes
+            .load(Ordering::Acquire)
+            .max(self.cumulative_written_bytes.load(Ordering::Acquire));
         SegmentProgress {
             connection_index: self.connection_index,
-            start_byte: self.start_byte.load(Ordering::Acquire),
-            end_byte: self.end_byte.load(Ordering::Acquire),
-            downloaded_bytes: self.downloaded_bytes.load(Ordering::Acquire),
+            start_byte,
+            end_byte,
+            downloaded_bytes: live_dl,
             speed_bps: self.speed_bps.load(Ordering::Acquire),
             status: self.status(),
             retry_count: self.retry_count.load(Ordering::Acquire),
             last_error: self.last_error.read().clone(),
+            current_byte: live_cursor,
+            cumulative_downloaded_bytes: cumulative,
         }
     }
 
@@ -543,8 +584,13 @@ struct TaskState {
     live_downloaded_bytes: Arc<AtomicU64>,
     estimated_total_bytes: AtomicU64,
     aggregate_speed_bps: AtomicU64,
+    avg_speed_bps: AtomicU64,
     eta_seconds: AtomicU64,
     speed_estimator: Mutex<SpeedEstimator>,
+    /// Rolling 60-sample aggregate throughput ring buffer (updated strictly on 250ms ticks).
+    speed_history_bps: Mutex<VecDeque<u64>>,
+    /// Compact FNV-1a digest of worker statuses/ranges/retries to detect structural updates.
+    last_slot_telemetry_digest: AtomicU64,
     base_duration_secs: AtomicU64,
     started_at: RwLock<Option<Instant>>,
     is_running: AtomicBool,
@@ -596,11 +642,18 @@ impl Drop for RunningTaskSlot {
             .live_downloaded_bytes
             .store(durable, Ordering::Release);
         self.state.speed_estimator.lock().reset(durable);
+        if let Some(slots) = self.state.slots.try_read() {
+            for slot in slots.iter() {
+                slot.pending_bytes.store(0, Ordering::Release);
+                slot.speed_bps.store(0, Ordering::Release);
+            }
+        }
         *self.state.cancel_tx.lock() = None;
         *self.state.abort_handle.lock() = None;
         *self.state.active_run_slot.lock() = None;
         self.state.is_running.store(false, Ordering::Release);
         self.running_task_ids.remove(&self.task_id);
+        crate::bump_state_version();
     }
 }
 
@@ -643,8 +696,11 @@ impl TaskState {
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
             estimated_total_bytes: AtomicU64::new(total),
             aggregate_speed_bps: AtomicU64::new(0),
+            avg_speed_bps: AtomicU64::new(0),
             eta_seconds: AtomicU64::new(ETA_NONE_SENTINEL),
             speed_estimator: Mutex::new(SpeedEstimator::new(downloaded)),
+            speed_history_bps: Mutex::new(VecDeque::with_capacity(SPEED_HISTORY_MAX_SAMPLES)),
+            last_slot_telemetry_digest: AtomicU64::new(0),
             base_duration_secs: AtomicU64::new(duration),
             started_at: RwLock::new(None),
             is_running: AtomicBool::new(false),
@@ -730,12 +786,40 @@ impl TaskState {
         base.saturating_add(live)
     }
 
+    fn current_duration_secs_f64(&self) -> f64 {
+        let base = self.base_duration_secs.load(Ordering::Acquire) as f64;
+        let live = self
+            .started_at
+            .read()
+            .map(|inst| inst.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        base + live
+    }
+
+    fn record_speed_history_sample(&self, speed_bps: u64) {
+        let mut hist = self.speed_history_bps.lock();
+        if hist.len() >= SPEED_HISTORY_MAX_SAMPLES {
+            hist.pop_front();
+        }
+        hist.push_back(speed_bps);
+    }
+
     fn snapshot(&self) -> DownloadTask {
         let mut t = self.task.read().clone();
         let slots = self.slots.read();
+        let mut active_conns: u16 = 0;
         if !slots.is_empty() {
-            t.segments = slots.iter().map(|s| s.snapshot()).collect();
+            let mut segs = Vec::with_capacity(slots.len());
+            for s in slots.iter() {
+                let seg = s.snapshot();
+                if is_connection_in_flight(seg.status) {
+                    active_conns = active_conns.saturating_add(1);
+                }
+                segs.push(seg);
+            }
+            t.segments = segs;
         }
+        drop(slots);
         if let Some(ref integrity) = *self.integrity_engine.read() {
             t.integrity = integrity.telemetry_snapshot();
         }
@@ -744,7 +828,8 @@ impl TaskState {
             t.total_bytes = est_total;
         }
         let durable = self.total_downloaded.load(Ordering::Relaxed);
-        let live = if self.is_running.load(Ordering::Relaxed) {
+        let running = self.is_running.load(Ordering::Relaxed);
+        let live = if running {
             self.live_downloaded_bytes
                 .load(Ordering::Relaxed)
                 .max(durable)
@@ -757,7 +842,8 @@ impl TaskState {
             live
         };
         t.speed_bps = self.aggregate_speed_bps.load(Ordering::Relaxed);
-        t.eta_seconds = if self.is_running.load(Ordering::Relaxed) && t.speed_bps > 0 {
+        t.avg_speed_bps = self.avg_speed_bps.load(Ordering::Relaxed);
+        t.eta_seconds = if running && t.speed_bps > 0 {
             match self.eta_seconds.load(Ordering::Relaxed) {
                 ETA_NONE_SENTINEL => None,
                 secs => Some(secs),
@@ -766,6 +852,12 @@ impl TaskState {
             None
         };
         t.duration_secs = self.current_duration_secs();
+        t.active_connections = if running { active_conns } else { 0 };
+        t.target_connections = self
+            .target_concurrency
+            .load(Ordering::Relaxed)
+            .min(u16::MAX as usize) as u16;
+        t.speed_history_bps = self.speed_history_bps.lock().iter().copied().collect();
         t
     }
 }
@@ -1153,6 +1245,29 @@ impl SegmentEngine {
             || ytdlp_ctx.as_ref().map(|c| c.is_audio).unwrap_or(false)
             || is_youtube_audio_stream_url(&clean_url);
 
+        let initial_slots: Vec<Arc<WorkerSlot>> = if effective_protocol == DownloadProtocol::Http && !is_gvs {
+            if preknown_total_bytes > 0 && preknown_supports_range {
+                let effective_conns = resolve_effective_connections(
+                    max_conns,
+                    preknown_total_bytes,
+                    true,
+                    is_onion,
+                );
+                build_initial_slots(preknown_total_bytes, true, effective_conns)
+            } else {
+                build_connecting_slots(max_conns)
+            }
+        } else {
+            Vec::new()
+        };
+        let initial_segments: Vec<SegmentProgress> =
+            initial_slots.iter().map(|s| s.snapshot()).collect();
+        let initial_active_conns = initial_segments
+            .iter()
+            .filter(|s| is_connection_in_flight(s.status))
+            .count()
+            .min(u16::MAX as usize) as u16;
+
         let task = DownloadTask {
             id: id.clone(),
             name: file_name.clone(),
@@ -1184,13 +1299,17 @@ impl SegmentEngine {
                 downloaded_bytes: 0,
                 selected: true,
             }],
-            segments: Vec::new(),
+            segments: initial_segments,
             error_message: None,
             internal_hidden: req.internal_hidden,
             parent_task_id: req.parent_task_id,
             child_task_id: req.child_task_id,
             storage_path: resolved_storage_path,
             youtube_video_id: resolved_video_id.clone(),
+            active_connections: initial_active_conns,
+            target_connections: u16::from(max_conns),
+            avg_speed_bps: 0,
+            speed_history_bps: Vec::new(),
         };
 
         let resolved_is_hls_or_dash = ytdlp_ctx
@@ -1213,6 +1332,9 @@ impl SegmentEngine {
             resolved_is_hls_or_dash,
             resolved_needs_ytdlp,
         );
+        if !initial_slots.is_empty() {
+            *state.slots.write() = initial_slots;
+        }
         if preknown_etag.is_some() || preknown_last_modified.is_some() {
             *state.probe_headers.write() = Some(ProbeIntegrityHeaders {
                 etag: preknown_etag,
@@ -1330,17 +1452,23 @@ impl SegmentEngine {
                 task.status = DownloadStatus::Paused;
             }
             state.aggregate_speed_bps.store(0, Ordering::Release);
+            state.record_speed_history_sample(0);
             let dur = state.current_duration_secs();
             state.base_duration_secs.store(dur, Ordering::Release);
             *state.started_at.write() = None;
             task.duration_secs = dur;
             task.speed_bps = 0;
+            task.active_connections = 0;
             task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
             if let Some(ref integrity) = *state.integrity_engine.read() {
                 task.integrity = integrity.telemetry_snapshot();
             }
             let slots = state.slots.read();
             if !slots.is_empty() {
+                for s in slots.iter() {
+                    s.pending_bytes.store(0, Ordering::Release);
+                    s.speed_bps.store(0, Ordering::Release);
+                }
                 task.segments = slots.iter().map(|s| s.snapshot()).collect();
             }
             task.clone()
@@ -1533,14 +1661,20 @@ impl SegmentEngine {
             task.status = DownloadStatus::Failed;
             task.error_message = Some(reason.to_string());
             state.aggregate_speed_bps.store(0, Ordering::Release);
+            state.record_speed_history_sample(0);
             let dur = state.current_duration_secs();
             state.base_duration_secs.store(dur, Ordering::Release);
             *state.started_at.write() = None;
             task.duration_secs = dur;
             task.speed_bps = 0;
+            task.active_connections = 0;
             task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
             let slots = state.slots.read();
             if !slots.is_empty() {
+                for s in slots.iter() {
+                    s.pending_bytes.store(0, Ordering::Release);
+                    s.speed_bps.store(0, Ordering::Release);
+                }
                 task.segments = slots.iter().map(|s| s.snapshot()).collect();
             }
             task.clone()
@@ -1688,16 +1822,22 @@ impl SegmentEngine {
                 }
                 task.child_task_id = None;
                 parent_state.aggregate_speed_bps.store(0, Ordering::Release);
+                parent_state.record_speed_history_sample(0);
                 let dur = parent_state.current_duration_secs();
                 parent_state.base_duration_secs.store(dur, Ordering::Release);
                 *parent_state.started_at.write() = None;
                 task.duration_secs = dur;
                 task.speed_bps = 0;
+                task.active_connections = 0;
                 let total = task.total_bytes;
                 let dl = parent_state.total_downloaded.load(Ordering::Acquire);
                 task.downloaded_bytes = if total > 0 { dl.min(total) } else { dl };
                 let slots = parent_state.slots.read();
                 if !slots.is_empty() {
+                    for s in slots.iter() {
+                        s.pending_bytes.store(0, Ordering::Release);
+                        s.speed_bps.store(0, Ordering::Release);
+                    }
                     task.segments = slots.iter().map(|s| s.snapshot()).collect();
                 }
                 if let Some(ref sp) = task.storage_path {
@@ -1752,6 +1892,17 @@ impl SegmentEngine {
             parent.downloaded_bytes = parent.downloaded_bytes.min(parent.total_bytes);
         }
         parent.speed_bps = parent.speed_bps.saturating_add(child.speed_bps);
+        parent.avg_speed_bps = parent.avg_speed_bps.saturating_add(child.avg_speed_bps);
+        let parent_cap = u16::from(parent.max_connections.max(1));
+        let video_active = parent.active_connections.min(parent_cap);
+        parent.active_connections = if video_active > 0 || parent.status != DownloadStatus::Completed {
+            video_active
+        } else {
+            child.active_connections.min(parent_cap)
+        };
+        if !child.speed_history_bps.is_empty() && parent.speed_history_bps.is_empty() {
+            parent.speed_history_bps = child.speed_history_bps.clone();
+        }
         parent.eta_seconds = if parent.speed_bps > 0 && parent.total_bytes > parent.downloaded_bytes
         {
             Some((parent.total_bytes - parent.downloaded_bytes).div_ceil(parent.speed_bps))
@@ -1977,12 +2128,9 @@ impl SegmentEngine {
                     slots
                         .iter()
                         .filter(|s| {
-                            matches!(
-                                SegmentStatus::from_u8(s.status.load(Ordering::Relaxed)),
-                                SegmentStatus::Active
-                                    | SegmentStatus::Connecting
-                                    | SegmentStatus::Retrying
-                            )
+                            is_connection_in_flight(SegmentStatus::from_u8(
+                                s.status.load(Ordering::Relaxed),
+                            ))
                         })
                         .count()
                         .min(u16::MAX as usize) as u16
@@ -2040,12 +2188,9 @@ impl SegmentEngine {
                             let c_active = c_slots
                                 .iter()
                                 .filter(|s| {
-                                    matches!(
-                                        SegmentStatus::from_u8(s.status.load(Ordering::Relaxed)),
-                                        SegmentStatus::Active
-                                            | SegmentStatus::Connecting
-                                            | SegmentStatus::Retrying
-                                    )
+                                    is_connection_in_flight(SegmentStatus::from_u8(
+                                        s.status.load(Ordering::Relaxed),
+                                    ))
                                 })
                                 .count()
                                 .min(u16::MAX as usize) as u16;
@@ -3520,13 +3665,8 @@ impl SegmentEngine {
             built
         };
 
-        // Emit immediate UI snapshot right after live stream ready + preallocation + slots
-        // (resolved filename, total_bytes, active_connections=1) so UI never stays silent.
-        if let Some(slot0) = slots.first() {
-            if initial_response_for_seg0.is_some() {
-                slot0.set_status(SegmentStatus::Active);
-            }
-        }
+        // Emit immediate UI snapshot right after preallocation + slots (resolved filename,
+        // total_bytes, ALL 0..N workers initialized as Connecting until first payload byte).
         self.record_telemetry_tick(&state, 0, false);
         crate::bump_state_version();
 
@@ -3880,7 +4020,17 @@ impl SegmentEngine {
         task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
         task.duration_secs = state.current_duration_secs();
         task.speed_bps = 0;
-        task.segments = state.slots.read().iter().map(|s| s.snapshot()).collect();
+        task.active_connections = 0;
+        {
+            let slots = state.slots.read();
+            for s in slots.iter() {
+                s.pending_bytes.store(0, Ordering::Release);
+                s.speed_bps.store(0, Ordering::Release);
+            }
+            task.segments = slots.iter().map(|s| s.snapshot()).collect();
+        }
+        state.record_speed_history_sample(0);
+        task.speed_history_bps = state.speed_history_bps.lock().iter().copied().collect();
         task.integrity = integrity_engine.telemetry_snapshot();
 
         let report = post_outcome.report;
@@ -4137,7 +4287,17 @@ impl SegmentEngine {
             .store(summary.total_bytes_written, Ordering::Release);
         task.duration_secs = state.current_duration_secs();
         task.speed_bps = 0;
-        task.segments = state.slots.read().iter().map(|s| s.snapshot()).collect();
+        task.active_connections = 0;
+        {
+            let slots = state.slots.read();
+            for s in slots.iter() {
+                s.pending_bytes.store(0, Ordering::Release);
+                s.speed_bps.store(0, Ordering::Release);
+            }
+            task.segments = slots.iter().map(|s| s.snapshot()).collect();
+        }
+        state.record_speed_history_sample(0);
+        task.speed_history_bps = state.speed_history_bps.lock().iter().copied().collect();
         task.status = DownloadStatus::Completed;
         task.completed_at_epoch = Some(now_epoch_secs());
         task.error_message = None;
@@ -4833,8 +4993,10 @@ impl SegmentEngine {
                     }
                     let chunk_idx = w_next_chunk.fetch_add(1, Ordering::AcqRel);
                     if chunk_idx >= num_chunks {
+                        w_slot.pending_bytes.store(0, Ordering::Release);
                         w_slot.speed_bps.store(0, Ordering::Release);
                         w_slot.set_status(SegmentStatus::Completed);
+                        crate::bump_state_version();
                         return Ok(());
                     }
 
@@ -4847,6 +5009,7 @@ impl SegmentEngine {
                     w_slot.end_byte.store(chunk_end, Ordering::Release);
                     w_slot.cursor_byte.store(chunk_start, Ordering::Release);
                     w_slot.downloaded_bytes.store(0, Ordering::Release);
+                    w_slot.pending_bytes.store(0, Ordering::Release);
                     w_slot.set_status(SegmentStatus::Connecting);
 
                     let mut offset = chunk_start;
@@ -4889,22 +5052,27 @@ impl SegmentEngine {
                                     return Ok(());
                                 }
                                 if code.is_success() {
-                                    w_slot.set_status(SegmentStatus::Active);
                                     let prev_off = offset;
                                     let mut stream = resp.bytes_stream();
                                     write_buf.clear();
+                                    w_slot.pending_bytes.store(0, Ordering::Release);
+                                    let mut marked_active = false;
                                     let mut stream_err: Option<EngineError> = None;
 
                                     loop {
                                         if *w_cancel.borrow()
                                             || w_state.cancelled.load(Ordering::Acquire)
                                         {
+                                            w_slot.pending_bytes.store(0, Ordering::Release);
+                                            w_slot.speed_bps.store(0, Ordering::Release);
                                             w_slot.set_status(SegmentStatus::Idle);
                                             return Ok(());
                                         }
                                         let next_item = tokio::select! {
                                             biased;
                                             _ = w_cancel.changed() => {
+                                                w_slot.pending_bytes.store(0, Ordering::Release);
+                                                w_slot.speed_bps.store(0, Ordering::Release);
                                                 w_slot.set_status(SegmentStatus::Idle);
                                                 return Ok(());
                                             }
@@ -4921,9 +5089,17 @@ impl SegmentEngine {
                                                 if remain_in_chunk == 0 {
                                                     break;
                                                 }
+                                                if !marked_active {
+                                                    marked_active = true;
+                                                    w_slot.set_status(SegmentStatus::Active);
+                                                    crate::bump_state_version();
+                                                }
                                                 let take =
                                                     (bytes.len() as u64).min(remain_in_chunk) as usize;
                                                 write_buf.extend_from_slice(&bytes[..take]);
+                                                w_slot
+                                                    .pending_bytes
+                                                    .fetch_add(take as u64, Ordering::Relaxed);
                                                 w_state.add_live_packet_bytes(
                                                     &w_slot,
                                                     take as u64,
@@ -4939,6 +5115,7 @@ impl SegmentEngine {
                                                         offset.saturating_sub(chunk_start).min(chunk_len),
                                                         Ordering::Release,
                                                     );
+                                                    w_slot.pending_bytes.store(0, Ordering::Release);
                                                     w_slot
                                                         .cumulative_written_bytes
                                                         .fetch_add(wlen, Ordering::Relaxed);
@@ -5008,6 +5185,7 @@ impl SegmentEngine {
                                             );
                                         }
                                         write_buf.clear();
+                                        w_slot.pending_bytes.store(0, Ordering::Release);
                                     }
 
                                     if let Some(err) = stream_err {
@@ -5356,10 +5534,11 @@ impl SegmentEngine {
                                 return Ok(GvsAttemptOutcome::Forbidden403);
                             }
                             if code.is_success() {
-                                single_slot.set_status(SegmentStatus::Active);
                                 let prev_offset = offset;
                                 let mut stream = resp.bytes_stream();
                                 write_buf.clear();
+                                single_slot.pending_bytes.store(0, Ordering::Release);
+                                let mut marked_active = false;
                                 let mut stream_err: Option<EngineError> = None;
 
                                 loop {
@@ -5410,8 +5589,16 @@ impl SegmentEngine {
                                             if max_can_accept == 0 {
                                                 break;
                                             }
+                                            if !marked_active {
+                                                marked_active = true;
+                                                single_slot.set_status(SegmentStatus::Active);
+                                                crate::bump_state_version();
+                                            }
                                             let take = (bytes.len() as u64).min(max_can_accept) as usize;
                                             write_buf.extend_from_slice(&bytes[..take]);
+                                            single_slot
+                                                .pending_bytes
+                                                .fetch_add(take as u64, Ordering::Relaxed);
                                             state.add_live_packet_bytes(
                                                 &single_slot,
                                                 take as u64,
@@ -5431,6 +5618,7 @@ impl SegmentEngine {
                                                 }
                                                 single_slot.cursor_byte.store(offset, Ordering::Release);
                                                 single_slot.downloaded_bytes.store(total_done_bytes, Ordering::Release);
+                                                single_slot.pending_bytes.store(0, Ordering::Release);
                                                 single_slot
                                                     .cumulative_written_bytes
                                                     .store(total_done_bytes, Ordering::Release);
@@ -5495,6 +5683,7 @@ impl SegmentEngine {
                                         );
                                     }
                                     write_buf.clear();
+                                    single_slot.pending_bytes.store(0, Ordering::Release);
                                 }
 
                                 if let Some(err) = stream_err {
@@ -5605,8 +5794,10 @@ impl SegmentEngine {
             .downloaded_bytes
             .store(total_bytes, Ordering::Release);
         single_slot.end_byte.store(total_bytes - 1, Ordering::Release);
+        single_slot.pending_bytes.store(0, Ordering::Release);
         single_slot.speed_bps.store(0, Ordering::Release);
         single_slot.set_status(SegmentStatus::Completed);
+        crate::bump_state_version();
         Ok(GvsAttemptOutcome::Done)
     }
 
@@ -5937,6 +6128,7 @@ impl SegmentEngine {
                     slot.end_byte.store(order.end_byte, Ordering::Release);
                     slot.cursor_byte.store(order.start_byte, Ordering::Release);
                     slot.downloaded_bytes.store(0, Ordering::Release);
+                    slot.pending_bytes.store(0, Ordering::Release);
                     slot.reset_crc32c_tracking(true);
                     *slot.override_url.write() = if self.settings_snapshot().cross_mirror_failover_repair {
                         order.override_mirror_url
@@ -5944,6 +6136,7 @@ impl SegmentEngine {
                         None
                     };
                     slot.set_status(SegmentStatus::Retrying);
+                    crate::bump_state_version();
                     continue;
                 }
 
@@ -5954,8 +6147,10 @@ impl SegmentEngine {
                     continue;
                 }
 
+                slot.pending_bytes.store(0, Ordering::Release);
                 slot.speed_bps.store(0, Ordering::Release);
                 slot.set_status(SegmentStatus::Completed);
+                crate::bump_state_version();
                 return Ok(());
             }
 
@@ -6388,7 +6583,6 @@ impl SegmentEngine {
 
                 match response_res {
                     Ok(resp) => {
-                        slot.set_status(SegmentStatus::Active);
                         *slot.last_error.write() = None;
                         let cursor_before_stream = slot.cursor_byte.load(Ordering::Acquire);
 
@@ -6722,6 +6916,10 @@ impl SegmentEngine {
             };
 
             if !write_slice.is_empty() {
+                if slot.status() != SegmentStatus::Active {
+                    slot.set_status(SegmentStatus::Active);
+                    crate::bump_state_version();
+                }
                 let is_first = !state.first_bytes_received.swap(true, Ordering::AcqRel);
                 if let Err(err) = writer.push(write_slice) {
                     writer.commit_span();
@@ -6841,8 +7039,10 @@ impl SegmentEngine {
                 "Worker #{} retired after concurrency step-down {cur_target} -> {next_target} ({reason}); chunk requeued",
                 slot.connection_index
             );
+            slot.pending_bytes.store(0, Ordering::Release);
             slot.speed_bps.store(0, Ordering::Release);
             slot.set_status(SegmentStatus::Idle);
+            crate::bump_state_version();
             return true;
         }
         false
@@ -6901,8 +7101,10 @@ impl SegmentEngine {
         });
         slot.cursor_byte
             .store(end.saturating_add(1), Ordering::Release);
+        slot.pending_bytes.store(0, Ordering::Release);
         slot.speed_bps.store(0, Ordering::Release);
         slot.set_status(SegmentStatus::Idle);
+        crate::bump_state_version();
         warn!(
             "Tor worker {} exhausted {} transient retries at [{}..{}]; handed remaining slice to healthy sibling workers",
             slot.connection_index, TOR_ONION_MAX_TRANSIENT_RETRIES, cur, end
@@ -6975,8 +7177,10 @@ impl SegmentEngine {
                 thief.end_byte.store(old_end, Ordering::Release);
                 thief.cursor_byte.store(stolen_start, Ordering::Release);
                 thief.downloaded_bytes.store(0, Ordering::Release);
+                thief.pending_bytes.store(0, Ordering::Release);
                 thief.reset_crc32c_tracking(true);
                 thief.set_status(SegmentStatus::Stolen);
+                crate::bump_state_version();
                 info!(
                     "Worker {} stole range [{stolen_start}..{old_end}] from worker {} (new donor end={mid})",
                     thief.connection_index, donor.connection_index
@@ -6989,6 +7193,8 @@ impl SegmentEngine {
     fn record_telemetry_tick(&self, state: &TaskState, _elapsed_ms: u64, persist_to_sqlite: bool) {
         let slots = state.slots.read();
         let mut any_delta = false;
+        let mut active_conns: u16 = 0;
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
         let mut snapshots = if persist_to_sqlite {
             Vec::with_capacity(slots.len())
         } else {
@@ -6996,6 +7202,24 @@ impl SegmentEngine {
         };
 
         for slot in slots.iter() {
+            let st = slot.status();
+            let start = slot.start_byte.load(Ordering::Relaxed);
+            let end = slot.end_byte.load(Ordering::Relaxed);
+            let retries = slot.retry_count.load(Ordering::Relaxed);
+            if is_connection_in_flight(st) {
+                active_conns = active_conns.saturating_add(1);
+            }
+            digest ^= u64::from(slot.connection_index);
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+            digest ^= u64::from(st.as_u8());
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+            digest ^= start;
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+            digest ^= end;
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+            digest ^= u64::from(retries);
+            digest = digest.wrapping_mul(0x0100_0000_01b3);
+
             let now_live = slot
                 .live_received_bytes
                 .load(Ordering::Relaxed)
@@ -7004,7 +7228,11 @@ impl SegmentEngine {
             if now_live != prev {
                 any_delta = true;
             }
-            let seg_bps = slot.speed_estimator.lock().sample(now_live);
+            let seg_bps = if matches!(st, SegmentStatus::Completed | SegmentStatus::Idle) {
+                0
+            } else {
+                slot.speed_estimator.lock().sample(now_live)
+            };
             slot.speed_bps.store(seg_bps, Ordering::Relaxed);
             if persist_to_sqlite {
                 snapshots.push(slot.snapshot());
@@ -7012,15 +7240,40 @@ impl SegmentEngine {
         }
         drop(slots);
 
+        let target_conns = state.target_concurrency.load(Ordering::Relaxed) as u64;
+        digest ^= u64::from(active_conns);
+        digest = digest.wrapping_mul(0x0100_0000_01b3);
+        digest ^= target_conns;
+        let prev_digest = state
+            .last_slot_telemetry_digest
+            .swap(digest, Ordering::Relaxed);
+
         let durable_downloaded = state.total_downloaded.load(Ordering::Relaxed);
-        let live_bytes = state
-            .live_downloaded_bytes
-            .load(Ordering::Relaxed)
-            .max(durable_downloaded);
-        let total_speed = state.speed_estimator.lock().sample(live_bytes);
+        let running = state.is_running.load(Ordering::Relaxed);
+        let live_bytes = if running {
+            state
+                .live_downloaded_bytes
+                .load(Ordering::Relaxed)
+                .max(durable_downloaded)
+        } else {
+            durable_downloaded
+        };
+        let total_speed = if running {
+            state.speed_estimator.lock().sample(live_bytes)
+        } else {
+            0
+        };
+        let elapsed_secs = state.current_duration_secs_f64().max(0.25);
+        let avg_speed = if live_bytes > 0 {
+            ((live_bytes as f64) / elapsed_secs).round().max(0.0) as u64
+        } else {
+            0
+        };
+        state.avg_speed_bps.store(avg_speed, Ordering::Relaxed);
+        state.record_speed_history_sample(total_speed);
 
         let est_total = state.estimated_total_bytes.load(Ordering::Relaxed);
-        let new_eta = if total_speed > 0 && est_total > live_bytes {
+        let new_eta = if running && total_speed > 0 && est_total > live_bytes {
             (est_total - live_bytes).div_ceil(total_speed)
         } else {
             ETA_NONE_SENTINEL
@@ -7030,7 +7283,12 @@ impl SegmentEngine {
             .aggregate_speed_bps
             .swap(total_speed, Ordering::Relaxed);
         let prev_eta = state.eta_seconds.swap(new_eta, Ordering::Relaxed);
-        if any_delta || total_speed != prev_agg || new_eta != prev_eta {
+        if running
+            || any_delta
+            || digest != prev_digest
+            || total_speed != prev_agg
+            || new_eta != prev_eta
+        {
             crate::bump_state_version();
         }
 
@@ -7154,6 +7412,7 @@ impl<'a> CoalescedSegmentWriter<'a> {
         buf: &'a mut Vec<u8>,
     ) -> Self {
         buf.clear();
+        slot.pending_bytes.store(0, Ordering::Release);
         let start = slot.cursor_byte.load(Ordering::Acquire);
         Self {
             state,
@@ -7180,17 +7439,22 @@ impl<'a> CoalescedSegmentWriter<'a> {
         }
         if self.buf_start_offset > end_inclusive {
             self.buf.clear();
+            self.slot.pending_bytes.store(0, Ordering::Release);
             return;
         }
         let max_allowed = end_inclusive - self.buf_start_offset + 1;
         if (self.buf.len() as u64) > max_allowed {
             self.buf.truncate(max_allowed as usize);
+            self.slot
+                .pending_bytes
+                .store(self.buf.len() as u64, Ordering::Release);
         }
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {
         self.truncate_to_end(self.slot.end_byte.load(Ordering::Acquire));
         if self.buf.is_empty() {
+            self.slot.pending_bytes.store(0, Ordering::Release);
             return Ok(());
         }
         let offset = self.buf_start_offset;
@@ -7208,6 +7472,7 @@ impl<'a> CoalescedSegmentWriter<'a> {
         if res.is_ok() {
             self.buf_start_offset = offset.saturating_add(self.buf.len() as u64);
             self.buf.clear();
+            self.slot.pending_bytes.store(0, Ordering::Release);
         }
         res
     }
@@ -7233,11 +7498,15 @@ impl<'a> CoalescedSegmentWriter<'a> {
                     &mut self.span_crc32c,
                 )?;
                 self.buf_start_offset = offset.saturating_add(data.len() as u64);
+                self.slot.pending_bytes.store(0, Ordering::Release);
                 return Ok(());
             }
             let space = WRITE_COALESCE_BYTES.saturating_sub(self.buf.len());
             let take = data.len().min(space);
             self.buf.extend_from_slice(&data[..take]);
+            self.slot
+                .pending_bytes
+                .store(self.buf.len() as u64, Ordering::Release);
             data = &data[take..];
             if self.buf.len() >= WRITE_COALESCE_BYTES {
                 self.flush()?;
@@ -7261,6 +7530,12 @@ impl<'a> CoalescedSegmentWriter<'a> {
                     .store(self.span_len, Ordering::Release);
             }
         }
+    }
+}
+
+impl<'a> Drop for CoalescedSegmentWriter<'a> {
+    fn drop(&mut self) {
+        self.slot.pending_bytes.store(0, Ordering::Release);
     }
 }
 
@@ -7663,6 +7938,28 @@ fn infer_target_height_from_task(url_str: &str, task_name: &str) -> Option<u32> 
 fn join_download_path(dir: &str, filename: &str) -> String {
     let trimmed_dir = dir.trim_end_matches('/');
     format!("{trimmed_dir}/{filename}")
+}
+
+#[inline]
+fn is_connection_in_flight(status: SegmentStatus) -> bool {
+    matches!(
+        status,
+        SegmentStatus::Active
+            | SegmentStatus::Connecting
+            | SegmentStatus::Retrying
+            | SegmentStatus::Stolen
+    )
+}
+
+/// Pre-populates `0..N` `Connecting` placeholder slots on launch when `total_bytes` is not yet
+/// known (Fast Path B) so all requested connections appear immediately before the first byte.
+fn build_connecting_slots(connections: u8) -> Vec<Arc<WorkerSlot>> {
+    let count = connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+    let mut slots = Vec::with_capacity(usize::from(count));
+    for idx in 0..count {
+        slots.push(Arc::new(WorkerSlot::new(idx, 0, u64::MAX)));
+    }
+    slots
 }
 
 fn build_initial_slots(

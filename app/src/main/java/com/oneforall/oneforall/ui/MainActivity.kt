@@ -125,6 +125,13 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      attachedViewModel?.refreshClipboardCacheAsync()
+    }
+  }
+
   override fun onPause() {
     // Strictly non-blocking: zero JNI, zero pauseTimers(), zero CookieManager.flush() on main thread.
     attachedViewModel?.onActivityPaused()

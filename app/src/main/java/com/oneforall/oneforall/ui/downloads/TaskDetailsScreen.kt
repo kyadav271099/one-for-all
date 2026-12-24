@@ -7,6 +7,7 @@ import android.content.Intent
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -65,15 +66,19 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -82,14 +87,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
-import com.oneforall.oneforall.nativebridge.SegmentProgressDto
 import com.oneforall.oneforall.nativebridge.TaskFileEntryDto
 import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.LiveConnectionSlotUi
+import com.oneforall.oneforall.ui.LiveTaskStatsUi
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.io.File
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 private enum class DetailsTab(val titleRes: Int) {
@@ -110,6 +118,8 @@ private const val CT_STATS_EMPTY = "stats_segments_empty"
 private const val CT_SEGMENT_ACTIVE = "active_segment_row"
 private const val CT_SEGMENT_STATIC = "static_segment_row"
 
+private const val CT_STATS_SPEED_CHART = "stats_speed_chart_card"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TaskDetailsScreen(
@@ -119,6 +129,7 @@ fun TaskDetailsScreen(
   onPauseResume: (String) -> Unit,
   onSetExpectedChecksum: (taskId: String, algo: String, expectedHex: String) -> Unit = { _, _, _ -> },
   onTriggerVerifyAndRepair: (taskId: String) -> Unit = {},
+  liveStatsFlow: StateFlow<LiveTaskStatsUi?>? = null,
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
@@ -210,7 +221,12 @@ fun TaskDetailsScreen(
             onTriggerVerifyAndRepair = onTriggerVerifyAndRepair,
           )
         DetailsTab.FILES -> TaskFilesTabContent(task = task)
-        DetailsTab.STATISTICS -> TaskStatisticsTabContent(task = task, snapshot = snapshot)
+        DetailsTab.STATISTICS ->
+          TaskStatisticsTabContent(
+            task = task,
+            snapshot = snapshot,
+            liveStatsFlow = liveStatsFlow,
+          )
       }
     }
   }
@@ -1112,15 +1128,75 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
 private fun TaskStatisticsTabContent(
   task: DownloadTaskDto,
   snapshot: EngineSnapshotDto,
+  liveStatsFlow: StateFlow<LiveTaskStatsUi?>?,
 ) {
   val spacing = LocalOneForAllSpacing.current
-  val latestSegments by rememberUpdatedState(task.segments)
-  val activeSegmentCount by remember {
-    derivedStateOf {
-      latestSegments.count { it.status == "active" || it.status == "connecting" }
+  val rawLiveStats =
+    if (liveStatsFlow != null) {
+      val collected by liveStatsFlow.collectAsStateWithLifecycle()
+      collected?.takeIf { it.taskId == task.id }
+    } else {
+      null
     }
-  }
-  val speedText = remember(task.speedBps) { Formatters.formatSpeed(task.speedBps) }
+
+  // Merge live 250ms Rust telemetry over the summary snapshot so stats NEVER freeze stale.
+  val liveConnections =
+    remember(rawLiveStats, task.segments) {
+      rawLiveStats?.connections
+        ?: task.segments.sortedBy { it.connectionIndex }.map { s ->
+          LiveConnectionSlotUi(
+            connectionIndex = s.connectionIndex,
+            startByte = s.startByte,
+            currentByte = s.startByte + s.downloadedBytes,
+            endByte = s.endByte,
+            downloadedBytes = s.downloadedBytes,
+            cumulativeDownloadedBytes = s.downloadedBytes,
+            speedBps = s.speedBps,
+            status = s.status,
+            retryCount = s.retryCount,
+            lastError = s.lastError,
+          )
+        }
+    }
+  val displayDownloaded = rawLiveStats?.downloadedBytes ?: task.downloadedBytes
+  val displayTotal = rawLiveStats?.totalBytes ?: task.totalBytes
+  val displaySpeedBps = rawLiveStats?.speedBps ?: task.speedBps
+  val displayAvgSpeedBps = rawLiveStats?.avgSpeedBps ?: 0L
+  val displayEtaSeconds = rawLiveStats?.etaSeconds ?: task.etaSeconds
+  val displayIsActive = rawLiveStats?.isActive ?: task.isActive
+  val displayProgress =
+    if (displayTotal > 0L) {
+      (displayDownloaded.toDouble() / displayTotal.toDouble()).toFloat().coerceIn(0f, 1f)
+    } else {
+      0f
+    }
+  val displayTargetConns = rawLiveStats?.targetConnections ?: task.maxConnections.coerceAtLeast(1)
+  val activeSegmentCount =
+    rawLiveStats?.activeConnections
+      ?: liveConnections.count {
+        it.status == "active" || it.status == "connecting" || it.status == "retrying"
+      }
+  val speedHistory = rawLiveStats?.speedHistoryBps ?: emptyList()
+
+  val speedText = remember(displaySpeedBps) { Formatters.formatSpeed(displaySpeedBps) }
+  val avgSpeedText = remember(displayAvgSpeedBps) { Formatters.formatSpeed(displayAvgSpeedBps) }
+  val etaText =
+    remember(displayEtaSeconds, displayIsActive) {
+      if (displayIsActive && displayEtaSeconds != null && displayEtaSeconds >= 0L) {
+        Formatters.formatDuration(displayEtaSeconds)
+      } else {
+        "—"
+      }
+    }
+  val downloadedLabel = remember(displayDownloaded) { Formatters.formatBytes(displayDownloaded) }
+  val totalLabel =
+    remember(displayTotal) {
+      if (displayTotal > 0L) Formatters.formatBytes(displayTotal) else "—"
+    }
+  val progressPercent =
+    remember(displayProgress, displayTotal) {
+      if (displayTotal > 0L) "${(displayProgress * 100f).toInt()}%" else "—"
+    }
   val integrity = task.integrity
   val protocolBadge =
     remember(integrity.tierId, integrity.activeProtocolName) {
@@ -1141,7 +1217,7 @@ private fun TaskStatisticsTabContent(
       contentPadding = PaddingValues(spacing.screenHorizontal),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      // Real-time Connection Status header (HTTP/3 QUIC / Tor Orbot badges + Active count)
+      // Real-time Connection Status & Live Overall Progress card
       item(key = "connection_status_card", contentType = CT_STATS_CONNECTION) {
         Card(
           shape = MaterialTheme.shapes.medium,
@@ -1150,7 +1226,7 @@ private fun TaskStatisticsTabContent(
         ) {
           Column(
             modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -1158,20 +1234,69 @@ private fun TaskStatisticsTabContent(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
-                text = stringResource(R.string.stats_connection_status),
+                text =
+                  stringResource(
+                    if (displayIsActive) R.string.stats_connection_status
+                    else R.string.stats_overall_summary
+                  ),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
               )
               Text(
                 text = speedText,
                 style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary,
               )
             }
 
+            if (displayIsActive) {
+              LinearWavyProgressIndicator(
+                progress = { displayProgress },
+                modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
+              )
+            } else {
+              LinearProgressIndicator(
+                progress = { displayProgress },
+                modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
+              )
+            }
+
             Row(
+              modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              TelemetryMetricTile(
+                label = stringResource(R.string.stats_downloaded_total),
+                value = "$downloadedLabel / $totalLabel",
+                modifier = Modifier.weight(1.3f).testTag("stats_downloaded_tile"),
+              )
+              TelemetryMetricTile(
+                label = stringResource(R.string.stats_progress),
+                value = progressPercent,
+                modifier = Modifier.weight(0.7f).testTag("stats_progress_tile"),
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              TelemetryMetricTile(
+                label = stringResource(R.string.stats_avg_speed),
+                value = avgSpeedText,
+                modifier = Modifier.weight(1f).testTag("stats_avg_speed_tile"),
+              )
+              TelemetryMetricTile(
+                label = stringResource(R.string.stats_eta),
+                value = etaText,
+                modifier = Modifier.weight(1f).testTag("stats_eta_tile"),
+              )
+            }
+
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               if (snapshot.torSocks5hEnabled) {
                 TransportBadge(
@@ -1202,7 +1327,7 @@ private fun TaskStatisticsTabContent(
               ) {
                 Text(
                   text =
-                    "${stringResource(R.string.stats_active_connections)}: $activeSegmentCount / ${task.maxConnections}",
+                    "${stringResource(R.string.stats_active_connections)}: $activeSegmentCount / $displayTargetConns",
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.onTertiaryContainer,
                   modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1210,6 +1335,16 @@ private fun TaskStatisticsTabContent(
               }
             }
           }
+        }
+      }
+
+      // Live speed history Canvas sparkline/area chart (shown when active or history exists)
+      if (displayIsActive || speedHistory.isNotEmpty()) {
+        item(key = "speed_history_chart", contentType = CT_STATS_SPEED_CHART) {
+          LiveSpeedSparklineCard(
+            samples = speedHistory,
+            currentSpeedBps = displaySpeedBps,
+          )
         }
       }
 
@@ -1312,14 +1447,14 @@ private fun TaskStatisticsTabContent(
 
       item(key = "segments_header", contentType = CT_STATS_HEADER) {
         Text(
-          text = stringResource(R.string.stats_segments_title, task.segments.size),
+          text = stringResource(R.string.stats_segments_title, liveConnections.size),
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.SemiBold,
           modifier = Modifier.padding(top = 4.dp),
         )
       }
 
-      if (task.segments.isEmpty()) {
+      if (liveConnections.isEmpty()) {
         item(key = "empty_segments", contentType = CT_STATS_EMPTY) {
           Text(
             text = stringResource(R.string.stats_no_segments),
@@ -1328,13 +1463,17 @@ private fun TaskStatisticsTabContent(
           )
         }
       } else {
-        // Live list of ALL connections (e.g., all 16 segments) with individual progress bars
-        // and exact downloaded amount formatted cleanly in MB / GB
+        // Live list of ALL 0..N connections with individual byte-range progress bars,
+        // state pills, retries, and exact MB/GB + speed telemetry.
         items(
-          items = task.segments,
+          items = liveConnections,
           key = { it.connectionIndex },
           contentType = {
-            if (it.status == "active") CT_SEGMENT_ACTIVE else CT_SEGMENT_STATIC
+            if (it.status == "active" || it.status == "connecting" || it.status == "retrying") {
+              CT_SEGMENT_ACTIVE
+            } else {
+              CT_SEGMENT_STATIC
+            }
           },
         ) { segment ->
           SegmentProgressRow(segment = segment)
@@ -1345,11 +1484,108 @@ private fun TaskStatisticsTabContent(
 }
 
 @Composable
+private fun LiveSpeedSparklineCard(
+  samples: List<Long>,
+  currentSpeedBps: Long,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  val lineColor = MaterialTheme.colorScheme.primary
+  val fillColor = lineColor.copy(alpha = 0.16f)
+  val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+  val peakBps = remember(samples, currentSpeedBps) {
+    maxOf(samples.maxOrNull() ?: 0L, currentSpeedBps)
+  }
+  val peakLabel = remember(peakBps) { Formatters.formatSpeed(peakBps) }
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier = Modifier.fillMaxWidth().testTag("stats_speed_chart_card"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = stringResource(R.string.stats_speed_graph_title),
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+          text = stringResource(R.string.stats_peak_speed, peakLabel),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      Canvas(
+        modifier = Modifier.fillMaxWidth().height(76.dp).testTag("stats_speed_sparkline_canvas"),
+      ) {
+        val w = size.width
+        val h = size.height
+        val midY = h * 0.5f
+        drawLine(
+          color = gridColor,
+          start = Offset(0f, midY),
+          end = Offset(w, midY),
+          strokeWidth = 1.dp.toPx(),
+        )
+        drawLine(
+          color = gridColor,
+          start = Offset(0f, h),
+          end = Offset(w, h),
+          strokeWidth = 1.dp.toPx(),
+        )
+        val plotSamples =
+          when {
+            samples.size >= 2 -> samples
+            samples.size == 1 -> listOf(samples[0], currentSpeedBps)
+            else -> listOf(0L, currentSpeedBps)
+          }
+        val maxVal = (plotSamples.maxOrNull() ?: 0L).coerceAtLeast(1L).toFloat()
+        val padTop = 4.dp.toPx()
+        val usableH = (h - padTop - 2.dp.toPx()).coerceAtLeast(1f)
+        val stepX = w / (plotSamples.size - 1).coerceAtLeast(1)
+
+        val linePath = Path()
+        val fillPath = Path()
+        plotSamples.forEachIndexed { idx, value ->
+          val x = idx * stepX
+          val y = padTop + usableH * (1f - (value.toFloat() / maxVal).coerceIn(0f, 1f))
+          if (idx == 0) {
+            linePath.moveTo(x, y)
+            fillPath.moveTo(x, h)
+            fillPath.lineTo(x, y)
+          } else {
+            linePath.lineTo(x, y)
+            fillPath.lineTo(x, y)
+          }
+        }
+        fillPath.lineTo(w, h)
+        fillPath.close()
+
+        drawPath(path = fillPath, color = fillColor)
+        drawPath(
+          path = linePath,
+          color = lineColor,
+          style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun TransportBadge(
   label: String,
   icon: androidx.compose.ui.graphics.vector.ImageVector,
-  containerColor: androidx.compose.ui.graphics.Color,
-  contentColor: androidx.compose.ui.graphics.Color,
+  containerColor: Color,
+  contentColor: Color,
 ) {
   Surface(
     shape = MaterialTheme.shapes.extraSmall,
@@ -1377,10 +1613,14 @@ private fun TransportBadge(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun SegmentProgressRow(segment: SegmentProgressDto) {
+private fun SegmentProgressRow(segment: LiveConnectionSlotUi) {
   val spacing = LocalOneForAllSpacing.current
   val isRunning = segment.status == "active"
-  val statusLabel = remember(segment.status) { Formatters.formatStatusLabel(segment.status) }
+  val isConnecting = segment.status == "connecting"
+  val statusLabel =
+    remember(segment.status) {
+      if (segment.status == "completed") "Done" else Formatters.formatStatusLabel(segment.status)
+    }
   val metricsLabel =
     remember(segment.downloadedBytes, segment.totalBytes, segment.speedBps, isRunning) {
       val downloadedStr = Formatters.formatMegabytesOrGigabytes(segment.downloadedBytes)
@@ -1410,7 +1650,7 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           Text(
             text = stringResource(R.string.stats_segment_label, segment.connectionIndex + 1),
@@ -1422,8 +1662,10 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
             color =
               when (segment.status) {
                 "active" -> MaterialTheme.colorScheme.primaryContainer
+                "connecting" -> MaterialTheme.colorScheme.secondaryContainer
                 "completed" -> MaterialTheme.colorScheme.tertiaryContainer
                 "retrying" -> MaterialTheme.colorScheme.errorContainer
+                "stolen" -> MaterialTheme.colorScheme.surfaceContainerHighest
                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
               },
           ) {
@@ -1433,6 +1675,7 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
               color =
                 when (segment.status) {
                   "active" -> MaterialTheme.colorScheme.onPrimaryContainer
+                  "connecting" -> MaterialTheme.colorScheme.onSecondaryContainer
                   "completed" -> MaterialTheme.colorScheme.onTertiaryContainer
                   "retrying" -> MaterialTheme.colorScheme.onErrorContainer
                   else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -1440,9 +1683,16 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
               modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
           }
+          if (segment.retryCount > 0) {
+            Text(
+              text = stringResource(R.string.stats_retries_badge, segment.retryCount),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
         }
 
-        // Exact downloaded amount in MB / GB + segment speed
+        // Exact downloaded amount in MB / GB + live per-connection speed
         Text(
           text = metricsLabel,
           style = MaterialTheme.typography.labelMedium,
@@ -1455,6 +1705,11 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
           progress = { segment.progressFraction },
           modifier = Modifier.fillMaxWidth(),
         )
+      } else if (isConnecting) {
+        LinearProgressIndicator(
+          modifier = Modifier.fillMaxWidth(),
+          color = MaterialTheme.colorScheme.secondary,
+        )
       } else {
         LinearProgressIndicator(
           progress = { segment.progressFraction },
@@ -1465,6 +1720,16 @@ private fun SegmentProgressRow(segment: SegmentProgressDto) {
               "retrying" -> MaterialTheme.colorScheme.error
               else -> MaterialTheme.colorScheme.primary
             },
+        )
+      }
+
+      if (segment.status == "retrying" && !segment.lastError.isNullOrBlank()) {
+        Text(
+          text = segment.lastError,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
     }

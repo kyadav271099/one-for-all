@@ -1,10 +1,16 @@
 package com.oneforall.oneforall.ui
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import org.json.JSONArray
+import org.json.JSONObject
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
@@ -117,6 +123,80 @@ private data class PendingBannerInfo(
 )
 
 /**
+ * `@Immutable` per-connection slot parsed via manual `org.json` (zero reflection, 100% R8 safe)
+ * from Rust's live `nativeGetTaskDetailsJson` payload every 250ms.
+ */
+@Immutable
+data class LiveConnectionSlotUi(
+  val connectionIndex: Int,
+  val startByte: Long,
+  val currentByte: Long,
+  val endByte: Long,
+  val downloadedBytes: Long,
+  val cumulativeDownloadedBytes: Long,
+  val speedBps: Long,
+  val status: String,
+  val retryCount: Int,
+  val lastError: String?,
+) {
+  val totalBytes: Long
+    get() = if (endByte >= startByte) (endByte - startByte + 1L) else 0L
+
+  val progressFraction: Float
+    get() {
+      val span = totalBytes
+      if (span <= 0L) return if (status == "completed") 1f else 0f
+      val byOffset =
+        if (currentByte >= startByte) (currentByte - startByte).coerceAtLeast(downloadedBytes)
+        else downloadedBytes
+      return (byOffset.toDouble() / span.toDouble()).toFloat().coerceIn(0f, 1f)
+    }
+}
+
+/**
+ * `@Immutable` live task telemetry snapshot pushed every 250ms to Task Details & Statistics.
+ */
+@Immutable
+data class LiveTaskStatsUi(
+  val taskId: String,
+  val name: String,
+  val status: String,
+  val totalBytes: Long,
+  val downloadedBytes: Long,
+  val speedBps: Long,
+  val avgSpeedBps: Long,
+  val etaSeconds: Long?,
+  val durationSecs: Long,
+  val activeConnections: Int,
+  val targetConnections: Int,
+  val maxConnections: Int,
+  val speedHistoryBps: List<Long>,
+  val connections: List<LiveConnectionSlotUi>,
+) {
+  val progressFraction: Float
+    get() =
+      if (totalBytes > 0L) {
+        (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+      } else {
+        0f
+      }
+
+  val isActive: Boolean
+    get() = status == "downloading" || status == "verifying" || status == "muxing" || status == "muxing_ready"
+}
+
+/**
+ * Lightweight browser-sniffed asset cached in RAM for instant Frame-0 display inside the FAB sheet.
+ */
+@Immutable
+data class LocalSniffedAssetUi(
+  val url: String,
+  val label: String,
+  val mimeType: String?,
+  val headers: Map<String, String>,
+)
+
+/**
  * Thin Compose state holder polling immutable coarse-grained snapshots from Rust (`liboneforall_rust.so`)
  * via zero-allocation `nativeGetStateVersion()` gating strictly on [Dispatchers.IO].
  *
@@ -153,6 +233,28 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   val browserDownloadBanner: StateFlow<BrowserDownloadBannerState?> =
     _browserDownloadBanner.asStateFlow()
 
+  // Defaults to true so the battery optimization banner NEVER flashes on cold start before prefs load.
+  private val _batteryOptBannerDismissed = MutableStateFlow(true)
+  val batteryOptBannerDismissed: StateFlow<Boolean> = _batteryOptBannerDismissed.asStateFlow()
+
+  // Pre-cached clipboard URL updated off the main thread so FAB tap reads RAM in <0.1ms.
+  private val _cachedClipboardUrl = MutableStateFlow<String?>(null)
+  val cachedClipboardUrl: StateFlow<String?> = _cachedClipboardUrl.asStateFlow()
+  @Volatile private var lastClipboardRawSignature: String = ""
+  private var clipboardManagerRef: ClipboardManager? = null
+  private val primaryClipChangedListener =
+    ClipboardManager.OnPrimaryClipChangedListener { refreshClipboardCacheAsync() }
+
+  // Live 250ms per-task telemetry polled directly from Rust's in-memory snapshot for Statistics & Details.
+  private val _observedTaskStats = MutableStateFlow<LiveTaskStatsUi?>(null)
+  val observedTaskStats: StateFlow<LiveTaskStatsUi?> = _observedTaskStats.asStateFlow()
+  @Volatile private var observedStatsTaskId: String? = null
+  private var observedStatsJob: Job? = null
+
+  private val uiPrefs: SharedPreferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    getApplication<Application>().getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+  }
+
   private val fabBadgeByTab = ConcurrentHashMap<String, BrowserFabBadgeUiState>()
   private val browserPreviewByVideoId = ConcurrentHashMap<String, MediaFetchResultDto>()
   private var lastDirectProbeKey: String = ""
@@ -163,6 +265,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private var ytPlayerCaptureJob: Job? = null
   private var tabBadgeObserverJob: Job? = null
   private var directFileProbeJob: Job? = null
+  private var clipboardRefreshJob: Job? = null
 
   private val engineStarted = AtomicBoolean(false)
 
@@ -171,6 +274,181 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   // Strictly lazy: remains null on cold start until the user taps the top-right Browser icon.
   private var browserTabManager: BrowserTabManager? = null
+
+  init {
+    loadBatteryBannerDismissedAsync()
+    registerClipboardListener()
+  }
+
+  private fun loadBatteryBannerDismissedAsync() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val dismissed =
+        runCatching { uiPrefs.getBoolean(KEY_BATTERY_OPT_BANNER_DISMISSED, false) }
+          .getOrDefault(false)
+      _batteryOptBannerDismissed.value = dismissed
+    }
+  }
+
+  fun dismissBatteryOptBanner() {
+    _batteryOptBannerDismissed.value = true
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        uiPrefs.edit().putBoolean(KEY_BATTERY_OPT_BANNER_DISMISSED, true).apply()
+      }
+    }
+  }
+
+  private fun registerClipboardListener() {
+    runCatching {
+      val cm =
+        getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+      clipboardManagerRef = cm
+      cm?.addPrimaryClipChangedListener(primaryClipChangedListener)
+    }
+  }
+
+  fun refreshClipboardCacheAsync() {
+    if (clipboardRefreshJob?.isActive == true) return
+    clipboardRefreshJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        val candidate =
+          runCatching {
+            val ctx = getApplication<Application>()
+            val cm =
+              clipboardManagerRef
+                ?: (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                  ?.also { clipboardManagerRef = it }
+                ?: return@runCatching null
+            val desc = cm.primaryClipDescription
+            val ts =
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) desc?.timestamp ?: 0L else 0L
+            val clip = cm.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            val raw = clip.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+            val sig = "$ts:$raw"
+            if (sig == lastClipboardRawSignature) return@runCatching _cachedClipboardUrl.value
+            lastClipboardRawSignature = sig
+            extractValidDownloadUrl(raw)
+          }.getOrNull()
+        _cachedClipboardUrl.value = candidate
+      }
+  }
+
+  suspend fun readClipboardTextAsync(): String? =
+    withContext(Dispatchers.Default) {
+      runCatching {
+        val ctx = getApplication<Application>()
+        val cm =
+          clipboardManagerRef
+            ?: (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+              ?.also { clipboardManagerRef = it }
+            ?: return@runCatching null
+        val clip = cm.primaryClip ?: return@runCatching null
+        if (clip.itemCount <= 0) return@runCatching null
+        clip.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      }.getOrNull()
+    }
+
+  /**
+   * Returns already-sniffed browser media assets purely from RAM without ever initializing WebView.
+   */
+  fun getInstantSniffedAssets(): List<LocalSniffedAssetUi> {
+    val manager = browserTabManager?.takeIf { it.state.value.initialized } ?: return emptyList()
+    val tab = manager.state.value.activeTab ?: return emptyList()
+    val out = ArrayList<LocalSniffedAssetUi>()
+    val seen = HashSet<String>()
+    val directUrl = tab.detectedDownloadUrl?.trim().orEmpty()
+    if (directUrl.isNotEmpty() && seen.add(directUrl)) {
+      val name =
+        tab.detectedDownloadFileName?.takeIf { it.isNotBlank() }
+          ?: directUrl.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { directUrl }
+      out.add(
+        LocalSniffedAssetUi(
+          url = directUrl,
+          label = name,
+          mimeType = tab.detectedDownloadMimeType,
+          headers = tab.detectedDownloadHeaders,
+        )
+      )
+    }
+    if (tab.sniffedMediaCount > 0) {
+      manager.getSniffedEntries(tab.id).asReversed().take(6).forEach { entry ->
+        val u = entry.url.trim()
+        if (u.isNotEmpty() && seen.add(u)) {
+          val label =
+            u.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { u }
+          val headers =
+            BrowserTabManager.sanitizeMediaRequestHeaders(
+              buildMap {
+                entry.referer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+                entry.origin?.takeIf { it.isNotBlank() }?.let { put("Origin", it) }
+                entry.cookie?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+                entry.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+              }
+            )
+          out.add(
+            LocalSniffedAssetUi(
+              url = u,
+              label = label,
+              mimeType = entry.mimeType,
+              headers = headers,
+            )
+          )
+        }
+      }
+    }
+    return out
+  }
+
+  /**
+   * Starts or stops the dedicated 250ms live telemetry poller for [taskId] (Statistics & Details).
+   */
+  fun setObservedStatsTask(taskId: String?) {
+    val cleanId = taskId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanId == observedStatsTaskId && observedStatsJob?.isActive == (cleanId != null)) {
+      return
+    }
+    observedStatsTaskId = cleanId
+    observedStatsJob?.cancel()
+    observedStatsJob = null
+    if (cleanId == null) {
+      _observedTaskStats.value = null
+      return
+    }
+    // Seed immediately from current snapshot so Frame 0 never renders blank.
+    _snapshot.value.tasks.firstOrNull { it.id == cleanId }?.let { task ->
+      _observedTaskStats.value = buildFallbackLiveStats(task)
+    }
+    observedStatsJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        while (isActive && observedStatsTaskId == cleanId) {
+          val live =
+            if (NativeRustBridge.isLoaded) {
+              runCatching {
+                NativeRustBridge.nativeGetTaskDetailsJson(cleanId)?.let { bytes ->
+                  parseLiveTaskStatsJson(bytes.decodeToString())
+                }
+              }.getOrNull()
+            } else {
+              null
+            }
+          if (live != null) {
+            _observedTaskStats.value = live
+          } else {
+            _snapshot.value.tasks.firstOrNull { it.id == cleanId }?.let { fallbackTask ->
+              _observedTaskStats.value = buildFallbackLiveStats(fallbackTask)
+            }
+          }
+          val pollDelay =
+            if (_observedTaskStats.value?.isActive == true) {
+              LIVE_STATS_POLL_INTERVAL_MS
+            } else {
+              LIVE_STATS_IDLE_POLL_INTERVAL_MS
+            }
+          delay(pollDelay)
+        }
+      }
+  }
 
   /**
    * Called strictly after the first Compose frame draws (from `Dispatchers.IO`) so cold-start
@@ -689,6 +967,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    runCatching {
+      clipboardManagerRef?.removePrimaryClipChangedListener(primaryClipChangedListener)
+    }
+    clipboardManagerRef = null
+    clipboardRefreshJob?.cancel()
+    observedStatsJob?.cancel()
     ytObserverJob?.cancel()
     ytPlayerCaptureJob?.cancel()
     tabBadgeObserverJob?.cancel()
@@ -1603,9 +1887,161 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   companion object {
     private const val TAG = "OneForAllViewModel"
+    private const val UI_PREFS_NAME = "oneforall_ui_prefs"
+    private const val KEY_BATTERY_OPT_BANNER_DISMISSED = "battery_opt_banner_dismissed"
     private const val ACTIVE_POLL_INTERVAL_MS = 350L
     private const val IDLE_POLL_INTERVAL_MS = 2000L
+    private const val LIVE_STATS_POLL_INTERVAL_MS = 250L
+    private const val LIVE_STATS_IDLE_POLL_INTERVAL_MS = 1000L
     private const val URL_PROBE_DEBOUNCE_MS = 250L
+
+    fun extractValidDownloadUrl(raw: String): String? {
+      val text = raw.trim()
+      if (text.isEmpty()) return null
+      val lower = text.lowercase(Locale.US)
+      return if (
+        lower.startsWith("http://") ||
+          lower.startsWith("https://") ||
+          lower.startsWith("magnet:") ||
+          lower.startsWith("ed2k://")
+      ) {
+        text
+      } else {
+        null
+      }
+    }
+
+    /**
+     * Parses Rust's `nativeGetTaskDetailsJson` payload using manual `org.json` APIs
+     * (zero reflection, 100% R8 full-mode safe, zero extra `-keep` rules required).
+     */
+    internal fun parseLiveTaskStatsJson(raw: String): LiveTaskStatsUi? {
+      if (raw.isBlank()) return null
+      return runCatching {
+        val obj = JSONObject(raw)
+        val taskId = obj.optString("id", "")
+        if (taskId.isBlank()) return null
+        val maxConns = obj.optInt("max_connections", 16).coerceAtLeast(1)
+        val targetConns = obj.optInt("target_connections", maxConns).let { if (it > 0) it else maxConns }
+        val segArray: JSONArray? = obj.optJSONArray("segments")
+        val slots = ArrayList<LiveConnectionSlotUi>(segArray?.length() ?: 0)
+        if (segArray != null) {
+          for (i in 0 until segArray.length()) {
+            val s = segArray.optJSONObject(i) ?: continue
+            val start = s.optLong("start_byte", 0L).coerceAtLeast(0L)
+            val end = s.optLong("end_byte", 0L).coerceAtLeast(0L)
+            val downloaded = s.optLong("downloaded_bytes", 0L).coerceAtLeast(0L)
+            val current =
+              if (s.has("current_byte") && !s.isNull("current_byte")) {
+                s.optLong("current_byte", start + downloaded).coerceAtLeast(start)
+              } else {
+                start + downloaded
+              }
+            val cumulative =
+              if (s.has("cumulative_downloaded_bytes") && !s.isNull("cumulative_downloaded_bytes")) {
+                s.optLong("cumulative_downloaded_bytes", downloaded).coerceAtLeast(downloaded)
+              } else {
+                downloaded
+              }
+            val lastErr =
+              if (s.has("last_error") && !s.isNull("last_error")) {
+                s.optString("last_error", "").takeIf { it.isNotBlank() }
+              } else {
+                null
+              }
+            slots.add(
+              LiveConnectionSlotUi(
+                connectionIndex = s.optInt("connection_index", i),
+                startByte = start,
+                currentByte = current,
+                endByte = end,
+                downloadedBytes = downloaded,
+                cumulativeDownloadedBytes = cumulative,
+                speedBps = s.optLong("speed_bps", 0L).coerceAtLeast(0L),
+                status = s.optString("status", "idle"),
+                retryCount = s.optInt("retry_count", 0).coerceAtLeast(0),
+                lastError = lastErr,
+              )
+            )
+          }
+          slots.sortBy { it.connectionIndex }
+        }
+        val activeConns =
+          if (obj.has("active_connections") && !obj.isNull("active_connections")) {
+            obj.optInt("active_connections", 0).coerceAtLeast(0)
+          } else {
+            slots.count {
+              it.status == "active" || it.status == "connecting" || it.status == "retrying"
+            }
+          }
+        val histArray: JSONArray? = obj.optJSONArray("speed_history_bps")
+        val history = ArrayList<Long>(histArray?.length() ?: 0)
+        if (histArray != null) {
+          for (i in 0 until histArray.length()) {
+            history.add(histArray.optLong(i, 0L).coerceAtLeast(0L))
+          }
+        }
+        val eta =
+          if (obj.has("eta_seconds") && !obj.isNull("eta_seconds")) {
+            obj.optLong("eta_seconds", -1L).takeIf { it >= 0L }
+          } else {
+            null
+          }
+        LiveTaskStatsUi(
+          taskId = taskId,
+          name = obj.optString("name", ""),
+          status = obj.optString("status", "downloading"),
+          totalBytes = obj.optLong("total_bytes", 0L).coerceAtLeast(0L),
+          downloadedBytes = obj.optLong("downloaded_bytes", 0L).coerceAtLeast(0L),
+          speedBps = obj.optLong("speed_bps", 0L).coerceAtLeast(0L),
+          avgSpeedBps = obj.optLong("avg_speed_bps", 0L).coerceAtLeast(0L),
+          etaSeconds = eta,
+          durationSecs = obj.optLong("duration_secs", 0L).coerceAtLeast(0L),
+          activeConnections = activeConns,
+          targetConnections = targetConns,
+          maxConnections = maxConns,
+          speedHistoryBps = history,
+          connections = slots,
+        )
+      }.getOrNull()
+    }
+
+    private fun buildFallbackLiveStats(task: DownloadTaskDto): LiveTaskStatsUi {
+      val slots =
+        task.segments.sortedBy { it.connectionIndex }.map { s ->
+          LiveConnectionSlotUi(
+            connectionIndex = s.connectionIndex,
+            startByte = s.startByte,
+            currentByte = s.startByte + s.downloadedBytes,
+            endByte = s.endByte,
+            downloadedBytes = s.downloadedBytes,
+            cumulativeDownloadedBytes = s.downloadedBytes,
+            speedBps = s.speedBps,
+            status = s.status,
+            retryCount = s.retryCount,
+            lastError = s.lastError,
+          )
+        }
+      return LiveTaskStatsUi(
+        taskId = task.id,
+        name = task.name,
+        status = task.status,
+        totalBytes = task.totalBytes,
+        downloadedBytes = task.downloadedBytes,
+        speedBps = task.speedBps,
+        avgSpeedBps = 0L,
+        etaSeconds = task.etaSeconds,
+        durationSecs = task.durationSecs,
+        activeConnections =
+          slots.count {
+            it.status == "active" || it.status == "connecting" || it.status == "retrying"
+          },
+        targetConnections = task.maxConnections.coerceAtLeast(1),
+        maxConnections = task.maxConnections.coerceAtLeast(1),
+        speedHistoryBps = emptyList(),
+        connections = slots,
+      )
+    }
 
     private val RESTART_FROM_ZERO_KEYWORDS =
       listOf(

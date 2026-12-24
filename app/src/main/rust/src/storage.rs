@@ -2265,51 +2265,56 @@ impl StorageDb {
             let storage_path: Option<String> = r.get(27)?;
             let youtube_video_id: Option<String> = r.get(28)?;
 
-            Ok(DownloadTask {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                url: r.get(2)?,
-                final_path: r.get(3)?,
-                protocol: serde_json::from_str(&protocol_str).unwrap_or(DownloadProtocol::Http),
-                status: match serde_json::from_str(&status_str).unwrap_or(DownloadStatus::Paused) {
-                    // Any task active before process termination resumes cleanly from Paused
-                    DownloadStatus::Downloading | DownloadStatus::Verifying => {
-                        DownloadStatus::Paused
-                    }
-                    other => other,
-                },
-                total_bytes: r.get::<_, i64>(6)?.max(0) as u64,
-                downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
-                speed_bps: 0,
-                eta_seconds: None,
-                duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
-                created_at_epoch: r.get::<_, i64>(10)?.max(0) as u64,
-                completed_at_epoch: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
-                max_connections: (r.get::<_, i64>(12)?.clamp(1, 32)) as u8,
-                supports_range: r.get::<_, i64>(13)? != 0,
-                custom_headers: serde_json::from_str(&headers_str).unwrap_or_default(),
-                expected_checksum: r.get(15)?,
-                expected_checksum_algo: serde_json::from_str(&expected_algo_str)
-                    .unwrap_or(ChecksumAlgorithm::None),
-                computed_checksums: serde_json::from_str(&computed_str).unwrap_or_default(),
-                piece_manifest: manifest_opt
-                    .and_then(|s| serde_json::from_str::<PieceHashManifest>(&s).ok()),
-                integrity: serde_json::from_str::<IntegrityTelemetry>(&integrity_str)
-                    .unwrap_or_default(),
-                post_checksum_report: post_report_opt
-                    .and_then(|s| serde_json::from_str::<PostChecksumReport>(&s).ok()),
-                pending_mux: pending_mux_opt
-                    .and_then(|s| serde_json::from_str::<PendingMux>(&s).ok()),
-                files: serde_json::from_str::<Vec<TaskFileEntry>>(&files_str).unwrap_or_default(),
-                segments: Vec::new(),
-                error_message: r.get(20)?,
-                internal_hidden,
-                parent_task_id,
-                child_task_id,
-                storage_path,
-                youtube_video_id,
-            })
-        })?;
+                let max_conns = (r.get::<_, i64>(12)?.clamp(1, 32)) as u8;
+                Ok(DownloadTask {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    url: r.get(2)?,
+                    final_path: r.get(3)?,
+                    protocol: serde_json::from_str(&protocol_str).unwrap_or(DownloadProtocol::Http),
+                    status: match serde_json::from_str(&status_str).unwrap_or(DownloadStatus::Paused) {
+                        // Any task active before process termination resumes cleanly from Paused
+                        DownloadStatus::Downloading | DownloadStatus::Verifying => {
+                            DownloadStatus::Paused
+                        }
+                        other => other,
+                    },
+                    total_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                    downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+                    speed_bps: 0,
+                    eta_seconds: None,
+                    duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
+                    created_at_epoch: r.get::<_, i64>(10)?.max(0) as u64,
+                    completed_at_epoch: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                    max_connections: max_conns,
+                    supports_range: r.get::<_, i64>(13)? != 0,
+                    custom_headers: serde_json::from_str(&headers_str).unwrap_or_default(),
+                    expected_checksum: r.get(15)?,
+                    expected_checksum_algo: serde_json::from_str(&expected_algo_str)
+                        .unwrap_or(ChecksumAlgorithm::None),
+                    computed_checksums: serde_json::from_str(&computed_str).unwrap_or_default(),
+                    piece_manifest: manifest_opt
+                        .and_then(|s| serde_json::from_str::<PieceHashManifest>(&s).ok()),
+                    integrity: serde_json::from_str::<IntegrityTelemetry>(&integrity_str)
+                        .unwrap_or_default(),
+                    post_checksum_report: post_report_opt
+                        .and_then(|s| serde_json::from_str::<PostChecksumReport>(&s).ok()),
+                    pending_mux: pending_mux_opt
+                        .and_then(|s| serde_json::from_str::<PendingMux>(&s).ok()),
+                    files: serde_json::from_str::<Vec<TaskFileEntry>>(&files_str).unwrap_or_default(),
+                    segments: Vec::new(),
+                    error_message: r.get(20)?,
+                    internal_hidden,
+                    parent_task_id,
+                    child_task_id,
+                    storage_path,
+                    youtube_video_id,
+                    active_connections: 0,
+                    target_connections: u16::from(max_conns),
+                    avg_speed_bps: 0,
+                    speed_history_bps: Vec::new(),
+                })
+            })?;
 
         let mut tasks = Vec::new();
         for row in task_rows {
@@ -2326,11 +2331,14 @@ impl StorageDb {
                         let st_str: String = sr.get(5)?;
                         let parsed_status =
                             serde_json::from_str(&st_str).unwrap_or(SegmentStatus::Idle);
+                        let start_byte = sr.get::<_, i64>(1)?.max(0) as u64;
+                        let end_byte = sr.get::<_, i64>(2)?.max(0) as u64;
+                        let downloaded_bytes = sr.get::<_, i64>(3)?.max(0) as u64;
                         Ok(SegmentProgress {
                             connection_index: sr.get::<_, i64>(0)?.clamp(0, 31) as u8,
-                            start_byte: sr.get::<_, i64>(1)?.max(0) as u64,
-                            end_byte: sr.get::<_, i64>(2)?.max(0) as u64,
-                            downloaded_bytes: sr.get::<_, i64>(3)?.max(0) as u64,
+                            start_byte,
+                            end_byte,
+                            downloaded_bytes,
                             speed_bps: 0,
                             status: if parsed_status == SegmentStatus::Completed {
                                 SegmentStatus::Completed
@@ -2339,6 +2347,8 @@ impl StorageDb {
                             },
                             retry_count: sr.get::<_, i64>(6)?.max(0) as u32,
                             last_error: sr.get(7)?,
+                            current_byte: start_byte.saturating_add(downloaded_bytes),
+                            cumulative_downloaded_bytes: downloaded_bytes,
                         })
                     })?
                     .filter_map(Result::ok)

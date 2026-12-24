@@ -105,7 +105,7 @@ fun AppScaffold(
   val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
   val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
   val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
-  val urlProbeState by viewModel.urlProbeState.collectAsStateWithLifecycle()
+  val batteryOptBannerDismissed by viewModel.batteryOptBannerDismissed.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   LaunchedEffect(toastMessage) {
@@ -120,11 +120,17 @@ fun AppScaffold(
   var isBrowserOpen by rememberSaveable { mutableStateOf(false) }
   var browserMounted by rememberSaveable { mutableStateOf(false) }
   var showAddDownloadDialog by rememberSaveable { mutableStateOf(false) }
+  var fabLaunchContext by remember { mutableStateOf<FabOverlayLaunchContext?>(null) }
 
   LaunchedEffect(isBrowserOpen) {
     if (isBrowserOpen && !browserMounted) {
       browserMounted = true
     }
+  }
+
+  // Drive Rust's dedicated 250ms live telemetry poller strictly while TaskDetailsScreen is open.
+  LaunchedEffect(selectedTaskId, isBrowserOpen) {
+    viewModel.setObservedStatsTask(if (!isBrowserOpen) selectedTaskId else null)
   }
 
   val shouldMountBrowser = browserMounted || isBrowserOpen
@@ -144,6 +150,7 @@ fun AppScaffold(
         TaskDetailsScreen(
           task = inspectedTask,
           snapshot = snapshot,
+          liveStatsFlow = viewModel.observedTaskStats,
           onBack = { selectedTaskId = null },
           onPauseResume = viewModel::pauseOrResume,
           onSetExpectedChecksum = viewModel::setExpectedChecksum,
@@ -196,7 +203,17 @@ fun AppScaffold(
     floatingActionButton = {
       if (activeRoot == RootDestination.DOWNLOADS) {
         FloatingActionButton(
-          onClick = { showAddDownloadDialog = true },
+          onClick = {
+            // Capture RAM-cached clipboard URL & sniffed browser assets in <0.1ms (zero Binder IPC!)
+            fabLaunchContext =
+              FabOverlayLaunchContext(
+                initialClipboardUrl = viewModel.cachedClipboardUrl.value,
+                defaultConnections = snapshot.settings.defaultConnections,
+                savePath = snapshot.settings.defaultDownloadDir,
+                sniffedAssets = viewModel.getInstantSniffedAssets(),
+              )
+            showAddDownloadDialog = true
+          },
           containerColor = MaterialTheme.colorScheme.primaryContainer,
           contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
           modifier = Modifier.testTag("add_download_fab"),
@@ -256,6 +273,8 @@ fun AppScaffold(
             DownloadsScreen(
               tasks = snapshot.tasks,
               continueDownloadsScreenOff = snapshot.settings.continueDownloadsScreenOff,
+              batteryOptBannerDismissed = batteryOptBannerDismissed,
+              onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
               onOpenTaskDetails = { id -> selectedTaskId = id },
               onPauseResumeTask = viewModel::pauseOrResume,
               onPauseResumeTasks = viewModel::pauseOrResumeTasks,
@@ -275,61 +294,27 @@ fun AppScaffold(
   }
       }
 
+  // Isolated leaf overlay host so 250ms download ticks NEVER recompose the open FAB sheet!
   if (!isBrowserOpen && showAddDownloadDialog) {
-    AddDownloadBottomSheet(
-      probeState = urlProbeState,
-      defaultConnections = snapshot.settings.defaultConnections,
-      savePath = snapshot.settings.defaultDownloadDir,
-      onProbeUrl = { url, immediate ->
-        viewModel.probeDownloadUrl(url = url, immediate = immediate)
-      },
-      onClearProbe = viewModel::clearUrlProbe,
-      onDismiss = {
-        viewModel.clearUrlProbe()
-        showAddDownloadDialog = false
-      },
-      onConfirmDirect = {
-        url,
-        fileName,
-        originalExt,
-        maxConnections,
-        checksum,
-        mimeType,
-        knownTotalBytes,
-        knownSupportsRange,
-        ->
-        onRequestNotificationPermission()
-        viewModel.enqueueDownload(
-          url = url,
-          fileName = fileName,
-          maxConnections = maxConnections,
-          expectedChecksum = checksum,
-          customHeaders = viewModel.buildBrowserContextHeaders(url),
-          originalExt = originalExt,
-          mimeType = mimeType,
-          knownTotalBytes = knownTotalBytes,
-          knownSupportsRange = knownSupportsRange,
+    val launchCtx =
+      fabLaunchContext
+        ?: FabOverlayLaunchContext(
+          initialClipboardUrl = viewModel.cachedClipboardUrl.value,
+          defaultConnections = snapshot.settings.defaultConnections,
+          savePath = snapshot.settings.defaultDownloadDir,
+          sniffedAssets = viewModel.getInstantSniffedAssets(),
         )
-        viewModel.clearUrlProbe()
-        showAddDownloadDialog = false
-      },
-      onConfirmMedia = { format, fileName, originalExt, maxConnections, videoId ->
-        onRequestNotificationPermission()
-        val headerTarget = format.url.ifBlank { format.webpageUrl.orEmpty() }
-        viewModel.enqueueMediaDownload(
-          format = format,
-          suggestedFilename = fileName,
-          maxConnections = maxConnections,
-          videoId = videoId,
-          originalExt = originalExt,
-          extraHeaders =
-            if (headerTarget.isNotBlank()) viewModel.buildBrowserContextHeaders(headerTarget)
-            else emptyMap(),
-        )
-        viewModel.clearUrlProbe()
-        showAddDownloadDialog = false
-      },
-    )
+    Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+      AddDownloadOverlayHost(
+        viewModel = viewModel,
+        launchContext = launchCtx,
+        onRequestNotificationPermission = onRequestNotificationPermission,
+        onDismiss = {
+          showAddDownloadDialog = false
+          fabLaunchContext = null
+        },
+      )
+    }
   }
     }
 
@@ -361,6 +346,85 @@ fun AppScaffold(
       }
     }
   }
+}
+
+private data class FabOverlayLaunchContext(
+  val initialClipboardUrl: String?,
+  val defaultConnections: Int,
+  val savePath: String,
+  val sniffedAssets: List<LocalSniffedAssetUi>,
+)
+
+@Composable
+private fun AddDownloadOverlayHost(
+  viewModel: OneForAllViewModel,
+  launchContext: FabOverlayLaunchContext,
+  onRequestNotificationPermission: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  // Collects ONLY probe state — completely isolated from 250ms active download snapshot ticks!
+  val urlProbeState by viewModel.urlProbeState.collectAsStateWithLifecycle()
+
+  AddDownloadBottomSheet(
+    probeState = urlProbeState,
+    defaultConnections = launchContext.defaultConnections,
+    savePath = launchContext.savePath,
+    initialClipboardUrl = launchContext.initialClipboardUrl,
+    sniffedAssets = launchContext.sniffedAssets,
+    onReadClipboardAsync = viewModel::readClipboardTextAsync,
+    onProbeUrl = { url, immediate ->
+      viewModel.probeDownloadUrl(url = url, immediate = immediate)
+    },
+    onProbeUrlWithHeaders = { url, headers, immediate ->
+      viewModel.probeDownloadUrl(url = url, headers = headers, immediate = immediate)
+    },
+    onClearProbe = viewModel::clearUrlProbe,
+    onDismiss = {
+      viewModel.clearUrlProbe()
+      onDismiss()
+    },
+    onConfirmDirect = {
+      url,
+      fileName,
+      originalExt,
+      maxConnections,
+      checksum,
+      mimeType,
+      knownTotalBytes,
+      knownSupportsRange,
+      ->
+      onRequestNotificationPermission()
+      viewModel.enqueueDownload(
+        url = url,
+        fileName = fileName,
+        maxConnections = maxConnections,
+        expectedChecksum = checksum,
+        customHeaders = viewModel.buildBrowserContextHeaders(url),
+        originalExt = originalExt,
+        mimeType = mimeType,
+        knownTotalBytes = knownTotalBytes,
+        knownSupportsRange = knownSupportsRange,
+      )
+      viewModel.clearUrlProbe()
+      onDismiss()
+    },
+    onConfirmMedia = { format, fileName, originalExt, maxConnections, videoId ->
+      onRequestNotificationPermission()
+      val headerTarget = format.url.ifBlank { format.webpageUrl.orEmpty() }
+      viewModel.enqueueMediaDownload(
+        format = format,
+        suggestedFilename = fileName,
+        maxConnections = maxConnections,
+        videoId = videoId,
+        originalExt = originalExt,
+        extraHeaders =
+          if (headerTarget.isNotBlank()) viewModel.buildBrowserContextHeaders(headerTarget)
+          else emptyMap(),
+      )
+      viewModel.clearUrlProbe()
+      onDismiss()
+    },
+  )
 }
 
 @Composable

@@ -542,6 +542,10 @@ pub struct SegmentProgress {
     pub status: SegmentStatus,
     pub retry_count: u32,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub current_byte: u64,
+    #[serde(default)]
+    pub cumulative_downloaded_bytes: u64,
 }
 
 impl SegmentProgress {
@@ -660,6 +664,14 @@ pub struct DownloadTask {
     pub storage_path: Option<String>,
     #[serde(default)]
     pub youtube_video_id: Option<String>,
+    #[serde(default)]
+    pub active_connections: u16,
+    #[serde(default)]
+    pub target_connections: u16,
+    #[serde(default)]
+    pub avg_speed_bps: u64,
+    #[serde(default)]
+    pub speed_history_bps: Vec<u64>,
 }
 
 impl DownloadTask {

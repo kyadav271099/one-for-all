@@ -1,16 +1,22 @@
 package com.oneforall.oneforall.ui.downloads
 
-import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,8 +29,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,6 +41,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
@@ -63,6 +73,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,18 +85,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -97,8 +105,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -114,6 +125,7 @@ import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.LocalSniffedAssetUi
 import com.oneforall.oneforall.ui.UrlProbeUiState
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
@@ -145,6 +157,8 @@ fun DownloadsScreen(
   onRenameTask: (taskId: String, newBaseName: String, lockedExt: String) -> Unit,
   modifier: Modifier = Modifier,
   continueDownloadsScreenOff: Boolean = true,
+  batteryOptBannerDismissed: Boolean = true,
+  onDismissBatteryBanner: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -154,7 +168,6 @@ fun DownloadsScreen(
   val coroutineScope = rememberCoroutineScope()
 
   var isBatteryExempt by remember { mutableStateOf(true) }
-  var batteryBannerDismissed by remember { mutableStateOf(false) }
   var initialBatteryCheckCompleted by remember { mutableStateOf(false) }
 
   LaunchedEffect(context) {
@@ -374,7 +387,7 @@ fun DownloadsScreen(
     // Non-intrusive battery optimization reminder shown ONLY while a download is actively
     // running AND Android still restricts background activity for the app.
     AnimatedVisibility(
-      visible = hasActiveDownload && continueDownloadsScreenOff && !isBatteryExempt && !batteryBannerDismissed,
+      visible = hasActiveDownload && continueDownloadsScreenOff && !isBatteryExempt && !batteryOptBannerDismissed,
     ) {
       Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -414,7 +427,7 @@ fun DownloadsScreen(
               )
             }
             IconButton(
-              onClick = { batteryBannerDismissed = true },
+              onClick = onDismissBatteryBanner,
               modifier = Modifier.testTag("downloads_battery_banner_dismiss"),
             ) {
               Icon(
@@ -653,7 +666,9 @@ private fun DownloadCardHeader(
   val activeSegmentCount =
     remember(task.isActive, task.isMuxing, task.segments) {
       if (task.isActive && !task.isMuxing && task.segments.isNotEmpty()) {
-        task.segments.count { it.status == "active" || it.status == "connecting" }
+        task.segments.count {
+          it.status == "active" || it.status == "connecting" || it.status == "retrying"
+        }
       } else {
         -1
       }
@@ -1175,29 +1190,7 @@ private fun EmptyDownloadsState(tab: DownloadsTab) {
   }
 }
 
-private fun readClipboardUrlCandidate(context: Context): String? {
-  return runCatching {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
-    val clip = cm.primaryClip ?: return null
-    if (clip.itemCount <= 0) return null
-    val text = clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-    val lower = text.lowercase(Locale.US)
-    if (
-      lower.startsWith("http://") ||
-        lower.startsWith("https://") ||
-        lower.startsWith("magnet:") ||
-        lower.startsWith("ed2k://")
-    ) {
-      text
-    } else {
-      null
-    }
-  }.getOrNull()
-}
-
-
 @OptIn(
-  ExperimentalMaterial3Api::class,
   ExperimentalMaterial3ExpressiveApi::class,
   ExperimentalLayoutApi::class,
 )
@@ -1226,17 +1219,26 @@ fun AddDownloadBottomSheet(
     maxConnections: Int,
     videoId: String?,
   ) -> Unit,
+  initialClipboardUrl: String? = null,
+  sniffedAssets: List<LocalSniffedAssetUi> = emptyList(),
+  onReadClipboardAsync: (suspend () -> String?)? = null,
+  onProbeUrlWithHeaders: ((url: String, headers: Map<String, String>, immediate: Boolean) -> Unit)? = null,
 ) {
-  val context = LocalContext.current
-  val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+  val coroutineScope = rememberCoroutineScope()
 
-  var url by remember { mutableStateOf("") }
+  // Seed URL synchronously from RAM cache (<0.1ms) — ZERO Binder IPC on FAB tap or Frame 0!
+  var url by remember(initialClipboardUrl) { mutableStateOf(initialClipboardUrl.orEmpty()) }
+  var pendingDeferredProbe by remember(initialClipboardUrl) {
+    mutableStateOf(!initialClipboardUrl.isNullOrBlank())
+  }
   var baseName by remember { mutableStateOf("") }
   var lockedExt by remember { mutableStateOf("") }
   var userEditedName by remember { mutableStateOf(false) }
   var selectedFormatIndex by remember { mutableStateOf(0) }
   var checksum by remember { mutableStateOf("") }
   var checksumExpanded by remember { mutableStateOf(false) }
+  var sheetVisible by remember { mutableStateOf(false) }
+  var isDismissing by remember { mutableStateOf(false) }
 
   val connectionsSliderState =
     remember(defaultConnections) {
@@ -1246,14 +1248,32 @@ fun AddDownloadBottomSheet(
         1f..32f,
       )
     }
-  val detectedHint = remember(checksum) { Formatters.hintChecksumFormatLabel(checksum) }
 
-  // Auto-detect valid URL on clipboard when sheet opens and trigger immediate (0ms) native Rust probe
+  val dismissWithAnimation: () -> Unit = {
+    if (!isDismissing) {
+      isDismissing = true
+      sheetVisible = false
+      onClearProbe()
+      coroutineScope.launch {
+        delay(175L)
+        onDismiss()
+      }
+    }
+  }
+
+  BackHandler(enabled = !isDismissing, onBack = dismissWithAnimation)
+
+  // Start the in-window slide-up on Frame 0 and defer the Rust network probe past the animation.
   LaunchedEffect(Unit) {
-    val clipUrl = readClipboardUrlCandidate(context)
-    if (clipUrl != null && url.isBlank()) {
-      url = clipUrl
-      onProbeUrl(clipUrl, true)
+    sheetVisible = true
+    val clipUrl = initialClipboardUrl?.trim()?.takeIf { it.isNotEmpty() }
+    if (clipUrl != null) {
+      withFrameNanos { }
+      delay(160L)
+      if (!isDismissing && url.trim() == clipUrl) {
+        pendingDeferredProbe = false
+        onProbeUrl(clipUrl, true)
+      }
     }
   }
 
@@ -1272,6 +1292,7 @@ fun AddDownloadBottomSheet(
   LaunchedEffect(probeResult) {
     val res = probeResult ?: return@LaunchedEffect
     if (!res.ok) return@LaunchedEffect
+    pendingDeferredProbe = false
     selectedFormatIndex = 0
     val probedExt =
       when {
@@ -1342,593 +1363,837 @@ fun AddDownloadBottomSheet(
     }
   }
 
-  ModalBottomSheet(
-    onDismissRequest = {
-      onClearProbe()
-      onDismiss()
-    },
-    sheetState = sheetState,
-    modifier = Modifier.testTag("add_download_bottom_sheet"),
+  // Pure in-window animated overlay — zero Android Dialog window creation, zero blur, zero shader miss!
+  Box(
+    modifier =
+      Modifier.fillMaxSize()
+        .testTag("add_download_bottom_sheet"),
+    contentAlignment = Alignment.BottomCenter,
   ) {
-    Column(
-      modifier =
-        Modifier.fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-          .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+    AnimatedVisibility(
+      visible = sheetVisible,
+      enter = fadeIn(animationSpec = tween(160)),
+      exit = fadeOut(animationSpec = tween(150)),
     ) {
-      Text(
-        text = stringResource(R.string.sheet_download_link_title),
-        style = MaterialTheme.typography.titleLarge,
-        fontWeight = FontWeight.Bold,
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.44f))
+            .clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+              onClick = dismissWithAnimation,
+            ),
       )
+    }
 
-      // 1. URL Input with Paste & Clear trailing buttons
-      OutlinedTextField(
-        value = url,
-        onValueChange = { next ->
-          val prevLen = url.length
-          val isPaste = kotlin.math.abs(next.length - prevLen) >= 6
-          url = next
-          userEditedName = false
-          onProbeUrl(next, isPaste)
-        },
-        label = { Text(stringResource(R.string.field_url_label)) },
-        placeholder = { Text(stringResource(R.string.field_url_placeholder)) },
-        singleLine = false,
-        maxLines = 3,
-        trailingIcon = {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            if (url.isNotEmpty()) {
-              IconButton(
-                onClick = {
-                  url = ""
-                  baseName = ""
-                  lockedExt = ""
-                  userEditedName = false
-                  onClearProbe()
-                },
-                modifier = Modifier.testTag("add_download_clear_url_button"),
-              ) {
-                Icon(
-                  imageVector = Icons.Filled.Close,
-                  contentDescription = stringResource(R.string.action_clear),
-                )
-              }
-            }
+    AnimatedVisibility(
+      visible = sheetVisible,
+      enter =
+        slideInVertically(
+          animationSpec =
+            spring(
+              dampingRatio = 0.88f,
+              stiffness = Spring.StiffnessMediumLow,
+            ),
+          initialOffsetY = { it / 2 },
+        ) + fadeIn(animationSpec = tween(140)),
+      exit =
+        slideOutVertically(
+          animationSpec = tween(160),
+          targetOffsetY = { it },
+        ) + fadeOut(animationSpec = tween(130)),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 2.dp,
+        modifier =
+          Modifier.fillMaxWidth()
+            .widthIn(max = 640.dp)
+            .statusBarsPadding()
+            .imePadding()
+            .navigationBarsPadding(),
+      ) {
+        Column(
+          modifier =
+            Modifier.fillMaxWidth()
+              .verticalScroll(rememberScrollState())
+              .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 22.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          // Lightweight drag handle visual (no blur/shadow)
+          Box(
+            modifier =
+              Modifier.align(Alignment.CenterHorizontally)
+                .width(36.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+          )
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = stringResource(R.string.sheet_download_link_title),
+              style = MaterialTheme.typography.titleLarge,
+              fontWeight = FontWeight.Bold,
+            )
             IconButton(
-              onClick = {
-                val pasted =
-                  runCatching {
-                    val cm =
-                      context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
-                      ?.coerceToText(context)?.toString()?.trim()
-                  }.getOrNull()
-                if (!pasted.isNullOrBlank()) {
-                  url = pasted
-                  userEditedName = false
-                  onProbeUrl(pasted, true)
-                }
-              },
-              modifier = Modifier.testTag("add_download_paste_button"),
+              onClick = dismissWithAnimation,
+              modifier = Modifier.testTag("add_download_close_button"),
             ) {
               Icon(
-                imageVector = Icons.Filled.ContentPaste,
-                contentDescription = stringResource(R.string.action_paste),
+                imageVector = Icons.Filled.Close,
+                contentDescription = stringResource(R.string.action_close),
               )
             }
           }
-        },
-        modifier = Modifier.fillMaxWidth().testTag("add_download_url_input"),
-      )
 
-      // 2. Inline Probing Loading Indicator
-      AnimatedVisibility(visible = probeState.isLoading) {
-        Column(
-          modifier = Modifier.fillMaxWidth().testTag("add_download_probe_loading"),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-          Text(
-            text = stringResource(R.string.probe_fetching_info),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          // 1. URL Input Leaf Composable (Paste reads clipboard off main thread!)
+          AddDownloadUrlField(
+            url = url,
+            onUrlChange = { next, isPaste ->
+              url = next
+              userEditedName = false
+              pendingDeferredProbe = false
+              onProbeUrl(next, isPaste)
+            },
+            onClear = {
+              url = ""
+              baseName = ""
+              lockedExt = ""
+              userEditedName = false
+              pendingDeferredProbe = false
+              onClearProbe()
+            },
+            onPasteClick = {
+              val reader = onReadClipboardAsync ?: return@AddDownloadUrlField
+              coroutineScope.launch {
+                val pasted = reader()?.trim()
+                if (!pasted.isNullOrBlank()) {
+                  url = pasted
+                  userEditedName = false
+                  pendingDeferredProbe = false
+                  onProbeUrl(pasted, true)
+                }
+              }
+            },
           )
-        }
-      }
 
-      // 3. Probe Failure Hint (non-blocking — one-tap Download Directly always available)
-      if (!probeState.isLoading && probeResult != null && !probeResult.ok && url.isNotBlank()) {
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.surfaceContainerHigh,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+          // 2. Instant Local Browser Sniffed Assets (available immediately on Frame 0)
+          if (sniffedAssets.isNotEmpty()) {
+            AddDownloadSniffedAssetsSection(
+              assets = sniffedAssets,
+              selectedUrl = url,
+              onSelectAsset = { asset ->
+                url = asset.url
+                userEditedName = false
+                pendingDeferredProbe = false
+                if (onProbeUrlWithHeaders != null && asset.headers.isNotEmpty()) {
+                  onProbeUrlWithHeaders(asset.url, asset.headers, true)
+                } else {
+                  onProbeUrl(asset.url, true)
+                }
+              },
+            )
+          }
+
+          // 3. Lightweight "Inspecting link..." chip during open animation OR active probe progress
+          AddDownloadProbeStatusSection(
+            url = url,
+            pendingDeferredProbe = pendingDeferredProbe,
+            isLoading = probeState.isLoading,
+            probeResult = probeResult,
+            selectedFormat = selectedFormat,
+            lockedExt = lockedExt,
+            onDownloadDirectly = {
+              val conns = connectionsSliderState.value.roundToInt()
+              val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
+              val combinedName =
+                if (baseName.isNotBlank()) {
+                  Formatters.combineFilenameWithLockedExtension(baseName, lockedExt)
+                } else {
+                  null
+                }
+              onConfirmDirect(
+                url.trim(),
+                combinedName,
+                origExt,
+                conns,
+                checksum.ifBlank { null },
+                null,
+                null,
+                null,
+              )
+            },
+          )
+
+          // 4. Extension-Locked Editable Filename Box
+          OutlinedTextField(
+            value = baseName,
+            onValueChange = { next ->
+              userEditedName = true
+              baseName = next
+            },
+            label = {
+              Text(
+                stringResource(
+                  if (lockedExt.isNotEmpty()) R.string.field_filename_label
+                  else R.string.field_filename_optional
+                )
+              )
+            },
+            singleLine = true,
+            trailingIcon =
+              if (lockedExt.isNotEmpty()) {
+                {
+                  Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier =
+                      Modifier.padding(end = 8.dp).testTag("add_download_locked_ext_pill"),
+                  ) {
+                    Text(
+                      text = lockedExt,
+                      style = MaterialTheme.typography.labelMedium,
+                      fontFamily = FontFamily.Monospace,
+                      fontWeight = FontWeight.Bold,
+                      color = MaterialTheme.colorScheme.onTertiaryContainer,
+                      modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                  }
+                }
+              } else {
+                null
+              },
+            supportingText =
+              if (lockedExt.isNotEmpty()) {
+                { Text(stringResource(R.string.label_locked_extension)) }
+              } else {
+                null
+              },
+            modifier = Modifier.fillMaxWidth().testTag("add_download_filename_input"),
+          )
+
+          // 5. Scrollable ALL-Qualities Selector when URL is a YouTube / Media page
+          if (mediaFormats.isNotEmpty()) {
+            AddDownloadQualityList(
+              mediaFormats = mediaFormats,
+              selectedFormatIndex = selectedFormatIndex,
+              onSelectIndex = { selectedFormatIndex = it },
+            )
+          }
+
+          // 6. Save Path Summary Row
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
+            Icon(
+              imageVector = Icons.Filled.Folder,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = "${stringResource(R.string.label_save_path)}: $savePath",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+
+          // 7. Collapsible Expected Checksum (Optional) leaf section
+          if (mediaFormats.isEmpty()) {
+            AddDownloadChecksumSection(
+              checksum = checksum,
+              expanded = checksumExpanded,
+              onToggleExpanded = { checksumExpanded = !checksumExpanded },
+              onChecksumChange = { checksum = it },
+            )
+          }
+
+          // 8. Connections Slider (1..32)
+          Column {
             Text(
               text =
-                probeResult.error?.takeIf { it.isNotBlank() }
-                  ?: stringResource(R.string.probe_failed_manual_hint),
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+                stringResource(
+                  R.string.field_connections_label,
+                  connectionsSliderState.value.roundToInt(),
+                ),
+              style = MaterialTheme.typography.labelLarge,
             )
-            Button(
-              onClick = {
-                val conns = connectionsSliderState.value.roundToInt()
-                val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
+            Slider(
+              state = connectionsSliderState,
+              onValueChange = { connectionsSliderState.value = it },
+              modifier = Modifier.testTag("add_download_connections_slider"),
+            )
+          }
+
+          // 9. Primary Download CTA
+          Button(
+            onClick = {
+              val conns = connectionsSliderState.value.roundToInt()
+              val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
+              if (selectedFormat != null) {
+                val combinedName =
+                  Formatters.combineFilenameWithLockedExtension(
+                    baseName.ifBlank { probeResult?.baseName ?: probeResult?.title ?: "media" },
+                    lockedExt,
+                  )
+                val ytId = BrowserTabManager.extractYouTubeVideoId(url)
+                onConfirmMedia(selectedFormat, combinedName, origExt, conns, ytId)
+              } else {
+                val targetUrl = probeResult?.resolvedUrl?.takeIf { it.isNotBlank() } ?: url
                 val combinedName =
                   if (baseName.isNotBlank()) {
                     Formatters.combineFilenameWithLockedExtension(baseName, lockedExt)
                   } else {
-                    null
+                    probeResult?.filename?.takeIf { it.isNotBlank() }
                   }
+                val okProbe = probeResult?.takeIf { it.ok }
                 onConfirmDirect(
-                  url.trim(),
+                  targetUrl,
                   combinedName,
                   origExt,
                   conns,
                   checksum.ifBlank { null },
-                  null,
-                  null,
-                  null,
-                )
-              },
-              modifier =
-                Modifier.fillMaxWidth()
-                  .heightIn(min = 48.dp)
-                  .testTag("add_download_directly_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Filled.Download,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-              )
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(stringResource(R.string.action_download_directly))
-            }
-          }
-        }
-      }
-
-      // 4. Detected Metadata Chips (File Format .MP4/.MKV/.JPG/.ZIP, File Size MB/GB, Multi-conn)
-      if (!probeState.isLoading && probeResult != null && probeResult.ok) {
-        val displayBytes =
-          when {
-            selectedFormat != null -> {
-              val vidBytes = selectedFormat.contentLengthBytes.takeIf { it > 0L } ?: selectedFormat.totalBytes
-              val audBytes = selectedFormat.pairedAudioBytes
-              if (selectedFormat.hasVideo && vidBytes > 0L && audBytes > 0L && selectedFormat.contentLengthBytes > 0L) {
-                vidBytes + audBytes
-              } else {
-                vidBytes
-              }
-            }
-            else -> probeResult.totalBytes
-          }
-        val formatChipLabel =
-          Formatters.resolveDownloadFormatChip(
-            selectedFormat = selectedFormat,
-            lockedExt = lockedExt,
-            probeExtension = probeResult.extension,
-            probeFilename = probeResult.filename,
-            probeMimeType = probeResult.mimeType,
-          )
-
-        FlowRow(
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
-          modifier = Modifier.fillMaxWidth().testTag("add_download_probe_meta_chips"),
-        ) {
-          if (!formatChipLabel.isNullOrBlank()) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.tertiaryContainer,
-              modifier = Modifier.testTag("add_download_format_chip"),
-            ) {
-              Text(
-                text = formatChipLabel,
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-              )
-            }
-          }
-          if (displayBytes > 0L) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.secondaryContainer,
-              modifier = Modifier.testTag("add_download_size_chip"),
-            ) {
-              Text(
-                text = Formatters.formatBytes(displayBytes),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-              )
-            }
-          }
-          if (probeResult.supportsRange) {
-            Surface(
-              shape = MaterialTheme.shapes.extraSmall,
-              color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-              Text(
-                text = stringResource(R.string.badge_range_supported),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-              )
-            }
-          }
-        }
-      }
-
-      // 5. Extension-Locked Editable Filename Box (editable baseName + always-visible trailing locked extension pill)
-      OutlinedTextField(
-        value = baseName,
-        onValueChange = { next ->
-          userEditedName = true
-          baseName = next
-        },
-        label = {
-          Text(
-            stringResource(
-              if (lockedExt.isNotEmpty()) R.string.field_filename_label
-              else R.string.field_filename_optional
-            )
-          )
-        },
-        singleLine = true,
-        trailingIcon =
-          if (lockedExt.isNotEmpty()) {
-            {
-              Surface(
-                shape = MaterialTheme.shapes.extraSmall,
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                modifier =
-                  Modifier.padding(end = 8.dp).testTag("add_download_locked_ext_pill"),
-              ) {
-                Text(
-                  text = lockedExt,
-                  style = MaterialTheme.typography.labelMedium,
-                  fontFamily = FontFamily.Monospace,
-                  fontWeight = FontWeight.Bold,
-                  color = MaterialTheme.colorScheme.onTertiaryContainer,
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                  okProbe?.mimeType?.takeIf { it.isNotBlank() },
+                  okProbe?.totalBytes?.takeIf { it > 0L },
+                  okProbe?.supportsRange,
                 )
               }
-            }
-          } else {
-            null
-          },
-        supportingText =
-          if (lockedExt.isNotEmpty()) {
-            { Text(stringResource(R.string.label_locked_extension)) }
-          } else {
-            null
-          },
-        modifier = Modifier.fillMaxWidth().testTag("add_download_filename_input"),
-      )
-
-      // 6. Scrollable ALL-Qualities Selector when URL is a YouTube / Media page
-      if (mediaFormats.isNotEmpty()) {
-        Column(
-          modifier = Modifier.fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          Text(
-            text = stringResource(R.string.label_select_quality, mediaFormats.size),
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-          )
-          LazyColumn(
+            },
+            enabled = url.isNotBlank() && !probeState.isLoading,
             modifier =
               Modifier.fillMaxWidth()
-                .heightIn(max = 260.dp)
-                .testTag("add_download_quality_list"),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .heightIn(min = 48.dp)
+                .testTag("add_download_confirm_button"),
           ) {
-            items(
-              items = mediaFormats.withIndex().toList(),
-              key = { (idx, fmt) ->
-                "probe_fmt_${idx}_${fmt.videoFormatId.orEmpty()}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}_${fmt.codec.orEmpty()}"
-              },
-            ) { (idx, fmt) ->
-              val isSelected = idx == selectedFormatIndex
-              val isAudioOnly = !fmt.hasVideo && fmt.hasAudio
-              val totalBytes =
-                when {
-                  !isAudioOnly && fmt.pairedAudioBytes > 0L && fmt.contentLengthBytes > 0L ->
-                    fmt.contentLengthBytes + fmt.pairedAudioBytes
-                  fmt.totalBytes > 0L -> fmt.totalBytes
-                  else -> fmt.contentLengthBytes
-                }
-              val sizeLabel =
-                when {
-                  totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
-                  fmt.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", fmt.sizeMb)
-                  else -> "Stream"
-                }
-              val dotExt = Formatters.resolveFormatDotExtension(fmt)
-              val codecChip = Formatters.formatCodecDisplayBadge(fmt.codec, isAudioOnly)
-              val extraInfo =
-                buildList {
-                  if (!isAudioOnly && fmt.fps != null && fmt.fps > 30 && !fmt.qualityLabel.contains("${fmt.fps}")) {
-                    add("${fmt.fps}fps")
-                  }
-                  if (isAudioOnly && fmt.bitrateBps > 0L) add("${fmt.bitrateBps / 1000L} kbps")
-                }.joinToString(" • ")
-
-              Surface(
-                shape = MaterialTheme.shapes.small,
-                color =
-                  if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                  else MaterialTheme.colorScheme.surfaceContainerLow,
-                border =
-                  if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .clickable { selectedFormatIndex = idx }
-                    .testTag("probe_quality_item_$idx"),
-              ) {
-                Row(
-                  modifier =
-                    Modifier.fillMaxWidth()
-                      .heightIn(min = 50.dp)
-                      .padding(horizontal = 10.dp, vertical = 6.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  RadioButton(
-                    selected = isSelected,
-                    onClick = { selectedFormatIndex = idx },
-                  )
-                  Icon(
-                    imageVector = if (isAudioOnly) Icons.Filled.Audiotrack else Icons.Filled.Movie,
-                    contentDescription = null,
-                    tint =
-                      if (isAudioOnly) MaterialTheme.colorScheme.secondary
-                      else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                  )
-                  Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                  ) {
-                    Text(
-                      text = fmt.qualityLabel.ifBlank { if (isAudioOnly) "Audio" else "Video" },
-                      style = MaterialTheme.typography.bodyMedium,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                    FlowRow(
-                      horizontalArrangement = Arrangement.spacedBy(5.dp),
-                      verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                      Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                      ) {
-                        Text(
-                          text = dotExt,
-                          style = MaterialTheme.typography.labelSmall,
-                          fontFamily = FontFamily.Monospace,
-                          fontWeight = FontWeight.Bold,
-                          color = MaterialTheme.colorScheme.onTertiaryContainer,
-                          modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                        )
-                      }
-                      if (codecChip != null) {
-                        Surface(
-                          shape = MaterialTheme.shapes.extraSmall,
-                          color = MaterialTheme.colorScheme.secondaryContainer,
-                        ) {
-                          Text(
-                            text = codecChip,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                          )
-                        }
-                      }
-                      if (extraInfo.isNotEmpty()) {
-                        Text(
-                          text = extraInfo,
-                          style = MaterialTheme.typography.labelSmall,
-                          color = MaterialTheme.colorScheme.onSurfaceVariant,
-                          modifier = Modifier.padding(top = 1.dp),
-                        )
-                      }
-                    }
-                  }
-                  Text(
-                    text = sizeLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                  )
-                }
-              }
-            }
+            Icon(
+              imageVector = Icons.Filled.Download,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.action_download))
           }
         }
       }
+    }
+  }
+}
 
-      // 7. Save Path Summary Row
+@Composable
+private fun AddDownloadUrlField(
+  url: String,
+  onUrlChange: (next: String, isPaste: Boolean) -> Unit,
+  onClear: () -> Unit,
+  onPasteClick: () -> Unit,
+) {
+  OutlinedTextField(
+    value = url,
+    onValueChange = { next ->
+      val isPaste = kotlin.math.abs(next.length - url.length) >= 6
+      onUrlChange(next, isPaste)
+    },
+    label = { Text(stringResource(R.string.field_url_label)) },
+    placeholder = { Text(stringResource(R.string.field_url_placeholder)) },
+    singleLine = false,
+    maxLines = 3,
+    trailingIcon = {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        if (url.isNotEmpty()) {
+          IconButton(
+            onClick = onClear,
+            modifier = Modifier.testTag("add_download_clear_url_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Close,
+              contentDescription = stringResource(R.string.action_clear),
+            )
+          }
+        }
+        IconButton(
+          onClick = onPasteClick,
+          modifier = Modifier.testTag("add_download_paste_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.ContentPaste,
+            contentDescription = stringResource(R.string.action_paste),
+          )
+        }
+      }
+    },
+    modifier = Modifier.fillMaxWidth().testTag("add_download_url_input"),
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddDownloadSniffedAssetsSection(
+  assets: List<LocalSniffedAssetUi>,
+  selectedUrl: String,
+  onSelectAsset: (LocalSniffedAssetUi) -> Unit,
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth().testTag("add_download_sniffed_assets"),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    Text(
+      text = stringResource(R.string.label_browser_sniffed_assets, assets.size),
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    FlowRow(
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      assets.forEachIndexed { idx, asset ->
+        val isSelected = selectedUrl == asset.url
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color =
+            if (isSelected) MaterialTheme.colorScheme.primaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerHigh,
+          border =
+            if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
+          modifier =
+            Modifier.heightIn(min = 48.dp)
+              .clip(MaterialTheme.shapes.small)
+              .clickable { onSelectAsset(asset) }
+              .testTag("add_download_sniffed_chip_$idx"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Link,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+              tint =
+                if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = asset.label,
+              style = MaterialTheme.typography.labelSmall,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              color =
+                if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.widthIn(max = 220.dp),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AddDownloadProbeStatusSection(
+  url: String,
+  pendingDeferredProbe: Boolean,
+  isLoading: Boolean,
+  probeResult: com.oneforall.oneforall.nativebridge.UrlProbeResultDto?,
+  selectedFormat: MediaStreamFormatDto?,
+  lockedExt: String,
+  onDownloadDirectly: () -> Unit,
+) {
+  if (pendingDeferredProbe && !isLoading && url.isNotBlank()) {
+    Surface(
+      shape = MaterialTheme.shapes.small,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      modifier = Modifier.testTag("add_download_inspecting_chip"),
+    ) {
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Icon(
-          imageVector = Icons.Filled.Folder,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.size(16.dp),
+        CircularProgressIndicator(
+          modifier = Modifier.size(14.dp),
+          strokeWidth = 2.dp,
         )
         Text(
-          text = "${stringResource(R.string.label_save_path)}: $savePath",
+          text = stringResource(R.string.probe_inspecting_link),
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
         )
       }
+    }
+  }
 
-      // 8. Collapsible Expected Checksum (Optional) section — parsing/validation delegated to Rust
-      if (mediaFormats.isEmpty()) {
+  AnimatedVisibility(visible = isLoading) {
+    Column(
+      modifier = Modifier.fillMaxWidth().testTag("add_download_probe_loading"),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+      Text(
+        text = stringResource(R.string.probe_fetching_info),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+  }
+
+  if (!isLoading && probeResult != null && !probeResult.ok && url.isNotBlank()) {
+    Surface(
+      shape = MaterialTheme.shapes.small,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text =
+            probeResult.error?.takeIf { it.isNotBlank() }
+              ?: stringResource(R.string.probe_failed_manual_hint),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Button(
+          onClick = onDownloadDirectly,
+          modifier =
+            Modifier.fillMaxWidth()
+              .heightIn(min = 48.dp)
+              .testTag("add_download_directly_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Download,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(stringResource(R.string.action_download_directly))
+        }
+      }
+    }
+  }
+
+  if (!isLoading && probeResult != null && probeResult.ok) {
+    val displayBytes =
+      when {
+        selectedFormat != null -> {
+          val vidBytes = selectedFormat.contentLengthBytes.takeIf { it > 0L } ?: selectedFormat.totalBytes
+          val audBytes = selectedFormat.pairedAudioBytes
+          if (selectedFormat.hasVideo && vidBytes > 0L && audBytes > 0L && selectedFormat.contentLengthBytes > 0L) {
+            vidBytes + audBytes
+          } else {
+            vidBytes
+          }
+        }
+        else -> probeResult.totalBytes
+      }
+    val formatChipLabel =
+      Formatters.resolveDownloadFormatChip(
+        selectedFormat = selectedFormat,
+        lockedExt = lockedExt,
+        probeExtension = probeResult.extension,
+        probeFilename = probeResult.filename,
+        probeMimeType = probeResult.mimeType,
+      )
+
+    FlowRow(
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+      modifier = Modifier.fillMaxWidth().testTag("add_download_probe_meta_chips"),
+    ) {
+      if (!formatChipLabel.isNullOrBlank()) {
+        Surface(
+          shape = MaterialTheme.shapes.extraSmall,
+          color = MaterialTheme.colorScheme.tertiaryContainer,
+          modifier = Modifier.testTag("add_download_format_chip"),
+        ) {
+          Text(
+            text = formatChipLabel,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+      if (displayBytes > 0L) {
+        Surface(
+          shape = MaterialTheme.shapes.extraSmall,
+          color = MaterialTheme.colorScheme.secondaryContainer,
+          modifier = Modifier.testTag("add_download_size_chip"),
+        ) {
+          Text(
+            text = Formatters.formatBytes(displayBytes),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+      if (probeResult.supportsRange) {
+        Surface(
+          shape = MaterialTheme.shapes.extraSmall,
+          color = MaterialTheme.colorScheme.primaryContainer,
+        ) {
+          Text(
+            text = stringResource(R.string.badge_range_supported),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddDownloadQualityList(
+  mediaFormats: List<MediaStreamFormatDto>,
+  selectedFormatIndex: Int,
+  onSelectIndex: (Int) -> Unit,
+) {
+  Column(
+    modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    Text(
+      text = stringResource(R.string.label_select_quality, mediaFormats.size),
+      style = MaterialTheme.typography.labelLarge,
+      fontWeight = FontWeight.SemiBold,
+    )
+    LazyColumn(
+      modifier =
+        Modifier.fillMaxWidth()
+          .heightIn(max = 260.dp)
+          .testTag("add_download_quality_list"),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      items(
+        items = mediaFormats.withIndex().toList(),
+        key = { (idx, fmt) ->
+          "probe_fmt_${idx}_${fmt.videoFormatId.orEmpty()}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}_${fmt.codec.orEmpty()}"
+        },
+      ) { (idx, fmt) ->
+        val isSelected = idx == selectedFormatIndex
+        val isAudioOnly = !fmt.hasVideo && fmt.hasAudio
+        val totalBytes =
+          when {
+            !isAudioOnly && fmt.pairedAudioBytes > 0L && fmt.contentLengthBytes > 0L ->
+              fmt.contentLengthBytes + fmt.pairedAudioBytes
+            fmt.totalBytes > 0L -> fmt.totalBytes
+            else -> fmt.contentLengthBytes
+          }
+        val sizeLabel =
+          when {
+            totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
+            fmt.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", fmt.sizeMb)
+            else -> "Stream"
+          }
+        val dotExt = Formatters.resolveFormatDotExtension(fmt)
+        val codecChip = Formatters.formatCodecDisplayBadge(fmt.codec, isAudioOnly)
+        val extraInfo =
+          buildList {
+            if (!isAudioOnly && fmt.fps != null && fmt.fps > 30 && !fmt.qualityLabel.contains("${fmt.fps}")) {
+              add("${fmt.fps}fps")
+            }
+            if (isAudioOnly && fmt.bitrateBps > 0L) add("${fmt.bitrateBps / 1000L} kbps")
+          }.joinToString(" • ")
+
         Surface(
           shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.surfaceContainerLow,
-          modifier = Modifier.fillMaxWidth(),
+          color =
+            if (isSelected) MaterialTheme.colorScheme.primaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerLow,
+          border =
+            if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
+          modifier =
+            Modifier.fillMaxWidth()
+              .clickable { onSelectIndex(idx) }
+              .testTag("probe_quality_item_$idx"),
         ) {
-          Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-              modifier =
-                Modifier.fillMaxWidth()
-                  .heightIn(min = 48.dp)
-                  .clickable { checksumExpanded = !checksumExpanded }
-                  .padding(horizontal = 10.dp, vertical = 6.dp)
-                  .testTag("add_download_checksum_toggle"),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .heightIn(min = 50.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            RadioButton(
+              selected = isSelected,
+              onClick = { onSelectIndex(idx) },
+            )
+            Icon(
+              imageVector = if (isAudioOnly) Icons.Filled.Audiotrack else Icons.Filled.Movie,
+              contentDescription = null,
+              tint =
+                if (isAudioOnly) MaterialTheme.colorScheme.secondary
+                else MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(18.dp),
+            )
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-              Icon(
-                imageVector = Icons.Filled.VerifiedUser,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
-              )
               Text(
-                text = stringResource(R.string.field_checksum_optional),
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.weight(1f),
+                text = fmt.qualityLabel.ifBlank { if (isAudioOnly) "Audio" else "Video" },
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
-              if (detectedHint != null) {
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+              ) {
                 Surface(
                   shape = MaterialTheme.shapes.extraSmall,
-                  color = MaterialTheme.colorScheme.secondaryContainer,
-                  modifier = Modifier.testTag("add_download_checksum_hint_badge"),
+                  color = MaterialTheme.colorScheme.tertiaryContainer,
                 ) {
                   Text(
-                    text = detectedHint,
+                    text = dotExt,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                  )
+                }
+                if (codecChip != null) {
+                  Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                  ) {
+                    Text(
+                      text = codecChip,
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.SemiBold,
+                      color = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                  }
+                }
+                if (extraInfo.isNotEmpty()) {
+                  Text(
+                    text = extraInfo,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 1.dp),
                   )
                 }
               }
-              Icon(
-                imageVector =
-                  if (checksumExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
             }
-
-            AnimatedVisibility(visible = checksumExpanded) {
-              Column(
-                modifier =
-                  Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-              ) {
-                OutlinedTextField(
-                  value = checksum,
-                  onValueChange = { checksum = it },
-                  placeholder = { Text(stringResource(R.string.field_checksum_placeholder)) },
-                  textStyle =
-                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                  singleLine = false,
-                  maxLines = 2,
-                  supportingText = {
-                    Text(
-                      text = stringResource(R.string.field_checksum_helper),
-                      style = MaterialTheme.typography.labelSmall,
-                    )
-                  },
-                  modifier = Modifier.fillMaxWidth().testTag("add_download_checksum_input"),
-                )
-              }
-            }
+            Text(
+              text = sizeLabel,
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.primary,
+            )
           }
         }
       }
+    }
+  }
+}
 
-      // 9. Connections Slider (1..32)
-      Column {
-        Text(
-          text =
-            stringResource(
-              R.string.field_connections_label,
-              connectionsSliderState.value.roundToInt(),
-            ),
-          style = MaterialTheme.typography.labelLarge,
-        )
-        Slider(
-          state = connectionsSliderState,
-          onValueChange = { connectionsSliderState.value = it },
-          modifier = Modifier.testTag("add_download_connections_slider"),
-        )
-      }
-
-      // 10. Primary Download CTA
-      Button(
-        onClick = {
-          val conns = connectionsSliderState.value.roundToInt()
-          val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
-          if (selectedFormat != null) {
-            val combinedName =
-              Formatters.combineFilenameWithLockedExtension(
-                baseName.ifBlank { probeResult?.baseName ?: probeResult?.title ?: "media" },
-                lockedExt,
-              )
-            val ytId = BrowserTabManager.extractYouTubeVideoId(url)
-            onConfirmMedia(selectedFormat, combinedName, origExt, conns, ytId)
-          } else {
-            val targetUrl = probeResult?.resolvedUrl?.takeIf { it.isNotBlank() } ?: url
-            val combinedName =
-              if (baseName.isNotBlank()) {
-                Formatters.combineFilenameWithLockedExtension(baseName, lockedExt)
-              } else {
-                probeResult?.filename?.takeIf { it.isNotBlank() }
-              }
-            val okProbe = probeResult?.takeIf { it.ok }
-            onConfirmDirect(
-              targetUrl,
-              combinedName,
-              origExt,
-              conns,
-              checksum.ifBlank { null },
-              okProbe?.mimeType?.takeIf { it.isNotBlank() },
-              okProbe?.totalBytes?.takeIf { it > 0L },
-              okProbe?.supportsRange,
-            )
-          }
-        },
-        enabled = url.isNotBlank() && !probeState.isLoading,
+@Composable
+private fun AddDownloadChecksumSection(
+  checksum: String,
+  expanded: Boolean,
+  onToggleExpanded: () -> Unit,
+  onChecksumChange: (String) -> Unit,
+) {
+  val detectedHint = remember(checksum) { Formatters.hintChecksumFormatLabel(checksum) }
+  Surface(
+    shape = MaterialTheme.shapes.small,
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Row(
         modifier =
           Modifier.fillMaxWidth()
             .heightIn(min = 48.dp)
-            .testTag("add_download_confirm_button"),
+            .clickable(onClick = onToggleExpanded)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("add_download_checksum_toggle"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         Icon(
-          imageVector = Icons.Filled.Download,
+          imageVector = Icons.Filled.VerifiedUser,
           contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
           modifier = Modifier.size(18.dp),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(stringResource(R.string.action_download))
+        Text(
+          text = stringResource(R.string.field_checksum_optional),
+          style = MaterialTheme.typography.labelLarge,
+          modifier = Modifier.weight(1f),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (detectedHint != null) {
+          Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            modifier = Modifier.testTag("add_download_checksum_hint_badge"),
+          ) {
+            Text(
+              text = detectedHint,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+        }
+        Icon(
+          imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      AnimatedVisibility(visible = expanded) {
+        Column(
+          modifier =
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          OutlinedTextField(
+            value = checksum,
+            onValueChange = onChecksumChange,
+            placeholder = { Text(stringResource(R.string.field_checksum_placeholder)) },
+            textStyle =
+              MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            singleLine = false,
+            maxLines = 2,
+            supportingText = {
+              Text(
+                text = stringResource(R.string.field_checksum_helper),
+                style = MaterialTheme.typography.labelSmall,
+              )
+            },
+            modifier = Modifier.fillMaxWidth().testTag("add_download_checksum_input"),
+          )
+        }
       }
     }
   }

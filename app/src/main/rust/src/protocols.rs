@@ -791,6 +791,10 @@ pub fn build_ed2k_task(uri: &Ed2kUri, download_dir: &str, max_connections: u8) -
         child_task_id: None,
         storage_path: None,
         youtube_video_id: None,
+        active_connections: 0,
+        target_connections: max_connections.clamp(1, 32) as u16,
+        avg_speed_bps: 0,
+        speed_history_bps: Vec::new(),
     }
 }
 
