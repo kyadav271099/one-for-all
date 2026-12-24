@@ -42,13 +42,20 @@ import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
+import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.ui.BrowserFabBadgeUiState
 import com.oneforall.oneforall.ui.BrowserYouTubeUiState
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.OneForAllViewModel
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private data class PendingWebViewDownload(
+  val probe: UrlProbeResultDto,
+  val headers: Map<String, String>,
+)
 
 /**
  * On-demand Private Browser screen powered by Chromium Blink + V8 System WebView.
@@ -82,6 +89,7 @@ fun BrowserScreen(
 
   var showTabSwitcher by remember { mutableStateOf(false) }
   var showMediaSheet by remember { mutableStateOf(false) }
+  var pendingWebViewDownload by remember { mutableStateOf<PendingWebViewDownload?>(null) }
   var genericMediaResult by remember { mutableStateOf<MediaFetchResultDto?>(null) }
   var isFetchingGenericMedia by remember { mutableStateOf(false) }
   var isPullRefreshing by remember { mutableStateOf(false) }
@@ -110,6 +118,29 @@ fun BrowserScreen(
     initialized = tabsState.initialized,
     isVisible = isVisible,
     onRequestNotificationPermission = onRequestNotificationPermission,
+    onWebViewDownloadTriggered = { url, fileName, headers, mimeType, contentLength ->
+      val (baseName, dotExt) = Formatters.splitFilenameAndExtension(fileName.orEmpty())
+      val ext = dotExt.trimStart('.').lowercase(Locale.US)
+      val safeName = fileName?.takeIf { it.isNotBlank() } ?: "download"
+      pendingWebViewDownload =
+        PendingWebViewDownload(
+          probe =
+            UrlProbeResultDto(
+              ok = true,
+              isMediaPage = false,
+              title = safeName,
+              filename = safeName,
+              baseName = baseName.ifBlank { safeName },
+              extension = ext,
+              mimeType = mimeType.orEmpty(),
+              totalBytes = contentLength.coerceAtLeast(0L),
+              supportsRange = true,
+              resolvedUrl = url,
+            ),
+          headers = headers,
+        )
+      showMediaSheet = true
+    },
   )
 
   // Toggle WebView visibility & pause cleanly when switching between Browser, Downloads, and Home
@@ -139,6 +170,7 @@ fun BrowserScreen(
     genericFetchJob?.cancel()
     genericFetchJob = null
     genericMediaResult = null
+    pendingWebViewDownload = null
     isFetchingGenericMedia = false
   }
 
@@ -146,14 +178,29 @@ fun BrowserScreen(
     val tab = activeTab
     if (tab != null && currentUrl.isNotBlank() && !tab.isHomePage && !isYouTubeVideoPage) {
       val tabId = tab.id
-      val sniffed = tabManager.getSniffedEntries(tabId)
-      if (force || sniffed.isNotEmpty()) {
+      val (tabReferer, tabUa) = tabManager.getActiveTabContext()
+      val effectiveReferer = tabReferer.ifBlank { currentUrl }
+      val enrichedSniffed =
+        tabManager.getSniffedEntries(tabId).map { entry ->
+          val resolvedCookie =
+            entry.cookie?.takeIf { it.isNotBlank() }
+              ?: tabManager.getCookiesForUrl(entry.url).takeIf { it.isNotBlank() }
+          val resolvedReferer = entry.referer?.takeIf { it.isNotBlank() } ?: effectiveReferer
+          val resolvedUa = entry.userAgent?.takeIf { it.isNotBlank() } ?: tabUa.takeIf { it.isNotBlank() }
+          entry.copy(
+            cookie = resolvedCookie,
+            referer = resolvedReferer,
+            origin = entry.origin?.takeIf { it.isNotBlank() } ?: BrowserTabManager.extractOrigin(resolvedReferer),
+            userAgent = resolvedUa,
+          )
+        }
+      if (force || enrichedSniffed.isNotEmpty()) {
         genericFetchJob?.cancel()
         isFetchingGenericMedia = true
         genericFetchJob =
           coroutineScope.launch {
             try {
-              val fetched = viewModel.fetchMediaFormats(currentUrl, sniffed)
+              val fetched = viewModel.fetchMediaFormats(currentUrl, enrichedSniffed)
               val liveUrl = tabManager.state.value.activeTab?.url.orEmpty()
               if (BrowserTabManager.isSameLogicalPage(liveUrl, currentUrl)) {
                 genericMediaResult = fetched
@@ -254,6 +301,7 @@ fun BrowserScreen(
         genericMediaResult = genericMediaResult,
         isFetchingGenericMedia = isFetchingGenericMedia,
         onOpenSheet = {
+          pendingWebViewDownload = null
           showMediaSheet = true
           if (activeYouTubeVideoId != null) {
             val yt = viewModel.browserYouTubeState.value
@@ -299,16 +347,25 @@ fun BrowserScreen(
   if (isVisible && showMediaSheet) {
     BrowserMediaSheetHost(
       viewModel = viewModel,
+      tabManager = tabManager,
       currentTabId = currentTabId,
       currentUrl = currentUrl,
       currentYtVideoId = currentYtVideoId,
       activeYouTubeVideoId = activeYouTubeVideoId,
       isYouTubeVideoPage = isYouTubeVideoPage,
+      sniffedRevision = activeTab?.sniffedRevision ?: 0,
       genericMediaResult = genericMediaResult,
       isFetchingGenericMedia = isFetchingGenericMedia,
+      pendingWebViewDownload = pendingWebViewDownload,
       defaultConnections = snapshot.settings.defaultConnections,
-      onDismiss = { showMediaSheet = false },
-      onRefreshGeneric = { requestGenericMediaFetch(true) },
+      onDismiss = {
+        showMediaSheet = false
+        pendingWebViewDownload = null
+      },
+      onRefreshGeneric = {
+        pendingWebViewDownload = null
+        requestGenericMediaFetch(true)
+      },
       onRequestNotificationPermission = onRequestNotificationPermission,
     )
   }
@@ -324,9 +381,17 @@ private fun BrowserFileChooserAndLifecycleEffect(
   initialized: Boolean,
   isVisible: Boolean,
   onRequestNotificationPermission: () -> Unit,
+  onWebViewDownloadTriggered: (
+    url: String,
+    fileName: String?,
+    headers: Map<String, String>,
+    mimeType: String?,
+    contentLength: Long,
+  ) -> Unit,
 ) {
   val context = LocalContext.current
   val currentIsVisible by rememberUpdatedState(isVisible)
+  val currentDownloadHandler by rememberUpdatedState(onWebViewDownloadTriggered)
   var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
   val fileChooserLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -371,10 +436,20 @@ private fun BrowserFileChooserAndLifecycleEffect(
           viewModel.enqueueDownload(
             url = url,
             fileName = fileName,
-            maxConnections = defaultConnections,
+            maxConnections = defaultConnections.takeIf { it > 0 } ?: 16,
             customHeaders = headers,
             fromBrowser = true,
           )
+        }
+
+        override fun onWebViewDownloadTriggered(
+          url: String,
+          fileName: String?,
+          headers: Map<String, String>,
+          mimeType: String?,
+          contentLength: Long,
+        ) {
+          currentDownloadHandler(url, fileName, headers, mimeType, contentLength)
         }
 
         override fun onBlobSaved(fileName: String, fullPath: String) {
@@ -713,13 +788,16 @@ private fun BrowserTabSwitcherSheet(
 @Composable
 private fun BrowserMediaSheetHost(
   viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
   currentTabId: String?,
   currentUrl: String,
   currentYtVideoId: String?,
   activeYouTubeVideoId: String?,
   isYouTubeVideoPage: Boolean,
+  sniffedRevision: Int,
   genericMediaResult: MediaFetchResultDto?,
   isFetchingGenericMedia: Boolean,
+  pendingWebViewDownload: PendingWebViewDownload?,
   defaultConnections: Int,
   onDismiss: () -> Unit,
   onRefreshGeneric: () -> Unit,
@@ -730,7 +808,19 @@ private fun BrowserMediaSheetHost(
 
   val activeYt =
     browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
-  val activeMediaResult = if (isYouTubeVideoPage) activeYt?.mediaResult else genericMediaResult
+  val rustMediaResult = if (isYouTubeVideoPage) activeYt?.mediaResult else genericMediaResult
+  val activeMediaResult =
+    remember(rustMediaResult, currentUrl, currentTabId, sniffedRevision, isYouTubeVideoPage) {
+      if (isYouTubeVideoPage) {
+        rustMediaResult
+      } else {
+        mergeSniffedAssetsIntoMediaResult(
+          tabManager = tabManager,
+          pageUrl = currentUrl,
+          baseResult = rustMediaResult,
+        )
+      }
+    }
   val activeErrorMessage =
     if (isYouTubeVideoPage) {
       activeYt?.errorMessage ?: activeYt?.mediaResult?.error
@@ -738,26 +828,52 @@ private fun BrowserMediaSheetHost(
       genericMediaResult?.error
     }
   val isDetecting =
-    if (isYouTubeVideoPage) activeYt?.isDetecting == true else isFetchingGenericMedia
+    if (pendingWebViewDownload != null) false
+    else if (isYouTubeVideoPage) activeYt?.isDetecting == true
+    else isFetchingGenericMedia
   val activeBadge =
     fabBadgeState.takeIf { badge ->
       (badge.tabId == null || badge.tabId == currentTabId) &&
         (badge.pageUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(badge.pageUrl, currentUrl))
     }
+  val effectiveDirectProbe = pendingWebViewDownload?.probe ?: activeBadge?.directProbeResult
+  val effectiveDirectHeaders =
+    pendingWebViewDownload?.headers ?: activeBadge?.directDownloadHeaders.orEmpty()
+  val selectedConns = defaultConnections.takeIf { it > 0 } ?: 16
 
   val sheetState =
-    remember(activeMediaResult, isDetecting, activeBadge?.isProbingDirectFile, isYouTubeVideoPage, activeErrorMessage, activeBadge?.directProbeResult) {
+    remember(
+      activeMediaResult,
+      isDetecting,
+      activeBadge?.isProbingDirectFile,
+      isYouTubeVideoPage,
+      activeErrorMessage,
+      effectiveDirectProbe,
+      currentUrl,
+      pendingWebViewDownload,
+    ) {
       MediaFetcherSheetState(
         mediaResult = activeMediaResult,
-        isLoading = isDetecting || activeBadge?.isProbingDirectFile == true,
+        isLoading =
+          isDetecting || (pendingWebViewDownload == null && activeBadge?.isProbingDirectFile == true),
         isYouTubePage = isYouTubeVideoPage,
         errorMessage = activeErrorMessage,
-        directFileProbe = activeBadge?.directProbeResult,
+        directFileProbe = effectiveDirectProbe,
+        fallbackDirectUrl = if (isYouTubeVideoPage) "" else currentUrl,
+        prioritizeDirectProbe = pendingWebViewDownload != null,
       )
     }
 
   val sheetActions =
-    remember(currentTabId, currentUrl, activeYouTubeVideoId, isYouTubeVideoPage, defaultConnections, activeMediaResult?.videoId, activeBadge?.directDownloadHeaders) {
+    remember(
+      currentTabId,
+      currentUrl,
+      activeYouTubeVideoId,
+      isYouTubeVideoPage,
+      selectedConns,
+      activeMediaResult?.videoId,
+      effectiveDirectHeaders,
+    ) {
       MediaFetcherSheetActions(
         onDismiss = onDismiss,
         onRefresh = {
@@ -773,15 +889,25 @@ private fun BrowserMediaSheetHost(
         },
         onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
           onRequestNotificationPermission()
+          val targetUrl = fmt.url.ifBlank { fmt.videoUrl.orEmpty() }.ifBlank { currentUrl }
+          val mergedHeaders =
+            if (isYouTubeVideoPage) {
+              fmt.requiredHeaders
+            } else {
+              viewModel.buildBrowserContextHeaders(
+                targetUrl = targetUrl,
+                existingHeaders = fmt.requiredHeaders,
+                preferActiveTabReferer = true,
+              )
+            }
           viewModel.enqueueMediaDownload(
             format = fmt,
             suggestedFilename = suggestedFilename,
-            maxConnections =
-              if (isYouTubeVideoPage) 16
-              else defaultConnections.takeIf { it > 0 } ?: 16,
+            maxConnections = if (isYouTubeVideoPage) 16 else selectedConns,
             videoId = activeMediaResult?.videoId ?: activeYouTubeVideoId,
             originalExt = originalExt,
             fromBrowser = true,
+            extraHeaders = mergedHeaders,
           )
         },
         onFormatSelected = { fmt ->
@@ -789,11 +915,18 @@ private fun BrowserMediaSheetHost(
         },
         onDownloadDirectFile = { probe, finalName ->
           onRequestNotificationPermission()
+          val targetUrl = probe.resolvedUrl.ifBlank { currentUrl }
+          val mergedHeaders =
+            viewModel.buildBrowserContextHeaders(
+              targetUrl = targetUrl,
+              existingHeaders = effectiveDirectHeaders,
+              preferActiveTabReferer = true,
+            )
           viewModel.enqueueDownload(
-            url = probe.resolvedUrl.ifBlank { currentUrl },
+            url = targetUrl,
             fileName = finalName,
-            maxConnections = defaultConnections,
-            customHeaders = activeBadge?.directDownloadHeaders.orEmpty(),
+            maxConnections = selectedConns,
+            customHeaders = mergedHeaders,
             originalExt = probe.extension,
             mimeType = probe.mimeType,
             knownTotalBytes = probe.totalBytes.takeIf { it > 0L },
@@ -801,8 +934,141 @@ private fun BrowserMediaSheetHost(
             fromBrowser = true,
           )
         },
+        onDownloadDirectly = { targetUrl ->
+          onRequestNotificationPermission()
+          val mergedHeaders =
+            viewModel.buildBrowserContextHeaders(
+              targetUrl = targetUrl,
+              existingHeaders = effectiveDirectHeaders,
+              preferActiveTabReferer = true,
+            )
+          viewModel.enqueueDownload(
+            url = targetUrl,
+            fileName = null,
+            maxConnections = selectedConns,
+            customHeaders = mergedHeaders,
+            fromBrowser = true,
+          )
+        },
       )
     }
 
   MediaFetcherBottomSheet(state = sheetState, actions = sheetActions)
+}
+
+private fun mergeSniffedAssetsIntoMediaResult(
+  tabManager: BrowserTabManager,
+  pageUrl: String,
+  baseResult: MediaFetchResultDto?,
+): MediaFetchResultDto? {
+  val sniffedAssets = tabManager.getSniffedAssetsForActiveTab()
+  if (sniffedAssets.isEmpty()) return baseResult
+
+  val existingCanonicalUrls = HashSet<String>()
+  fun recordUrls(list: List<MediaStreamFormatDto>) {
+    for (fmt in list) {
+      val primary = fmt.url.ifBlank { fmt.videoUrl.orEmpty() }
+      if (primary.isNotBlank()) {
+        existingCanonicalUrls.add(BrowserTabManager.canonicalizeMediaUrl(primary))
+      }
+    }
+  }
+  if (baseResult != null) {
+    recordUrls(baseResult.progressiveStreams)
+    recordUrls(baseResult.adaptiveVideoStreams)
+    recordUrls(baseResult.adaptiveAudioStreams)
+  }
+
+  val extraProgressive = ArrayList<MediaStreamFormatDto>()
+  val extraAudio = ArrayList<MediaStreamFormatDto>()
+  for (asset in sniffedAssets) {
+    val canon = BrowserTabManager.canonicalizeMediaUrl(asset.url)
+    if (canon.isEmpty() || !existingCanonicalUrls.add(canon)) continue
+    val liveCookie = tabManager.getCookiesForUrl(asset.url)
+    val headers =
+      BrowserTabManager.sanitizeMediaRequestHeaders(
+        buildMap {
+          if (liveCookie.isNotBlank()) put("Cookie", liveCookie)
+          if (asset.referer.isNotBlank()) put("Referer", asset.referer)
+          else if (pageUrl.isNotBlank()) put("Referer", pageUrl)
+          if (asset.userAgent.isNotBlank()) put("User-Agent", asset.userAgent)
+          BrowserTabManager.extractOrigin(asset.referer.ifBlank { pageUrl })?.let {
+            put("Origin", it)
+          }
+        }
+      )
+    val hintName =
+      asset.filenameHint?.takeIf { it.isNotBlank() }
+        ?: asset.url.substringAfterLast('/').substringBefore('?').substringBefore('#').takeIf { it.isNotBlank() }
+        ?: "stream"
+    val dotExt =
+      Formatters.normalizeDotExtension(
+        Formatters.splitFilenameAndExtension(hintName).second
+      )
+        ?: inferDotExtFromMime(asset.mimeHint)
+        ?: ".bin"
+    val cleanExt = dotExt.trimStart('.').lowercase(Locale.US)
+    val isAudio = cleanExt in setOf("mp3", "m4a", "aac", "ogg", "flac", "opus") ||
+      asset.mimeHint?.startsWith("audio/", ignoreCase = true) == true
+    val isHls = cleanExt == "m3u8" || asset.mimeHint?.contains("mpegurl", ignoreCase = true) == true
+    val isDash = cleanExt == "mpd" || asset.mimeHint?.contains("dash+xml", ignoreCase = true) == true
+    val format =
+      MediaStreamFormatDto(
+        url = asset.url,
+        mimeType = asset.mimeHint.orEmpty(),
+        container = cleanExt,
+        containerExt = cleanExt,
+        extension = cleanExt,
+        qualityLabel = hintName.take(64),
+        isProgressive = !isAudio && !isHls && !isDash,
+        hasVideo = !isAudio,
+        hasAudio = true,
+        isHls = isHls,
+        protocol = if (isHls) "hls" else "http",
+        requiredHeaders = headers,
+        webpageUrl = pageUrl.takeIf { it.isNotBlank() },
+      )
+    if (isAudio) extraAudio.add(format) else extraProgressive.add(format)
+  }
+
+  if (extraProgressive.isEmpty() && extraAudio.isEmpty()) return baseResult
+  return if (baseResult != null) {
+    baseResult.copy(
+      progressiveStreams = baseResult.progressiveStreams + extraProgressive,
+      adaptiveAudioStreams = baseResult.adaptiveAudioStreams + extraAudio,
+    )
+  } else {
+    val firstHint = sniffedAssets.firstOrNull()?.filenameHint?.takeIf { it.isNotBlank() }
+    val title = firstHint ?: BrowserTabManager.extractHostDomain(pageUrl).ifBlank { "Detected Files" }
+    MediaFetchResultDto(
+      sourceUrl = pageUrl,
+      extractor = "browser-sniff",
+      title = title,
+      progressiveStreams = extraProgressive,
+      adaptiveAudioStreams = extraAudio,
+    )
+  }
+}
+
+private fun inferDotExtFromMime(mime: String?): String? {
+  val lower = mime?.lowercase(Locale.US)?.substringBefore(';')?.trim() ?: return null
+  return when {
+    lower == "application/vnd.apple.mpegurl" -> ".m3u8"
+    lower == "application/dash+xml" -> ".mpd"
+    lower == "video/mp4" -> ".mp4"
+    lower == "video/webm" -> ".webm"
+    lower == "video/x-matroska" -> ".mkv"
+    lower == "video/quicktime" -> ".mov"
+    lower == "audio/mpeg" -> ".mp3"
+    lower == "audio/mp4" -> ".m4a"
+    lower == "audio/aac" -> ".aac"
+    lower == "audio/ogg" -> ".ogg"
+    lower == "audio/flac" -> ".flac"
+    lower == "audio/opus" -> ".opus"
+    lower == "application/pdf" -> ".pdf"
+    lower == "application/zip" -> ".zip"
+    lower == "application/vnd.android.package-archive" -> ".apk"
+    lower == "application/x-bittorrent" -> ".torrent"
+    else -> null
+  }
 }

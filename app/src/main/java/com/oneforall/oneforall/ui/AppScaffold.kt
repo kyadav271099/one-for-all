@@ -304,6 +304,7 @@ fun AppScaffold(
           fileName = fileName,
           maxConnections = maxConnections,
           expectedChecksum = checksum,
+          customHeaders = viewModel.buildBrowserContextHeaders(url),
           originalExt = originalExt,
           mimeType = mimeType,
           knownTotalBytes = knownTotalBytes,
@@ -314,12 +315,16 @@ fun AppScaffold(
       },
       onConfirmMedia = { format, fileName, originalExt, maxConnections, videoId ->
         onRequestNotificationPermission()
+        val headerTarget = format.url.ifBlank { format.webpageUrl.orEmpty() }
         viewModel.enqueueMediaDownload(
           format = format,
           suggestedFilename = fileName,
           maxConnections = maxConnections,
           videoId = videoId,
           originalExt = originalExt,
+          extraHeaders =
+            if (headerTarget.isNotBlank()) viewModel.buildBrowserContextHeaders(headerTarget)
+            else emptyMap(),
         )
         viewModel.clearUrlProbe()
         showAddDownloadDialog = false

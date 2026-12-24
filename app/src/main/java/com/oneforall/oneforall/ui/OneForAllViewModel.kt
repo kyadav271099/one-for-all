@@ -323,15 +323,24 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           val candidateHeaders =
             if (activeTab.detectedDownloadHeaders.isNotEmpty()) {
               activeTab.detectedDownloadHeaders
-            } else if (latestSniffed != null) {
-              buildMap {
-                latestSniffed.referer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
-                latestSniffed.origin?.takeIf { it.isNotBlank() }?.let { put("Origin", it) }
-                latestSniffed.cookie?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
-                latestSniffed.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
-              }
             } else {
-              emptyMap()
+              val (tabReferer, tabUa) = manager.getActiveTabContext()
+              val baseReferer = latestSniffed?.referer?.takeIf { it.isNotBlank() }
+                ?: tabReferer.takeIf { it.isNotBlank() }
+                ?: pageUrl.takeIf { it.isNotBlank() }
+              val baseUa = latestSniffed?.userAgent?.takeIf { it.isNotBlank() }
+                ?: tabUa.takeIf { it.isNotBlank() }
+              val baseCookie = latestSniffed?.cookie?.takeIf { it.isNotBlank() }
+                ?: manager.getCookiesForUrl(candidateUrl).takeIf { it.isNotBlank() }
+              BrowserTabManager.sanitizeMediaRequestHeaders(
+                buildMap {
+                  baseReferer?.let { put("Referer", it) }
+                  (latestSniffed?.origin?.takeIf { it.isNotBlank() }
+                    ?: BrowserTabManager.extractOrigin(baseReferer))?.let { put("Origin", it) }
+                  baseCookie?.let { put("Cookie", it) }
+                  baseUa?.let { put("User-Agent", it) }
+                }
+              )
             }
           val hasExplicitDownloadHit =
             !activeTab.detectedDownloadUrl.isNullOrBlank() || latestSniffed != null
@@ -956,6 +965,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     val isSupportedScheme =
       lower.startsWith("http://") ||
         lower.startsWith("https://") ||
+        lower.startsWith("ftp://") ||
         lower.startsWith("magnet:") ||
         lower.startsWith("ed2k://")
     if (!isSupportedScheme) {
@@ -971,7 +981,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         }
         startEngineAfterFirstFrame()
         (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
-        val probed = NativeRustBridge.safeProbeDownloadUrl(trimmed, headers)
+        val effectiveHeaders = buildBrowserContextHeaders(trimmed, headers)
+        val probed = NativeRustBridge.safeProbeDownloadUrl(trimmed, effectiveHeaders)
         if (_urlProbeState.value.url == trimmed) {
           _urlProbeState.value =
             UrlProbeUiState(
@@ -981,6 +992,43 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
       }
+  }
+
+  /**
+   * Builds non-destructive auth/context headers (`Cookie`, `Referer`, `User-Agent`) for a URL
+   * without lazily initializing the WebView engine on cold start.
+   */
+  fun buildBrowserContextHeaders(
+    targetUrl: String,
+    existingHeaders: Map<String, String> = emptyMap(),
+    preferActiveTabReferer: Boolean = false,
+  ): Map<String, String> {
+    val clean = LinkedHashMap(BrowserTabManager.sanitizeMediaRequestHeaders(existingHeaders))
+    val lower = targetUrl.lowercase(Locale.US)
+    val isHttp = lower.startsWith("http://") || lower.startsWith("https://")
+    if (!isHttp) return clean
+    val initializedManager = browserTabManager?.takeIf { it.state.value.initialized }
+    if (initializedManager != null) {
+      val (tabUrl, tabUa) = initializedManager.getActiveTabContext()
+      if (clean.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+        initializedManager.getCookiesForUrl(targetUrl).takeIf { it.isNotBlank() }?.let {
+          clean["Cookie"] = it
+        }
+      }
+      if (clean.keys.none { it.equals("User-Agent", ignoreCase = true) } && tabUa.isNotBlank()) {
+        clean["User-Agent"] = tabUa
+      }
+      if (preferActiveTabReferer &&
+        clean.keys.none { it.equals("Referer", ignoreCase = true) } &&
+        tabUrl.isNotBlank()
+      ) {
+        clean["Referer"] = tabUrl
+      }
+    }
+    if (clean.keys.none { it.equals("Referer", ignoreCase = true) }) {
+      BrowserTabManager.extractOrigin(targetUrl)?.let { clean["Referer"] = "$it/" }
+    }
+    return BrowserTabManager.sanitizeMediaRequestHeaders(clean)
   }
 
   fun clearUrlProbe() {
@@ -1083,6 +1131,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     videoId: String? = null,
     originalExt: String? = null,
     fromBrowser: Boolean = false,
+    extraHeaders: Map<String, String> = emptyMap(),
   ) {
     val trimmedUrl = format.url.trim().ifEmpty { format.videoUrl?.trim().orEmpty() }
     val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1126,6 +1175,18 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         else -> _snapshot.value.settings.defaultConnections.takeIf { it > 0 }?.coerceIn(1, 32) ?: 16
       }
 
+    val sanitizedExtra = BrowserTabManager.sanitizeMediaRequestHeaders(extraHeaders)
+    val mergedRequired =
+      LinkedHashMap<String, String>(format.requiredHeaders.size + sanitizedExtra.size).apply {
+        putAll(format.requiredHeaders)
+        val existingLower = keys.mapTo(HashSet()) { it.lowercase(Locale.US) }
+        for ((k, v) in sanitizedExtra) {
+          if (k.lowercase(Locale.US) !in existingLower) {
+            put(k, v)
+          }
+        }
+      }
+
     val request =
       EnqueueDownloadRequestDto(
         url = effectiveUrl,
@@ -1137,7 +1198,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         mimeType = format.mimeType.trim().takeIf { it.isNotEmpty() },
         videoId = cleanVideoId,
         maxConnections = resolvedConnections,
-        requiredHeaders = format.requiredHeaders,
+        customHeaders = sanitizedExtra,
+        requiredHeaders = mergedRequired,
         knownTotalBytes = format.contentLengthBytes.takeIf { it > 0L } ?: format.totalBytes.takeIf { it > 0L },
         knownSupportsRange =
           if (

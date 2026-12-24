@@ -1438,21 +1438,59 @@ fun AddDownloadBottomSheet(
         }
       }
 
-      // 3. Probe Failure Hint (non-blocking — manual download still allowed)
-      if (!probeState.isLoading && probeResult != null && !probeResult.ok) {
+      // 3. Probe Failure Hint (non-blocking — one-tap Download Directly always available)
+      if (!probeState.isLoading && probeResult != null && !probeResult.ok && url.isNotBlank()) {
         Surface(
           shape = MaterialTheme.shapes.small,
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
           modifier = Modifier.fillMaxWidth(),
         ) {
-          Text(
-            text =
-              probeResult.error?.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.probe_failed_manual_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-          )
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text =
+                probeResult.error?.takeIf { it.isNotBlank() }
+                  ?: stringResource(R.string.probe_failed_manual_hint),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+              onClick = {
+                val conns = connectionsSliderState.value.roundToInt()
+                val origExt = lockedExt.trimStart('.').takeIf { it.isNotEmpty() }
+                val combinedName =
+                  if (baseName.isNotBlank()) {
+                    Formatters.combineFilenameWithLockedExtension(baseName, lockedExt)
+                  } else {
+                    null
+                  }
+                onConfirmDirect(
+                  url.trim(),
+                  combinedName,
+                  origExt,
+                  conns,
+                  checksum.ifBlank { null },
+                  null,
+                  null,
+                  null,
+                )
+              },
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("add_download_directly_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Download,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(stringResource(R.string.action_download_directly))
+            }
+          }
         }
       }
 

@@ -43,6 +43,7 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -98,8 +99,24 @@ data class YouTubePlayerCapture(
   val ingestedPreview: MediaFetchResultDto? = null,
 )
 
+data class SniffedBrowserAsset(
+  val url: String,
+  val referer: String,
+  val userAgent: String,
+  val mimeHint: String? = null,
+  val filenameHint: String? = null,
+  val timestampMs: Long = 0L,
+)
+
 interface BrowserHostCallbacks {
   fun onDownloadRequested(url: String, fileName: String?, headers: Map<String, String>)
+  fun onWebViewDownloadTriggered(
+    url: String,
+    fileName: String?,
+    headers: Map<String, String>,
+    mimeType: String?,
+    contentLength: Long,
+  ) = onDownloadRequested(url, fileName, headers)
   fun onBlobSaved(fileName: String, fullPath: String)
   fun onOnionBlockedNeedsOrbot()
   fun onFileChooserRequested(
@@ -197,6 +214,8 @@ class BrowserTabManager {
   private val sniffedEntriesByTab =
     LinkedHashMap<String, LinkedHashMap<String, SniffedMediaInputDto>>()
   private val sniffedTotalBytesByTab = LinkedHashMap<String, LinkedHashMap<String, Long>>()
+  private val sniffedAssetsByTab =
+    ConcurrentHashMap<String, CopyOnWriteArrayList<SniffedBrowserAsset>>()
   private val lastDownloadStartMsByKey = ConcurrentHashMap<String, Long>()
   private val lastPageUrlByTab = ConcurrentHashMap<String, String>()
   private val lastUserAgentByTab = ConcurrentHashMap<String, String>()
@@ -211,6 +230,7 @@ class BrowserTabManager {
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
   @Volatile private var hostCallbacks: BrowserHostCallbacks? = null
   @Volatile private var isPausedState: Boolean = true
+  @Volatile private var activeTabUrl: String = ""
   @Volatile private var activeTabYoutubeVideoId: String = ""
   @Volatile private var activeTabUserAgent: String = ""
 
@@ -341,6 +361,18 @@ class BrowserTabManager {
       sniffedEntriesByTab[tabId]?.values?.toList().orEmpty()
     }
 
+  fun getSniffedAssetsForActiveTab(): List<SniffedBrowserAsset> {
+    val activeId = _state.value.activeTab?.id ?: return emptyList()
+    return sniffedAssetsByTab[activeId]?.toList()?.asReversed().orEmpty()
+  }
+
+  fun getCookiesForUrl(url: String): String {
+    if (url.isBlank()) return ""
+    return runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+  }
+
+  fun getActiveTabContext(): Pair<String, String> = Pair(activeTabUrl, activeTabUserAgent)
+
   private fun getKnownSniffedTotalBytes(tabId: String, canonicalUrl: String): Long =
     synchronized(sniffedLock) {
       sniffedTotalBytesByTab[tabId]?.get(canonicalUrl) ?: 0L
@@ -351,6 +383,7 @@ class BrowserTabManager {
       sniffedEntriesByTab[tabId]?.clear()
       sniffedTotalBytesByTab[tabId]?.clear()
     }
+    sniffedAssetsByTab[tabId]?.clear()
   }
 
   private fun getSniffedCount(tabId: String): Int =
@@ -443,6 +476,7 @@ class BrowserTabManager {
       sniffedEntriesByTab.remove(tabId)
       sniffedTotalBytesByTab.remove(tabId)
     }
+    sniffedAssetsByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
     lastUserAgentByTab.remove(tabId)
 
@@ -481,7 +515,7 @@ class BrowserTabManager {
     val wv = webViews[tabId] ?: return
     val changedLogical = !isSameLogicalPage(lastPageUrlByTab[tabId].orEmpty(), url)
     if (changedLogical) {
-      sniffedEntriesByTab[tabId]?.clear()
+      clearTabSniffedMedia(tabId)
       wv.resetScrollTopState()
     }
     lastPageUrlByTab[tabId] = url
@@ -491,6 +525,7 @@ class BrowserTabManager {
     val retainedCount = sniffedEntriesByTab[tabId]?.size ?: 0
     val ytVid = extractYouTubeVideoId(url)
     if (tabId == _state.value.activeTabId) {
+      activeTabUrl = url
       activeTabUserAgent = resolvedUa
       activeTabYoutubeVideoId = ytVid.orEmpty()
     }
@@ -519,8 +554,9 @@ class BrowserTabManager {
     val wv = webViews[activeId]
     wv?.stopLoading()
     wv?.resetScrollTopState()
-    sniffedEntriesByTab[activeId]?.clear()
+    clearTabSniffedMedia(activeId)
     lastPageUrlByTab[activeId] = ""
+    activeTabUrl = ""
     activeTabYoutubeVideoId = ""
     updateTab(activeId) {
       it.copy(
@@ -696,12 +732,14 @@ class BrowserTabManager {
       webViews.clear()
       sniffedEntriesByTab.clear()
       sniffedTotalBytesByTab.clear()
+      sniffedAssetsByTab.clear()
       lastPageUrlByTab.clear()
       lastUserAgentByTab.clear()
       latestYtVisitorData.clear()
       lastDispatchedYtSession.clear()
       lastJsPoTokenByVid.clear()
       lastIngestedLiveStreamByKey.clear()
+      activeTabUrl = ""
       activeTabYoutubeVideoId = ""
       activeTabUserAgent = ""
       _state.value = BrowserTabsUiState()
@@ -894,14 +932,23 @@ class BrowserTabManager {
         }
         val knownTotal = getKnownSniffedTotalBytes(tabId, canonUrl)
         val safeLength = maxOf(contentLength.coerceAtLeast(0L), knownTotal)
-        val suggested = URLUtil.guessFileName(url, contentDisposition, mimetype)
-        val referer = lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
+        val suggested =
+          parseContentDispositionFilename(contentDisposition)
+            ?: URLUtil.guessFileName(url, contentDisposition, mimetype)
+        val cleanMime = mimetype?.trim()?.takeIf { it.isNotEmpty() }
+        val referer =
+          lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
+            ?: activeTabUrl.takeIf { it.isNotBlank() }
+        val resolvedUa =
+          userAgent?.takeIf { it.isNotBlank() }
+            ?: lastUserAgentByTab[tabId]?.takeIf { it.isNotBlank() }
+            ?: activeTabUserAgent.takeIf { it.isNotBlank() }
         ioScope.launch {
-          val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+          val cookie = getCookiesForUrl(url)
           val origin = extractOrigin(referer)
           val rawHeaders = buildMap {
-            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+            if (cookie.isNotBlank()) put("Cookie", cookie)
+            if (!resolvedUa.isNullOrBlank()) put("User-Agent", resolvedUa)
             if (referer != null) put("Referer", referer)
             if (origin != null) put("Origin", origin)
           }
@@ -911,13 +958,19 @@ class BrowserTabManager {
               it.copy(
                 detectedDownloadUrl = url,
                 detectedDownloadFileName = suggested,
-                detectedDownloadMimeType = mimetype?.trim()?.takeIf { m -> m.isNotEmpty() },
+                detectedDownloadMimeType = cleanMime,
                 detectedDownloadContentLength = safeLength,
                 detectedDownloadHeaders = headers,
               )
             }
+            hostCallbacks?.onWebViewDownloadTriggered(
+              url = url,
+              fileName = suggested,
+              headers = headers,
+              mimeType = cleanMime,
+              contentLength = safeLength,
+            )
           }
-          hostCallbacks?.onDownloadRequested(url, suggested, headers)
         }
       }
     }
@@ -963,6 +1016,7 @@ class BrowserTabManager {
           lastPageUrlByTab[tabId] = targetUrl
           val ytVid = extractYouTubeVideoId(targetUrl)
           if (tabId == _state.value.activeTabId) {
+            activeTabUrl = targetUrl
             activeTabUserAgent = resolvedUa
             activeTabYoutubeVideoId = ytVid.orEmpty()
           }
@@ -990,6 +1044,7 @@ class BrowserTabManager {
           val retainedCount = getSniffedCount(tabId)
           val ytVid = extractYouTubeVideoId(safeUrl)
           if (tabId == _state.value.activeTabId) {
+            activeTabUrl = safeUrl
             activeTabYoutubeVideoId = ytVid.orEmpty()
           }
           updateTab(tabId) {
@@ -1027,6 +1082,7 @@ class BrowserTabManager {
             val retainedCount = getSniffedCount(tabId)
             val ytVid = extractYouTubeVideoId(safeUrl)
             if (tabId == _state.value.activeTabId) {
+              activeTabUrl = safeUrl
               activeTabYoutubeVideoId = ytVid.orEmpty()
             }
             updateTab(tabId) {
@@ -1077,6 +1133,7 @@ class BrowserTabManager {
           }
           val ytVid = extractYouTubeVideoId(effectiveUrl)
           if (tabId == _state.value.activeTabId) {
+            activeTabUrl = effectiveUrl
             activeTabYoutubeVideoId = ytVid.orEmpty()
           }
           updateTab(tabId) {
@@ -1147,15 +1204,6 @@ class BrowserTabManager {
             }
           }
 
-          // Sniff generic downloadable media streams (HLS/DASH/MP4/WebM) on non-YouTube pages
-          if (!isOptionsPreflight && !isYouTubeUrl(pageUrl) && isSniffableGenericMediaUrl(reqUrl)) {
-            recordSniffedGenericMedia(
-              tabId = tabId,
-              reqUrl = reqUrl,
-              reqHeaders = request.requestHeaders ?: emptyMap(),
-            )
-          }
-
           // Explicit YouTube ad telemetry guard (respects per-site whitelist)
           if (isBlockedYouTubeAdTelemetryUrl(reqUrl) && isAdblockEnabledForPage(pageUrl)) {
             if (!isOptionsPreflight) {
@@ -1175,6 +1223,27 @@ class BrowserTabManager {
               }
             }
             return buildBlockedCorsResponse(request)
+          }
+
+          // Passive media/file sniffing strictly AFTER AdBlock checks (zero WebView calls on Chrome_IOThread)
+          if (!isOptionsPreflight) {
+            val reqHeaders = request.requestHeaders ?: emptyMap()
+            val isYtPage = isYouTubeUrl(pageUrl)
+            if (!isYtPage && isSniffableAssetRequest(reqUrl, reqHeaders)) {
+              recordSniffedBrowserAsset(
+                tabId = tabId,
+                reqUrl = reqUrl,
+                pageUrl = pageUrl,
+                reqHeaders = reqHeaders,
+              )
+              if (isSniffableGenericMediaUrl(reqUrl)) {
+                recordSniffedGenericMedia(
+                  tabId = tabId,
+                  reqUrl = reqUrl,
+                  reqHeaders = reqHeaders,
+                )
+              }
+            }
           }
 
           return null
@@ -1343,6 +1412,77 @@ class BrowserTabManager {
       lastDownloadStartMsByKey.entries.removeIf { it.value < cutoff }
     }
     return prevMs == null || (nowMs - prevMs) >= DOWNLOAD_START_DEBOUNCE_MS
+  }
+
+  /**
+   * Pure header/URL passive asset recorder safe for Chromium's `Chrome_IOThread`.
+   * Performs ZERO `WebView` or `CookieManager` method calls.
+   */
+  private fun recordSniffedBrowserAsset(
+    tabId: String,
+    reqUrl: String,
+    pageUrl: String,
+    reqHeaders: Map<String, String>,
+  ) {
+    val dedupKey = canonicalizeMediaUrl(reqUrl)
+    if (dedupKey.isEmpty()) return
+    val referer =
+      findHeaderIgnoreCase(reqHeaders, "Referer")
+        ?: pageUrl.takeIf { it.isNotBlank() }
+        ?: activeTabUrl
+    val userAgent =
+      findHeaderIgnoreCase(reqHeaders, "User-Agent")
+        ?: lastUserAgentByTab[tabId]?.takeIf { it.isNotBlank() }
+        ?: activeTabUserAgent
+    val mimeHint = inferMimeHintFromRequest(reqUrl, reqHeaders)
+    val filenameHint = inferFilenameHintFromUrl(reqUrl)
+    val nowMs = System.currentTimeMillis()
+    val list = sniffedAssetsByTab.getOrPut(tabId) { CopyOnWriteArrayList() }
+    var isNewEntry = false
+    var updatedSize = 0
+    synchronized(list) {
+      val existingIdx = list.indexOfFirst { canonicalizeMediaUrl(it.url) == dedupKey }
+      if (existingIdx >= 0) {
+        val prev = list[existingIdx]
+        list.removeAt(existingIdx)
+        list.add(
+          SniffedBrowserAsset(
+            url = reqUrl,
+            referer = referer.ifBlank { prev.referer },
+            userAgent = userAgent.ifBlank { prev.userAgent },
+            mimeHint = mimeHint ?: prev.mimeHint,
+            filenameHint = filenameHint ?: prev.filenameHint,
+            timestampMs = nowMs,
+          )
+        )
+      } else {
+        isNewEntry = true
+        while (list.size >= MAX_SNIFFED_ASSETS_PER_TAB) {
+          list.removeAt(0)
+        }
+        list.add(
+          SniffedBrowserAsset(
+            url = reqUrl,
+            referer = referer,
+            userAgent = userAgent,
+            mimeHint = mimeHint,
+            filenameHint = filenameHint,
+            timestampMs = nowMs,
+          )
+        )
+      }
+      updatedSize = list.size
+    }
+    if (isNewEntry && !isSniffableGenericMediaUrl(reqUrl)) {
+      mainHandler.post {
+        updateTab(tabId) { tab ->
+          tab.copy(
+            sniffedMediaCount = maxOf(tab.sniffedMediaCount, updatedSize),
+            sniffedRevision = tab.sniffedRevision + 1,
+          )
+        }
+      }
+    }
   }
 
   private fun recordSniffedGenericMedia(
@@ -1806,6 +1946,7 @@ class BrowserTabManager {
     val active = _state.value.activeTab
     val url = active?.takeIf { !it.isHomePage }?.url.orEmpty()
     val vid = extractYouTubeVideoId(url)
+    activeTabUrl = url
     activeTabYoutubeVideoId = vid.orEmpty()
     active?.id?.let { activeId ->
       lastUserAgentByTab[activeId]?.takeIf { it.isNotBlank() }?.let { ua ->
@@ -1857,6 +1998,7 @@ class BrowserTabManager {
     private const val MAX_PLAYER_RESPONSE_CHARS = 4_000_000
     private const val MAX_BLOB_BASE64_CHARS = 80 * 1024 * 1024 // ~60 MB decoded safeguard
     private const val MAX_SNIFFED_ENTRIES_PER_TAB = 64
+    private const val MAX_SNIFFED_ASSETS_PER_TAB = 30
     private const val DOWNLOAD_START_DEBOUNCE_MS = 2000L
     private const val MAX_DOWNLOAD_DEBOUNCE_ENTRIES = 64
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
@@ -2709,13 +2851,151 @@ class BrowserTabManager {
       return lower.contains(".m3u8") ||
         lower.contains(".mpd") ||
         lower.contains(".mp4") ||
+        lower.contains(".m4v") ||
         lower.contains(".webm") ||
         lower.contains(".mkv") ||
         lower.contains(".mov") ||
         lower.contains(".m4a") ||
         lower.contains(".mp3") ||
+        lower.contains(".aac") ||
+        lower.contains(".ogg") ||
         lower.contains(".flac") ||
         lower.contains(".opus")
+    }
+
+    private val SNIFFABLE_MEDIA_EXTENSIONS =
+      arrayOf(
+        ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".m3u8", ".mpd",
+        ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".opus",
+      )
+
+    private val SNIFFABLE_FILE_EXTENSIONS =
+      arrayOf(
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".apk", ".pdf", ".epub", ".mobi",
+        ".iso", ".exe", ".dmg", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".torrent",
+      )
+
+    private fun isSniffableAssetRequest(url: String, headers: Map<String, String>): Boolean {
+      val lower = url.lowercase(Locale.US)
+      if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+      if (
+        lower.contains("generate_204") ||
+          lower.contains("/pixel") ||
+          lower.contains("1x1") ||
+          lower.contains("/beacon") ||
+          lower.contains("/collect?") ||
+          lower.contains("favicon") ||
+          lower.contains("google-analytics") ||
+          lower.contains("doubleclick.net") ||
+          lower.contains("googlesyndication") ||
+          lower.contains("adservice.")
+      ) {
+        return false
+      }
+      val path = lower.substringBefore('?').substringBefore('#')
+      val query = lower.substringAfter('?', "").substringBefore('#')
+      if (path.endsWith(".css") || path.endsWith(".js") || path.endsWith(".woff2") ||
+        path.endsWith(".woff") || path.endsWith(".ttf") || path.endsWith(".svg") ||
+        path.endsWith(".ico")
+      ) {
+        return false
+      }
+      for (ext in SNIFFABLE_MEDIA_EXTENSIONS) {
+        if (path.endsWith(ext) || lower.contains("$ext?")) return true
+      }
+      for (ext in SNIFFABLE_FILE_EXTENSIONS) {
+        if (path.endsWith(ext) || lower.contains("$ext?")) return true
+      }
+      if (
+        path.contains("/load_files") ||
+          path.contains("/download") ||
+          path.contains("/getfile") ||
+          path.contains("/attachment")
+      ) {
+        return true
+      }
+      if (
+        query.contains("download=") ||
+          query.contains("filename=") ||
+          query.contains("response-content-disposition") ||
+          query.contains("mime=video") ||
+          query.contains("mime=audio")
+      ) {
+        return true
+      }
+      if (findHeaderIgnoreCase(headers, "Range") != null) {
+        return true
+      }
+      return false
+    }
+
+    private fun inferMimeHintFromRequest(url: String, headers: Map<String, String>): String? {
+      val accept = findHeaderIgnoreCase(headers, "Accept")?.lowercase(Locale.US)
+      if (accept != null) {
+        when {
+          accept.contains("video/") -> return accept.substringBefore(',').substringBefore(';').trim()
+          accept.contains("audio/") -> return accept.substringBefore(',').substringBefore(';').trim()
+          accept.contains("application/pdf") -> return "application/pdf"
+          accept.contains("application/zip") -> return "application/zip"
+          accept.contains("application/vnd.android.package-archive") ->
+            return "application/vnd.android.package-archive"
+        }
+      }
+      val path = url.lowercase(Locale.US).substringBefore('?').substringBefore('#')
+      return when {
+        path.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+        path.endsWith(".mpd") -> "application/dash+xml"
+        path.endsWith(".mp4") || path.endsWith(".m4v") -> "video/mp4"
+        path.endsWith(".webm") -> "video/webm"
+        path.endsWith(".mkv") -> "video/x-matroska"
+        path.endsWith(".mov") -> "video/quicktime"
+        path.endsWith(".mp3") -> "audio/mpeg"
+        path.endsWith(".m4a") -> "audio/mp4"
+        path.endsWith(".aac") -> "audio/aac"
+        path.endsWith(".ogg") -> "audio/ogg"
+        path.endsWith(".flac") -> "audio/flac"
+        path.endsWith(".opus") -> "audio/opus"
+        path.endsWith(".pdf") -> "application/pdf"
+        path.endsWith(".zip") -> "application/zip"
+        path.endsWith(".apk") -> "application/vnd.android.package-archive"
+        path.endsWith(".torrent") -> "application/x-bittorrent"
+        else -> null
+      }
+    }
+
+    private fun inferFilenameHintFromUrl(url: String): String? {
+      val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+      val queryName =
+        parsed.getQueryParameter("filename")
+          ?: parsed.getQueryParameter("file")
+          ?: parsed.getQueryParameter("name")
+      if (!queryName.isNullOrBlank()) {
+        return queryName.trim().take(140)
+      }
+      val segment = parsed.lastPathSegment?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+      if (segment.contains('.')) {
+        return segment.take(140)
+      }
+      return null
+    }
+
+    private fun parseContentDispositionFilename(contentDisposition: String?): String? {
+      val raw = contentDisposition?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+      val utf8Match =
+        Regex("""filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+          .find(raw)
+      if (utf8Match != null) {
+        val decoded =
+          runCatching { java.net.URLDecoder.decode(utf8Match.groupValues[1].trim().trim('"'), "UTF-8") }
+            .getOrNull()
+        if (!decoded.isNullOrBlank()) return decoded.take(140)
+      }
+      val plainMatch =
+        Regex("""filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+          .find(raw)
+      val value = plainMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        ?: plainMatch?.groupValues?.getOrNull(2)?.trim()?.trim('"')?.takeIf { it.isNotBlank() }
+      return value?.take(140)
     }
 
     private fun isLikelyDirectFileLink(url: String): Boolean {

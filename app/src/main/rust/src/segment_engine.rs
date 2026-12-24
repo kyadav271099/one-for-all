@@ -100,8 +100,16 @@ const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
 const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 6;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
 const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 16;
-/// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on bursts of 429/503.
-const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1500);
+/// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on bursts of 429/503/timeouts.
+const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1200);
+/// Per-worker launch pacing on Tor `.onion` for secondary sockets (`1..N`) only (0ms on Connection #0).
+const TOR_ONION_SECONDARY_PACE_MS: u64 = 40;
+/// Fast per-request response-header timeout for workers so a tarpitted socket never stalls 45s.
+const WORKER_HEADER_TIMEOUT_CLEARNET: Duration = Duration::from_secs(8);
+const WORKER_HEADER_TIMEOUT_TOR: Duration = Duration::from_secs(14);
+/// Per-chunk read-idle timeout while streaming (`12s` clearnet, `20s` Tor `.onion`, `45s` GVS).
+const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(12);
+const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(20);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
 const YT_HLS_MAX_CONNECTIONS: u8 = 4;
 
@@ -555,6 +563,10 @@ struct TaskState {
     /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
     target_concurrency: AtomicUsize,
     throttle_stepdown_at: Mutex<Option<Instant>>,
+    /// Set to true on the first non-empty payload chunk received during the active run.
+    first_bytes_received: AtomicBool,
+    /// Monotonic start instant for diagnostic elapsed-ms logs (`first_bytes_received`, completion).
+    launch_instant: RwLock<Instant>,
     /// Merged inclusive `[start, end]` intervals of bytes actually written via `pwrite64`.
     written_intervals: Mutex<Vec<(u64, u64)>>,
 }
@@ -649,6 +661,8 @@ impl TaskState {
             onion_healthy_bytes: AtomicU64::new(0),
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
+            first_bytes_received: AtomicBool::new(false),
+            launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
         })
     }
@@ -3468,6 +3482,8 @@ impl SegmentEngine {
             .target_concurrency
             .store(usize::from(target_connections), Ordering::Release);
         *state.throttle_stepdown_at.lock() = None;
+        state.first_bytes_received.store(false, Ordering::Release);
+        *state.launch_instant.write() = Instant::now();
         if is_onion_task {
             state
                 .onion_allowed_conns
@@ -3504,7 +3520,17 @@ impl SegmentEngine {
             built
         };
 
-        // Spawn 500ms lock-free atomic telemetry loop with 1.5s batched SQLite checkpointing
+        // Emit immediate UI snapshot right after live stream ready + preallocation + slots
+        // (resolved filename, total_bytes, active_connections=1) so UI never stays silent.
+        if let Some(slot0) = slots.first() {
+            if initial_response_for_seg0.is_some() {
+                slot0.set_status(SegmentStatus::Active);
+            }
+        }
+        self.record_telemetry_tick(&state, 0, false);
+        crate::bump_state_version();
+
+        // Spawn 250ms lock-free atomic telemetry loop with 1.5s batched SQLite checkpointing
         let (checkpoint_stop_tx, mut checkpoint_stop_rx) = watch::channel(false);
         let cp_engine = Arc::clone(&self);
         let cp_state = Arc::clone(&state);
@@ -3928,10 +3954,13 @@ impl SegmentEngine {
         }
         let _ = self.storage.update_existing_task(&task)?;
         crate::bump_state_version();
+        let elapsed_ms = state.launch_instant.read().elapsed().as_millis();
         info!(
-            "Download task {} completed ({} bytes, tier={}, zero_reread={}, post_status={:?})",
+            "Download task {} completed ({} bytes in {}ms, conns={}, tier={}, zero_reread={}, post_status={:?})",
             task.id,
             task.downloaded_bytes,
+            elapsed_ms,
+            task.max_connections,
             task.integrity.active_protocol_name,
             zero_reread_ok || report_zero_reread,
             report_status
@@ -5841,8 +5870,41 @@ impl SegmentEngine {
         // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
-        // All requested workers (0..N, e.g. 16/16) launch simultaneously at t = 0ms with 0ms stagger.
-        // Excess workers retire cleanly only if `target_concurrency` was halved by server throttling.
+        // Connection #0 starts immediately at t = 0ms with ZERO pacing/barrier.
+        // On Tor `.onion`, pace ONLY secondary workers (1..15) by 40ms each (~600ms total)
+        // so Orbot's local SOCKS5 listener doesn't drop simultaneous SYN bursts while reaching 16/16.
+        if is_onion_task && slot.connection_index > 0 && initial_response.is_none() {
+            let pace_ms = u64::from(slot.connection_index).saturating_mul(TOR_ONION_SECONDARY_PACE_MS);
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    slot.set_status(SegmentStatus::Idle);
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(pace_ms)) => {}
+            }
+            if usize::from(slot.connection_index) >= state.target_concurrency.load(Ordering::Acquire)
+                && supports_range
+            {
+                let cur = slot.cursor_byte.load(Ordering::Acquire);
+                let end = slot.end_byte.load(Ordering::Acquire);
+                if end != u64::MAX && cur <= end {
+                    state.repair_queue.lock().push_back(RepairOrder {
+                        start_byte: cur,
+                        end_byte: end,
+                        reason: format!(
+                            "Retired paced Tor worker {} after concurrency step-down",
+                            slot.connection_index
+                        ),
+                        override_mirror_url: None,
+                    });
+                    slot.cursor_byte.store(end.saturating_add(1), Ordering::Release);
+                }
+                slot.speed_bps.store(0, Ordering::Release);
+                slot.set_status(SegmentStatus::Idle);
+                return Ok(());
+            }
+        }
+
         loop {
             if self.is_task_cancelled_or_terminal(&state, &cancel_rx)
                 || state.onion_restart_single_stream.load(Ordering::Acquire)
@@ -6034,7 +6096,35 @@ impl SegmentEngine {
                         let est_total_snapshot =
                             state.estimated_total_bytes.load(Ordering::Acquire);
 
-                        match client.get(&request_url).headers(headers).send().await {
+                        let header_timeout = if is_onion_req || self.network.is_orbot_enabled() {
+                            WORKER_HEADER_TIMEOUT_TOR
+                        } else {
+                            WORKER_HEADER_TIMEOUT_CLEARNET
+                        };
+
+                        let send_outcome = tokio::time::timeout(
+                            header_timeout,
+                            client.get(&request_url).headers(headers).send(),
+                        )
+                        .await;
+
+                        match send_outcome {
+                            Err(_) => {
+                                let reason = format!("header timeout {}s", header_timeout.as_secs());
+                                if self.maybe_step_down_concurrency(
+                                    &state,
+                                    &slot,
+                                    supports_range,
+                                    &reason,
+                                ) {
+                                    return Ok(());
+                                }
+                                Err(EngineError::InvalidState(format!(
+                                    "Worker #{} {reason}",
+                                    slot.connection_index
+                                )))
+                            }
+                            Ok(send_result) => match send_result {
                             Ok(resp) => {
                                 let code = resp.status();
                                 let resp_ct = resp
@@ -6213,9 +6303,20 @@ impl SegmentEngine {
                                         | StatusCode::NOT_FOUND
                                         | StatusCode::GONE
                                 ) {
+                                    let status_u16 = code.as_u16();
+                                    if slot.connection_index > 0
+                                        && matches!(status_u16, 403 | 410)
+                                        && self.maybe_step_down_concurrency(
+                                            &state,
+                                            &slot,
+                                            supports_range,
+                                            &format!("HTTP {status_u16}"),
+                                        )
+                                    {
+                                        return Ok(());
+                                    }
                                     return Err(EngineError::InvalidState(format!(
-                                        "Server rejected download (HTTP {})",
-                                        code.as_u16()
+                                        "Server rejected download (HTTP {status_u16})"
                                     )));
                                 } else if code.is_server_error()
                                     || code == StatusCode::TOO_MANY_REQUESTS
@@ -6279,6 +6380,7 @@ impl SegmentEngine {
                                 }
                                 Err(EngineError::Http(err))
                             }
+                        },
                         }
                     };
 
@@ -6359,11 +6461,25 @@ impl SegmentEngine {
                                 } else {
                                     attempt += 1;
                                 }
+                                let err_text = format_engine_error(&err);
+                                if !is_gvs
+                                    && slot.connection_index > 0
+                                    && (err_text.contains("Stalled read timeout")
+                                        || is_rapid_reset_or_refusal(&err_text.to_ascii_lowercase()))
+                                    && self.maybe_step_down_concurrency(
+                                        &state,
+                                        &slot,
+                                        supports_range,
+                                        &err_text,
+                                    )
+                                {
+                                    return Ok(());
+                                }
                                 slot.retry_count.fetch_add(1, Ordering::AcqRel);
                                 slot.risk_profile.record_retry();
                                 slot.risk_profile.record_socket_reset();
                                 slot.crc32c_valid.store(false, Ordering::Release);
-                                *slot.last_error.write() = Some(format_engine_error(&err));
+                                *slot.last_error.write() = Some(err_text);
                                 slot.set_status(SegmentStatus::Retrying);
 
                                 // Rotate healthy mirror on repeated transient failure in Tier 3
@@ -6520,11 +6636,11 @@ impl SegmentEngine {
         );
 
         let stall_timeout = if is_onion_url(active_url) || self.network.is_orbot_enabled() {
-            Duration::from_secs(60)
+            WORKER_READ_IDLE_TIMEOUT_TOR
         } else if is_googlevideo_url(active_url) {
             Duration::from_secs(45)
         } else {
-            Duration::from_secs(20)
+            WORKER_READ_IDLE_TIMEOUT_CLEARNET
         };
 
         loop {
@@ -6606,9 +6722,26 @@ impl SegmentEngine {
             };
 
             if !write_slice.is_empty() {
+                let is_first = !state.first_bytes_received.swap(true, Ordering::AcqRel);
                 if let Err(err) = writer.push(write_slice) {
                     writer.commit_span();
                     return Err(err);
+                }
+                if is_first {
+                    if let Err(err) = writer.flush() {
+                        writer.commit_span();
+                        return Err(err);
+                    }
+                    let elapsed_ms = state.launch_instant.read().elapsed().as_millis();
+                    let task_id = state.task.read().id.clone();
+                    info!(
+                        "Task {task_id} first_bytes_received on worker {} ({} bytes in {}ms, onion={})",
+                        slot.connection_index,
+                        write_slice.len(),
+                        elapsed_ms,
+                        is_onion_url(active_url)
+                    );
+                    crate::bump_state_version();
                 }
             }
 
@@ -6639,7 +6772,7 @@ impl SegmentEngine {
         if cur_target <= 1 {
             return false;
         }
-        let has_healthy_sibling = {
+        let has_healthy_sibling = state.first_bytes_received.load(Ordering::Acquire) || {
             let slots = state.slots.read();
             slots.iter().any(|s| {
                 s.connection_index != slot.connection_index
@@ -6656,26 +6789,11 @@ impl SegmentEngine {
 
         let next_target = {
             let mut last_at = state.throttle_stepdown_at.lock();
-            if let Some(prev) = *last_at {
-                if prev.elapsed() < THROTTLE_STEPDOWN_COOLDOWN {
-                    cur_target
-                } else {
-                    let halved = (cur_target / 2).max(1);
-                    if halved < cur_target {
-                        *last_at = Some(Instant::now());
-                        state.target_concurrency.store(halved, Ordering::Release);
-                        state
-                            .onion_allowed_conns
-                            .store(halved.min(u8::MAX as usize) as u8, Ordering::Release);
-                        warn!(
-                            "Server throttled parallel connections ({reason}); gracefully stepping down concurrency {cur_target} -> {halved}"
-                        );
-                        halved
-                    } else {
-                        cur_target
-                    }
-                }
-            } else {
+            let can_step = match *last_at {
+                Some(prev) => prev.elapsed() >= THROTTLE_STEPDOWN_COOLDOWN,
+                None => true,
+            };
+            if can_step {
                 let halved = (cur_target / 2).max(1);
                 if halved < cur_target {
                     *last_at = Some(Instant::now());
@@ -6684,12 +6802,15 @@ impl SegmentEngine {
                         .onion_allowed_conns
                         .store(halved.min(u8::MAX as usize) as u8, Ordering::Release);
                     warn!(
-                        "Server throttled parallel connections ({reason}); gracefully stepping down concurrency {cur_target} -> {halved}"
+                        "Worker #{} stalled/rejected ({reason}); requeued chunk and stepped down concurrency {cur_target} -> {halved}",
+                        slot.connection_index
                     );
                     halved
                 } else {
                     cur_target
                 }
+            } else {
+                cur_target
             }
         };
 
@@ -6716,6 +6837,10 @@ impl SegmentEngine {
                 slot.cursor_byte
                     .store(end.saturating_add(1), Ordering::Release);
             }
+            warn!(
+                "Worker #{} retired after concurrency step-down {cur_target} -> {next_target} ({reason}); chunk requeued",
+                slot.connection_index
+            );
             slot.speed_bps.store(0, Ordering::Release);
             slot.set_status(SegmentStatus::Idle);
             return true;

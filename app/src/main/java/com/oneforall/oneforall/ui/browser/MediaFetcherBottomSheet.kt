@@ -79,6 +79,8 @@ data class MediaFetcherSheetState(
   val isYouTubePage: Boolean = false,
   val errorMessage: String? = null,
   val directFileProbe: UrlProbeResultDto? = null,
+  val fallbackDirectUrl: String = "",
+  val prioritizeDirectProbe: Boolean = false,
 )
 
 @Immutable
@@ -92,6 +94,7 @@ data class MediaFetcherSheetActions(
   ) -> Unit,
   val onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
   val onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
+  val onDownloadDirectly: ((String) -> Unit)? = null,
 )
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
@@ -334,7 +337,9 @@ private fun MediaFetcherSheetContent(
     }
 
     val validDirectProbe =
-      directProbe?.takeIf { it.ok && allFormats.isEmpty() && !it.isMediaPage }
+      directProbe?.takeIf {
+        it.ok && !it.isMediaPage && (state.prioritizeDirectProbe || allFormats.isEmpty())
+      }
     val onDownloadDirect = actions.onDownloadDirectFile
     when {
       !state.isLoading && allFormats.isEmpty() && validDirectProbe == null -> {
@@ -342,7 +347,19 @@ private fun MediaFetcherSheetContent(
           state.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
             ?: mediaResult?.error?.trim()?.takeIf { it.isNotEmpty() }
             ?: stringResource(R.string.media_fetcher_empty)
-        MediaSheetEmptyError(displayError = displayError, onRefresh = actions.onRefresh)
+        MediaSheetEmptyError(
+          displayError = displayError,
+          onRefresh = actions.onRefresh,
+          onDownloadDirectly =
+            if (state.fallbackDirectUrl.isNotBlank() && actions.onDownloadDirectly != null) {
+              {
+                actions.onDismiss()
+                actions.onDownloadDirectly(state.fallbackDirectUrl)
+              }
+            } else {
+              null
+            },
+        )
       }
 
       validDirectProbe != null && onDownloadDirect != null -> {
@@ -464,10 +481,11 @@ private fun MediaSheetLoadingBanner(isYouTubePage: Boolean) {
 private fun MediaSheetEmptyError(
   displayError: String,
   onRefresh: () -> Unit,
+  onDownloadDirectly: (() -> Unit)? = null,
 ) {
   Column(
     modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 24.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     Surface(
       shape = MaterialTheme.shapes.small,
@@ -480,6 +498,23 @@ private fun MediaSheetEmptyError(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
       )
+    }
+    if (onDownloadDirectly != null) {
+      Button(
+        onClick = onDownloadDirectly,
+        modifier =
+          Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("media_fetcher_download_directly_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Download,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(stringResource(R.string.action_download_directly))
+      }
     }
     Button(
       onClick = onRefresh,
