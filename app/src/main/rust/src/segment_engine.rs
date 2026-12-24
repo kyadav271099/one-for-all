@@ -77,7 +77,9 @@ const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 ///   to embedded `yt-dlp` (`run_ytdlp_track_download_from_native`) writing to exact staging path.
 /// - Non-YouTube HTTP/HTTPS downloads keep full 1..=32 multi-socket HTTP/1.1 speed untouched!
 const GVS_PROBE_RANGE_END: u64 = 65_535;
-const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB for audio/*
+const YT_AUDIO_CHUNK_BYTES: u64 = 2_097_152; // 2 MiB default for large audio/* (>= 16 MiB)
+const YT_AUDIO_CHUNK_MEDIUM_BYTES: u64 = 1_048_576; // 1 MiB for medium audio/* (4..16 MiB)
+const YT_AUDIO_CHUNK_SMALL_BYTES: u64 = 524_288; // 512 KiB for small audio/* (1..4 MiB)
 const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
 const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 524_288; // 512 KiB dynamic GVS range floor
 const YT_VIDEO_CHUNK_MAX_BYTES: u64 = 4_194_304; // 4 MiB dynamic GVS range ceiling
@@ -85,8 +87,10 @@ const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
 const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const YT_VIDEO_WORKER_STAGGER_MS: u64 = 10; // 10ms stagger (Worker 0 @ 0ms, all 16 active in 150ms)
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
-const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 2;
-const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold for parallel audio
+const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 6;
+const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB threshold for parallel audio
+const YT_AUDIO_MEDIUM_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold -> 4 conns
+const YT_AUDIO_LARGE_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB threshold -> 6 conns
 const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// Tor `.onion` hidden services start conservatively (`4` sockets) and ramp smoothly up to `12`
 /// independent HTTP/1.1 sockets over Orbot `socks5h://` when circuits are healthy, stepping down
@@ -189,22 +193,52 @@ pub fn gvs_connection_cap(url: &str) -> u8 {
     }
 }
 
+/// Computes the optimal independent connection count for a YouTube audio track from its known size:
+/// - `>= 16 MiB` -> `6` connections (`chunk = 2 MiB`)
+/// - `>= 4 MiB`  -> `4` connections (`chunk = 1 MiB`)
+/// - `>= 1 MiB`  -> `2` connections (`chunk = 512 KiB`)
+/// - `< 1 MiB`   -> `1` connection
+pub fn compute_yt_audio_conns_for_size(total_bytes: u64) -> u8 {
+    if total_bytes >= YT_AUDIO_LARGE_MIN_BYTES {
+        6
+    } else if total_bytes >= YT_AUDIO_MEDIUM_MIN_BYTES {
+        4
+    } else if total_bytes >= YT_AUDIO_PARALLEL_MIN_BYTES {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes the matching GVS `&range=` chunk size for a YouTube audio stream by total byte length.
+pub fn compute_yt_audio_chunk_bytes(total_bytes: u64) -> u64 {
+    if total_bytes >= YT_AUDIO_LARGE_MIN_BYTES {
+        YT_AUDIO_CHUNK_BYTES // 2 MiB
+    } else if total_bytes >= YT_AUDIO_MEDIUM_MIN_BYTES {
+        YT_AUDIO_CHUNK_MEDIUM_BYTES // 1 MiB
+    } else if total_bytes >= YT_AUDIO_PARALLEL_MIN_BYTES {
+        YT_AUDIO_CHUNK_SMALL_BYTES // 512 KiB
+    } else {
+        YT_AUDIO_CHUNK_BYTES
+    }
+}
+
 /// Computes the adaptive GVS connection cap for an audio stream using known size.
-/// Hidden adaptive audio children > 4 MiB use `2` connections; smaller or unknown use `1`.
+/// Never deducts from the video parent's independent `16/16` connection budget.
 pub fn gvs_audio_connection_cap(url: &str, total_bytes: u64, _user_conns: u8) -> u8 {
-    if is_youtube_audio_stream_url(url) && total_bytes > YT_AUDIO_PARALLEL_MIN_BYTES {
-        YT_AUDIO_PARALLEL_MAX_CONNS
+    if is_youtube_audio_stream_url(url) {
+        compute_yt_audio_conns_for_size(total_bytes)
     } else {
         YT_AUDIO_MAX_CONNECTIONS
     }
 }
 
-/// Returns `true` when a YouTube GVS video or large audio stream (> 4 MiB) should use parallel
+/// Returns `true` when a YouTube GVS video or audio stream (>= 1 MiB) should use parallel
 /// ranged HTTP/1.1 downloads (with instant zero-loss downgrade to `conns = 1` on HTTP 403/429).
 pub fn is_parallel_youtube_gvs_eligible(url: &str, total_bytes: u64, max_connections: u8) -> bool {
     (is_parallel_youtube_video_gvs_url(url) && total_bytes >= YT_VIDEO_PARALLEL_MIN_BYTES)
         || (is_youtube_audio_stream_url(url)
-            && total_bytes > YT_AUDIO_PARALLEL_MIN_BYTES
+            && total_bytes >= YT_AUDIO_PARALLEL_MIN_BYTES
             && max_connections > 1)
 }
 
@@ -1009,7 +1043,11 @@ impl SegmentEngine {
             .unwrap_or(settings_snap.default_connections)
             .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
         if is_gvs {
-            max_conns = max_conns.min(gvs_connection_cap(&clean_url)).max(1);
+            if is_youtube_audio_stream_url(&clean_url) {
+                max_conns = compute_yt_audio_conns_for_size(preknown_total_bytes);
+            } else {
+                max_conns = max_conns.min(gvs_connection_cap(&clean_url)).max(1);
+            }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
             max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
         } else if is_onion {
@@ -2788,10 +2826,13 @@ impl SegmentEngine {
             } else {
                 resolved.required_headers.clone()
             };
-            let track_bytes = if is_audio {
-                resolved.content_length_bytes.max(resolved.total_bytes)
-            } else {
-                resolved.content_length_bytes
+            let track_bytes = {
+                let clen_from_url = parse_gvs_clen(&final_resolved_url).unwrap_or(0);
+                if is_audio {
+                    clen_from_url.max(resolved.content_length_bytes.max(resolved.total_bytes))
+                } else {
+                    clen_from_url.max(resolved.content_length_bytes)
+                }
             };
 
             let mut updated_fid = if is_audio {
@@ -2830,7 +2871,15 @@ impl SegmentEngine {
                 } else if is_googlevideo_url(&final_resolved_url) {
                     task.protocol = DownloadProtocol::YouTube;
                     task.supports_range = true;
-                    task.max_connections = gvs_connection_cap(&final_resolved_url);
+                    let resolved_is_audio_gvs =
+                        is_audio || is_youtube_audio_stream_url(&final_resolved_url);
+                    task.max_connections = if resolved_is_audio_gvs {
+                        compute_yt_audio_conns_for_size(track_bytes)
+                    } else {
+                        task.max_connections
+                            .max(self.settings.read().default_connections.clamp(1, YT_VIDEO_PARALLEL_CONNS))
+                            .clamp(1, YT_VIDEO_PARALLEL_CONNS)
+                    };
                 }
                 if track_bytes > 0 {
                     task.total_bytes = track_bytes;
@@ -3041,21 +3090,28 @@ impl SegmentEngine {
             }
 
             let is_audio_gvs = is_youtube_audio_stream_url(&active_url);
-            let video_chunk_bytes = compute_yt_video_chunk_bytes(
-                known_clen,
-                initial_task.max_connections.clamp(1, YT_VIDEO_PARALLEL_CONNS),
-            );
+            let audio_chunk_bytes = compute_yt_audio_chunk_bytes(known_clen);
+            let desired_audio_conns = compute_yt_audio_conns_for_size(known_clen);
+            let candidate_conns = if is_audio_gvs {
+                initial_task
+                    .max_connections
+                    .max(desired_audio_conns)
+                    .clamp(1, YT_AUDIO_PARALLEL_MAX_CONNS)
+            } else {
+                initial_task.max_connections.clamp(1, YT_VIDEO_PARALLEL_CONNS)
+            };
+            let video_chunk_bytes = compute_yt_video_chunk_bytes(known_clen, candidate_conns);
             let effective_conns = if is_parallel_youtube_gvs_eligible(
                 &active_url,
                 known_clen,
-                initial_task.max_connections,
+                candidate_conns,
             ) {
                 let cap = if is_audio_gvs {
                     YT_AUDIO_PARALLEL_MAX_CONNS
                 } else {
                     YT_VIDEO_PARALLEL_CONNS
                 };
-                initial_task.max_connections.clamp(1, cap)
+                candidate_conns.clamp(1, cap)
             } else {
                 1u8
             };
@@ -3065,7 +3121,7 @@ impl SegmentEngine {
                 known_clen,
                 is_audio_gvs,
                 effective_conns,
-                if is_audio_gvs { YT_AUDIO_CHUNK_BYTES } else { video_chunk_bytes }
+                if is_audio_gvs { audio_chunk_bytes } else { video_chunk_bytes }
             );
             gvs_needs_immediate_ladder = true;
             gvs_plain_get_already_failed = true;
@@ -4591,7 +4647,7 @@ impl SegmentEngine {
         };
         let configured_conns = state.task.read().max_connections.clamp(1, max_cap) as usize;
         let chunk_size = if is_audio_stream {
-            YT_AUDIO_CHUNK_BYTES
+            compute_yt_audio_chunk_bytes(total_bytes)
         } else {
             compute_yt_video_chunk_bytes(total_bytes, configured_conns as u8)
         };

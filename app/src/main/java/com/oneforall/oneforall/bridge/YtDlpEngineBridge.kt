@@ -56,6 +56,8 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
+  private const val FAST_SKIP_EXTRACTOR_ARGS =
+    "youtube:player_skip=webpage,configs,initial_data;skip=translated_subs"
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -481,11 +483,13 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=android_vr,ios,mweb;skip=hls,dash,translated_subs,configs`
-   *   + `--no-check-formats` + persistent `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS `libqjs.so`.
+   * - `strategy == 0` (Fast Path): `player_skip=webpage,configs,initial_data;skip=translated_subs`
+   *   with `player_client=mweb,web;po_token=mweb.gvs+<pot>,web.gvs+<pot>` when a live WebView PO token
+   *   is available, plus `--no-check-formats`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and
+   *   QuickJS `libqjs.so`.
    * - `strategy == 1` (Default `yt-dlp` Client Chain + Cached QuickJS):
-   *   `youtube:skip=translated_subs` (NO `player_client` override) + persistent `--cache-dir` +
-   *   QuickJS + `--cookies` ONLY when real authenticated YouTube session cookies exist.
+   *   `youtube:skip=translated_subs` (NO `player_client` override, NO `player_skip`) + persistent
+   *   `--cache-dir` + QuickJS + `--cookies` ONLY when real authenticated YouTube session cookies exist.
    * - `strategy == 2` (Clean-Cache + Full WebView Cookies Recovery):
    *   Clears `ytdlp_cache`, passes `--no-cache-dir` + `youtube:skip=translated_subs` (NO
    *   `player_client` override) + QuickJS + WebView cookies if ANY `youtube.com` cookies exist.
@@ -592,7 +596,19 @@ object YtDlpEngineBridge {
           else -> exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         }
       val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(cleanUrl)
-      val extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null
+      val extractorArgs =
+        if (!isYouTubeTarget) {
+          null
+        } else if (strategy == 0) {
+          val livePot = BrowserTabManager.latestYoutubePoToken.trim()
+          if (livePot.isNotBlank()) {
+            "youtube:player_client=mweb,web;po_token=mweb.gvs+$livePot,web.gvs+$livePot;player_skip=webpage,configs,initial_data;skip=translated_subs"
+          } else {
+            FAST_SKIP_EXTRACTOR_ARGS
+          }
+        } else {
+          DEFAULT_CLIENTS_EXTRACTOR_ARGS
+        }
       if (mySeq != activeFetchSeq.get()) {
         return "__YTDLP_CANCELLED__"
       }

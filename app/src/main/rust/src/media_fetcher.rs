@@ -233,6 +233,26 @@ impl Drop for InflightYtGuard<'_> {
     }
 }
 
+/// RAII guard tracking the active embedded `yt-dlp` subprocess ID for a video so fast
+/// PO-token InnerTube resolution can cancel a slow background `yt-dlp` invocation cleanly.
+struct InflightYtDlpProcGuard<'a> {
+    map: &'a DashMap<String, String>,
+    key: String,
+    proc_id: String,
+}
+
+impl Drop for InflightYtDlpProcGuard<'_> {
+    fn drop(&mut self) {
+        let should_remove = self
+            .map
+            .get(&self.key)
+            .is_some_and(|v| v.as_str() == self.proc_id.as_str());
+        if should_remove {
+            self.map.remove(&self.key);
+        }
+    }
+}
+
 pub fn is_ytdlp_cancelled_error(msg: &str) -> bool {
     let lower = msg.trim().to_ascii_lowercase();
     lower == "__ytdlp_cancelled__"
@@ -364,6 +384,9 @@ pub struct MediaFetcher {
     /// Short cooldown map for videos whose InnerTube stream returned HTTP 403/410 so recovery
     /// routes directly to pinned `yt-dlp` (Strategy 0) without repeating the failing InnerTube URL.
     innertube_blocked_vids: DashMap<String, Instant>,
+    /// Active embedded `yt-dlp` subprocess IDs keyed by `yt:<video_id>` for clean cancellation
+    /// when a newly captured WebView `poToken` allows fast InnerTube to win the race.
+    inflight_ytdlp_procs: DashMap<String, String>,
     /// Per-video wake-up signals so download pinning, user sheet taps, or video supersession
     /// wake a 500ms debounced speculative fetch immediately with 0ms remaining delay.
     yt_wakeup_notifies: DashMap<String, Arc<Notify>>,
@@ -393,6 +416,7 @@ impl MediaFetcher {
             innertube_cache: DashMap::new(),
             inflight_innertube: DashMap::new(),
             innertube_blocked_vids: DashMap::new(),
+            inflight_ytdlp_procs: DashMap::new(),
             yt_wakeup_notifies: DashMap::new(),
             yt_urgent_keys: DashMap::new(),
             stream_context_cache: DashMap::new(),
@@ -651,6 +675,165 @@ impl MediaFetcher {
             }
         }
         false
+    }
+
+    /// Cancels any active embedded `yt-dlp` metadata subprocess for `video_id` and wakes waiters.
+    pub fn cancel_inflight_ytdlp_for_video(&self, video_id: &str) {
+        let clean_vid = video_id.trim();
+        if !is_valid_youtube_id(clean_vid) {
+            return;
+        }
+        let key = format!("yt:{clean_vid}");
+        let canonical = format!("https://www.youtube.com/watch?v={clean_vid}");
+        if let Some((_, proc_id)) = self.inflight_ytdlp_procs.remove(&key) {
+            info!(
+                "Cancelling slow in-flight yt-dlp subprocess '{}' for '{}' (PO-token InnerTube won)",
+                proc_id, clean_vid
+            );
+            let _ = crate::cancel_ytdlp_download_from_native(&proc_id);
+        }
+        self.notify_video_wakeup(Some(clean_vid), &canonical, false);
+    }
+
+    /// Ingests a live `googlevideo.com/videoplayback` URL directly from Chromium playback.
+    /// When a new non-empty `poToken` arrives for a video whose InnerTube previously failed
+    /// without a PO token, immediately clears cooldown and re-runs fast InnerTube + 1 MiB
+    /// preflight; on success, cancels any slow in-flight `yt-dlp` subprocess for that video.
+    /// Returns `1` if a new `poToken` was captured, or `0` otherwise.
+    pub fn on_live_youtube_stream_ingested(
+        self: &Arc<Self>,
+        video_id: &str,
+        stream_url: &str,
+        user_agent: &str,
+        rt_handle: Option<&tokio::runtime::Handle>,
+    ) -> i32 {
+        let outcome = youtube_innertube::ingest_live_youtube_stream(video_id, stream_url, user_agent);
+        if !outcome.captured_new_pot {
+            return 0;
+        }
+        let clean_vid = video_id.trim();
+        if !is_valid_youtube_id(clean_vid) {
+            return 1;
+        }
+        let vk = format!("yt:{clean_vid}");
+        let was_blocked = self.innertube_blocked_vids.remove(&vk).is_some();
+        let has_cached_it = self.lookup_cached_innertube(clean_vid).is_some();
+        let ytdlp_inflight = self.inflight_ytdlp_procs.contains_key(&vk)
+            || self.inflight_yt_fetches.contains_key(&vk);
+        let should_retrigger = !has_cached_it && (was_blocked || ytdlp_inflight);
+        if should_retrigger {
+            if let Some(handle) = rt_handle {
+                let fetcher = Arc::clone(self);
+                let vid_owned = clean_vid.to_string();
+                let canonical = format!("https://www.youtube.com/watch?v={vid_owned}");
+                info!(
+                    "New WebView poToken arrived for '{}' (was_blocked={}, ytdlp_inflight={}); re-running fast InnerTube + 1 MiB preflight",
+                    vid_owned, was_blocked, ytdlp_inflight
+                );
+                handle.spawn(async move {
+                    if fetcher
+                        .resolve_via_innertube_coalesced(&vid_owned, &canonical)
+                        .await
+                        .is_ok()
+                    {
+                        info!(
+                            "Fast PO-token InnerTube succeeded for '{}'; cancelling in-flight yt-dlp subprocess",
+                            vid_owned
+                        );
+                        fetcher.cancel_inflight_ytdlp_for_video(&vid_owned);
+                    }
+                });
+            }
+        }
+        1
+    }
+
+    fn build_live_stream_format(
+        entry: &youtube_innertube::LiveYoutubeStreamEntry,
+        canonical_url: &str,
+        is_audio: bool,
+        session: &youtube_innertube::YoutubeSessionTokens,
+    ) -> MediaStreamFormat {
+        let mime_lower = entry.mime_type.to_ascii_lowercase();
+        let is_webm = mime_lower.contains("webm")
+            || matches!(entry.itag, 242..=248 | 249..=251 | 271 | 278 | 302 | 303 | 308 | 313 | 315 | 330..=337);
+        let ext_no_dot = if is_audio {
+            if is_webm { "webm" } else { "m4a" }
+        } else if is_webm {
+            "webm"
+        } else {
+            "mp4"
+        };
+        let ext_with_dot = format!(".{ext_no_dot}");
+        let mime = if !entry.mime_type.trim().is_empty() {
+            entry.mime_type.clone()
+        } else if is_audio {
+            if is_webm {
+                "audio/webm".to_string()
+            } else {
+                "audio/mp4".to_string()
+            }
+        } else if is_webm {
+            "video/webm".to_string()
+        } else {
+            "video/mp4".to_string()
+        };
+
+        let mut headers = HashMap::with_capacity(4);
+        headers.insert("User-Agent".to_string(), entry.user_agent.clone());
+        headers.insert("Accept".to_string(), "*/*".to_string());
+        headers.insert("Accept-Encoding".to_string(), "identity".to_string());
+        if let Some(ref cookie) = session.cookies {
+            headers.insert("Cookie".to_string(), cookie.clone());
+        }
+        let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "{}".to_string());
+        let fid = entry.itag.to_string();
+        let bytes = entry.content_length_bytes.max(extract_gvs_clen(&entry.clean_url).unwrap_or(0));
+        let size_mb = if bytes > 0 {
+            (bytes as f64) / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+
+        MediaStreamFormat {
+            itag: Some(entry.itag),
+            video_format_id: (!is_audio).then(|| fid.clone()),
+            audio_format_id: is_audio.then(|| fid.clone()),
+            url: entry.clean_url.clone(),
+            video_url: (!is_audio).then(|| entry.clean_url.clone()),
+            audio_url: is_audio.then(|| entry.clean_url.clone()),
+            paired_audio_url: None,
+            paired_audio_mime: None,
+            paired_audio_bytes: 0,
+            mime_type: mime,
+            container: ext_no_dot.to_string(),
+            container_ext: ext_no_dot.to_string(),
+            extension: ext_with_dot,
+            quality_label: if is_audio {
+                format!("Live Audio ({})", entry.itag)
+            } else {
+                format!("Live Video ({})", entry.itag)
+            },
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_bps: 0,
+            content_length_bytes: bytes,
+            total_bytes: bytes,
+            size_mb,
+            is_progressive: false,
+            has_video: !is_audio,
+            has_audio: is_audio,
+            needs_ffmpeg_mux: false,
+            is_hls: false,
+            protocol: "https".to_string(),
+            codec: None,
+            required_headers: headers,
+            http_headers_json: headers_json,
+            webpage_url: Some(canonical_url.to_string()),
+            is_capped_fallback: false,
+            needs_ytdlp_url_resolve: false,
+        }
     }
 
     /// Spawns a lightweight pure-Rust InnerTube background pre-warm (zero Python) when a new
@@ -1287,6 +1470,35 @@ impl MediaFetcher {
             Some(fmt)
         };
 
+        // --- Tier 0 (0ms): Live WebView Verified GVS Stream Cache (already signed + pot!) ---
+        if let Some(ref vid) = resolved_vid {
+            let target_itag = target_format_id
+                .as_deref()
+                .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+            if let Some(live) =
+                youtube_innertube::lookup_live_youtube_stream(vid, target_itag, is_audio)
+            {
+                let live_clean = strip_gvs_transient_params(&live.clean_url);
+                let is_failed_hint =
+                    hint_is_gvs && clean_hint_gvs.as_deref() == Some(live_clean.as_str());
+                if is_failed_hint {
+                    warn!(
+                        "Live WebView GVS URL hit HTTP 403/410 for vid={} itag={}; evicting stale live entry",
+                        vid, live.itag
+                    );
+                    youtube_innertube::clear_expired_live_stream(vid, Some(live.itag), &live_clean);
+                } else {
+                    let session = youtube_innertube::get_youtube_session(vid);
+                    let fmt = Self::build_live_stream_format(&live, &canonical_url, is_audio, &session);
+                    info!(
+                        "Tier 0 Live WebView GVS cache hit for vid={} itag={} (audio={}, clen={})",
+                        vid, live.itag, is_audio, fmt.content_length_bytes
+                    );
+                    return Ok(fmt);
+                }
+            }
+        }
+
         // --- Tier 0 (0ms): fresh InnerTube cache or yt-dlp cache ---
         if !hint_came_from_innertube {
             if let Some(ref vid) = resolved_vid {
@@ -1399,8 +1611,36 @@ impl MediaFetcher {
 
             if let Some(ref err_msg) = fetched.error {
                 if youtube_total_format_count(&fetched) == 0 {
-                    if attempt == 0 && is_ytdlp_cancelled_error(err_msg) {
-                        continue;
+                    if is_ytdlp_cancelled_error(err_msg) {
+                        // If PO-token InnerTube won the race and cancelled slow yt-dlp, return it immediately!
+                        if let Some(ref vid) = resolved_vid {
+                            if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                                if let Some(fmt) = pick_usable_direct(&cached_it) {
+                                    info!(
+                                        "Returning fresh PO-token InnerTube format after cancelling yt-dlp for vid={} fid={:?} (audio={})",
+                                        vid, target_format_id, is_audio
+                                    );
+                                    return Ok(fmt);
+                                }
+                            }
+                            let target_itag = target_format_id
+                                .as_deref()
+                                .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+                            if let Some(live) =
+                                youtube_innertube::lookup_live_youtube_stream(vid, target_itag, is_audio)
+                            {
+                                let session = youtube_innertube::get_youtube_session(vid);
+                                return Ok(Self::build_live_stream_format(
+                                    &live,
+                                    &canonical_url,
+                                    is_audio,
+                                    &session,
+                                ));
+                            }
+                        }
+                        if attempt == 0 {
+                            continue;
+                        }
                     }
                     return Err(err_msg.clone());
                 }
@@ -1706,24 +1946,36 @@ impl MediaFetcher {
                 )
         };
 
-        async fn invoke_ytdlp_strategy(
-            canonical_url: &str,
-            vid_log: &str,
-            strategy: i32,
-            pinned: bool,
-        ) -> Result<String, String> {
+        let invoke_ytdlp_strategy = |canonical_url: &str,
+                                     vid_log: &str,
+                                     strategy: i32,
+                                     pinned: bool| {
             let url_for_jni = canonical_url.to_string();
             let prefix = if pinned { "yt_dl" } else { "yt_fetch" };
             let proc_id = format!("{prefix}_{vid_log}_s{strategy}");
-            match tokio::task::spawn_blocking(move || {
-                crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+            let proc_map = &self.inflight_ytdlp_procs;
+            let track_key = format!("yt:{vid_log}");
+            async move {
+                let _proc_guard = if is_valid_youtube_id(vid_log) {
+                    proc_map.insert(track_key.clone(), proc_id.clone());
+                    Some(InflightYtDlpProcGuard {
+                        map: proc_map,
+                        key: track_key,
+                        proc_id: proc_id.clone(),
+                    })
+                } else {
+                    None
+                };
+                match tokio::task::spawn_blocking(move || {
+                    crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+                }
             }
-        }
+        };
 
         // Mandatory 500ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
         // gives `youtube-instant` time to populate direct unciphered formats first and aborts
@@ -1842,6 +2094,13 @@ impl MediaFetcher {
                 }
             },
             Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                if let Some(ref vid) = video_id {
+                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                        info!("Strategy 0 yt-dlp cancelled cleanly after PO-token InnerTube won for '{vid_log}'");
+                        guard.finish(Ok(cached_it.clone()));
+                        return cached_it;
+                    }
+                }
                 info!("Strategy 0 yt-dlp cancelled cleanly for '{vid_log}' (skipping escalation & cache eviction)");
                 let cancelled = "__YTDLP_CANCELLED__".to_string();
                 guard.finish(Err(cancelled.clone()));
@@ -1899,6 +2158,13 @@ impl MediaFetcher {
                 }
             },
             Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                if let Some(ref vid) = video_id {
+                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                        info!("Strategy 1 yt-dlp cancelled cleanly after PO-token InnerTube won for '{vid_log}'");
+                        guard.finish(Ok(cached_it.clone()));
+                        return cached_it;
+                    }
+                }
                 info!("Strategy 1 yt-dlp cancelled cleanly for '{vid_log}' (skipping strategy 2 cache wipe)");
                 let cancelled = "__YTDLP_CANCELLED__".to_string();
                 guard.finish(Err(cancelled.clone()));
@@ -1943,6 +2209,13 @@ impl MediaFetcher {
                     }
                 }
                 Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                    if let Some(ref vid) = video_id {
+                        if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                            info!("Strategy 2 yt-dlp cancelled cleanly after PO-token InnerTube won for '{vid_log}'");
+                            guard.finish(Ok(cached_it.clone()));
+                            return cached_it;
+                        }
+                    }
                     info!("Strategy 2 yt-dlp cancelled cleanly for '{vid_log}'");
                     let cancelled = "__YTDLP_CANCELLED__".to_string();
                     guard.finish(Err(cancelled.clone()));
@@ -4629,14 +4902,20 @@ pub fn extract_gvs_clen(url: &str) -> Option<u64> {
     None
 }
 
-/// Strips transient GVS query params (`range`, `rn`, `rbuf`) so range requests are clean & deterministic.
+/// Strips ephemeral playback query params (`range`, `rn`, `rbuf`, `ump`, `srfvp`, `alr`, `cpn`)
+/// so explicit `&range=start-end&rn=N&rbuf=0` segmented downloads are clean & deterministic.
 pub fn strip_gvs_transient_params(url: &str) -> String {
     let Ok(mut parsed) = Url::parse(url.trim()) else {
         return url.trim().to_string();
     };
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(k, _)| !matches!(k.as_ref(), "range" | "rn" | "rbuf"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "range" | "rn" | "rbuf" | "ump" | "srfvp" | "alr" | "cpn"
+            )
+        })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     if kept.is_empty() {

@@ -11,10 +11,10 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::media_fetcher::{
-    build_youtube_media_result, is_sabr_or_youtube_hls_url, is_valid_youtube_id,
-    parse_fps_from_note, parse_height_from_text, parse_json_f64, parse_json_u64,
-    resolve_youtube_standard_tier, split_mime_and_codecs, strip_gvs_transient_params,
-    MediaFetchResult, ParsedYouTubeMeta, RawYtDlpFormat,
+    build_youtube_media_result, is_googlevideo_url, is_sabr_or_youtube_hls_url,
+    is_valid_youtube_id, parse_fps_from_note, parse_height_from_text, parse_json_f64,
+    parse_json_u64, resolve_youtube_standard_tier, split_mime_and_codecs,
+    strip_gvs_transient_params, MediaFetchResult, ParsedYouTubeMeta, RawYtDlpFormat,
 };
 use crate::models::{now_epoch_secs, DownloadProtocol};
 
@@ -23,6 +23,9 @@ const INNERTUBE_PLAYER_ENDPOINT: &str =
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const INNERTUBE_EXPIRE_SAFETY_MARGIN_SECS: u64 = 120;
 const INNERTUBE_DEFAULT_TTL_SECS: u64 = 20 * 60;
+const LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS: u64 = 60;
+const DEFAULT_LIVE_STREAM_UA: &str =
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
 
 /// 1 MiB PO-token 403 wall preflight gate: probes 128 bytes starting at byte 1,048,576.
 const PREFLIGHT_RANGE_START: u64 = 1_048_576;
@@ -32,18 +35,40 @@ const MAX_SESSION_VIDEOS: usize = 64;
 
 /// Extractor tag stored on `MediaFetchResult::extractor` for pure-Rust InnerTube direct results.
 pub const INNERTUBE_EXTRACTOR_NAME: &str = "youtube-innertube";
+/// Extractor tag for live signed+PO-token GVS streams captured directly from Chromium playback.
+pub const LIVE_WEBVIEW_EXTRACTOR_NAME: &str = "youtube-webview-live";
 
 // ============================================================================
-// WebView YouTube Session Token Store (visitorData, poToken, cookies, direct URLs)
+// WebView YouTube Session Token & Live Verified GVS Stream Store
 // ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct LiveYoutubeStreamEntry {
+    pub video_id: String,
+    pub itag: u32,
+    pub clean_url: String,
+    pub user_agent: String,
+    pub mime_type: String,
+    pub content_length_bytes: u64,
+    pub expire_epoch_secs: u64,
+    pub captured_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveStreamIngestOutcome {
+    pub itag: Option<u32>,
+    pub captured_new_pot: bool,
+    pub po_token_len: usize,
+    pub cached_stream: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct YoutubeSessionTokens {
     pub visitor_data: Option<String>,
     pub po_token: Option<String>,
     pub cookies: Option<String>,
-    /// Optional `itag -> (url, user_agent)` captured directly from the playing WebView.
-    pub direct_playback_urls: HashMap<u32, (String, String)>,
+    /// Verified live `itag -> LiveYoutubeStreamEntry` captured directly from playing Chromium.
+    pub direct_playback_urls: HashMap<u32, LiveYoutubeStreamEntry>,
     pub updated_at_epoch: u64,
 }
 
@@ -66,6 +91,72 @@ fn normalize_opt_token(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+#[inline]
+fn is_known_audio_itag(itag: u32) -> bool {
+    matches!(
+        itag,
+        139 | 140 | 141 | 171 | 172 | 249 | 250 | 251 | 256 | 258 | 327 | 328
+    )
+}
+
+#[inline]
+fn evict_oldest_session_if_full(store: &mut SessionTokenStore, incoming_vid: &str) {
+    if store.by_video.len() >= MAX_SESSION_VIDEOS && !store.by_video.contains_key(incoming_vid) {
+        if let Some(oldest_key) = store
+            .by_video
+            .iter()
+            .min_by_key(|(_, val)| val.updated_at_epoch)
+            .map(|(k, _)| k.clone())
+        {
+            store.by_video.remove(&oldest_key);
+        }
+    }
+}
+
+/// Percent-encodes a query parameter value according to RFC 3986 unreserved characters.
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + input.len() / 4);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether a URL already carries a non-empty `pot=` query parameter.
+fn url_has_pot_param(url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(url) {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("pot") && !v.trim().is_empty() {
+                return true;
+            }
+        }
+        return false;
+    }
+    url.contains("?pot=") || url.contains("&pot=")
+}
+
+/// Appends `&pot=<url_encoded_pot>` to a GVS stream URL when `pot` is non-empty and absent.
+fn append_pot_param_if_missing(clean_url: &str, po_token: Option<&str>) -> String {
+    let Some(pot) = po_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return clean_url.to_string();
+    };
+    if url_has_pot_param(clean_url) {
+        return clean_url.to_string();
+    }
+    let sep = if clean_url.contains('?') { '&' } else { '?' };
+    format!("{clean_url}{sep}pot={}", percent_encode_query_value(pot))
 }
 
 /// Updates per-`video_id` and global latest WebView YouTube session tokens.
@@ -99,16 +190,7 @@ pub fn update_youtube_session(
 
     let clean_vid = video_id.trim();
     if is_valid_youtube_id(clean_vid) {
-        if store.by_video.len() >= MAX_SESSION_VIDEOS && !store.by_video.contains_key(clean_vid) {
-            if let Some(oldest_key) = store
-                .by_video
-                .iter()
-                .min_by_key(|(_, val)| val.updated_at_epoch)
-                .map(|(k, _)| k.clone())
-            {
-                store.by_video.remove(&oldest_key);
-            }
-        }
+        evict_oldest_session_if_full(&mut store, clean_vid);
         let entry = store.by_video.entry(clean_vid.to_string()).or_default();
         if let Some(v) = v_tok {
             entry.visitor_data = Some(v);
@@ -130,30 +212,266 @@ pub fn update_youtube_session(
     );
 }
 
+/// Captures a live `googlevideo.com/videoplayback` URL directly from Chromium playback:
+/// - Strips ephemeral playback params (`range`, `rn`, `rbuf`, `ump`, `srfvp`, `alr`, `cpn`)
+/// - Extracts `itag`, `pot`, `clen`, `mime`, and `expire`
+/// - Immediately updates `SessionTokenStore` with any non-empty `pot`
+/// - Stores the clean verified GVS stream in the per-`(video_id, itag)` Live Verified Stream Cache
+pub fn ingest_live_youtube_stream(
+    video_id: &str,
+    stream_url: &str,
+    user_agent: &str,
+) -> LiveStreamIngestOutcome {
+    let clean_vid = video_id.trim();
+    let raw_url = stream_url.trim();
+    if !is_valid_youtube_id(clean_vid) || !is_googlevideo_url(raw_url) {
+        return LiveStreamIngestOutcome::default();
+    }
+    if is_sabr_or_youtube_hls_url(raw_url, DownloadProtocol::YouTube) {
+        return LiveStreamIngestOutcome::default();
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return LiveStreamIngestOutcome::default();
+    };
+    if !parsed.path().contains("/videoplayback") {
+        return LiveStreamIngestOutcome::default();
+    }
+
+    let mut itag: Option<u32> = None;
+    let mut pot: Option<String> = None;
+    let mut clen: u64 = 0;
+    let mut mime = String::new();
+    let mut expire_epoch: u64 = 0;
+
+    for (k, v) in parsed.query_pairs() {
+        let key = k.as_ref();
+        if key.eq_ignore_ascii_case("itag") {
+            itag = v.trim().parse::<u32>().ok();
+        } else if key.eq_ignore_ascii_case("pot") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                pot = Some(trimmed.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("clen") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                if n > 0 {
+                    clen = n;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("mime") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                mime = trimmed.to_string();
+            }
+        } else if key.eq_ignore_ascii_case("expire") {
+            if let Ok(ts) = v.trim().parse::<u64>() {
+                if ts > 0 {
+                    expire_epoch = ts;
+                }
+            }
+        }
+    }
+
+    let now = now_epoch_secs();
+    let effective_expire = if expire_epoch > now {
+        expire_epoch
+    } else {
+        now.saturating_add(INNERTUBE_DEFAULT_TTL_SECS)
+    };
+    if effective_expire <= now.saturating_add(LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS) {
+        return LiveStreamIngestOutcome::default();
+    }
+
+    let clean_url = strip_gvs_transient_params(raw_url);
+    if clean_url.is_empty() {
+        return LiveStreamIngestOutcome::default();
+    }
+    let effective_ua = {
+        let ua = user_agent.trim();
+        if ua.is_empty() {
+            DEFAULT_LIVE_STREAM_UA.to_string()
+        } else {
+            ua.to_string()
+        }
+    };
+
+    let mut outcome = LiveStreamIngestOutcome {
+        itag,
+        captured_new_pot: false,
+        po_token_len: pot.as_ref().map_or(0, String::len),
+        cached_stream: false,
+    };
+
+    let mut store = session_store().write();
+    evict_oldest_session_if_full(&mut store, clean_vid);
+    let prev_pot = store
+        .by_video
+        .get(clean_vid)
+        .and_then(|e| e.po_token.clone());
+
+    if let Some(ref p) = pot {
+        outcome.captured_new_pot = prev_pot.as_deref() != Some(p.as_str());
+        store.latest.po_token = Some(p.clone());
+        store.latest.updated_at_epoch = now;
+    }
+
+    let entry = store.by_video.entry(clean_vid.to_string()).or_default();
+    if let Some(p) = pot {
+        entry.po_token = Some(p);
+    }
+    entry.updated_at_epoch = now;
+
+    if let Some(itag_val) = itag {
+        entry.direct_playback_urls.insert(
+            itag_val,
+            LiveYoutubeStreamEntry {
+                video_id: clean_vid.to_string(),
+                itag: itag_val,
+                clean_url,
+                user_agent: effective_ua,
+                mime_type: mime,
+                content_length_bytes: clen,
+                expire_epoch_secs: effective_expire,
+                captured_at_epoch: now,
+            },
+        );
+        outcome.cached_stream = true;
+    }
+    drop(store);
+
+    if outcome.captured_new_pot {
+        info!(
+            "Captured live WebView poToken (vid='{}', pot_len={})",
+            clean_vid, outcome.po_token_len
+        );
+    }
+    if outcome.cached_stream {
+        if let Some(itag_val) = outcome.itag {
+            info!(
+                "Cached live WebView GVS stream (vid='{}', itag={}, clen={}, pot={})",
+                clean_vid,
+                itag_val,
+                clen,
+                outcome.po_token_len > 0
+            );
+        }
+    }
+    outcome
+}
+
 /// Records a direct playback URL + User-Agent captured from the playing WebView for `itag`.
 pub fn record_webview_playback_url(video_id: &str, itag: u32, url: &str, user_agent: &str) {
     let clean_vid = video_id.trim();
-    let clean_url = url.trim();
+    let clean_url = strip_gvs_transient_params(url);
     if !is_valid_youtube_id(clean_vid) || clean_url.is_empty() {
         return;
     }
     let now = now_epoch_secs();
+    let expire_epoch = extract_url_expire_epoch(&clean_url)
+        .unwrap_or_else(|| now.saturating_add(INNERTUBE_DEFAULT_TTL_SECS));
     let mut store = session_store().write();
-    if store.by_video.len() >= MAX_SESSION_VIDEOS && !store.by_video.contains_key(clean_vid) {
-        if let Some(oldest_key) = store
-            .by_video
-            .iter()
-            .min_by_key(|(_, val)| val.updated_at_epoch)
-            .map(|(k, _)| k.clone())
-        {
-            store.by_video.remove(&oldest_key);
+    evict_oldest_session_if_full(&mut store, clean_vid);
+    let entry = store.by_video.entry(clean_vid.to_string()).or_default();
+    let ua = user_agent.trim();
+    entry.direct_playback_urls.insert(
+        itag,
+        LiveYoutubeStreamEntry {
+            video_id: clean_vid.to_string(),
+            itag,
+            clean_url,
+            user_agent: if ua.is_empty() {
+                DEFAULT_LIVE_STREAM_UA.to_string()
+            } else {
+                ua.to_string()
+            },
+            mime_type: String::new(),
+            content_length_bytes: 0,
+            expire_epoch_secs: expire_epoch,
+            captured_at_epoch: now,
+        },
+    );
+    entry.updated_at_epoch = now;
+}
+
+/// Looks up a fresh verified live WebView GVS stream by `(video_id, itag)`.
+/// For audio tracks (`is_audio == true`), falls back to any fresh captured live audio stream
+/// for the same `video_id`. For video tracks, requires an exact `itag` match so requested
+/// resolution is never downgraded silently.
+pub fn lookup_live_youtube_stream(
+    video_id: &str,
+    itag: Option<u32>,
+    is_audio: bool,
+) -> Option<LiveYoutubeStreamEntry> {
+    let clean_vid = video_id.trim();
+    if !is_valid_youtube_id(clean_vid) {
+        return None;
+    }
+    let now = now_epoch_secs();
+    let store = session_store().read();
+    let entry = store.by_video.get(clean_vid)?;
+    let is_fresh = |item: &LiveYoutubeStreamEntry| -> bool {
+        item.expire_epoch_secs > now.saturating_add(LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS)
+    };
+
+    if let Some(target_itag) = itag {
+        if let Some(exact) = entry.direct_playback_urls.get(&target_itag) {
+            if is_fresh(exact) {
+                return Some(exact.clone());
+            }
         }
     }
-    let entry = store.by_video.entry(clean_vid.to_string()).or_default();
-    entry
-        .direct_playback_urls
-        .insert(itag, (strip_gvs_transient_params(clean_url), user_agent.trim().to_string()));
-    entry.updated_at_epoch = now;
+
+    if is_audio {
+        return entry
+            .direct_playback_urls
+            .values()
+            .filter(|item| {
+                is_fresh(item)
+                    && (item.mime_type.to_ascii_lowercase().starts_with("audio/")
+                        || is_known_audio_itag(item.itag))
+            })
+            .max_by_key(|item| item.content_length_bytes)
+            .cloned();
+    }
+
+    None
+}
+
+/// Evicts a live WebView cached GVS stream after HTTP 403/410 so recovery never loops on it.
+pub fn clear_expired_live_stream(video_id: &str, itag: Option<u32>, bad_url: &str) {
+    let clean_vid = video_id.trim();
+    if !is_valid_youtube_id(clean_vid) {
+        return;
+    }
+    let bad_clean = strip_gvs_transient_params(bad_url);
+    let mut store = session_store().write();
+    if let Some(entry) = store.by_video.get_mut(clean_vid) {
+        if let Some(target_itag) = itag {
+            let matches = entry
+                .direct_playback_urls
+                .get(&target_itag)
+                .is_some_and(|e| bad_clean.is_empty() || e.clean_url == bad_clean);
+            if matches {
+                entry.direct_playback_urls.remove(&target_itag);
+            }
+        }
+        if !bad_clean.is_empty() {
+            entry
+                .direct_playback_urls
+                .retain(|_, v| v.clean_url != bad_clean);
+        }
+    }
+}
+
+/// Returns the latest non-empty `po_token` for `video_id`, falling back to global latest.
+pub fn get_latest_po_token(video_id: Option<&str>) -> Option<String> {
+    let store = session_store().read();
+    if let Some(vid) = video_id.map(str::trim).filter(|s| is_valid_youtube_id(s)) {
+        if let Some(p) = store.by_video.get(vid).and_then(|e| e.po_token.clone()) {
+            return Some(p);
+        }
+    }
+    store.latest.po_token.clone()
 }
 
 /// Returns merged session tokens for `video_id`, falling back to global latest tokens per field.
@@ -189,7 +507,7 @@ pub fn get_youtube_session(video_id: &str) -> YoutubeSessionTokens {
 }
 
 // ============================================================================
-// InnerTube Error & Profile Definitions
+// InnerTube Error & Client Profile Definitions
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -273,58 +591,63 @@ struct InnerTubeClientProfile {
     client_name_id: &'static str,
     client_version: &'static str,
     android_sdk_version: Option<u32>,
-    embed_url: Option<&'static str>,
     device_make: &'static str,
     device_model: &'static str,
     os_name: &'static str,
     os_version: &'static str,
     user_agent: &'static str,
     strategy_id: i32,
+    requires_pot: bool,
+    append_pot_to_url: bool,
 }
 
-/// Prioritized InnerTube client order:
-/// 1. `TVHTML5_SIMPLY_EMBEDDED_PLAYER` (least prone to PO-tokenless 403 wall)
-/// 2. `ANDROID_VR` with `X-Goog-Visitor-Id`
-/// 3. `IOS` (strictly verified by the 1 MiB preflight gate before caching)
+/// Prioritized InnerTube client order (dead `TVHTML5_SIMPLY_EMBEDDED_PLAYER` removed):
+/// 1. `MWEB` (when a real WebView `poToken` is captured)
+/// 2. `IOS` (with `serviceIntegrityDimensions.poToken` + `&pot=` appended when available)
+/// 3. `ANDROID` (with `serviceIntegrityDimensions.poToken` + `visitorData` + `cookies`)
+/// Every winning profile MUST pass the 1 MiB PO-token preflight gate before caching.
 const CLIENT_PROFILES: [InnerTubeClientProfile; 3] = [
     InnerTubeClientProfile {
-        client_name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        client_name_id: "85",
-        client_version: "2.0",
+        client_name: "MWEB",
+        client_name_id: "2",
+        client_version: "2.20261215.01.00",
         android_sdk_version: None,
-        embed_url: Some("https://www.youtube.com/"),
-        device_make: "Generic",
-        device_model: "SmartTV",
-        os_name: "SmartTV",
-        os_version: "1.0",
-        user_agent: "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1",
+        device_make: "Apple",
+        device_model: "iPhone",
+        os_name: "iPhone",
+        os_version: "18.3",
+        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
         strategy_id: -10,
-    },
-    InnerTubeClientProfile {
-        client_name: "ANDROID_VR",
-        client_name_id: "28",
-        client_version: "1.62.27",
-        android_sdk_version: Some(32),
-        embed_url: None,
-        device_make: "Oculus",
-        device_model: "Quest 3",
-        os_name: "Android",
-        os_version: "12L",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        strategy_id: -11,
+        requires_pot: true,
+        append_pot_to_url: true,
     },
     InnerTubeClientProfile {
         client_name: "IOS",
         client_name_id: "5",
         client_version: "20.10.4",
         android_sdk_version: None,
-        embed_url: None,
         device_make: "Apple",
         device_model: "iPhone16,2",
         os_name: "iPhone",
         os_version: "18.3.2.22D82",
         user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        strategy_id: -11,
+        requires_pot: false,
+        append_pot_to_url: true,
+    },
+    InnerTubeClientProfile {
+        client_name: "ANDROID",
+        client_name_id: "3",
+        client_version: "20.10.38",
+        android_sdk_version: Some(35),
+        device_make: "Google",
+        device_model: "Pixel 9 Pro",
+        os_name: "Android",
+        os_version: "15",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip",
         strategy_id: -12,
+        requires_pot: false,
+        append_pot_to_url: true,
     },
 ];
 
@@ -384,18 +707,13 @@ fn build_request_body(
         }
     }
 
-    let mut context_obj = json!({
-        "client": client_obj
-    });
-    if let (Some(embed_url), Some(ctx_map)) = (profile.embed_url, context_obj.as_object_mut()) {
-        ctx_map.insert("thirdParty".to_string(), json!({ "embedUrl": embed_url }));
-    }
-
     let mut body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": context_obj
+        "context": {
+            "client": client_obj
+        }
     });
     if let (Some(ref pot), Some(root_map)) = (session.po_token.as_ref(), body.as_object_mut()) {
         root_map.insert(
@@ -421,8 +739,6 @@ async fn verify_1mib_preflight(
     raw_formats: &[RawYtDlpFormat],
     session: &YoutubeSessionTokens,
 ) -> Result<(), InnerTubeError> {
-    // Prefer an adaptive audio stream > 1 MiB (matches exact logcat 403 failure point),
-    // else an adaptive video stream > 1 MiB, else any stream.
     let candidate = raw_formats
         .iter()
         .find(|f| f.has_audio && !f.has_video && f.total_bytes > PREFLIGHT_RANGE_END)
@@ -466,21 +782,23 @@ async fn verify_1mib_preflight(
             drop(resp);
             if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
                 info!(
-                    "Rust InnerTube ({}) passed 1 MiB preflight gate (range={}-{}, HTTP {}) in {}ms",
+                    "Rust InnerTube ({}) passed 1 MiB preflight gate (range={}-{}, HTTP {}, pot={}) in {}ms",
                     profile.client_name,
                     range_start,
                     range_end,
                     code,
+                    session.po_token.is_some(),
                     started.elapsed().as_millis()
                 );
                 Ok(())
             } else {
                 warn!(
-                    "Rust InnerTube ({}) REJECTED by 1 MiB preflight gate (range={}-{}, HTTP {}) in {}ms",
+                    "Rust InnerTube ({}) REJECTED by 1 MiB preflight gate (range={}-{}, HTTP {}, pot={}) in {}ms",
                     profile.client_name,
                     range_start,
                     range_end,
                     code,
+                    session.po_token.is_some(),
                     started.elapsed().as_millis()
                 );
                 Err(InnerTubeError::PreflightRejected {
@@ -709,9 +1027,15 @@ fn parse_innertube_player_response(
                 }
             });
 
-        // Strip transient params so segment_engine controls `&range=&rn=&rbuf=0`, while storing
-        // the EXACT matching InnerTube client User-Agent (and Cookie if captured).
-        let clean_url = strip_gvs_transient_params(raw_url);
+        // Strip ephemeral playback params so segment_engine controls `&range=&rn=&rbuf=0`,
+        // append `&pot=<encoded>` when missing on PO-token-aware clients, and preserve the
+        // exact matching client `User-Agent` (plus `Cookie` if captured).
+        let stripped = strip_gvs_transient_params(raw_url);
+        let clean_url = if profile.append_pot_to_url {
+            append_pot_param_if_missing(&stripped, session.po_token.as_deref())
+        } else {
+            stripped
+        };
         let mut headers = HashMap::with_capacity(4);
         headers.insert("User-Agent".to_string(), profile.user_agent.to_string());
         headers.insert("Accept".to_string(), "*/*".to_string());
@@ -777,11 +1101,13 @@ fn parse_innertube_player_response(
 
 /// Resolves direct, cipher-free YouTube stream URLs in pure Rust by querying InnerTube
 /// `/youtubei/v1/player?prettyPrint=false` across prioritized client profiles:
-/// `TVHTML5_SIMPLY_EMBEDDED_PLAYER` -> `ANDROID_VR` -> `IOS`.
+/// - With `poToken`: `MWEB` -> `IOS` -> `ANDROID`
+/// - Without `poToken`: `IOS` -> `ANDROID` (skips dead `TVHTML5_SIMPLY_EMBEDDED_PLAYER` & PO-gated `MWEB`)
 ///
-/// Attaches captured WebView `visitorData` (`X-Goog-Visitor-Id`), `poToken`, and `Cookie`
-/// when available, and **MANDATORILY verifies every winning profile with the 1 MiB
-/// (`1048576-1048703&rn=3`) preflight gate** before caching or returning URLs.
+/// Attaches captured WebView `visitorData` (`X-Goog-Visitor-Id`), `poToken`
+/// (`serviceIntegrityDimensions.poToken` + `&pot=` URL param), and `Cookie` when available,
+/// and **MANDATORILY verifies every winning profile with the 1 MiB (`1048576-1048703&rn=3`)
+/// preflight gate** before caching or returning URLs.
 pub async fn resolve_youtube_formats(
     client: &Client,
     video_id: &str,
@@ -793,12 +1119,16 @@ pub async fn resolve_youtube_formats(
     }
     let canonical_webpage = format!("https://www.youtube.com/watch?v={clean_vid}");
     let session = get_youtube_session(clean_vid);
+    let has_pot = session.po_token.as_ref().is_some_and(|p| !p.trim().is_empty());
 
     let mut last_err = InnerTubeError::NoDirectFormats {
-        client: CLIENT_PROFILES[0].client_name,
+        client: CLIENT_PROFILES[1].client_name,
     };
 
     for profile in &CLIENT_PROFILES {
+        if profile.requires_pot && !has_pot {
+            continue;
+        }
         let started = Instant::now();
         let body = build_request_body(clean_vid, profile, &session);
         let mut req = client
@@ -900,8 +1230,8 @@ pub async fn resolve_youtube_formats(
             Ok(result) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 info!(
-                    "Rust InnerTube ({}) VERIFIED {} direct formats for {} in {}ms",
-                    profile.client_name, direct_count, clean_vid, elapsed_ms
+                    "Rust InnerTube ({}) VERIFIED {} direct formats for {} (pot={}) in {}ms",
+                    profile.client_name, direct_count, clean_vid, has_pot, elapsed_ms
                 );
                 return Ok(InnerTubeResolved {
                     result,

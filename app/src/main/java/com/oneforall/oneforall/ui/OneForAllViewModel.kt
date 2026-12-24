@@ -662,7 +662,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun onActivityPaused() {
     val manager = browserTabManager ?: return
     if (manager.state.value.initialized) {
-      manager.pauseForBackground()
+      manager.pauseAll()
     }
   }
 

@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -400,8 +401,11 @@ private fun BrowserFileChooserAndLifecycleEffect(
 
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_PAUSE -> tabManager.pauseForBackground()
-        Lifecycle.Event.ON_STOP -> tabManager.flushCookiesAsync()
+        Lifecycle.Event.ON_PAUSE -> tabManager.pauseAll()
+        Lifecycle.Event.ON_STOP -> {
+          tabManager.pauseForBackground()
+          tabManager.flushCookiesAsync()
+        }
         Lifecycle.Event.ON_RESUME -> {
           if (currentIsVisible) {
             tabManager.resumeActive()
@@ -554,7 +558,10 @@ private fun BrowserWebViewStage(
       isVisible = isScreenVisible && !isHomePage,
       isRefreshing = isRefreshing,
       onRefresh = onRefresh,
-      modifier = Modifier.fillMaxSize(),
+      modifier =
+        Modifier.fillMaxSize()
+          .zIndex(if (isScreenVisible && !isHomePage) 0f else -1f)
+          .alpha(if (isScreenVisible && !isHomePage) 1f else 0f),
     )
     if (isHomePage) {
       Surface(

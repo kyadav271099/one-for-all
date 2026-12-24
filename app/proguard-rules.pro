@@ -35,6 +35,7 @@
     native <methods>;
     @androidx.annotation.Keep <methods>;
     public static native int nativeUpdateYoutubeSession(java.lang.String, java.lang.String, java.lang.String, java.lang.String);
+    public static native int nativeIngestLiveYoutubeStream(java.lang.String, java.lang.String, java.lang.String);
     public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
     public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean);
     public static void cancelYtDlpProcessFromNative(java.lang.String);
@@ -64,6 +65,7 @@
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$OneForAllYtHook {
     public void onPlayerResponse(java.lang.String, java.lang.String, java.lang.String);
+    public void onPoTokenDetected(java.lang.String, java.lang.String, java.lang.String);
 }
 -keep class android.webkit.JavascriptInterface
 

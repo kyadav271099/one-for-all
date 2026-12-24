@@ -43,8 +43,8 @@ use crate::protocols::{
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
 };
 use crate::segment_engine::{
-    gvs_audio_connection_cap, gvs_connection_cap, normalize_download_protocol, CreateTaskRequest,
-    SegmentEngine,
+    compute_yt_audio_conns_for_size, gvs_audio_connection_cap, gvs_connection_cap,
+    normalize_download_protocol, CreateTaskRequest, SegmentEngine,
 };
 use crate::storage::{
     enforce_preserved_extension, is_downloadable_file_badge, normalize_extension,
@@ -953,11 +953,7 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     user_conns,
                 ))
             } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
-                Some(if audio_known_bytes.unwrap_or(0) > 4 * 1024 * 1024 {
-                    2
-                } else {
-                    1
-                })
+                Some(compute_yt_audio_conns_for_size(audio_known_bytes.unwrap_or(0)))
             } else {
                 Some((user_conns / 4).clamp(1, 4))
             };
@@ -2174,6 +2170,38 @@ pub(crate) extern "system" fn native_update_youtube_session_jni(
         let cookie = read_jstring(&mut env, &cookies).unwrap_or_default();
         crate::youtube_innertube::update_youtube_session(&vid, &visitor, &pot, &cookie);
         0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+pub(crate) extern "system" fn native_ingest_live_youtube_stream_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    video_id: JString,
+    stream_url: JString,
+    user_agent: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let vid = read_jstring(&mut env, &video_id).unwrap_or_default();
+        let stream = read_jstring(&mut env, &stream_url).unwrap_or_default();
+        let ua = read_jstring(&mut env, &user_agent).unwrap_or_default();
+        if let Some(app) = ENGINE.get() {
+            app.media_fetcher.on_live_youtube_stream_ingested(
+                &vid,
+                &stream,
+                &ua,
+                Some(app.runtime.handle()),
+            )
+        } else {
+            let outcome =
+                crate::youtube_innertube::ingest_live_youtube_stream(&vid, &stream, &ua);
+            if outcome.captured_new_pot {
+                1
+            } else {
+                0
+            }
+        }
     }));
 
     result.unwrap_or(-99)

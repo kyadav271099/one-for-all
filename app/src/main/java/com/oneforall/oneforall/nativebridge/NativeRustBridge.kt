@@ -182,6 +182,13 @@ object NativeRustBridge {
   ): Int
 
   @JvmStatic
+  external fun nativeIngestLiveYoutubeStream(
+    videoId: String,
+    streamUrl: String,
+    userAgent: String,
+  ): Int
+
+  @JvmStatic
   external fun nativeCancelActiveMediaFetch(tabId: String): Int
 
   @JvmStatic
@@ -458,6 +465,17 @@ object NativeRustBridge {
     if (!isLoaded) return -100
     return runCatching {
       nativeUpdateYoutubeSession(videoId, visitorData, poToken, cookies)
+    }.getOrDefault(-101)
+  }
+
+  fun safeIngestLiveYoutubeStream(
+    videoId: String,
+    streamUrl: String,
+    userAgent: String = "",
+  ): Int {
+    if (!isLoaded || videoId.isBlank() || streamUrl.isBlank()) return -100
+    return runCatching {
+      nativeIngestLiveYoutubeStream(videoId, streamUrl, userAgent)
     }.getOrDefault(-101)
   }
 
