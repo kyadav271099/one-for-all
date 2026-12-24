@@ -524,7 +524,7 @@ private fun BrowserTopBarHost(
           if (nextEnabled) "AdBlock enabled for $currentDomain"
           else "AdBlock disabled permanently for $currentDomain"
         )
-        tabManager.reloadActive()
+        tabManager.reloadActiveForAdblockToggle()
       } else {
         val nextGlobal = !settings.adblockGlobalEnabled
         viewModel.saveSettings(settings.copy(adblockGlobalEnabled = nextGlobal))

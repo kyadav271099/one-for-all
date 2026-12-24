@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use url::Url;
 
 use crate::media_fetcher::{
@@ -32,6 +33,8 @@ const PREFLIGHT_RANGE_START: u64 = 1_048_576;
 const PREFLIGHT_RANGE_END: u64 = 1_048_703;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_SESSION_VIDEOS: usize = 64;
+const FRESH_GLOBAL_POT_MAX_AGE_SECS: u64 = 5 * 60;
+const POT_TOKEN_SIGNAL_PREFIX: &str = "pot://token/";
 
 /// Extractor tag stored on `MediaFetchResult::extractor` for pure-Rust InnerTube direct results.
 pub const INNERTUBE_EXTRACTOR_NAME: &str = "youtube-innertube";
@@ -69,6 +72,7 @@ pub struct YoutubeSessionTokens {
     pub cookies: Option<String>,
     /// Verified live `itag -> LiveYoutubeStreamEntry` captured directly from playing Chromium.
     pub direct_playback_urls: HashMap<u32, LiveYoutubeStreamEntry>,
+    pub po_token_updated_at_epoch: u64,
     pub updated_at_epoch: u64,
 }
 
@@ -81,6 +85,124 @@ struct SessionTokenStore {
 fn session_store() -> &'static RwLock<SessionTokenStore> {
     static STORE: OnceLock<RwLock<SessionTokenStore>> = OnceLock::new();
     STORE.get_or_init(|| RwLock::new(SessionTokenStore::default()))
+}
+
+fn session_token_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
+#[inline]
+fn has_fresh_po_token_locked(store: &SessionTokenStore, clean_vid: &str, now: u64) -> bool {
+    if is_valid_youtube_id(clean_vid) {
+        if let Some(entry) = store.by_video.get(clean_vid) {
+            if entry
+                .po_token
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    store
+        .latest
+        .po_token
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        && store.latest.po_token_updated_at_epoch > 0
+        && now.saturating_sub(store.latest.po_token_updated_at_epoch) < FRESH_GLOBAL_POT_MAX_AGE_SECS
+}
+
+/// Waits up to `max_wait` for a fresh non-empty `po_token` for `video_id`
+/// (or a fresh `< 5 min` global WebView `po_token`).
+/// Returns `true` immediately when already present, or `false` on timeout.
+pub async fn wait_for_pot_or_session(video_id: &str, max_wait: Duration) -> bool {
+    let clean_vid = video_id.trim();
+    if max_wait.is_zero() {
+        let now = now_epoch_secs();
+        let store = session_store().read();
+        return has_fresh_po_token_locked(&store, clean_vid, now);
+    }
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let notified = session_token_notify().notified();
+        tokio::pin!(notified);
+        // Enable waiter registration BEFORE checking the store so no notify_waiters() is missed.
+        notified.as_mut().enable();
+        {
+            let now = now_epoch_secs();
+            let store = session_store().read();
+            if has_fresh_po_token_locked(&store, clean_vid, now) {
+                return true;
+            }
+        }
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now_inst);
+        match tokio::time::timeout(remaining, &mut notified).await {
+            Ok(()) => continue,
+            Err(_) => {
+                let now = now_epoch_secs();
+                let store = session_store().read();
+                return has_fresh_po_token_locked(&store, clean_vid, now);
+            }
+        }
+    }
+}
+
+/// Decodes a `pot://token/<raw_or_percent_encoded_token>` synthetic signal if present.
+fn extract_pot_token_signal(raw_input: &str) -> Option<String> {
+    let trimmed = raw_input.trim();
+    let prefix_len = POT_TOKEN_SIGNAL_PREFIX.len();
+    if trimmed.len() <= prefix_len
+        || !trimmed[..prefix_len].eq_ignore_ascii_case(POT_TOKEN_SIGNAL_PREFIX)
+    {
+        return None;
+    }
+    let token_part = trimmed[prefix_len..]
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if token_part.is_empty() {
+        return None;
+    }
+    // Decode any `%XX` percent-escapes safely without external crates or panics.
+    let bytes = token_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(token_part.to_string()))
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -176,12 +298,14 @@ pub fn update_youtube_session(
         return;
     }
 
+    let should_notify = p_tok.is_some() || v_tok.is_some();
     let mut store = session_store().write();
     if let Some(ref v) = v_tok {
         store.latest.visitor_data = Some(v.clone());
     }
     if let Some(ref p) = p_tok {
         store.latest.po_token = Some(p.clone());
+        store.latest.po_token_updated_at_epoch = now;
     }
     if let Some(ref c) = c_tok {
         store.latest.cookies = Some(c.clone());
@@ -197,26 +321,38 @@ pub fn update_youtube_session(
         }
         if let Some(p) = p_tok {
             entry.po_token = Some(p);
+            entry.po_token_updated_at_epoch = now;
         }
         if let Some(c) = c_tok {
             entry.cookies = Some(c);
         }
         entry.updated_at_epoch = now;
     }
+    let has_visitor = store.latest.visitor_data.is_some();
+    let has_pot = store.latest.po_token.is_some();
+    let has_cookies = store.latest.cookies.is_some();
+    drop(store);
+
+    if should_notify {
+        session_token_notify().notify_waiters();
+    }
     info!(
         "Updated YouTube session tokens (vid='{}', visitor={}, pot={}, cookies={})",
-        clean_vid,
-        store.latest.visitor_data.is_some(),
-        store.latest.po_token.is_some(),
-        store.latest.cookies.is_some()
+        clean_vid, has_visitor, has_pot, has_cookies
     );
 }
 
-/// Captures a live `googlevideo.com/videoplayback` URL directly from Chromium playback:
-/// - Strips ephemeral playback params (`range`, `rn`, `rbuf`, `ump`, `srfvp`, `alr`, `cpn`)
-/// - Extracts `itag`, `pot`, `clen`, `mime`, and `expire`
-/// - Immediately updates `SessionTokenStore` with any non-empty `pot`
-/// - Stores the clean verified GVS stream in the per-`(video_id, itag)` Live Verified Stream Cache
+/// Captures EITHER:
+/// 1. A direct `pot://token/<raw_po_token>` synthetic signal delivered immediately from
+///    `POST /youtubei/v1/player` (`serviceIntegrityDimensions.poToken`) without changing JNI signatures;
+/// 2. A live `googlevideo.com/videoplayback` URL directly from Chromium playback:
+///    - Strips ephemeral playback params (`range`, `rn`, `rbuf`, `ump`, `srfvp`, `alr`, `cpn`)
+///    - Extracts `itag`, `pot`, `clen`, `mime`, and `expire`
+///    - Immediately updates `SessionTokenStore` with any non-empty `pot`
+///    - Stores the clean verified GVS stream in the per-`(video_id, itag)` Live Verified Stream Cache
+///
+/// Always wakes any awaiting `wait_for_pot_or_session(...)` tasks whenever a `poToken` is captured
+/// or a live GVS stream is cached.
 pub fn ingest_live_youtube_stream(
     video_id: &str,
     stream_url: &str,
@@ -224,7 +360,47 @@ pub fn ingest_live_youtube_stream(
 ) -> LiveStreamIngestOutcome {
     let clean_vid = video_id.trim();
     let raw_url = stream_url.trim();
-    if !is_valid_youtube_id(clean_vid) || !is_googlevideo_url(raw_url) {
+    if !is_valid_youtube_id(clean_vid) {
+        return LiveStreamIngestOutcome::default();
+    }
+
+    // Fast path: direct synthetic `pot://token/<raw_po_token>` delivery
+    if let Some(raw_pot) = extract_pot_token_signal(raw_url) {
+        let now = now_epoch_secs();
+        let pot_len = raw_pot.len();
+        let mut store = session_store().write();
+        evict_oldest_session_if_full(&mut store, clean_vid);
+        let prev_pot = store
+            .by_video
+            .get(clean_vid)
+            .and_then(|e| e.po_token.clone());
+        let captured_new_pot = prev_pot.as_deref() != Some(raw_pot.as_str());
+        store.latest.po_token = Some(raw_pot.clone());
+        store.latest.po_token_updated_at_epoch = now;
+        store.latest.updated_at_epoch = now;
+
+        let entry = store.by_video.entry(clean_vid.to_string()).or_default();
+        entry.po_token = Some(raw_pot);
+        entry.po_token_updated_at_epoch = now;
+        entry.updated_at_epoch = now;
+        drop(store);
+
+        session_token_notify().notify_waiters();
+        if captured_new_pot {
+            info!(
+                "Captured live WebView poToken (vid='{}', pot_len={}, source='pot_signal')",
+                clean_vid, pot_len
+            );
+        }
+        return LiveStreamIngestOutcome {
+            itag: None,
+            captured_new_pot,
+            po_token_len: pot_len,
+            cached_stream: false,
+        };
+    }
+
+    if !is_googlevideo_url(raw_url) {
         return LiveStreamIngestOutcome::default();
     }
     if is_sabr_or_youtube_hls_url(raw_url, DownloadProtocol::YouTube) {
@@ -312,12 +488,14 @@ pub fn ingest_live_youtube_stream(
     if let Some(ref p) = pot {
         outcome.captured_new_pot = prev_pot.as_deref() != Some(p.as_str());
         store.latest.po_token = Some(p.clone());
+        store.latest.po_token_updated_at_epoch = now;
         store.latest.updated_at_epoch = now;
     }
 
     let entry = store.by_video.entry(clean_vid.to_string()).or_default();
     if let Some(p) = pot {
         entry.po_token = Some(p);
+        entry.po_token_updated_at_epoch = now;
     }
     entry.updated_at_epoch = now;
 
@@ -339,9 +517,12 @@ pub fn ingest_live_youtube_stream(
     }
     drop(store);
 
+    if outcome.po_token_len > 0 || outcome.cached_stream {
+        session_token_notify().notify_waiters();
+    }
     if outcome.captured_new_pot {
         info!(
-            "Captured live WebView poToken (vid='{}', pot_len={})",
+            "Captured live WebView poToken (vid='{}', pot_len={}, source='videoplayback')",
             clean_vid, outcome.po_token_len
         );
     }
@@ -391,6 +572,8 @@ pub fn record_webview_playback_url(video_id: &str, itag: u32, url: &str, user_ag
         },
     );
     entry.updated_at_epoch = now;
+    drop(store);
+    session_token_notify().notify_waiters();
 }
 
 /// Looks up a fresh verified live WebView GVS stream by `(video_id, itag)`.
@@ -493,6 +676,11 @@ pub fn get_youtube_session(video_id: &str) -> YoutubeSessionTokens {
                 .clone()
                 .or_else(|| store.latest.cookies.clone()),
             direct_playback_urls: specific.direct_playback_urls.clone(),
+            po_token_updated_at_epoch: if specific.po_token.is_some() {
+                specific.po_token_updated_at_epoch
+            } else {
+                store.latest.po_token_updated_at_epoch
+            },
             updated_at_epoch: specific.updated_at_epoch,
         }
     } else {
@@ -501,6 +689,7 @@ pub fn get_youtube_session(video_id: &str) -> YoutubeSessionTokens {
             po_token: store.latest.po_token.clone(),
             cookies: store.latest.cookies.clone(),
             direct_playback_urls: HashMap::new(),
+            po_token_updated_at_epoch: store.latest.po_token_updated_at_epoch,
             updated_at_epoch: store.latest.updated_at_epoch,
         }
     }

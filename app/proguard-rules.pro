@@ -66,6 +66,8 @@
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$OneForAllYtHook {
     public void onPlayerResponse(java.lang.String, java.lang.String, java.lang.String);
     public void onPoTokenDetected(java.lang.String, java.lang.String, java.lang.String);
+    public void onYoutubePoToken(java.lang.String, java.lang.String);
+    public void onYoutubeLiveStream(java.lang.String, java.lang.String);
 }
 -keep class android.webkit.JavascriptInterface
 

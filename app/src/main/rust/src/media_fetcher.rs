@@ -716,16 +716,17 @@ impl MediaFetcher {
             return 1;
         }
         let vk = format!("yt:{clean_vid}");
+        let canonical = format!("https://www.youtube.com/watch?v={clean_vid}");
         let was_blocked = self.innertube_blocked_vids.remove(&vk).is_some();
         let has_cached_it = self.lookup_cached_innertube(clean_vid).is_some();
         let ytdlp_inflight = self.inflight_ytdlp_procs.contains_key(&vk)
             || self.inflight_yt_fetches.contains_key(&vk);
+        self.notify_video_wakeup(Some(clean_vid), &canonical, false);
         let should_retrigger = !has_cached_it && (was_blocked || ytdlp_inflight);
         if should_retrigger {
             if let Some(handle) = rt_handle {
                 let fetcher = Arc::clone(self);
                 let vid_owned = clean_vid.to_string();
-                let canonical = format!("https://www.youtube.com/watch?v={vid_owned}");
                 info!(
                     "New WebView poToken arrived for '{}' (was_blocked={}, ytdlp_inflight={}); re-running fast InnerTube + 1 MiB preflight",
                     vid_owned, was_blocked, ytdlp_inflight
@@ -864,9 +865,30 @@ impl MediaFetcher {
         let fetcher = Arc::clone(self);
         let vid_owned = clean_vid.to_string();
         let wp_owned = webpage_url.trim().to_string();
-        let already_blocked = self.is_innertube_blocked(clean_vid);
         rt_handle.spawn(async move {
-            if !already_blocked
+            // Step A: wait up to 1200ms for WebView session + poToken before running InnerTube
+            // so InnerTube never races ahead of OneForAllYtHook on rapid video skipping.
+            let got_pot =
+                youtube_innertube::wait_for_pot_or_session(&vid_owned, Duration::from_millis(1200))
+                    .await;
+            if !fetcher.should_continue_yt_fetch(Some(&vid_owned), &wp_owned, expected_gen)
+                && !fetcher.is_video_pinned(Some(&vid_owned), &wp_owned)
+            {
+                info!(
+                    "Aborting speculative InnerTube prewarm for '{}' (superseded during {}ms pot wait)",
+                    vid_owned, 1200
+                );
+                return;
+            }
+            if fetcher.lookup_cached_innertube(&vid_owned).is_some()
+                || fetcher
+                    .lookup_cached_ytdlp_with_mode(&vid_owned, true)
+                    .is_some()
+            {
+                return;
+            }
+            // Step B: fast pure-Rust InnerTube with captured poToken + 1 MiB preflight gate.
+            if !fetcher.is_innertube_blocked(&vid_owned)
                 && fetcher
                     .resolve_via_innertube_coalesced(&vid_owned, &wp_owned)
                     .await
@@ -874,13 +896,21 @@ impl MediaFetcher {
             {
                 return;
             }
-            // All InnerTube profiles failed (or video is on InnerTube cooldown).
-            // Run a 300ms debounce check before launching a single Strategy 0 `yt-dlp` pre-warm.
-            for _ in 0..3 {
+            info!(
+                "Prewarm InnerTube did not resolve '{}' (got_pot={}); debouncing speculative yt-dlp for 600ms",
+                vid_owned, got_pot
+            );
+            // Step C: 600ms speculative yt-dlp debounce (1.8s total) — aborts cleanly on rapid skipping
+            // or if a late poToken resolves InnerTube before spawning CPython/QuickJS.
+            for _ in 0..6 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 if !fetcher.should_continue_yt_fetch(Some(&vid_owned), &wp_owned, expected_gen)
                     && !fetcher.is_video_pinned(Some(&vid_owned), &wp_owned)
                 {
+                    info!(
+                        "Aborting speculative yt-dlp prewarm for '{}' (superseded during 600ms debounce)",
+                        vid_owned
+                    );
                     return;
                 }
                 if fetcher.lookup_cached_innertube(&vid_owned).is_some()
@@ -1528,10 +1558,39 @@ impl MediaFetcher {
             }
         }
 
-        // --- Tier 1 (~300ms): pure-Rust InnerTube (zero Python) ---
+        // --- Tier 1 (~300ms): pure-Rust InnerTube (zero Python), capped 250ms pot wait for pinned downloads ---
         if !hint_came_from_innertube {
             if let Some(ref vid) = resolved_vid {
                 if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+                    let _ = youtube_innertube::wait_for_pot_or_session(
+                        vid,
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                    let target_itag = target_format_id
+                        .as_deref()
+                        .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+                    if let Some(live) =
+                        youtube_innertube::lookup_live_youtube_stream(vid, target_itag, is_audio)
+                    {
+                        let live_clean = strip_gvs_transient_params(&live.clean_url);
+                        let is_failed_hint = hint_is_gvs
+                            && clean_hint_gvs.as_deref() == Some(live_clean.as_str());
+                        if !is_failed_hint {
+                            let session = youtube_innertube::get_youtube_session(vid);
+                            return Ok(Self::build_live_stream_format(
+                                &live,
+                                &canonical_url,
+                                is_audio,
+                                &session,
+                            ));
+                        }
+                    }
+                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                        if let Some(fmt) = pick_usable_direct(&cached_it) {
+                            return Ok(fmt);
+                        }
+                    }
                     match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
                         Ok(it_res) => {
                             if let Some(fmt) = pick_usable_direct(&it_res) {
@@ -1767,7 +1826,50 @@ impl MediaFetcher {
             if let Some(cached) = self.lookup_cached_ytdlp_with_mode(&yt_url, true) {
                 return cached;
             }
-            // Tier 1: pure-Rust InnerTube direct resolver (~250–450ms, zero Python!)
+            // Step A: wait briefly for WebView session + poToken before running InnerTube
+            // (1200ms speculative / 250ms when pinned) so InnerTube never races ahead of OneForAllYtHook.
+            if let Some(ref vid) = vid_opt {
+                if is_valid_youtube_id(vid) {
+                    let is_pinned = self.is_video_pinned(Some(vid), &yt_url);
+                    let pot_wait = if is_pinned {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_millis(1200)
+                    };
+                    let _ = youtube_innertube::wait_for_pot_or_session(vid, pot_wait).await;
+                    if !is_pinned
+                        && !self.is_video_pinned(Some(vid), &yt_url)
+                        && !self.should_continue_yt_fetch(Some(vid), &yt_url, my_gen)
+                    {
+                        info!(
+                            "Aborting YouTube format fetch for '{}' (superseded during pot wait)",
+                            vid
+                        );
+                        return MediaFetchResult {
+                            source_url: yt_url,
+                            extractor: "youtube-innertube".to_string(),
+                            video_id: Some(vid.clone()),
+                            title: String::new(),
+                            author: None,
+                            thumbnail_url: None,
+                            duration_secs: 0,
+                            extension: String::new(),
+                            total_bytes: 0,
+                            progressive_streams: Vec::new(),
+                            adaptive_video_streams: Vec::new(),
+                            adaptive_audio_streams: Vec::new(),
+                            error: Some("__YTDLP_CANCELLED__".to_string()),
+                        };
+                    }
+                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                        return cached_it;
+                    }
+                    if let Some(cached) = self.lookup_cached_ytdlp_with_mode(&yt_url, true) {
+                        return cached;
+                    }
+                }
+            }
+            // Step B: pure-Rust InnerTube direct resolver (~250–450ms, zero Python!)
             if let Some(ref vid) = vid_opt {
                 if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
                     match self.resolve_via_innertube_coalesced(vid, &yt_url).await {
@@ -1784,7 +1886,7 @@ impl MediaFetcher {
                     }
                 }
             }
-            // Tier 2: fallback to debounced embedded yt-dlp (handles age-gate / login / bot-check)
+            // Step C: fallback to 600ms-debounced embedded yt-dlp (aborts cleanly if user skipped video)
             return self
                 .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false, false)
                 .await;
@@ -1978,23 +2080,23 @@ impl MediaFetcher {
                 )
         };
 
-        // Mandatory 500ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
-        // gives `youtube-instant` time to populate direct unciphered formats first and aborts
-        // silently on rapid tab switches/hover previews without spawning CPython/QuickJS.
+        // Mandatory 600ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
+        // gives late WebView poToken/InnerTube and `youtube-instant` time to succeed first and
+        // aborts silently on rapid tab switches/video skipping without spawning CPython/QuickJS.
         // Any download pin or urgent wake breaks out of this wait immediately (0ms remaining).
         if !is_pinned_download
             && !self.is_video_pinned(video_id.as_deref(), &canonical_url)
             && !self.yt_urgent_keys.contains_key(&flight_key_for_wake)
         {
             let wakeup = self.wakeup_notify_for(&flight_key_for_wake);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
             loop {
                 let notified = wakeup.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !is_still_relevant() {
                     info!(
-                        "Aborting debounced yt-dlp fetch before spawn for '{vid_log}' (superseded during 500ms window)"
+                        "Aborting debounced yt-dlp fetch before spawn for '{vid_log}' (superseded during 600ms window)"
                     );
                     let cancelled = "__YTDLP_CANCELLED__".to_string();
                     self.yt_urgent_keys.remove(&flight_key_for_wake);
@@ -2009,13 +2111,19 @@ impl MediaFetcher {
                     );
                     break;
                 }
-                if self
-                    .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
-                    .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
+                if video_id
+                    .as_deref()
+                    .and_then(|v| self.lookup_cached_innertube(v))
                     .is_some()
+                    || self
+                        .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
+                        .or_else(|| {
+                            self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp)
+                        })
+                        .is_some()
                 {
                     info!(
-                        "Cancelling speculative yt-dlp fetch for '{vid_log}': youtube-instant cached formats during 500ms window"
+                        "Cancelling speculative yt-dlp fetch for '{vid_log}': InnerTube/cache resolved during 600ms window"
                     );
                     break;
                 }
@@ -2032,14 +2140,24 @@ impl MediaFetcher {
         }
         self.yt_urgent_keys.remove(&flight_key_for_wake);
 
-        // Re-check cache after debounce: if `youtube-instant` arrived with usable direct URLs
-        // during the 500ms window, return immediately without ever spawning yt-dlp.
+        // Re-check caches after debounce: if a late poToken InnerTube or `youtube-instant` arrived
+        // during the 600ms window, return immediately without ever spawning yt-dlp.
+        if let Some(cached_it) = video_id
+            .as_deref()
+            .and_then(|v| self.lookup_cached_innertube(v))
+        {
+            info!(
+                "YouTube InnerTube cache hit after 600ms debounce for '{vid_log}'; skipped yt-dlp spawn"
+            );
+            guard.finish(Ok(cached_it.clone()));
+            return cached_it;
+        }
         if let Some(cached) = self
             .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
             .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
             info!(
-                "YouTube cache hit after 500ms debounce for '{}' (extractor={}, vid={:?}); skipped yt-dlp spawn",
+                "YouTube cache hit after 600ms debounce for '{}' (extractor={}, vid={:?}); skipped yt-dlp spawn",
                 canonical_url, cached.extractor, cached.video_id
             );
             guard.finish(Ok(cached.clone()));
