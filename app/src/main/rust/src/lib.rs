@@ -955,18 +955,11 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             } else if audio_needs_resolve || is_ytdlp_resolve_uri(audio_trimmed) {
                 Some(compute_yt_audio_conns_for_size(audio_known_bytes.unwrap_or(0)))
             } else {
-                Some((user_conns / 4).clamp(1, 4))
+                Some((user_conns / 4).clamp(2, 4).min(user_conns))
             };
-            // Always grant the YouTube video parent the full user connection budget
-            // (never subtract audio_max_conns) so 16-connection downloads stay 16/16.
-            let video_max_conns = if is_googlevideo_url(&effective_video_url) {
-                let cap = gvs_connection_cap(&effective_video_url);
-                Some(user_conns.clamp(1, cap))
-            } else if video_needs_resolve || is_ytdlp_resolve_uri(&effective_video_url) {
-                Some(user_conns.clamp(1, 16))
-            } else {
-                payload.max_connections
-            };
+            // Always grant the YouTube video parent the exact user-selected connection budget
+            // (never subtract audio_max_conns or clamp down below user_conns).
+            let video_max_conns = Some(user_conns);
 
             // Parent visible task: shows clean non-colliding public `final_path` in UI,
             // writes raw video stream into private `mux_staging/<v_id>.video.part`
@@ -1598,12 +1591,22 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             &effective_single_url,
             effective_mime.as_deref(),
         );
-        let single_max_conns = if is_googlevideo_url(&effective_single_url) {
-            Some(gvs_connection_cap(&effective_single_url))
-        } else if single_needs_resolve {
-            Some(if single_is_audio { 1 } else { 16 })
+        let single_user_conns = payload
+            .max_connections
+            .unwrap_or_else(|| app.settings.read().default_connections)
+            .clamp(1, 32);
+        let single_max_conns = if single_is_audio && is_googlevideo_url(&effective_single_url) {
+            Some(gvs_audio_connection_cap(
+                &effective_single_url,
+                known_total_bytes.unwrap_or(0),
+                single_user_conns,
+            ))
+        } else if single_is_audio && single_needs_resolve {
+            Some(compute_yt_audio_conns_for_size(
+                known_total_bytes.unwrap_or(0),
+            ))
         } else {
-            payload.max_connections
+            Some(single_user_conns)
         };
         let req = CreateTaskRequest {
             id: payload.id,

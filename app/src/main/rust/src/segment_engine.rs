@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -38,8 +38,8 @@ use crate::models::{
     DEFAULT_MAX_FILENAME_STEM_CHARS, MAX_CONNECTIONS, MIN_CONNECTIONS,
 };
 use crate::network::{
-    canonicalize_media_url, is_onion_url, resolve_user_agent_for_url,
-    strip_poisoned_browser_headers, NetworkError, NetworkManager,
+    canonicalize_media_url, format_error_chain, get_tor_http1_client, is_onion_url,
+    resolve_user_agent_for_url, strip_poisoned_browser_headers, NetworkError, NetworkManager,
 };
 use crate::post_checksum_repair::{
     parse_expected_checksum_input, ChecksumAlgo, PostChecksumContext, PostChecksumRepairEngine,
@@ -47,8 +47,8 @@ use crate::post_checksum_repair::{
 };
 use crate::storage::{
     crc32c_buffer_fast, enforce_preserved_extension, extract_preserved_extension,
-    resolve_non_colliding_public_path, resolve_unique_output_path, resolve_writable_download_dir,
-    NativeFileHandle, StorageDb, StorageError,
+    map_mime_to_extension, resolve_non_colliding_public_path, resolve_unique_output_path,
+    resolve_writable_download_dir, NativeFileHandle, StorageDb, StorageError,
 };
 
 /// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
@@ -83,58 +83,44 @@ const YT_AUDIO_CHUNK_SMALL_BYTES: u64 = 524_288; // 512 KiB for small audio/* (1
 const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
 const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 524_288; // 512 KiB dynamic GVS range floor
 const YT_VIDEO_CHUNK_MAX_BYTES: u64 = 4_194_304; // 4 MiB dynamic GVS range ceiling
-const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
+const YT_VIDEO_PARALLEL_CONNS: u8 = MAX_CONNECTIONS;
 const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
-const YT_VIDEO_WORKER_STAGGER_MS: u64 = 10; // 10ms stagger (Worker 0 @ 0ms, all 16 active in 150ms)
+const YT_VIDEO_WORKER_STAGGER_MS: u64 = 0; // 0ms stagger: all requested workers launch instantly
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
 const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 6;
 const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB threshold for parallel audio
 const YT_AUDIO_MEDIUM_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold -> 4 conns
 const YT_AUDIO_LARGE_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB threshold -> 6 conns
 const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-/// Tor `.onion` hidden services start conservatively (`4` sockets) and ramp smoothly up to `12`
-/// independent HTTP/1.1 sockets over Orbot `socks5h://` when circuits are healthy, stepping down
-/// `2 -> 1` on repeated Tor errors so hidden services never melt down or serve corrupt splits.
-const TOR_ONION_INITIAL_CONNECTIONS: u8 = 4;
-const TOR_ONION_MAX_CONNECTIONS: u8 = 12;
 /// Minimum ranged file size (256 KiB) required to launch parallel multi-connection downloads.
 const MIN_PARALLEL_RANGE_BYTES: u64 = 262_144;
-/// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB can ramp smoothly.
+/// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB honors full 16/16.
 const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
-/// Per-worker initial connect stagger for `.onion` URLs so Orbot's local SOCKS5 listener accepts
-/// handshakes cleanly without local backlog drops.
-const TOR_ONION_WORKER_STAGGER_MS: u64 = 120;
 /// Maximum per-worker transient Tor circuit retries before handing off the slice or failing.
 const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 6;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
 const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 16;
-/// Bytes of healthy `.onion` transfer required to step up adaptive Tor concurrency by +1 socket.
-const TOR_ONION_RAMP_BYTES_STEP: u64 = 2 * 1024 * 1024; // 2 MiB
+/// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on bursts of 429/503.
+const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1500);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
 const YT_HLS_MAX_CONNECTIONS: u8 = 4;
 
-/// Computes the effective parallel connection count for HTTP/HTTPS downloads (clearnet & `.onion`).
-/// - Ranged `.onion` files >= 256 KiB cap at `TOR_ONION_MAX_CONNECTIONS` (12) and ramp up from `4`.
-/// - Clearnet ranged files >= 256 KiB keep full `MAX_CONNECTIONS` (up to 32).
-/// - Non-ranged files or files < 256 KiB use a single connection.
+/// Computes the effective parallel connection count for HTTP/HTTPS/`.onion` downloads.
+/// Strictly honors the user-selected `requested` count (`1..=32`) with zero hidden caps;
+/// only narrows down for non-ranged responses or tiny files where chunks would be < 16 KiB.
 pub fn resolve_effective_connections(
     requested: u8,
     total_bytes: u64,
     supports_range: bool,
-    is_onion: bool,
+    _is_onion: bool,
 ) -> u8 {
     if !supports_range || total_bytes < MIN_PARALLEL_RANGE_BYTES {
         return 1;
     }
-    let protocol_cap = if is_onion {
-        TOR_ONION_MAX_CONNECTIONS
-    } else {
-        MAX_CONNECTIONS
-    };
-    let configured = requested.clamp(MIN_CONNECTIONS, protocol_cap);
+    let configured = requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
     let max_by_size = (total_bytes / MIN_INITIAL_SEGMENT_BYTES).max(1);
     configured
-        .min(max_by_size.min(u64::from(protocol_cap)) as u8)
+        .min(max_by_size.min(u64::from(MAX_CONNECTIONS)) as u8)
         .max(1)
 }
 
@@ -281,6 +267,23 @@ pub enum EngineError {
     InvalidState(String),
     #[error("Invalid URL: {0}")]
     InvalidUrl(String),
+}
+
+fn format_engine_error(err: &EngineError) -> String {
+    match err {
+        EngineError::Http(http_err) => format!("HTTP error: {}", format_error_chain(http_err)),
+        EngineError::Network(net_err) => format!("Network error: {}", format_error_chain(net_err)),
+        EngineError::Storage(st_err) => format!("Storage error: {}", format_error_chain(st_err)),
+        other => format_error_chain(other),
+    }
+}
+
+fn is_rapid_reset_or_refusal(msg_lower: &str) -> bool {
+    msg_lower.contains("connection reset")
+        || msg_lower.contains("connection refused")
+        || msg_lower.contains("broken pipe")
+        || msg_lower.contains("connection closed")
+        || msg_lower.contains("unexpected eof")
 }
 
 #[derive(Debug, Clone)]
@@ -548,6 +551,10 @@ struct TaskState {
     onion_allowed_conns: AtomicU8,
     onion_error_streak: AtomicU32,
     onion_healthy_bytes: AtomicU64,
+    /// Dynamic runtime concurrency target initialized to the user's selected count (e.g., 16)
+    /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
+    target_concurrency: AtomicUsize,
+    throttle_stepdown_at: Mutex<Option<Instant>>,
     /// Merged inclusive `[start, end]` intervals of bytes actually written via `pwrite64`.
     written_intervals: Mutex<Vec<(u64, u64)>>,
 }
@@ -599,6 +606,7 @@ impl TaskState {
         let downloaded = task.downloaded_bytes;
         let total = task.total_bytes;
         let duration = task.duration_secs;
+        let initial_conns = task.max_connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
         let saved_slots: Vec<Arc<WorkerSlot>> = task
             .segments
             .iter()
@@ -636,9 +644,11 @@ impl TaskState {
             onion_slice_handoffs: AtomicU32::new(0),
             onion_restart_single_stream: AtomicBool::new(false),
             onion_single_stream_restarted: AtomicBool::new(false),
-            onion_allowed_conns: AtomicU8::new(TOR_ONION_INITIAL_CONNECTIONS),
+            onion_allowed_conns: AtomicU8::new(initial_conns),
             onion_error_streak: AtomicU32::new(0),
             onion_healthy_bytes: AtomicU64::new(0),
+            target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
+            throttle_stepdown_at: Mutex::new(None),
             written_intervals: Mutex::new(Vec::new()),
         })
     }
@@ -1046,12 +1056,10 @@ impl SegmentEngine {
             if is_youtube_audio_stream_url(&clean_url) {
                 max_conns = compute_yt_audio_conns_for_size(preknown_total_bytes);
             } else {
-                max_conns = max_conns.min(gvs_connection_cap(&clean_url)).max(1);
+                max_conns = max_conns.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
             }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
             max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
-        } else if is_onion {
-            max_conns = max_conns.min(TOR_ONION_MAX_CONNECTIONS).max(1);
         }
 
         let mut merged_custom_headers = ytdlp_ctx
@@ -2696,7 +2704,7 @@ impl SegmentEngine {
                     }
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
+                    let err_msg = format_engine_error(&err);
                     if !engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
                         let (task_id, parent_link, child_link) = {
                             let mut task = state.task.write();
@@ -3166,7 +3174,9 @@ impl SegmentEngine {
             };
             let is_onion = is_onion_url(&active_url);
 
-            if known_total > 0 {
+            // Fast Path A: metadata already known and Range supported -> skip ALL probes and launch
+            // sparse pre-allocation + ALL N workers (e.g. 16/16) simultaneously at t = 0ms!
+            if known_total > 0 && known_supports_range {
                 if let Some(existing_hdrs) = state.probe_headers.read().clone() {
                     probe_integrity = existing_hdrs;
                 } else if let Some(ref cp) = cached_probe {
@@ -3188,22 +3198,28 @@ impl SegmentEngine {
                 let effective_conns = resolve_effective_connections(
                     initial_task.max_connections,
                     known_total,
-                    known_supports_range,
+                    true,
                     is_onion,
                 );
                 info!(
-                    "Task {} skipping duplicate initial probe (cached total_bytes={}, supports_range={}, conns={}, onion={})",
-                    initial_task.id, known_total, known_supports_range, effective_conns, is_onion
+                    "Task {} Fast Path A: zero-probe launch (total_bytes={}, conns={}, onion={})",
+                    initial_task.id, known_total, effective_conns, is_onion
                 );
                 {
                     let mut task = state.task.write();
                     task.total_bytes = known_total;
-                    task.supports_range = known_supports_range;
+                    task.supports_range = true;
                     task.max_connections = effective_conns;
                     if let Some(first_file) = task.files.first_mut() {
                         first_file.size_bytes = known_total;
                     }
                 }
+                state
+                    .target_concurrency
+                    .store(usize::from(effective_conns), Ordering::Release);
+                state
+                    .onion_allowed_conns
+                    .store(effective_conns, Ordering::Release);
                 state
                     .estimated_total_bytes
                     .store(known_total, Ordering::Relaxed);
@@ -3211,18 +3227,22 @@ impl SegmentEngine {
 
                 (
                     known_total,
-                    known_supports_range,
+                    true,
                     initial_task.active_disk_path().to_string(),
                     effective_conns,
                 )
             } else {
+                // Fast Path B: launch Connection #0 immediately at t = 0ms with a real payload
+                // `GET Range: bytes=0-` (NEVER a throwaway HEAD or bytes=0-0!). On 206 we keep
+                // Connection #0's live body stream for chunk 0 and spawn Connections 1..N at 0ms
+                // stagger in the same millisecond. On 200 OK we stream Connection #0 to EOF (1/1).
                 let resp = self
                     .send_initial_probe(&active_url, &settings, &active_headers, false)
                     .await?;
 
                 let status = resp.status();
                 info!(
-                    "Task {} initial probe HTTP {} for {}",
+                    "Task {} Fast Path B live GET HTTP {} for {}",
                     initial_task.id,
                     status.as_u16(),
                     active_url
@@ -3242,7 +3262,7 @@ impl SegmentEngine {
                             format!("File not found on server (HTTP {})", status.as_u16())
                         }
                         StatusCode::RANGE_NOT_SATISFIABLE => {
-                            "Server rejected byte-range probe (HTTP 416)".to_string()
+                            "Server rejected byte-range request (HTTP 416)".to_string()
                         }
                         _ => format!("Server returned HTTP {}", status.as_u16()),
                     };
@@ -3268,9 +3288,11 @@ impl SegmentEngine {
                 }
 
                 let probe = inspect_probe_response(&resp);
-                let check_name = probe
-                    .suggested_filename
+                let resolved_header_name =
+                    resolve_filename_from_headers(&initial_task.name, resp.headers());
+                let check_name = resolved_header_name
                     .as_deref()
+                    .or(probe.suggested_filename.as_deref())
                     .unwrap_or(&initial_task.name);
                 if is_html_or_text_error_mime(resp_ct)
                     && is_media_like_target(check_name, &active_url)
@@ -3299,7 +3321,7 @@ impl SegmentEngine {
                     && initial_task.child_task_id.is_none()
                     && !initial_task.internal_hidden;
                 if allow_disp_rename {
-                    if let Some(disp_name) = probe.suggested_filename {
+                    if let Some(disp_name) = resolved_header_name.or(probe.suggested_filename) {
                         if let Some(parent) = Path::new(&updated_final_path).parent() {
                             let unique_path =
                                 resolve_unique_output_path(&parent.to_string_lossy(), &disp_name);
@@ -3317,6 +3339,8 @@ impl SegmentEngine {
                     }
                 }
 
+                // Case 1: 206 Partial Content with valid total_bytes >= 256 KiB -> fan out 1..N at 0ms
+                // Case 2: 200 OK or missing total length -> seamless 1/1 on Connection #0's live stream
                 let effective_conns = resolve_effective_connections(
                     initial_task.max_connections,
                     probe.total_bytes,
@@ -3324,8 +3348,14 @@ impl SegmentEngine {
                     is_onion,
                 );
                 info!(
-                    "Task {} resolved initial probe (total_bytes={}, supports_range={}, conns={}, onion={})",
-                    initial_task.id, probe.total_bytes, probe.supports_range, effective_conns, is_onion
+                    "Task {} live stream ready (status={}, total_bytes={}, supports_range={}, conns={}, onion={}, name='{}')",
+                    initial_task.id,
+                    status.as_u16(),
+                    probe.total_bytes,
+                    probe.supports_range,
+                    effective_conns,
+                    is_onion,
+                    updated_name
                 );
 
                 {
@@ -3341,19 +3371,21 @@ impl SegmentEngine {
                     }
                 }
                 state
+                    .target_concurrency
+                    .store(usize::from(effective_conns), Ordering::Release);
+                state
+                    .onion_allowed_conns
+                    .store(effective_conns, Ordering::Release);
+                state
                     .estimated_total_bytes
                     .store(probe.total_bytes, Ordering::Relaxed);
                 crate::bump_state_version();
 
-                // On `.onion`, the initial probe uses `Range: bytes=0-0` (1 byte): drop it on 206
-                // so worker 0 starts cleanly at byte 0 with a real range; keep it on 200 OK so we
-                // immediately stream sequentially from byte 0 without paying another Tor RTT.
-                if is_onion && status == StatusCode::PARTIAL_CONTENT {
-                    drop(resp);
-                    initial_response_for_seg0 = None;
-                } else {
-                    initial_response_for_seg0 = Some(resp);
-                }
+                // NEVER drop Connection #0's live stream!
+                // - On 206 Partial Content: Slot 0 reads strictly through chunk_0_end while Slots 1..N
+                //   launch simultaneously with 0ms stagger (zero wasted bytes, zero extra RTT).
+                // - On 200 OK: Slot 0 streams byte 0..EOF cleanly as a 1/1 single-stream download.
+                initial_response_for_seg0 = Some(resp);
                 (
                     probe.total_bytes,
                     probe.supports_range,
@@ -3430,14 +3462,16 @@ impl SegmentEngine {
 
         // Initialize or reuse worker slots
         let mut active_supports_range = supports_range;
+        // Strictly initialize concurrency to the full requested connection count (0ms ramp-up).
         let is_onion_task = is_onion_url(&active_url);
+        state
+            .target_concurrency
+            .store(usize::from(target_connections), Ordering::Release);
+        *state.throttle_stepdown_at.lock() = None;
         if is_onion_task {
-            let init_allowed = target_connections
-                .min(TOR_ONION_INITIAL_CONNECTIONS)
-                .max(1);
             state
                 .onion_allowed_conns
-                .store(init_allowed, Ordering::Release);
+                .store(target_connections, Ordering::Release);
             state.onion_error_streak.store(0, Ordering::Release);
             state.onion_healthy_bytes.store(0, Ordering::Release);
             state
@@ -3580,6 +3614,9 @@ impl SegmentEngine {
                 state
                     .onion_restart_single_stream
                     .store(false, Ordering::Release);
+                state
+                    .target_concurrency
+                    .store(1, Ordering::Release);
                 state.onion_allowed_conns.store(1, Ordering::Release);
                 active_supports_range = false;
                 first_error = None;
@@ -4014,11 +4051,6 @@ impl SegmentEngine {
             initial_task
                 .max_connections
                 .min(YT_HLS_MAX_CONNECTIONS)
-                .max(1)
-        } else if is_onion_url(&initial_task.url) {
-            initial_task
-                .max_connections
-                .min(TOR_ONION_MAX_CONNECTIONS)
                 .max(1)
         } else {
             initial_task
@@ -5607,6 +5639,15 @@ impl SegmentEngine {
         force_fresh_socket: bool,
         fallback_http2: bool,
     ) -> Result<reqwest::Client, EngineError> {
+        let is_onion = is_onion_url(url);
+        let tor_active = is_onion || self.network.is_orbot_enabled();
+        // NEVER route .onion or Tor traffic onto HTTP/2+HTTP/3 or clearnet clients.
+        if tor_active {
+            if force_fresh_socket {
+                return Ok(self.network.fresh_single_socket_client(url)?);
+            }
+            return Ok(self.network.multisocket_http1_client(url)?);
+        }
         if is_gvs || fallback_http2 {
             return Ok(self.network.client_for_url(url)?);
         }
@@ -5628,6 +5669,7 @@ impl SegmentEngine {
     ) -> Result<Response, EngineError> {
         let is_gvs = is_googlevideo_url(url);
         let is_onion = is_onion_url(url);
+        let tor_active = is_onion || self.network.is_orbot_enabled();
         let (target_url, range_header) = if is_gvs && gvs_plain_full_get {
             // Level 2 plain full-stream GET: NO `&range=` query param and NO HTTP `Range:` header
             (strip_gvs_transient_params(url), None)
@@ -5637,10 +5679,9 @@ impl SegmentEngine {
                 set_gvs_range_query(&strip_gvs_transient_params(url), 0, GVS_PROBE_RANGE_END),
                 None,
             )
-        } else if is_onion {
-            // Strict RFC 9110 1-byte probe on `.onion` so we never accidentally pull 50 MB during probing
-            (url.to_string(), Some("bytes=0-0".to_string()))
         } else {
+            // Zero-probe instant launch: send real payload `GET Range: bytes=0-` for ALL HTTP,
+            // HTTPS, and `.onion` downloads so byte 0 starts streaming immediately on header receipt.
             (url.to_string(), Some("bytes=0-".to_string()))
         };
 
@@ -5657,9 +5698,51 @@ impl SegmentEngine {
             return Ok(resp);
         }
 
-        // Non-GVS HTTP/HTTPS: force identity encoding and use an independent HTTP/1.1 socket
-        // so Slot 0 gets its own dedicated TCP+TLS stream with exact byte offsets.
+        // Non-GVS HTTP/HTTPS/`.onion`: force identity encoding for exact byte offsets.
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+        if tor_active {
+            // Strictly use the cached Tor HTTP/1.1 client (socks5h://127.0.0.1:9050 preferred,
+            // automatic fallback to http://127.0.0.1:8118). NEVER retry over HTTP/2+3 or clearnet.
+            let (tor_client, proxy_url) = get_tor_http1_client()
+                .await
+                .map_err(EngineError::InvalidState)?;
+            self.network.sync_active_orbot_proxy(&proxy_url, &tor_client);
+            let resp = tor_client
+                .get(&target_url)
+                .headers(headers.clone())
+                .send()
+                .await
+                .map_err(|e| {
+                    let chain = format_error_chain(&e);
+                    EngineError::InvalidState(format!(
+                        "Tor HTTP/1.1 request failed via {proxy_url}: {chain}"
+                    ))
+                })?;
+            // Case 3: Server rejected `Range: bytes=0-` with 416 / 400 / 501 -> immediate plain GET (1/1).
+            if matches!(resp.status().as_u16(), 400 | 416 | 501) {
+                warn!(
+                    "Tor server rejected Range: bytes=0- with HTTP {} for {}; falling back to plain GET (1/1)",
+                    resp.status().as_u16(),
+                    target_url
+                );
+                let mut plain_headers = headers;
+                plain_headers.remove(reqwest::header::RANGE);
+                return tor_client
+                    .get(&target_url)
+                    .headers(plain_headers)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        let chain = format_error_chain(&e);
+                        EngineError::InvalidState(format!(
+                            "Tor plain GET fallback failed via {proxy_url}: {chain}"
+                        ))
+                    });
+            }
+            return Ok(resp);
+        }
+
         let h1_client = self.network.multisocket_http1_client(&target_url)?;
         match h1_client
             .get(&target_url)
@@ -5667,10 +5750,25 @@ impl SegmentEngine {
             .send()
             .await
         {
+            Ok(resp) if matches!(resp.status().as_u16(), 400 | 416 | 501) => {
+                warn!(
+                    "Server rejected Range: bytes=0- with HTTP {} for {}; falling back to plain GET (1/1)",
+                    resp.status().as_u16(),
+                    target_url
+                );
+                let mut plain_headers = headers;
+                plain_headers.remove(reqwest::header::RANGE);
+                let plain_resp = h1_client
+                    .get(&target_url)
+                    .headers(plain_headers)
+                    .send()
+                    .await?;
+                Ok(plain_resp)
+            }
             Ok(resp) if !matches!(resp.status().as_u16(), 426 | 505) => Ok(resp),
             Ok(resp) => {
                 warn!(
-                    "Initial HTTP/1.1 probe received HTTP {} for {}; falling back to HTTP/2+HTTP/3 client",
+                    "Initial HTTP/1.1 GET received HTTP {} for {}; falling back to HTTP/2+HTTP/3 client",
                     resp.status().as_u16(),
                     target_url
                 );
@@ -5679,37 +5777,17 @@ impl SegmentEngine {
                 Ok(fallback_resp)
             }
             Err(h1_err) => {
-                if is_onion {
-                    let (host, port) = self.network.orbot_proxy_endpoint();
-                    let raw = h1_err.to_string();
-                    if is_orbot_unreachable_error(&raw) {
-                        return Err(EngineError::InvalidState(format!(
-                            "Orbot Tor proxy unreachable on {host}:{port}"
-                        )));
-                    }
-                }
+                let h1_chain = format_error_chain(&h1_err);
                 warn!(
-                    "Initial HTTP/1.1 probe failed for {} ({}); retrying probe over HTTP/2+HTTP/3 client",
-                    target_url, h1_err
+                    "Initial HTTP/1.1 GET failed for {} ({h1_chain}); retrying over HTTP/2+HTTP/3 client",
+                    target_url
                 );
                 let h2_client = self.network.client_for_url(&target_url)?;
                 let fallback_resp = h2_client
                     .get(&target_url)
                     .headers(headers)
                     .send()
-                    .await
-                    .map_err(|e| {
-                        if is_onion {
-                            let (host, port) = self.network.orbot_proxy_endpoint();
-                            let msg = e.to_string();
-                            if is_orbot_unreachable_error(&msg) {
-                                return EngineError::InvalidState(format!(
-                                    "Orbot Tor proxy unreachable on {host}:{port}"
-                                ));
-                            }
-                        }
-                        EngineError::Http(e)
-                    })?;
+                    .await?;
                 Ok(fallback_resp)
             }
         }
@@ -5763,48 +5841,8 @@ impl SegmentEngine {
         // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
-        // Adaptive Tor ramp-up: start conservatively at `min(user_conns, 4)` sockets,
-        // stagger worker launches cleanly, and release higher-index workers only as
-        // `onion_allowed_conns` ramps up or lower-index workers complete (zero deadlock).
-        if is_onion_task && initial_response.is_none() && slot.connection_index > 0 {
-            let stagger_ms = u64::from(slot.connection_index) * TOR_ONION_WORKER_STAGGER_MS;
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    slot.set_status(SegmentStatus::Idle);
-                    return Ok(());
-                }
-                _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
-            }
-            while slot.connection_index >= state.onion_allowed_conns.load(Ordering::Acquire) {
-                if self.is_task_cancelled_or_terminal(&state, &cancel_rx)
-                    || state.onion_restart_single_stream.load(Ordering::Acquire)
-                {
-                    slot.set_status(SegmentStatus::Idle);
-                    return Ok(());
-                }
-                let lower_active = state.slots.read().iter().any(|s| {
-                    s.connection_index < slot.connection_index
-                        && matches!(
-                            s.status(),
-                            SegmentStatus::Active
-                                | SegmentStatus::Connecting
-                                | SegmentStatus::Retrying
-                                | SegmentStatus::Stolen
-                        )
-                });
-                if !lower_active {
-                    break;
-                }
-                tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        slot.set_status(SegmentStatus::Idle);
-                        return Ok(());
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                }
-            }
-        }
-
+        // All requested workers (0..N, e.g. 16/16) launch simultaneously at t = 0ms with 0ms stagger.
+        // Excess workers retire cleanly only if `target_concurrency` was halved by server throttling.
         loop {
             if self.is_task_cancelled_or_terminal(&state, &cancel_rx)
                 || state.onion_restart_single_stream.load(Ordering::Acquire)
@@ -5819,6 +5857,13 @@ impl SegmentEngine {
 
             // Check whether current slice is already finished
             if !is_open_ended && cur_pos > cur_end {
+                if usize::from(slot.connection_index)
+                    >= state.target_concurrency.load(Ordering::Acquire)
+                {
+                    slot.speed_bps.store(0, Ordering::Release);
+                    slot.set_status(SegmentStatus::Idle);
+                    return Ok(());
+                }
                 // 1. Prioritize pinpoint repair orders (16 KiB / 180 KiB / mirror-rotated piece / flaky block)
                 let repair_order = state.repair_queue.lock().pop_front();
                 if let Some(order) = repair_order {
@@ -5903,13 +5948,27 @@ impl SegmentEngine {
                         let settings = self.settings.read().clone();
                         let multi_socket = !is_gvs && state.slots.read().len() > 1;
                         let force_fresh_socket = !is_gvs && attempt > 0 && !fallback_http2;
-                        let client = self.select_segment_client(
-                            &active_url,
-                            is_gvs,
-                            multi_socket,
-                            force_fresh_socket,
-                            fallback_http2,
-                        )?;
+                        let is_onion_req = is_onion_task || is_onion_url(&active_url);
+                        let tor_active = is_onion_req || self.network.is_orbot_enabled();
+                        let client = if tor_active {
+                            let (tor_client, proxy_url) = get_tor_http1_client()
+                                .await
+                                .map_err(EngineError::InvalidState)?;
+                            self.network.sync_active_orbot_proxy(&proxy_url, &tor_client);
+                            if force_fresh_socket {
+                                self.network.fresh_tor_single_socket_client(&proxy_url)?
+                            } else {
+                                tor_client
+                            }
+                        } else {
+                            self.select_segment_client(
+                                &active_url,
+                                is_gvs,
+                                multi_socket,
+                                force_fresh_socket,
+                                fallback_http2,
+                            )?
+                        };
 
                         // For googlevideo.com: use native `&range=start-end&rn={n}&rbuf=0` query param
                         // (when ranged) or plain continuous GET (when non-ranged), NEVER HTTP `Range:` header!
@@ -5974,7 +6033,6 @@ impl SegmentEngine {
                         let task_name_snapshot = state.task.read().name.clone();
                         let est_total_snapshot =
                             state.estimated_total_bytes.load(Ordering::Acquire);
-                        let is_onion_req = is_onion_task || is_onion_url(&active_url);
 
                         match client.get(&request_url).headers(headers).send().await {
                             Ok(resp) => {
@@ -6100,6 +6158,8 @@ impl SegmentEngine {
                                 if code.is_success() {
                                     Ok(resp)
                                 } else if !is_gvs
+                                    && !is_onion_req
+                                    && !self.network.is_orbot_enabled()
                                     && !fallback_http2
                                     && matches!(code.as_u16(), 426 | 505)
                                 {
@@ -6160,13 +6220,21 @@ impl SegmentEngine {
                                 } else if code.is_server_error()
                                     || code == StatusCode::TOO_MANY_REQUESTS
                                     || code == StatusCode::REQUEST_TIMEOUT
+                                    || code.as_u16() == 509
                                 {
-                                    if is_onion_req {
-                                        record_onion_error_stepdown(&state);
+                                    let status_u16 = code.as_u16();
+                                    if matches!(status_u16, 429 | 503 | 509)
+                                        && self.maybe_step_down_concurrency(
+                                            &state,
+                                            &slot,
+                                            supports_range,
+                                            &format!("HTTP {status_u16}"),
+                                        )
+                                    {
+                                        return Ok(());
                                     }
                                     Err(EngineError::InvalidState(format!(
-                                        "Transient HTTP {}",
-                                        code.as_u16()
+                                        "Transient HTTP {status_u16}"
                                     )))
                                 } else {
                                     return Err(EngineError::InvalidState(format!(
@@ -6177,26 +6245,37 @@ impl SegmentEngine {
                                 }
                             }
                             Err(err) => {
-                                let msg_lower = err.to_string().to_ascii_lowercase();
+                                let err_chain = format_error_chain(&err);
+                                let msg_lower = err_chain.to_ascii_lowercase();
                                 if is_onion_req && is_orbot_unreachable_error(&msg_lower) {
                                     let (host, port) = self.network.orbot_proxy_endpoint();
                                     return Err(EngineError::InvalidState(format!(
-                                        "Orbot Tor proxy unreachable on {host}:{port}"
+                                        "Orbot Tor proxy unreachable on {host}:{port} ({err_chain})"
                                     )));
                                 }
-                                if is_onion_req {
-                                    record_onion_error_stepdown(&state);
+                                if attempt >= 1
+                                    && is_rapid_reset_or_refusal(&msg_lower)
+                                    && self.maybe_step_down_concurrency(
+                                        &state,
+                                        &slot,
+                                        supports_range,
+                                        "connection reset/refusal",
+                                    )
+                                {
+                                    return Ok(());
                                 }
-                                if !is_gvs && !fallback_http2 {
-                                    if msg_lower.contains("http2")
-                                        || msg_lower.contains("invalid http version")
-                                    {
-                                        warn!(
-                                            "Worker {} hit HTTP/1.1 protocol error ({}); switching to HTTP/2+HTTP/3 client",
-                                            slot.connection_index, err
-                                        );
-                                        fallback_http2 = true;
-                                    }
+                                if !is_gvs
+                                    && !is_onion_req
+                                    && !self.network.is_orbot_enabled()
+                                    && !fallback_http2
+                                    && (msg_lower.contains("http2")
+                                        || msg_lower.contains("invalid http version"))
+                                {
+                                    warn!(
+                                        "Worker {} hit HTTP/1.1 protocol error ({err_chain}); switching to HTTP/2+HTTP/3 client",
+                                        slot.connection_index
+                                    );
+                                    fallback_http2 = true;
                                 }
                                 Err(EngineError::Http(err))
                             }
@@ -6284,7 +6363,7 @@ impl SegmentEngine {
                                 slot.risk_profile.record_retry();
                                 slot.risk_profile.record_socket_reset();
                                 slot.crc32c_valid.store(false, Ordering::Release);
-                                *slot.last_error.write() = Some(err.to_string());
+                                *slot.last_error.write() = Some(format_engine_error(&err));
                                 slot.set_status(SegmentStatus::Retrying);
 
                                 // Rotate healthy mirror on repeated transient failure in Tier 3
@@ -6361,7 +6440,7 @@ impl SegmentEngine {
                             }
                         }
                         slot.crc32c_valid.store(false, Ordering::Release);
-                        *slot.last_error.write() = Some(err.to_string());
+                        *slot.last_error.write() = Some(format_engine_error(&err));
                         slot.set_status(SegmentStatus::Retrying);
 
                         if attempt >= 2 {
@@ -6545,7 +6624,106 @@ impl SegmentEngine {
         }
     }
 
-    /// When a single `.onion` worker exhausts its 5 transient circuit retries while other sibling
+    /// Gracefully halves `target_concurrency` (`16 -> 8 -> 4 -> 2 -> 1`) when a server responds
+    /// with `429`/`503`/`509` or repeated rapid connection resets while at least 1 sibling worker
+    /// is healthy. Re-queues this worker's unfinished byte range into `repair_queue` so surviving
+    /// workers complete every byte cleanly with zero data loss.
+    fn maybe_step_down_concurrency(
+        &self,
+        state: &TaskState,
+        slot: &WorkerSlot,
+        supports_range: bool,
+        reason: &str,
+    ) -> bool {
+        let cur_target = state.target_concurrency.load(Ordering::Acquire);
+        if cur_target <= 1 {
+            return false;
+        }
+        let has_healthy_sibling = {
+            let slots = state.slots.read();
+            slots.iter().any(|s| {
+                s.connection_index != slot.connection_index
+                    && (matches!(
+                        s.status(),
+                        SegmentStatus::Active | SegmentStatus::Connecting | SegmentStatus::Stolen
+                    ) || (s.status() == SegmentStatus::Completed
+                        && s.downloaded_bytes.load(Ordering::Acquire) > 0))
+            })
+        };
+        if !has_healthy_sibling {
+            return false;
+        }
+
+        let next_target = {
+            let mut last_at = state.throttle_stepdown_at.lock();
+            if let Some(prev) = *last_at {
+                if prev.elapsed() < THROTTLE_STEPDOWN_COOLDOWN {
+                    cur_target
+                } else {
+                    let halved = (cur_target / 2).max(1);
+                    if halved < cur_target {
+                        *last_at = Some(Instant::now());
+                        state.target_concurrency.store(halved, Ordering::Release);
+                        state
+                            .onion_allowed_conns
+                            .store(halved.min(u8::MAX as usize) as u8, Ordering::Release);
+                        warn!(
+                            "Server throttled parallel connections ({reason}); gracefully stepping down concurrency {cur_target} -> {halved}"
+                        );
+                        halved
+                    } else {
+                        cur_target
+                    }
+                }
+            } else {
+                let halved = (cur_target / 2).max(1);
+                if halved < cur_target {
+                    *last_at = Some(Instant::now());
+                    state.target_concurrency.store(halved, Ordering::Release);
+                    state
+                        .onion_allowed_conns
+                        .store(halved.min(u8::MAX as usize) as u8, Ordering::Release);
+                    warn!(
+                        "Server throttled parallel connections ({reason}); gracefully stepping down concurrency {cur_target} -> {halved}"
+                    );
+                    halved
+                } else {
+                    cur_target
+                }
+            }
+        };
+
+        if next_target < cur_target {
+            let mut task = state.task.write();
+            task.max_connections = next_target.min(u8::MAX as usize) as u8;
+            let _ = self.storage.update_existing_task(&task);
+            crate::bump_state_version();
+        }
+
+        if usize::from(slot.connection_index) >= next_target && supports_range {
+            let cur = slot.cursor_byte.load(Ordering::Acquire);
+            let end = slot.end_byte.load(Ordering::Acquire);
+            if end != u64::MAX && cur <= end {
+                state.repair_queue.lock().push_back(RepairOrder {
+                    start_byte: cur,
+                    end_byte: end,
+                    reason: format!(
+                        "Concurrency step-down {cur_target} -> {next_target} ({reason}) from worker {}",
+                        slot.connection_index
+                    ),
+                    override_mirror_url: None,
+                });
+                slot.cursor_byte
+                    .store(end.saturating_add(1), Ordering::Release);
+            }
+            slot.speed_bps.store(0, Ordering::Release);
+            slot.set_status(SegmentStatus::Idle);
+            return true;
+        }
+        false
+    }
+
+    /// When a single `.onion` worker exhausts its transient circuit retries while other sibling
     /// workers are actively transferring over healthy Tor circuits, hands off its remaining byte
     /// range to `repair_queue` so a faster sibling worker completes it seamlessly without aborting
     /// the entire download.
@@ -6782,24 +6960,9 @@ fn write_and_account_slice(
     }
     if is_onion_url(active_url) {
         state.onion_error_streak.store(0, Ordering::Relaxed);
-        let prev_healthy = state
+        state
             .onion_healthy_bytes
             .fetch_add(written_len, Ordering::Relaxed);
-        let next_healthy = prev_healthy.saturating_add(written_len);
-        if (next_healthy / TOR_ONION_RAMP_BYTES_STEP) > (prev_healthy / TOR_ONION_RAMP_BYTES_STEP) {
-            let max_for_task = state.task.read().max_connections.min(TOR_ONION_MAX_CONNECTIONS);
-            let _ = state.onion_allowed_conns.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| {
-                    if cur < max_for_task {
-                        Some(cur + 1)
-                    } else {
-                        None
-                    }
-                },
-            );
-        }
     }
 
     // Hardware-accelerated CRC32C on the exact written bytes in RAM (zero disk re-read)
@@ -7103,26 +7266,59 @@ fn trigger_onion_single_stream_restart(
     }
 }
 
-fn record_onion_error_stepdown(state: &TaskState) {
-    let streak = state.onion_error_streak.fetch_add(1, Ordering::AcqRel) + 1;
-    let target_cap = if streak >= 4 {
-        1u8
-    } else if streak >= 2 {
-        2u8
-    } else {
-        return;
-    };
-    let _ = state.onion_allowed_conns.try_update(
-        Ordering::AcqRel,
-        Ordering::Acquire,
-        |cur| {
-            if cur > target_cap {
-                Some(target_cap)
-            } else {
-                None
-            }
-        },
-    );
+fn is_generic_or_extensionless_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "load" | "download" | "file" | "index" | "get" | "media" | "video" | "stream" | "bin"
+    ) {
+        return true;
+    }
+    match trimmed.rsplit_once('.') {
+        Some((stem, ext)) => {
+            stem.trim().is_empty() || ext.trim().is_empty() || ext.len() > 10
+        }
+        None => true,
+    }
+}
+
+fn resolve_filename_from_headers(
+    current_name: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<String> {
+    let ct_short = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_ext = map_mime_to_extension(&ct_short);
+
+    if let Some(cd_name) = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+    {
+        let resolved = if !mime_ext.is_empty() && is_generic_or_extensionless_filename(&cd_name) {
+            enforce_preserved_extension(&cd_name, mime_ext)
+        } else {
+            cd_name
+        };
+        if !resolved.trim().is_empty() {
+            return Some(sanitize_filename(&resolved));
+        }
+    }
+
+    if is_generic_or_extensionless_filename(current_name) && !mime_ext.is_empty() {
+        let with_ext = enforce_preserved_extension(current_name, mime_ext);
+        if !with_ext.trim().is_empty() && with_ext != current_name {
+            return Some(sanitize_filename(&with_ext));
+        }
+    }
+    None
 }
 
 fn merge_written_interval(intervals: &mut Vec<(u64, u64)>, start: u64, len: u64) {

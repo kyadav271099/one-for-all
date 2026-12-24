@@ -39,9 +39,10 @@ import kotlinx.coroutines.withContext
  *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
  *   signature extraction errors.
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: Uses live WebView PO token (`mweb,web` + `po_token`) when available or default
- *     `youtube:skip=translated_subs` + `--no-check-formats` + persistent
- *     `--cache-dir <cacheDir>/ytdlp_cache` + QuickJS (`--js-runtimes quickjs:<libqjs.so>`).
+ *   - Strategy 0: Uses `android_vr,mweb,tv` with `po_token=mweb.gvs+<pot>` when a live WebView PO
+ *     token is present, or `android_vr,tv,web` when absent (no QuickJS delay), plus
+ *     `--no-check-formats`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS
+ *     (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`) + persistent `--cache-dir`
  *     + QuickJS.
  *   - Strategy 2: Clears `ytdlp_cache`, attaches WebView cookies if present, and runs bare default
@@ -56,6 +57,8 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
+  private const val FAST_VR_EXTRACTOR_ARGS =
+    "youtube:player_client=android_vr,tv,web;skip=translated_subs"
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -481,8 +484,8 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,web;po_token=mweb.gvs+<pot>,web.gvs+<pot>;skip=translated_subs`
-   *   when a live WebView PO token is available, else `youtube:skip=translated_subs`,
+   * - `strategy == 0` (Fast Path): `youtube:player_client=android_vr,mweb,tv;po_token=mweb.gvs+<pot>;skip=translated_subs`
+   *   when a live WebView PO token is available, else `youtube:player_client=android_vr,tv,web;skip=translated_subs`,
    *   plus `--no-check-formats`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS `libqjs.so`.
    * - `strategy == 1` (Bare `yt-dlp` Default + Cached QuickJS):
    *   NO `--extractor-args` override + persistent `--cache-dir` + QuickJS + `--cookies` ONLY when
@@ -599,9 +602,9 @@ object YtDlpEngineBridge {
         } else if (strategy == 0) {
           val livePot = BrowserTabManager.latestYoutubePoToken.trim()
           if (livePot.isNotBlank()) {
-            "youtube:player_client=mweb,web;po_token=mweb.gvs+$livePot,web.gvs+$livePot;skip=translated_subs"
+            "youtube:player_client=android_vr,mweb,tv;po_token=mweb.gvs+$livePot;skip=translated_subs"
           } else {
-            DEFAULT_CLIENTS_EXTRACTOR_ARGS
+            FAST_VR_EXTRACTOR_ARGS
           }
         } else {
           null

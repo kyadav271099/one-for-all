@@ -24,8 +24,9 @@ use crate::integrity_engine::is_strong_etag;
 use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
 use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME};
 use crate::network::{
-    is_onion_url, is_poisoned_browser_header_name, resolve_client_hints_for_ua,
-    resolve_user_agent_for_url, strip_poisoned_browser_headers, NetworkManager,
+    format_error_chain, get_tor_http1_client, is_onion_url, is_poisoned_browser_header_name,
+    resolve_client_hints_for_ua, resolve_user_agent_for_url, strip_poisoned_browser_headers,
+    NetworkManager,
 };
 use crate::protocols::{parse_ed2k_uri, run_supervised_tool, ProtocolError};
 pub use crate::storage::{resolve_display_extension, resolve_display_extension_with_size};
@@ -839,9 +840,9 @@ impl MediaFetcher {
 
     /// Spawns a lightweight pure-Rust InnerTube background pre-warm (zero Python) when a new
     /// YouTube video is detected and neither cache nor an in-flight request exists.
-    /// If all InnerTube profiles fail or are rejected by the 1 MiB PO-token preflight, waits
-    /// 300ms (checking generation/pin/cache) and launches a single urgent Strategy 0 `yt-dlp`
-    /// fallback so the user does not wait for Python startup after tapping Download.
+    /// Shares the single-flight `inflight_yt_fetches` entry with `fetch_media_formats` so
+    /// overlapping WebView prewarm + Watch hook calls NEVER run InnerTube or the 600ms
+    /// `yt-dlp` debounce twice in parallel.
     pub fn prewarm_innertube_bg(
         self: &Arc<Self>,
         video_id: &str,
@@ -859,71 +860,17 @@ impl MediaFetcher {
             return;
         }
         let flight_key = format!("yt:{clean_vid}");
-        if self.inflight_innertube.contains_key(&flight_key) {
+        if self.inflight_yt_fetches.contains_key(&flight_key)
+            || self.inflight_innertube.contains_key(&flight_key)
+        {
             return;
         }
         let fetcher = Arc::clone(self);
         let vid_owned = clean_vid.to_string();
         let wp_owned = webpage_url.trim().to_string();
         rt_handle.spawn(async move {
-            // Step A: wait up to 1200ms for WebView session + poToken before running InnerTube
-            // so InnerTube never races ahead of OneForAllYtHook on rapid video skipping.
-            let got_pot =
-                youtube_innertube::wait_for_pot_or_session(&vid_owned, Duration::from_millis(1200))
-                    .await;
-            if !fetcher.should_continue_yt_fetch(Some(&vid_owned), &wp_owned, expected_gen)
-                && !fetcher.is_video_pinned(Some(&vid_owned), &wp_owned)
-            {
-                info!(
-                    "Aborting speculative InnerTube prewarm for '{}' (superseded during {}ms pot wait)",
-                    vid_owned, 1200
-                );
-                return;
-            }
-            if fetcher.lookup_cached_innertube(&vid_owned).is_some()
-                || fetcher
-                    .lookup_cached_ytdlp_with_mode(&vid_owned, true)
-                    .is_some()
-            {
-                return;
-            }
-            // Step B: fast pure-Rust InnerTube with captured poToken + 1 MiB preflight gate.
-            if !fetcher.is_innertube_blocked(&vid_owned)
-                && fetcher
-                    .resolve_via_innertube_coalesced(&vid_owned, &wp_owned)
-                    .await
-                    .is_ok()
-            {
-                return;
-            }
-            info!(
-                "Prewarm InnerTube did not resolve '{}' (got_pot={}); debouncing speculative yt-dlp for 600ms",
-                vid_owned, got_pot
-            );
-            // Step C: 600ms speculative yt-dlp debounce (1.8s total) — aborts cleanly on rapid skipping
-            // or if a late poToken resolves InnerTube before spawning CPython/QuickJS.
-            for _ in 0..6 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !fetcher.should_continue_yt_fetch(Some(&vid_owned), &wp_owned, expected_gen)
-                    && !fetcher.is_video_pinned(Some(&vid_owned), &wp_owned)
-                {
-                    info!(
-                        "Aborting speculative yt-dlp prewarm for '{}' (superseded during 600ms debounce)",
-                        vid_owned
-                    );
-                    return;
-                }
-                if fetcher.lookup_cached_innertube(&vid_owned).is_some()
-                    || fetcher
-                        .lookup_cached_ytdlp_with_mode(&vid_owned, true)
-                        .is_some()
-                {
-                    return;
-                }
-            }
-            fetcher.notify_video_wakeup(Some(&vid_owned), &wp_owned, true);
             let _ = fetcher
-                .fetch_youtube_via_ytdlp(&wp_owned, expected_gen, false, true, false)
+                .fetch_youtube_media_coalesced(&wp_owned, Some(vid_owned), expected_gen, true)
                 .await;
         });
     }
@@ -1558,15 +1505,10 @@ impl MediaFetcher {
             }
         }
 
-        // --- Tier 1 (~300ms): pure-Rust InnerTube (zero Python), capped 250ms pot wait for pinned downloads ---
+        // --- Tier 1 (~300ms): pure-Rust InnerTube (ANDROID_VR runs immediately with 0ms pot wait for pinned downloads) ---
         if !hint_came_from_innertube {
             if let Some(ref vid) = resolved_vid {
                 if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
-                    let _ = youtube_innertube::wait_for_pot_or_session(
-                        vid,
-                        Duration::from_millis(250),
-                    )
-                    .await;
                     let target_itag = target_format_id
                         .as_deref()
                         .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
@@ -1817,83 +1759,226 @@ impl MediaFetcher {
 
         if let Some((yt_url, vid_opt)) = target_yt_url {
             let my_gen = self.note_active_browser_video(vid_opt.as_deref());
-            // Tier 0: instant cache hit from pure-Rust InnerTube or previous yt-dlp probe
-            if let Some(ref vid) = vid_opt {
-                if let Some(cached_it) = self.lookup_cached_innertube(vid) {
-                    return cached_it;
-                }
-            }
-            if let Some(cached) = self.lookup_cached_ytdlp_with_mode(&yt_url, true) {
-                return cached;
-            }
-            // Step A: wait briefly for WebView session + poToken before running InnerTube
-            // (1200ms speculative / 250ms when pinned) so InnerTube never races ahead of OneForAllYtHook.
-            if let Some(ref vid) = vid_opt {
-                if is_valid_youtube_id(vid) {
-                    let is_pinned = self.is_video_pinned(Some(vid), &yt_url);
-                    let pot_wait = if is_pinned {
-                        Duration::from_millis(250)
-                    } else {
-                        Duration::from_millis(1200)
-                    };
-                    let _ = youtube_innertube::wait_for_pot_or_session(vid, pot_wait).await;
-                    if !is_pinned
-                        && !self.is_video_pinned(Some(vid), &yt_url)
-                        && !self.should_continue_yt_fetch(Some(vid), &yt_url, my_gen)
-                    {
-                        info!(
-                            "Aborting YouTube format fetch for '{}' (superseded during pot wait)",
-                            vid
-                        );
-                        return MediaFetchResult {
-                            source_url: yt_url,
-                            extractor: "youtube-innertube".to_string(),
-                            video_id: Some(vid.clone()),
-                            title: String::new(),
-                            author: None,
-                            thumbnail_url: None,
-                            duration_secs: 0,
-                            extension: String::new(),
-                            total_bytes: 0,
-                            progressive_streams: Vec::new(),
-                            adaptive_video_streams: Vec::new(),
-                            adaptive_audio_streams: Vec::new(),
-                            error: Some("__YTDLP_CANCELLED__".to_string()),
-                        };
-                    }
-                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
-                        return cached_it;
-                    }
-                    if let Some(cached) = self.lookup_cached_ytdlp_with_mode(&yt_url, true) {
-                        return cached;
-                    }
-                }
-            }
-            // Step B: pure-Rust InnerTube direct resolver (~250–450ms, zero Python!)
-            if let Some(ref vid) = vid_opt {
-                if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
-                    match self.resolve_via_innertube_coalesced(vid, &yt_url).await {
-                        Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
-                            return it_res;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(
-                                "fetch_media_formats: Rust InnerTube failed for {} ({}); falling back to yt-dlp",
-                                vid, err
-                            );
-                        }
-                    }
-                }
-            }
-            // Step C: fallback to 600ms-debounced embedded yt-dlp (aborts cleanly if user skipped video)
             return self
-                .fetch_youtube_via_ytdlp(&yt_url, my_gen, false, false, false)
+                .fetch_youtube_media_coalesced(&yt_url, vid_opt, my_gen, false)
                 .await;
         }
 
         self.probe_generic_media_page(trimmed, sniffed, settings)
             .await
+    }
+
+    /// Single-flight coalesced YouTube resolver executed at the very entry of `fetch_media_formats`
+    /// and `prewarm_innertube_bg`. Coalesces overlapping requests on `yt:<video_id>` BEFORE the
+    /// `300ms` (or `0ms` pinned) `pot`/session wait, BEFORE InnerTube (`ANDROID_VR`/`MWEB`/`IOS`/`ANDROID`),
+    /// and BEFORE the `600ms` speculative `yt-dlp` debounce.
+    async fn fetch_youtube_media_coalesced(
+        &self,
+        yt_url: &str,
+        vid_opt: Option<String>,
+        expected_gen: u64,
+        is_prewarm: bool,
+    ) -> MediaFetchResult {
+        let canonical_url = match vid_opt.as_deref().filter(|v| is_valid_youtube_id(v)) {
+            Some(vid) => format!("https://www.youtube.com/watch?v={vid}"),
+            None => yt_url.trim().to_string(),
+        };
+        let make_cancelled_result = |msg: String| MediaFetchResult {
+            source_url: canonical_url.clone(),
+            extractor: INNERTUBE_EXTRACTOR_NAME.to_string(),
+            video_id: vid_opt.clone(),
+            title: String::new(),
+            author: None,
+            thumbnail_url: None,
+            duration_secs: 0,
+            extension: String::new(),
+            total_bytes: 0,
+            progressive_streams: Vec::new(),
+            adaptive_video_streams: Vec::new(),
+            adaptive_audio_streams: Vec::new(),
+            error: Some(msg),
+        };
+
+        // Tier 0: instant cache hit from pure-Rust InnerTube or previous signed yt-dlp probe
+        if let Some(ref vid) = vid_opt {
+            if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                return cached_it;
+            }
+        }
+        if let Some(cached) = self
+            .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+            .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+        {
+            return cached;
+        }
+
+        // Single-flight coalescing keyed by canonical `yt:<video_id>` (or normalized URL)
+        let flight_key = vid_opt
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|vid| format!("yt:{}", vid.trim()))
+            .unwrap_or_else(|| normalize_cache_key(&canonical_url));
+
+        enum FetchRole {
+            Leader(YtInflightTx),
+            Waiter(YtInflightRx),
+        }
+
+        let role = match self.inflight_yt_fetches.entry(flight_key.clone()) {
+            DashEntry::Occupied(occ) => FetchRole::Waiter(occ.get().clone()),
+            DashEntry::Vacant(vac) => {
+                let (tx, rx) = watch::channel(None);
+                vac.insert(rx);
+                FetchRole::Leader(tx)
+            }
+        };
+
+        let tx = match role {
+            FetchRole::Waiter(mut rx) => {
+                info!(
+                    "Coalescing concurrent YouTube metadata request for '{}' (key={}, prewarm={}) onto in-flight fetch",
+                    canonical_url, flight_key, is_prewarm
+                );
+                loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        return match outcome {
+                            Ok(mut parsed) => {
+                                if normalize_cache_key(yt_url)
+                                    != normalize_cache_key(&canonical_url)
+                                {
+                                    self.cache_ytdlp_result(yt_url, &parsed);
+                                }
+                                if parsed.source_url.is_empty() {
+                                    parsed.source_url = canonical_url;
+                                }
+                                parsed
+                            }
+                            Err(err_msg) => make_cancelled_result(err_msg),
+                        };
+                    }
+                    if rx.changed().await.is_err() {
+                        if let Some(ref vid) = vid_opt {
+                            if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                                return cached_it;
+                            }
+                        }
+                        if let Some(cached) = self
+                            .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                            .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+                        {
+                            return cached;
+                        }
+                        return make_cancelled_result(
+                            "In-flight YouTube metadata extraction closed unexpectedly".to_string(),
+                        );
+                    }
+                }
+            }
+            FetchRole::Leader(tx) => tx,
+        };
+
+        let guard = InflightYtGuard {
+            map: &self.inflight_yt_fetches,
+            key: flight_key.clone(),
+            tx: Some(tx),
+        };
+
+        // Re-check caches once inside leader to close the race between lookup and DashMap::entry insert
+        if let Some(ref vid) = vid_opt {
+            if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                self.yt_urgent_keys.remove(&flight_key);
+                guard.finish(Ok(cached_it.clone()));
+                return cached_it;
+            }
+        }
+        if let Some(cached) = self
+            .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+            .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+        {
+            self.yt_urgent_keys.remove(&flight_key);
+            guard.finish(Ok(cached.clone()));
+            return cached;
+        }
+
+        // Step A: brief pot/session wait (300ms unpinned, 0ms pinned).
+        // ANDROID_VR succeeds in ~250–400ms without a poToken, so we never stall for 1200ms.
+        let mut got_pot = false;
+        if let Some(ref vid) = vid_opt {
+            if is_valid_youtube_id(vid) {
+                let is_pinned = self.is_video_pinned(Some(vid), &canonical_url);
+                let pot_wait = if is_pinned {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(300)
+                };
+                got_pot = youtube_innertube::wait_for_pot_or_session(vid, pot_wait).await;
+                if !is_pinned
+                    && !self.is_video_pinned(Some(vid), &canonical_url)
+                    && !self.should_continue_yt_fetch(Some(vid), &canonical_url, expected_gen)
+                {
+                    info!(
+                        "Aborting YouTube format fetch for '{}' (superseded during {}ms pot wait, prewarm={})",
+                        vid,
+                        pot_wait.as_millis(),
+                        is_prewarm
+                    );
+                    let cancelled = "__YTDLP_CANCELLED__".to_string();
+                    self.yt_urgent_keys.remove(&flight_key);
+                    guard.finish(Err(cancelled.clone()));
+                    return make_cancelled_result(cancelled);
+                }
+                if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                    self.yt_urgent_keys.remove(&flight_key);
+                    guard.finish(Ok(cached_it.clone()));
+                    return cached_it;
+                }
+                if let Some(cached) = self
+                    .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                    .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+                {
+                    self.yt_urgent_keys.remove(&flight_key);
+                    guard.finish(Ok(cached.clone()));
+                    return cached;
+                }
+            }
+        }
+
+        // Step B: pure-Rust InnerTube direct resolver (ANDROID_VR first when no pot; MWEB first with pot)
+        if let Some(ref vid) = vid_opt {
+            if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+                match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
+                    Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
+                        if normalize_cache_key(yt_url) != normalize_cache_key(&canonical_url) {
+                            self.cache_ytdlp_result(yt_url, &it_res);
+                        }
+                        self.yt_urgent_keys.remove(&flight_key);
+                        guard.finish(Ok(it_res.clone()));
+                        return it_res;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            "Rust InnerTube failed for {} (got_pot={}, prewarm={}): {}; falling back to yt-dlp",
+                            vid, got_pot, is_prewarm, err
+                        );
+                    }
+                }
+            }
+        }
+
+        // Step C: fallback to yt-dlp ladder reusing the SAME single-flight guard (600ms debounce if unpinned)
+        let is_pinned_now = self.is_video_pinned(vid_opt.as_deref(), &canonical_url);
+        self.execute_ytdlp_ladder_locked(
+            yt_url,
+            &canonical_url,
+            vid_opt,
+            flight_key,
+            expected_gen,
+            is_pinned_now,
+            true,
+            guard,
+        )
+        .await
     }
 
     async fn invoke_ytdlp_strategy(
@@ -2050,10 +2135,9 @@ impl MediaFetcher {
             InflightRole::Leader(tx) => tx,
         };
 
-        let flight_key_for_wake = flight_key.clone();
         let guard = InflightYtGuard {
             map: &self.inflight_yt_fetches,
-            key: flight_key,
+            key: flight_key.clone(),
             tx: Some(tx),
         };
 
@@ -2062,10 +2146,52 @@ impl MediaFetcher {
             .lookup_cached_ytdlp_with_mode(&canonical_url, require_signed_ytdlp)
             .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
-            self.yt_urgent_keys.remove(&flight_key_for_wake);
+            self.yt_urgent_keys.remove(&flight_key);
             guard.finish(Ok(cached.clone()));
             return cached;
         }
+
+        self.execute_ytdlp_ladder_locked(
+            page_url,
+            &canonical_url,
+            video_id,
+            flight_key,
+            expected_gen,
+            is_pinned_download,
+            require_signed_ytdlp,
+            guard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_ytdlp_ladder_locked(
+        &self,
+        page_url: &str,
+        canonical_url: &str,
+        video_id: Option<String>,
+        flight_key_for_wake: String,
+        expected_gen: u64,
+        is_pinned_download: bool,
+        require_signed_ytdlp: bool,
+        guard: InflightYtGuard<'_>,
+    ) -> MediaFetchResult {
+        let canonical_url = canonical_url.to_string();
+        let make_err_result = |msg: String| MediaFetchResult {
+            source_url: canonical_url.clone(),
+            extractor: "yt-dlp".to_string(),
+            video_id: video_id.clone(),
+            title: String::new(),
+            author: None,
+            thumbnail_url: None,
+            duration_secs: 0,
+            extension: String::new(),
+            total_bytes: 0,
+            progressive_streams: Vec::new(),
+            adaptive_video_streams: Vec::new(),
+            adaptive_audio_streams: Vec::new(),
+            error: Some(msg),
+        };
 
         // 3. Rust-Orchestrated 3-Strategy YouTube Fetch Ladder (0 -> 1 -> 2) with strict
         //    cancellation + active-video generation checks so abandoned tabs NEVER escalate
@@ -2873,11 +2999,10 @@ impl MediaFetcher {
         }
 
         // Direct HTTP/HTTPS/`.onion` URL probe:
-        // - Uses warm pooled NetworkManager probe clients (`clearnet_probe_client` / `tor_probe_client`)
-        // - Sends single-round-trip `GET Range: bytes=0-0` directly (skips slow `HEAD`!)
-        // - Retries 1x after 300ms on transient Tor `.onion` circuit reset/timeout
-        // - Falls back once to plain `GET` on HTTP 416 or sniffs up to 512 leading bytes when
-        //   extension is missing and MIME is `application/octet-stream`/empty.
+        // - `.onion` strictly uses `network::get_tor_http1_client().await` (no clearnet/H2/H3 fallback)
+        // - Single fast `GET Range: bytes=0-0` (zero blocking retry loops)
+        // - Logs nested TCP/SOCKS5/DNS/TLS causes via `network::format_error_chain`
+        // - On `.onion` <= 4s timeout, returns an immediate direct-download candidate for instant UI
         let custom_headers: HashMap<String, String> = headers_json
             .and_then(|raw| {
                 let t = raw.trim();
@@ -2891,15 +3016,33 @@ impl MediaFetcher {
 
         let custom_headers = strip_poisoned_browser_headers(&custom_headers);
         let is_onion = is_onion_url(trimmed);
-        let probe_timeout = if is_onion || self.network.is_orbot_enabled() {
-            Duration::from_secs(45)
+        let probe_timeout = if is_onion {
+            Duration::from_secs(4)
+        } else if self.network.is_orbot_enabled() {
+            Duration::from_secs(20)
         } else {
             Duration::from_secs(15)
         };
         let resolved_ua = resolve_user_agent_for_url(trimmed, settings);
-        let probe_client = match self.network.probe_client_for_url(trimmed) {
-            Ok(c) => c,
-            Err(e) => return make_err(format!("Failed to initialize probe client: {e}")),
+        let (probe_client, active_tor_proxy) = if is_onion {
+            match get_tor_http1_client().await {
+                Ok((client, proxy_url)) => {
+                    self.network.sync_active_orbot_proxy(&proxy_url, &client);
+                    (client, Some(proxy_url))
+                }
+                Err(msg) => {
+                    warn!("Tor .onion probe aborted before request: {msg}");
+                    return make_err(msg);
+                }
+            }
+        } else {
+            match self.network.probe_client_for_url(trimmed) {
+                Ok(c) => (c, None),
+                Err(e) => {
+                    let chain = format_error_chain(&e);
+                    return make_err(format!("Failed to initialize probe client: {chain}"));
+                }
+            }
         };
 
         let has_custom_ua = custom_headers
@@ -2965,56 +3108,73 @@ impl MediaFetcher {
         let mut need_magic_range_sniff = false;
         let mut last_http_err: Option<String> = None;
 
-        let max_attempts: u8 = if is_onion { 2 } else { 1 };
-        let mut primary_resp_opt: Option<reqwest::Response> = None;
-        for attempt in 1..=max_attempts {
-            match tokio::time::timeout(
-                probe_timeout,
-                apply_headers(probe_client.get(trimmed).header("Range", "bytes=0-0")).send(),
-            )
-            .await
-            {
-                Ok(Ok(resp)) => {
-                    primary_resp_opt = Some(resp);
-                    break;
-                }
-                Ok(Err(e)) => {
-                    if attempt < max_attempts {
-                        warn!(
-                            "Tor .onion probe attempt {attempt}/{max_attempts} failed ({e}); retrying in 300ms"
-                        );
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        continue;
-                    }
-                    let err_msg = e.to_string();
-                    let err_lower = err_msg.to_ascii_lowercase();
-                    if is_onion
-                        && (err_lower.contains("connection refused")
-                            || err_lower.contains("socks")
-                            || err_lower.contains("proxy"))
+        let primary_resp_opt: Option<reqwest::Response> = match tokio::time::timeout(
+            probe_timeout,
+            apply_headers(probe_client.get(trimmed).header("Range", "bytes=0-0")).send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => Some(resp),
+            Ok(Err(e)) => {
+                let err_chain = format_error_chain(&e);
+                let err_lower = err_chain.to_ascii_lowercase();
+                if is_onion {
+                    let proxy_label = active_tor_proxy
+                        .as_deref()
+                        .unwrap_or("socks5h://127.0.0.1:9050");
+                    warn!("Tor .onion probe failed via {proxy_label}: {err_chain}");
+                    if err_lower.contains("connection refused")
+                        || err_lower.contains("socks")
+                        || err_lower.contains("proxy")
                     {
-                        let (host, port) = self.network.orbot_proxy_endpoint();
                         return make_err(format!(
-                            "Orbot Tor proxy unreachable on {host}:{port} ({err_msg})"
+                            "Orbot Tor proxy unreachable via {proxy_label} ({err_chain})"
                         ));
                     }
-                    return make_err(format!("Probe request failed: {err_msg}"));
-                }
-                Err(_) => {
-                    if attempt < max_attempts {
-                        warn!(
-                            "Tor .onion probe attempt {attempt}/{max_attempts} timed out; retrying in 300ms"
-                        );
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        continue;
-                    }
                     return make_err(format!(
-                        "Probe request timed out after {}s",
-                        probe_timeout.as_secs()
+                        "Tor .onion probe failed via {proxy_label}: {err_chain}"
                     ));
                 }
+                warn!("Direct probe failed for {trimmed}: {err_chain}");
+                return make_err(format!("Probe request failed: {err_chain}"));
             }
-        }
+            Err(_) => {
+                if is_onion {
+                    let proxy_label = active_tor_proxy
+                        .as_deref()
+                        .unwrap_or("socks5h://127.0.0.1:9050");
+                    info!(
+                        "Tor .onion probe timed out after {}s via {proxy_label}; returning immediate direct-download candidate",
+                        probe_timeout.as_secs()
+                    );
+                    let raw_name = extract_url_path_basename(trimmed)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "download".to_string());
+                    let ext = resolve_display_extension_with_size(Some(&raw_name), trimmed, None, 0);
+                    let filename = enforce_preserved_extension(&raw_name, &ext);
+                    let base_name = strip_extension_suffix(&filename, &ext);
+                    let effective_mime = upgrade_generic_mime("", &ext);
+                    return UrlProbeResult {
+                        ok: true,
+                        is_media_page: false,
+                        title: base_name.clone(),
+                        filename,
+                        base_name,
+                        extension: ext,
+                        mime_type: effective_mime,
+                        total_bytes: 0,
+                        supports_range: false,
+                        resolved_url: trimmed.to_string(),
+                        formats: Vec::new(),
+                        error: None,
+                    };
+                }
+                return make_err(format!(
+                    "Probe request timed out after {}s",
+                    probe_timeout.as_secs()
+                ));
+            }
+        };
 
         if let Some(mut resp) = primary_resp_opt {
             let status = resp.status();
@@ -3150,7 +3310,8 @@ impl MediaFetcher {
         }
 
         // Single fallback plain GET on HTTP 416 (or tiny Range: bytes=0-511 magic-byte sniff)
-        if need_plain_get_fallback || need_magic_range_sniff {
+        // Skipped for `.onion` so UI previews stay strictly a single fast Range: bytes=0-0 round-trip.
+        if !is_onion && (need_plain_get_fallback || need_magic_range_sniff) {
             let req = if need_plain_get_fallback {
                 apply_headers(probe_client.get(trimmed))
             } else {

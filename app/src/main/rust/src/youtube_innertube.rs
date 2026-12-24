@@ -448,6 +448,11 @@ pub fn ingest_live_youtube_stream(
         }
     }
 
+    // Ignore empty-itag, empty-pot SABR/UMP multiplexed endpoints without caching or log spam.
+    if itag.is_none() && pot.is_none() {
+        return LiveStreamIngestOutcome::default();
+    }
+
     let now = now_epoch_secs();
     let effective_expire = if expire_epoch > now {
         expire_epoch
@@ -786,58 +791,90 @@ struct InnerTubeClientProfile {
     os_version: &'static str,
     user_agent: &'static str,
     strategy_id: i32,
-    requires_pot: bool,
     append_pot_to_url: bool,
+    send_cookies: bool,
+    send_pot: bool,
 }
 
-/// Prioritized InnerTube client order (dead `TVHTML5_SIMPLY_EMBEDDED_PLAYER` removed):
-/// 1. `MWEB` (when a real WebView `poToken` is captured)
-/// 2. `IOS` (with `serviceIntegrityDimensions.poToken` + `&pot=` appended when available)
-/// 3. `ANDROID` (with `serviceIntegrityDimensions.poToken` + `visitorData` + `cookies`)
-/// Every winning profile MUST pass the 1 MiB PO-token preflight gate before caching.
-const CLIENT_PROFILES: [InnerTubeClientProfile; 3] = [
-    InnerTubeClientProfile {
-        client_name: "MWEB",
-        client_name_id: "2",
-        client_version: "2.20261215.01.00",
-        android_sdk_version: None,
-        device_make: "Apple",
-        device_model: "iPhone",
-        os_name: "iPhone",
-        os_version: "18.3",
-        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
-        strategy_id: -10,
-        requires_pot: true,
-        append_pot_to_url: true,
-    },
-    InnerTubeClientProfile {
-        client_name: "IOS",
-        client_name_id: "5",
-        client_version: "20.10.4",
-        android_sdk_version: None,
-        device_make: "Apple",
-        device_model: "iPhone16,2",
-        os_name: "iPhone",
-        os_version: "18.3.2.22D82",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        strategy_id: -11,
-        requires_pot: false,
-        append_pot_to_url: true,
-    },
-    InnerTubeClientProfile {
-        client_name: "ANDROID",
-        client_name_id: "3",
-        client_version: "20.10.38",
-        android_sdk_version: Some(35),
-        device_make: "Google",
-        device_model: "Pixel 9 Pro",
-        os_name: "Android",
-        os_version: "15",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip",
-        strategy_id: -12,
-        requires_pot: false,
-        append_pot_to_url: true,
-    },
+const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "MWEB",
+    client_name_id: "2",
+    client_version: "2.20261215.01.00",
+    android_sdk_version: None,
+    device_make: "Apple",
+    device_model: "iPhone",
+    os_name: "iPhone",
+    os_version: "18.3",
+    user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+    strategy_id: -10,
+    append_pot_to_url: true,
+    send_cookies: true,
+    send_pot: true,
+};
+
+const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "ANDROID_VR",
+    client_name_id: "28",
+    client_version: "1.65.10",
+    android_sdk_version: Some(32),
+    device_make: "Oculus",
+    device_model: "Quest 3",
+    os_name: "Android",
+    os_version: "12L",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    strategy_id: -13,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+};
+
+const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "IOS",
+    client_name_id: "5",
+    client_version: "20.10.4",
+    android_sdk_version: None,
+    device_make: "Apple",
+    device_model: "iPhone16,2",
+    os_name: "iPhone",
+    os_version: "18.3.2.22D82",
+    user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    strategy_id: -11,
+    append_pot_to_url: true,
+    send_cookies: true,
+    send_pot: true,
+};
+
+const ANDROID_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "ANDROID",
+    client_name_id: "3",
+    client_version: "20.10.38",
+    android_sdk_version: Some(35),
+    device_make: "Google",
+    device_model: "Pixel 9 Pro",
+    os_name: "Android",
+    os_version: "15",
+    user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip",
+    strategy_id: -12,
+    append_pot_to_url: true,
+    send_cookies: true,
+    send_pot: true,
+};
+
+/// Client resolution order when a fresh WebView `poToken` is present:
+/// `MWEB` (with `poToken` + cookies + `&pot=`) -> `ANDROID_VR` -> `IOS` -> `ANDROID`.
+const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 4] = [
+    &MWEB_PROFILE,
+    &ANDROID_VR_PROFILE,
+    &IOS_PROFILE,
+    &ANDROID_PROFILE,
+];
+
+/// Client resolution order when `poToken` is absent:
+/// `ANDROID_VR` FIRST (no `poToken`, no JS `n`-challenge, no browser cookies) -> `IOS` -> `ANDROID`.
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
+    &ANDROID_VR_PROFILE,
+    &IOS_PROFILE,
+    &ANDROID_PROFILE,
 ];
 
 /// Extracts the `expire=<unix_epoch_secs>` query parameter from a `googlevideo.com` URL.
@@ -904,11 +941,13 @@ fn build_request_body(
             "client": client_obj
         }
     });
-    if let (Some(ref pot), Some(root_map)) = (session.po_token.as_ref(), body.as_object_mut()) {
-        root_map.insert(
-            "serviceIntegrityDimensions".to_string(),
-            json!({ "poToken": pot }),
-        );
+    if profile.send_pot {
+        if let (Some(ref pot), Some(root_map)) = (session.po_token.as_ref(), body.as_object_mut()) {
+            root_map.insert(
+                "serviceIntegrityDimensions".to_string(),
+                json!({ "poToken": pot }),
+            );
+        }
     }
     body
 }
@@ -960,34 +999,57 @@ async fn verify_1mib_preflight(
         .header(USER_AGENT, profile.user_agent)
         .header(ACCEPT, "*/*")
         .header(ACCEPT_ENCODING, "identity");
-    if let Some(ref cookie) = session.cookies {
-        req = req.header(COOKIE, cookie.as_str());
+    if profile.send_cookies {
+        if let Some(ref cookie) = session.cookies {
+            req = req.header(COOKIE, cookie.as_str());
+        }
     }
 
     match req.send().await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
             let code = status.as_u16();
+            let is_ok_status = status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT;
+            let has_body_byte = if is_ok_status {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => !chunk.is_empty(),
+                    Ok(None) => false,
+                    Err(err) => {
+                        warn!(
+                            "Rust InnerTube ({}) 1 MiB preflight body read error in {}ms: {}",
+                            profile.client_name,
+                            started.elapsed().as_millis(),
+                            err
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             drop(resp);
-            if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
+            let pot_used = profile.send_pot && session.po_token.is_some();
+            if is_ok_status && has_body_byte {
                 info!(
-                    "Rust InnerTube ({}) passed 1 MiB preflight gate (range={}-{}, HTTP {}, pot={}) in {}ms",
+                    "Rust InnerTube ({}) PASSED 1 MiB preflight gate in {}ms (formats={}, range={}-{}, HTTP {}, pot={})",
                     profile.client_name,
+                    started.elapsed().as_millis(),
+                    raw_formats.len(),
                     range_start,
                     range_end,
                     code,
-                    session.po_token.is_some(),
-                    started.elapsed().as_millis()
+                    pot_used
                 );
                 Ok(())
             } else {
                 warn!(
-                    "Rust InnerTube ({}) REJECTED by 1 MiB preflight gate (range={}-{}, HTTP {}, pot={}) in {}ms",
+                    "Rust InnerTube ({}) REJECTED by 1 MiB preflight gate (range={}-{}, HTTP {}, has_byte={}, pot={}) in {}ms",
                     profile.client_name,
                     range_start,
                     range_end,
                     code,
-                    session.po_token.is_some(),
+                    has_body_byte,
+                    pot_used,
                     started.elapsed().as_millis()
                 );
                 Err(InnerTubeError::PreflightRejected {
@@ -1229,8 +1291,10 @@ fn parse_innertube_player_response(
         headers.insert("User-Agent".to_string(), profile.user_agent.to_string());
         headers.insert("Accept".to_string(), "*/*".to_string());
         headers.insert("Accept-Encoding".to_string(), "identity".to_string());
-        if let Some(ref cookie) = session.cookies {
-            headers.insert("Cookie".to_string(), cookie.clone());
+        if profile.send_cookies {
+            if let Some(ref cookie) = session.cookies {
+                headers.insert("Cookie".to_string(), cookie.clone());
+            }
         }
 
         if !is_progressive_bucket {
@@ -1290,13 +1354,13 @@ fn parse_innertube_player_response(
 
 /// Resolves direct, cipher-free YouTube stream URLs in pure Rust by querying InnerTube
 /// `/youtubei/v1/player?prettyPrint=false` across prioritized client profiles:
-/// - With `poToken`: `MWEB` -> `IOS` -> `ANDROID`
-/// - Without `poToken`: `IOS` -> `ANDROID` (skips dead `TVHTML5_SIMPLY_EMBEDDED_PLAYER` & PO-gated `MWEB`)
+/// - With `poToken`: `MWEB` -> `ANDROID_VR` -> `IOS` -> `ANDROID`
+/// - Without `poToken`: `ANDROID_VR` -> `IOS` -> `ANDROID`
 ///
-/// Attaches captured WebView `visitorData` (`X-Goog-Visitor-Id`), `poToken`
-/// (`serviceIntegrityDimensions.poToken` + `&pot=` URL param), and `Cookie` when available,
-/// and **MANDATORILY verifies every winning profile with the 1 MiB (`1048576-1048703&rn=3`)
-/// preflight gate** before caching or returning URLs.
+/// `ANDROID_VR` (Oculus Quest 3) runs strictly unauthenticated (no browser `Cookie` or `poToken`),
+/// while cookie/PO-token-aware clients attach captured WebView `visitorData`, `poToken`, and `Cookie`.
+/// **Every winning profile MUST pass the 1 MiB (`1048576-1048703&rn=3`) preflight gate**
+/// (HTTP `200`/`206` with `>= 1` body byte) using the exact matching format `User-Agent`.
 pub async fn resolve_youtube_formats(
     client: &Client,
     video_id: &str,
@@ -1309,31 +1373,37 @@ pub async fn resolve_youtube_formats(
     let canonical_webpage = format!("https://www.youtube.com/watch?v={clean_vid}");
     let session = get_youtube_session(clean_vid);
     let has_pot = session.po_token.as_ref().is_some_and(|p| !p.trim().is_empty());
-
-    let mut last_err = InnerTubeError::NoDirectFormats {
-        client: CLIENT_PROFILES[1].client_name,
+    let profile_order: &[&InnerTubeClientProfile] = if has_pot {
+        &CLIENT_ORDER_WITH_POT
+    } else {
+        &CLIENT_ORDER_NO_POT
     };
 
-    for profile in &CLIENT_PROFILES {
-        if profile.requires_pot && !has_pot {
-            continue;
-        }
+    let mut last_err = InnerTubeError::NoDirectFormats {
+        client: ANDROID_VR_PROFILE.client_name,
+    };
+
+    for &profile in profile_order {
         let started = Instant::now();
         let body = build_request_body(clean_vid, profile, &session);
         let mut req = client
             .post(INNERTUBE_PLAYER_ENDPOINT)
             .timeout(INNERTUBE_REQUEST_TIMEOUT)
-            .header(ORIGIN, "https://www.youtube.com")
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, profile.user_agent)
             .header("X-YouTube-Client-Name", profile.client_name_id)
             .header("X-YouTube-Client-Version", profile.client_version);
+        if profile.send_cookies {
+            req = req.header(ORIGIN, "https://www.youtube.com");
+        }
         if let Some(ref visitor) = session.visitor_data {
             req = req.header("X-Goog-Visitor-Id", visitor.as_str());
         }
-        if let Some(ref cookie) = session.cookies {
-            req = req.header(COOKIE, cookie.as_str());
+        if profile.send_cookies {
+            if let Some(ref cookie) = session.cookies {
+                req = req.header(COOKIE, cookie.as_str());
+            }
         }
 
         let resp = match req.json(&body).send().await {

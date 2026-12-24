@@ -1641,9 +1641,11 @@ class BrowserTabManager {
 
       val parsedUri = runCatching { Uri.parse(cleanStreamUrl) }.getOrNull()
       val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
-      val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty()
+      val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty().trim()
       val expire = runCatching { parsedUri?.getQueryParameter("expire") }.getOrNull().orEmpty()
-      if (pot.isNotBlank()) {
+      val hasPot = pot.isNotEmpty()
+      val isUsefulItag = itag.isNotEmpty() && !cleanStreamUrl.contains("ump=1", ignoreCase = true)
+      if (hasPot) {
         latestYoutubePoToken = pot
         dispatchYoutubeSessionUpdate(
           videoId = cleanVid,
@@ -1651,6 +1653,8 @@ class BrowserTabManager {
           poToken = pot,
         )
       }
+      // Drop empty-itag, empty-pot SABR/UMP multiplexed requests quietly without JNI or log noise.
+      if (!hasPot && !isUsefulItag) return
       val liveKey = "$cleanVid|$itag|${pot.take(12)}"
       val liveSig = "$pot|$expire"
       if (lastIngestedLiveStreamByKey.put(liveKey, liveSig) != liveSig) {
@@ -1659,7 +1663,7 @@ class BrowserTabManager {
             .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
             .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
         ioScope.launch {
-          Log.i(TAG, "Captured live GVS stream (vid=$cleanVid, itag=$itag, hasPot=${pot.isNotEmpty()})")
+          Log.i(TAG, "Captured live GVS stream (vid=$cleanVid, itag=$itag, hasPot=$hasPot)")
           NativeRustBridge.safeIngestLiveYoutubeStream(
             videoId = cleanVid,
             streamUrl = cleanStreamUrl,
@@ -1702,21 +1706,24 @@ class BrowserTabManager {
   ) {
     val parsedUri = request.url
     val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
-    val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty()
+    val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty().trim()
     val expire = runCatching { parsedUri?.getQueryParameter("expire") }.getOrNull().orEmpty()
     val visitorHdr =
       findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id").orEmpty()
-    if (pot.isNotBlank()) {
+    val hasPot = pot.isNotEmpty()
+    val isUsefulItag = itag.isNotEmpty() && !reqUrl.contains("ump=1", ignoreCase = true)
+    if (hasPot) {
       latestYoutubePoToken = pot
     }
-    if (pot.isNotBlank() || visitorHdr.isNotBlank()) {
+    if (hasPot || visitorHdr.isNotBlank()) {
       dispatchYoutubeSessionUpdate(
         videoId = ytVid,
         visitorData = visitorHdr,
         poToken = pot,
       )
     }
-    val hasPot = pot.isNotBlank()
+    // Filter empty-itag, empty-pot SABR/UMP requests quietly (still return null in caller).
+    if (!hasPot && !isUsefulItag) return
     val liveKey = "$ytVid|$itag|${pot.take(12)}"
     val liveSig = "$pot|$expire"
     if (lastIngestedLiveStreamByKey.put(liveKey, liveSig) != liveSig) {
@@ -2068,23 +2075,55 @@ class BrowserTabManager {
             emitPlayerObj(parsed);
           } catch (_e) {}
         }
+        function inspectYtCfgForPot(){
+          try {
+            if (!window.ytcfg || typeof window.ytcfg.get !== 'function') return;
+            var cfgMap = window.ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS');
+            if (cfgMap && typeof cfgMap === 'object') {
+              var keys = Object.keys(cfgMap);
+              for (var i = 0; i < keys.length; i++) {
+                var entry = cfgMap[keys[i]];
+                if (!entry || typeof entry !== 'object') continue;
+                if (typeof entry.poToken === 'string' && entry.poToken) {
+                  emitPoToken(entry.poToken, '', '');
+                }
+                if (typeof entry.serializedExperimentFlags === 'string' && entry.serializedExperimentFlags.indexOf('poToken') !== -1) {
+                  var m = /"poToken"\s*:\s*"([^"]+)"/.exec(entry.serializedExperimentFlags);
+                  if (m && m[1]) emitPoToken(m[1], '', '');
+                }
+                if (entry.serviceIntegrityDimensions && typeof entry.serviceIntegrityDimensions.poToken === 'string' && entry.serviceIntegrityDimensions.poToken) {
+                  emitPoToken(entry.serviceIntegrityDimensions.poToken, '', '');
+                }
+              }
+            }
+          } catch (_yc) {}
+        }
         function inspectGlobals(){
           try {
             if (!extractWatchVid(location && location.href ? location.href : '')) return false;
+            inspectYtCfgForPot();
             var mp = document.querySelector('#movie_player');
             if (mp && typeof mp.getPlayerResponse === 'function') {
               try {
-                if (emitPlayerObj(mp.getPlayerResponse())) return true;
+                var mpr = mp.getPlayerResponse();
+                scanPlayerObjForPot(mpr);
+                if (emitPlayerObj(mpr)) return true;
               } catch (_mp) {}
             }
-            if (window.ytInitialPlayerResponse && emitPlayerObj(window.ytInitialPlayerResponse)) {
-              return true;
+            if (window.ytInitialPlayerResponse) {
+              scanPlayerObjForPot(window.ytInitialPlayerResponse);
+              if (emitPlayerObj(window.ytInitialPlayerResponse)) return true;
             }
             if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args) {
               var raw = window.ytplayer.config.args.raw_player_response || window.ytplayer.config.args.player_response;
               if (typeof raw === 'string') {
-                try { if (emitPlayerObj(JSON.parse(raw))) return true; } catch (_p) {}
+                try {
+                  var parsedRaw = JSON.parse(raw);
+                  scanPlayerObjForPot(parsedRaw);
+                  if (emitPlayerObj(parsedRaw)) return true;
+                } catch (_p) {}
               } else if (raw && typeof raw === 'object') {
+                scanPlayerObjForPot(raw);
                 if (emitPlayerObj(raw)) return true;
               }
             }
@@ -2104,6 +2143,29 @@ class BrowserTabManager {
         }
         if (!window.__ofaSentLiveStreams) {
           window.__ofaSentLiveStreams = Object.create(null);
+        }
+        function extractFetchUrl(input){
+          try {
+            if (typeof input === 'string') return input;
+            if (typeof URL !== 'undefined' && input instanceof URL) return input.href;
+            if (input && typeof input.url === 'string') return input.url;
+          } catch (_eu) {}
+          return '';
+        }
+        function decodeBodyText(body){
+          try {
+            if (!body) return '';
+            if (typeof body === 'string') return body;
+            if (typeof TextDecoder === 'function' && typeof ArrayBuffer !== 'undefined') {
+              if (body instanceof ArrayBuffer) {
+                return new TextDecoder('utf-8').decode(body);
+              }
+              if (ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+                return new TextDecoder('utf-8').decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+              }
+            }
+          } catch (_db) {}
+          return '';
         }
         function emitPoToken(pot, streamUrl, optVid){
           try {
@@ -2138,9 +2200,11 @@ class BrowserTabManager {
             var parsed = new URL(u, location.href);
             var pot = parsed.searchParams.get('pot') || '';
             var itag = parsed.searchParams.get('itag') || '';
+            var isUmp = u.indexOf('ump=1') !== -1;
             if (pot) {
               emitPoToken(pot, '', pageVid);
             }
+            if (!pot && (!itag || isUmp)) return;
             var sKey = pageVid + '|' + itag + '|' + (pot ? pot.slice(0, 12) : '');
             if (window.__ofaSentLiveStreams[sKey]) return;
             window.__ofaSentLiveStreams[sKey] = true;
@@ -2184,27 +2248,36 @@ class BrowserTabManager {
             }
           } catch (_sp) {}
         }
-        if (!window.__ofaYtHooked) {
+        function scanJsonBodyForPot(txt){
+          try {
+            if (txt && txt.indexOf('poToken') !== -1) {
+              scanPlayerObjForPot(JSON.parse(txt));
+            }
+          } catch (_sb) {}
+        }
+        if (!window.__ofaYtHookInstalled) {
+          window.__ofaYtHookInstalled = true;
           window.__ofaYtHooked = true;
           try {
             var origFetch = window.fetch;
             if (typeof origFetch === 'function') {
               window.fetch = function(input, init){
-                var reqUrl = '';
+                var reqUrl = extractFetchUrl(input);
                 var onWatch = !!extractWatchVid(location && location.href ? location.href : '');
-                try {
-                  reqUrl = (typeof input === 'string') ? input : (input && input.url ? String(input.url) : '');
-                } catch (_u) {}
                 if (onWatch && reqUrl) {
                   if (reqUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
                     emitLiveStream(reqUrl);
                   }
-                  if (
-                    reqUrl.indexOf('/youtubei/v1/player') !== -1 &&
-                    init && typeof init.body === 'string' &&
-                    init.body.indexOf('poToken') !== -1
-                  ) {
-                    try { scanPlayerObjForPot(JSON.parse(init.body)); } catch (_fb) {}
+                  if (reqUrl.indexOf('/youtubei/v1/player') !== -1) {
+                    if (init && init.body) {
+                      scanJsonBodyForPot(decodeBodyText(init.body));
+                    } else if (typeof Request !== 'undefined' && input instanceof Request && typeof input.clone === 'function') {
+                      try {
+                        input.clone().text().then(function(reqTxt){
+                          scanJsonBodyForPot(reqTxt);
+                        }).catch(function(){});
+                      } catch (_rc) {}
+                    }
                   }
                 }
                 var promise = origFetch.apply(this, arguments);
@@ -2218,7 +2291,7 @@ class BrowserTabManager {
                       if (resp && resp.ok && typeof resp.clone === 'function') {
                         resp.clone().text().then(function(txt){
                           emitFromText(txt);
-                          try { if (txt && txt.indexOf('poToken') !== -1) scanPlayerObjForPot(JSON.parse(txt)); } catch (_jp) {}
+                          scanJsonBodyForPot(txt);
                         }).catch(function(){});
                       }
                     } catch (_c) {}
@@ -2234,7 +2307,7 @@ class BrowserTabManager {
             if (typeof origOpen === 'function' && typeof origSend === 'function') {
               XMLHttpRequest.prototype.open = function(method, url){
                 try {
-                  var sUrl = url ? String(url) : '';
+                  var sUrl = extractFetchUrl(url);
                   this.__ofaYtUrl = sUrl;
                   if (sUrl && sUrl.indexOf('googlevideo.com/videoplayback') !== -1 && extractWatchVid(location && location.href ? location.href : '')) {
                     emitLiveStream(sUrl);
@@ -2249,8 +2322,8 @@ class BrowserTabManager {
                       emitLiveStream(this.__ofaYtUrl);
                     }
                     if (this.__ofaYtUrl.indexOf('/youtubei/v1/player') !== -1) {
-                      if (typeof body === 'string' && body.indexOf('poToken') !== -1) {
-                        try { scanPlayerObjForPot(JSON.parse(body)); } catch (_xb) {}
+                      if (body) {
+                        scanJsonBodyForPot(decodeBodyText(body));
                       }
                       if (!this.__ofaYtXhrBound) {
                         this.__ofaYtXhrBound = true;
@@ -2260,9 +2333,7 @@ class BrowserTabManager {
                             if (this.status >= 200 && this.status < 300) {
                               if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {
                                 emitFromText(this.responseText);
-                                if (this.responseText.indexOf('poToken') !== -1) {
-                                  try { scanPlayerObjForPot(JSON.parse(this.responseText)); } catch (_xp) {}
-                                }
+                                scanJsonBodyForPot(this.responseText);
                               } else if (this.responseType === 'json' && this.response && typeof this.response === 'object') {
                                 emitPlayerObj(this.response);
                                 scanPlayerObjForPot(this.response);
