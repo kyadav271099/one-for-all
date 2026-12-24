@@ -1794,6 +1794,38 @@ impl MediaFetcher {
             .await
     }
 
+    async fn invoke_ytdlp_strategy(
+        &self,
+        canonical_url: &str,
+        vid_log: &str,
+        strategy: i32,
+        pinned: bool,
+    ) -> Result<String, String> {
+        let url_for_jni = canonical_url.to_string();
+        let prefix = if pinned { "yt_dl" } else { "yt_fetch" };
+        let proc_id = format!("{prefix}_{vid_log}_s{strategy}");
+        let track_key = format!("yt:{vid_log}");
+        let _proc_guard = if is_valid_youtube_id(vid_log) {
+            self.inflight_ytdlp_procs
+                .insert(track_key.clone(), proc_id.clone());
+            Some(InflightYtDlpProcGuard {
+                map: &self.inflight_ytdlp_procs,
+                key: track_key,
+                proc_id: proc_id.clone(),
+            })
+        } else {
+            None
+        };
+        match tokio::task::spawn_blocking(move || {
+            crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+        }
+    }
+
     async fn fetch_youtube_via_ytdlp(
         &self,
         page_url: &str,
@@ -1946,37 +1978,6 @@ impl MediaFetcher {
                 )
         };
 
-        let invoke_ytdlp_strategy = |canonical_url: &str,
-                                     vid_log: &str,
-                                     strategy: i32,
-                                     pinned: bool| {
-            let url_for_jni = canonical_url.to_string();
-            let prefix = if pinned { "yt_dl" } else { "yt_fetch" };
-            let proc_id = format!("{prefix}_{vid_log}_s{strategy}");
-            let proc_map = &self.inflight_ytdlp_procs;
-            let track_key = format!("yt:{vid_log}");
-            async move {
-                let _proc_guard = if is_valid_youtube_id(vid_log) {
-                    proc_map.insert(track_key.clone(), proc_id.clone());
-                    Some(InflightYtDlpProcGuard {
-                        map: proc_map,
-                        key: track_key,
-                        proc_id: proc_id.clone(),
-                    })
-                } else {
-                    None
-                };
-                match tokio::task::spawn_blocking(move || {
-                    crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
-                })
-                .await
-                {
-                    Ok(res) => res,
-                    Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
-                }
-            }
-        };
-
         // Mandatory 500ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
         // gives `youtube-instant` time to populate direct unciphered formats first and aborts
         // silently on rapid tab switches/hover previews without spawning CPython/QuickJS.
@@ -2061,7 +2062,10 @@ impl MediaFetcher {
         info!(
             "Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0, pinned={use_pinned_proc})"
         );
-        match invoke_ytdlp_strategy(&canonical_url, vid_log, 0, use_pinned_proc).await {
+        match self
+            .invoke_ytdlp_strategy(&canonical_url, vid_log, 0, use_pinned_proc)
+            .await
+        {
             Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
             {
                 Ok(parsed) => {
@@ -2136,7 +2140,10 @@ impl MediaFetcher {
             "YouTube fast strategy 0 incomplete/failed for '{}'; escalating to strategy 1 (yt-dlp default clients, pinned={})",
             vid_log, use_pinned_proc
         );
-        match invoke_ytdlp_strategy(&canonical_url, vid_log, 1, use_pinned_proc).await {
+        match self
+            .invoke_ytdlp_strategy(&canonical_url, vid_log, 1, use_pinned_proc)
+            .await
+        {
             Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 1)
             {
                 Ok(parsed) => {
@@ -2196,7 +2203,10 @@ impl MediaFetcher {
                 "YouTube strategy 1 failed for '{}'; escalating to strategy 2 (cache reset + cookies, pinned={})",
                 vid_log, use_pinned_proc
             );
-            match invoke_ytdlp_strategy(&canonical_url, vid_log, 2, use_pinned_proc).await {
+            match self
+                .invoke_ytdlp_strategy(&canonical_url, vid_log, 2, use_pinned_proc)
+                .await
+            {
                 Ok(raw_json) => {
                     match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 2) {
                         Ok(parsed) => {
