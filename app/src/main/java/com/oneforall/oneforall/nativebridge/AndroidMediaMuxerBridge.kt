@@ -1,13 +1,17 @@
 package com.oneforall.oneforall.nativebridge
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
@@ -25,6 +29,11 @@ import kotlinx.coroutines.launch
  * (and no standalone `ffmpeg` binary is bundled).
  *
  * Container & resource-safety invariants:
+ * - Prefers **direct-zero-copy** C++20 muxing straight into `<finalParentDir>/.oneforall_<taskId>.mux.tmp`
+ *   followed by an atomic `renameTo(finalFile)` (`copy=0ms`, zero double flash writes).
+ * - Automatically deletes any partial external `.mux.tmp` and falls back to fast internal
+ *   `mux_staging/<taskId>.muxed.tmp` + sequential buffered copy (and MediaStore `Downloads` insertion
+ *   if Scoped Storage rejects direct `File` writes) whenever direct external write or rename fails.
  * - Automatically selects [MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM] (`.webm`) for VP8/VP9/Opus/
  *   Vorbis tracks and [MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4] (`.mp4`) for AVC/AV1/HEVC/AAC
  *   tracks, normalizing the final output filename extension accordingly.
@@ -34,8 +43,8 @@ import kotlinx.coroutines.launch
  * - Staging `.video.part` / `.audio.part` files are deleted inside `finally` ONLY after
  *   `muxer.stop()`, `muxer.release()`, and atomic output commit succeed; they are preserved if
  *   muxing throws so failures remain diagnosable.
- * - Triggers [MediaScannerConnection.scanFile] on the final output file so it appears immediately
- *   in Android Gallery / Files.
+ * - Triggers [MediaScannerConnection.scanFile] on direct final output files so they appear
+ *   immediately in Android Gallery / Files.
  * - Exposes a process-wide thread-safe [muxingInProgress] set shared between
  *   `DownloadForegroundService` and `OneForAllViewModel` so every `pending_mux` task muxes
  *   immediately in the background (even on Browser tab or screen-off) and can NEVER be muxed twice.
@@ -179,7 +188,8 @@ object AndroidMediaMuxerBridge {
     var muxer: MediaMuxer? = null
     var muxerStarted = false
     var muxCommittedSuccessfully = false
-    var tmpOutput: File? = null
+    var directMuxOut: File? = null
+    var internalMuxOut: File? = null
     var copiedFinalTarget: File? = null
 
     return try {
@@ -201,136 +211,232 @@ object AndroidMediaMuxerBridge {
       var containerSpec = initialSpec
       var finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
 
-      // Stage muxing on fast app-internal ext4/f2fs storage instead of writing tens of thousands
-      // of small frames directly over /storage/emulated/0 FUSE.
-      val muxStagingDir = File(context.cacheDir, MUX_STAGING_DIR_NAME).apply { mkdirs() }
       val safeTaskId =
         taskId.trim().replace(unsafeFileCharsRegex, "_").take(80).ifBlank {
           "mux_${System.nanoTime()}"
         }
-      val internalMuxOut = File(muxStagingDir, "$safeTaskId.muxed.tmp")
-      if (internalMuxOut.exists()) {
-        internalMuxOut.delete()
-      }
-      tmpOutput = internalMuxOut
-
       val isWebm = containerSpec.outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+      val cppLoaded = NativeCppBridge.ensureLoaded()
       var usedCppMuxer = false
+      var usedDirectZeroCopy = false
+      var modeLabel = "staged-copy"
       var nativeRc = -1
-      if (NativeCppBridge.ensureLoaded()) {
-        Log.i(
-          TAG,
-          "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
-        )
-        nativeRc =
-          NativeCppBridge.safeMuxAdaptiveFiles(
-            videoPath = videoFile.absolutePath,
-            audioPath = audioFile.absolutePath,
-            outputPath = internalMuxOut.absolutePath,
-            isWebm = isWebm,
-          )
-        usedCppMuxer = (nativeRc == 0)
-      }
+      var muxElapsedMs = 0L
+      var copyElapsedMs = 0L
+      var committedOutputPath = finalOutputFile.absolutePath
+      var committedBytes = 0L
+      var needsMediaScan = true
 
-      if (!usedCppMuxer) {
-        if (nativeRc != -1) {
-          Log.w(
+      // Fast path: mux via C++20 directly into `<finalParentDir>/.oneforall_<taskId>.mux.tmp`
+      // and atomically rename on completion (`copy=0ms`, eliminating double flash writes).
+      if (cppLoaded) {
+        val candidateDirectTmp = tryPrepareDirectMuxTemp(finalOutputFile.parentFile, safeTaskId)
+        if (candidateDirectTmp != null) {
+          directMuxOut = candidateDirectTmp
+          Log.i(
             TAG,
-            "C++20 nativeMuxAdaptiveFiles returned $nativeRc; falling back to Kotlin MediaMuxer",
+            "Muxing adaptive tracks via C++20 libmediandk direct-zero-copy (container=.${containerSpec.extension}) -> ${candidateDirectTmp.absolutePath}",
           )
-          runCatching { internalMuxOut.delete() }
+          nativeRc =
+            NativeCppBridge.safeMuxAdaptiveFiles(
+              videoPath = videoFile.absolutePath,
+              audioPath = audioFile.absolutePath,
+              outputPath = candidateDirectTmp.absolutePath,
+              isWebm = isWebm,
+            )
+          muxElapsedMs = (SystemClock.elapsedRealtime() - muxStartMs).coerceAtLeast(0L)
+          if (nativeRc == 0 && candidateDirectTmp.isFile && candidateDirectTmp.length() > 0L) {
+            usedCppMuxer = true
+            val renameStartMs = SystemClock.elapsedRealtime()
+            val renamedOk = commitDirectTempToFinal(candidateDirectTmp, finalOutputFile)
+            copyElapsedMs = (SystemClock.elapsedRealtime() - renameStartMs).coerceAtLeast(0L)
+            if (renamedOk) {
+              directMuxOut = null
+              usedDirectZeroCopy = true
+              modeLabel = "direct-zero-copy"
+              muxCommittedSuccessfully = true
+              committedOutputPath = finalOutputFile.absolutePath
+              committedBytes = finalOutputFile.length()
+            } else {
+              Log.w(
+                TAG,
+                "Atomic renameTo failed (${candidateDirectTmp.name} -> ${finalOutputFile.name}); falling back to internal staging",
+              )
+              usedCppMuxer = false
+              runCatching { candidateDirectTmp.delete() }
+              directMuxOut = null
+            }
+          } else {
+            Log.w(
+              TAG,
+              "Direct-zero-copy C++20 mux returned $nativeRc (bytes=${candidateDirectTmp.length()}); falling back to internal staging",
+            )
+            runCatching { candidateDirectTmp.delete() }
+            directMuxOut = null
+          }
         }
-        val fbVideoExtractor =
-          MediaExtractor().also { ext ->
-            videoExtractor = ext
-            ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-              ext.setDataSource(pfd.fileDescriptor)
-            }
-          }
-        val fbAudioExtractor =
-          MediaExtractor().also { ext ->
-            audioExtractor = ext
-            ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-              ext.setDataSource(pfd.fileDescriptor)
-            }
-          }
-        val (fbVideoTrackIdx, fbVideoFormat) =
-          selectFirstTrack(fbVideoExtractor, "video/")
-            ?: return MuxOutcome(
-              ok = false,
-              outputPath = pending.outputPath,
-              errorMessage = "No video track found in adaptive stream",
-            )
-        val (fbAudioTrackIdx, fbAudioFormat) =
-          selectFirstTrack(fbAudioExtractor, "audio/")
-            ?: return MuxOutcome(
-              ok = false,
-              outputPath = pending.outputPath,
-              errorMessage = "No audio track found in adaptive stream",
-            )
-
-        val vMime = fbVideoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-        val aMime = fbAudioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-        containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
-        finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
-        Log.i(
-          TAG,
-          "Fallback Kotlin MediaMuxer (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${internalMuxOut.name}",
-        )
-
-        val activeMuxer = MediaMuxer(internalMuxOut.absolutePath, containerSpec.outputFormat)
-        muxer = activeMuxer
-
-        val muxVideoTrack = activeMuxer.addTrack(fbVideoFormat)
-        val muxAudioTrack = activeMuxer.addTrack(fbAudioFormat)
-        activeMuxer.start()
-        muxerStarted = true
-
-        val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
-        copyTrackSamples(fbVideoExtractor, fbVideoTrackIdx, activeMuxer, muxVideoTrack, buffer)
-        runCatching { fbVideoExtractor.release() }
-        videoExtractor = null
-
-        copyTrackSamples(fbAudioExtractor, fbAudioTrackIdx, activeMuxer, muxAudioTrack, buffer)
-        runCatching { fbAudioExtractor.release() }
-        audioExtractor = null
-
-        activeMuxer.stop()
-        muxerStarted = false
-        activeMuxer.release()
-        muxer = null
       }
 
-      val muxElapsedMs = (SystemClock.elapsedRealtime() - muxStartMs).coerceAtLeast(0L)
-      val copyStartMs = SystemClock.elapsedRealtime()
+      // Fallback path: stage on app-internal ext4/f2fs storage, then copy (or MediaStore insert).
+      if (!usedDirectZeroCopy) {
+        val stagedStartMs = SystemClock.elapsedRealtime()
+        val muxStagingDir = File(context.cacheDir, MUX_STAGING_DIR_NAME).apply { mkdirs() }
+        val stagedTmp = File(muxStagingDir, "$safeTaskId.muxed.tmp")
+        if (stagedTmp.exists()) {
+          stagedTmp.delete()
+        }
+        internalMuxOut = stagedTmp
 
-      finalOutputFile.parentFile?.mkdirs()
-      if (finalOutputFile.exists()) {
-        finalOutputFile.delete()
+        if (cppLoaded) {
+          Log.i(
+            TAG,
+            "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=.${containerSpec.extension}) -> ${stagedTmp.name}",
+          )
+          nativeRc =
+            NativeCppBridge.safeMuxAdaptiveFiles(
+              videoPath = videoFile.absolutePath,
+              audioPath = audioFile.absolutePath,
+              outputPath = stagedTmp.absolutePath,
+              isWebm = isWebm,
+            )
+          usedCppMuxer = (nativeRc == 0 && stagedTmp.isFile && stagedTmp.length() > 0L)
+        }
+
+        if (!usedCppMuxer) {
+          if (nativeRc != -1) {
+            Log.w(
+              TAG,
+              "C++20 nativeMuxAdaptiveFiles returned $nativeRc; falling back to Kotlin MediaMuxer",
+            )
+            runCatching { stagedTmp.delete() }
+          }
+          val fbVideoExtractor =
+            MediaExtractor().also { ext ->
+              videoExtractor = ext
+              ParcelFileDescriptor.open(videoFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                ext.setDataSource(pfd.fileDescriptor)
+              }
+            }
+          val fbAudioExtractor =
+            MediaExtractor().also { ext ->
+              audioExtractor = ext
+              ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                ext.setDataSource(pfd.fileDescriptor)
+              }
+            }
+          val (fbVideoTrackIdx, fbVideoFormat) =
+            selectFirstTrack(fbVideoExtractor, "video/")
+              ?: return MuxOutcome(
+                ok = false,
+                outputPath = pending.outputPath,
+                errorMessage = "No video track found in adaptive stream",
+              )
+          val (fbAudioTrackIdx, fbAudioFormat) =
+            selectFirstTrack(fbAudioExtractor, "audio/")
+              ?: return MuxOutcome(
+                ok = false,
+                outputPath = pending.outputPath,
+                errorMessage = "No audio track found in adaptive stream",
+              )
+
+          val vMime = fbVideoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+          val aMime = fbAudioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+          containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
+          finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+          Log.i(
+            TAG,
+            "Fallback Kotlin MediaMuxer (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${stagedTmp.name}",
+          )
+
+          val activeMuxer = MediaMuxer(stagedTmp.absolutePath, containerSpec.outputFormat)
+          muxer = activeMuxer
+
+          val muxVideoTrack = activeMuxer.addTrack(fbVideoFormat)
+          val muxAudioTrack = activeMuxer.addTrack(fbAudioFormat)
+          activeMuxer.start()
+          muxerStarted = true
+
+          val buffer = ByteBuffer.allocateDirect(SAMPLE_BUFFER_BYTES)
+          copyTrackSamples(fbVideoExtractor, fbVideoTrackIdx, activeMuxer, muxVideoTrack, buffer)
+          runCatching { fbVideoExtractor.release() }
+          videoExtractor = null
+
+          copyTrackSamples(fbAudioExtractor, fbAudioTrackIdx, activeMuxer, muxAudioTrack, buffer)
+          runCatching { fbAudioExtractor.release() }
+          audioExtractor = null
+
+          activeMuxer.stop()
+          muxerStarted = false
+          activeMuxer.release()
+          muxer = null
+        }
+
+        muxElapsedMs = (SystemClock.elapsedRealtime() - stagedStartMs).coerceAtLeast(0L)
+        val copyStartMs = SystemClock.elapsedRealtime()
+
+        val directCopyResult =
+          runCatching {
+            finalOutputFile.parentFile?.mkdirs()
+            if (finalOutputFile.exists()) {
+              finalOutputFile.delete()
+            }
+            copiedFinalTarget = finalOutputFile
+            copySequentiallyWithFsync(stagedTmp, finalOutputFile)
+            copiedFinalTarget = null
+          }
+
+        if (directCopyResult.isSuccess) {
+          modeLabel = "staged-copy"
+          committedOutputPath = finalOutputFile.absolutePath
+          committedBytes = finalOutputFile.length()
+          needsMediaScan = true
+        } else {
+          val directErr = directCopyResult.exceptionOrNull()
+          runCatching { copiedFinalTarget?.delete() }
+          copiedFinalTarget = null
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Log.w(
+              TAG,
+              "Direct staged copy failed (${directErr?.message}); falling back to MediaStore Downloads",
+            )
+            val mediaStoreUriString =
+              copyViaMediaStoreDownloads(
+                context = context,
+                source = stagedTmp,
+                finalFile = finalOutputFile,
+                mimeType = containerSpec.mimeType,
+              )
+            modeLabel = "mediastore-copy"
+            committedOutputPath = mediaStoreUriString
+            committedBytes = stagedTmp.length()
+            needsMediaScan = false
+          } else {
+            throw directErr ?: IllegalStateException("Failed to copy muxed output file")
+          }
+        }
+
+        copyElapsedMs = (SystemClock.elapsedRealtime() - copyStartMs).coerceAtLeast(0L)
+        muxCommittedSuccessfully = true
       }
-      copiedFinalTarget = finalOutputFile
-      copySequentiallyWithFsync(internalMuxOut, finalOutputFile)
-      copiedFinalTarget = null
-      muxCommittedSuccessfully = true
 
-      val copyElapsedMs = (SystemClock.elapsedRealtime() - copyStartMs).coerceAtLeast(0L)
-
-      runCatching {
-        MediaScannerConnection.scanFile(
-          context.applicationContext,
-          arrayOf(finalOutputFile.absolutePath),
-          arrayOf(containerSpec.mimeType),
-          null,
-        )
-      }.onFailure { scanErr ->
-        Log.w(TAG, "MediaScanner scanFile warning for ${finalOutputFile.absolutePath}: ${scanErr.message}")
+      if (needsMediaScan) {
+        runCatching {
+          MediaScannerConnection.scanFile(
+            context.applicationContext,
+            arrayOf(committedOutputPath),
+            arrayOf(containerSpec.mimeType),
+            null,
+          )
+        }.onFailure { scanErr ->
+          Log.w(TAG, "MediaScanner scanFile warning for $committedOutputPath: ${scanErr.message}")
+        }
       }
 
       Log.i(
         TAG,
-        "Muxed adaptive tracks cleanly (engine=${if (usedCppMuxer) "cpp20_mediandk" else "kotlin_fallback"}, mux=${muxElapsedMs}ms, copy=${copyElapsedMs}ms, bytes=${finalOutputFile.length()}) -> ${finalOutputFile.absolutePath}",
+        "Muxed adaptive tracks cleanly (engine=${if (usedCppMuxer) "cpp20_mediandk" else "kotlin_fallback"}, mode=$modeLabel, mux=${muxElapsedMs}ms, copy=${copyElapsedMs}ms, bytes=$committedBytes) -> $committedOutputPath",
       )
-      MuxOutcome(ok = true, outputPath = finalOutputFile.absolutePath)
+      MuxOutcome(ok = true, outputPath = committedOutputPath)
     } catch (err: Throwable) {
       Log.e(TAG, "Android MediaMuxer failed for ${pending.outputPath}: ${err.message}", err)
       runCatching { copiedFinalTarget?.delete() }
@@ -355,8 +461,9 @@ object AndroidMediaMuxerBridge {
       if (remainingAudio != null) {
         runCatching { remainingAudio.release() }
       }
-      // Always remove internal staging temp file.
-      runCatching { tmpOutput?.delete() }
+      // Always remove any leftover direct external or internal staging temp files.
+      runCatching { directMuxOut?.delete() }
+      runCatching { internalMuxOut?.delete() }
       // Delete staging elementary streams ONLY after muxer.stop(), muxer.release(), and atomic
       // output commit all succeeded; preserve them on failure for diagnostics.
       if (muxCommittedSuccessfully) {
@@ -364,6 +471,48 @@ object AndroidMediaMuxerBridge {
         runCatching { audioFile.delete() }
       }
     }
+  }
+
+  /**
+   * Probes whether [parentDir] permits direct POSIX creation of `.oneforall_<safeTaskId>.mux.tmp`
+   * so C++20 `isobmff-direct-faststart` can write directly into the destination directory without
+   * an extra staging copy. Using [File.createNewFile] verifies real Scoped Storage writability
+   * rather than relying solely on `canWrite()`, which can misreport on Android FUSE.
+   */
+  private fun tryPrepareDirectMuxTemp(parentDir: File?, safeTaskId: String): File? {
+    if (parentDir == null) return null
+    return runCatching {
+      if (!parentDir.exists() && !parentDir.mkdirs()) {
+        return null
+      }
+      if (!parentDir.isDirectory) {
+        return null
+      }
+      val candidate = File(parentDir, ".oneforall_$safeTaskId.mux.tmp")
+      if (candidate.exists()) {
+        candidate.delete()
+      }
+      val created = candidate.createNewFile()
+      if (created && candidate.isFile) {
+        candidate
+      } else {
+        null
+      }
+    }.getOrNull()
+  }
+
+  private fun commitDirectTempToFinal(tempFile: File, finalFile: File): Boolean {
+    if (tempFile.renameTo(finalFile)) {
+      return true
+    }
+    // On some FUSE layers, replacing an existing target requires removing the prior entry first.
+    if (finalFile.exists()) {
+      runCatching { finalFile.delete() }
+      if (tempFile.renameTo(finalFile)) {
+        return true
+      }
+    }
+    return false
   }
 
   private fun copySequentiallyWithFsync(source: File, destination: File) {
@@ -378,6 +527,54 @@ object AndroidMediaMuxerBridge {
         output.flush()
         output.fd.sync()
       }
+    }
+  }
+
+  private fun copyViaMediaStoreDownloads(
+    context: Context,
+    source: File,
+    finalFile: File,
+    mimeType: String,
+  ): String {
+    val resolver = context.applicationContext.contentResolver
+    val relativeSubdir =
+      buildString {
+        append(Environment.DIRECTORY_DOWNLOADS)
+        val parentName = finalFile.parentFile?.name?.trim().orEmpty()
+        if (parentName.isNotEmpty() && !parentName.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true)) {
+          append('/')
+          append(parentName)
+        }
+        append('/')
+      }
+    val values =
+      ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, finalFile.name)
+        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+        put(MediaStore.Downloads.RELATIVE_PATH, relativeSubdir)
+        put(MediaStore.Downloads.IS_PENDING, 1)
+      }
+    val uri =
+      resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: throw IllegalStateException("MediaStore insert returned null for ${finalFile.name}")
+    try {
+      val chunkBuffer = ByteArray(SEQUENTIAL_COPY_BUFFER_BYTES)
+      FileInputStream(source).use { input ->
+        resolver.openOutputStream(uri, "w")?.use { output ->
+          while (true) {
+            val read = input.read(chunkBuffer)
+            if (read <= 0) break
+            output.write(chunkBuffer, 0, read)
+          }
+          output.flush()
+        } ?: throw IllegalStateException("MediaStore openOutputStream returned null for $uri")
+      }
+      val publishValues = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+      resolver.update(uri, publishValues, null, null)
+      return uri.toString()
+    } catch (err: Throwable) {
+      runCatching { resolver.delete(uri, null, null) }
+      throw err
     }
   }
 

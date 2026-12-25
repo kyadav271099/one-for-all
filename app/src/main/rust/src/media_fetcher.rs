@@ -22,7 +22,7 @@ use url::Url;
 use crate::hls_downloader::{is_hls_mime, is_hls_url, probe_hls_playlist};
 use crate::integrity_engine::is_strong_etag;
 use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
-use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME};
+use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME, WEBVIEW_DIRECT_EXTRACTOR_NAME};
 use crate::network::{
     format_error_chain, get_tor_http1_client, is_onion_url, is_poisoned_browser_header_name,
     resolve_client_hints_for_ua, resolve_user_agent_for_url, strip_poisoned_browser_headers,
@@ -685,7 +685,10 @@ impl MediaFetcher {
                 let is_it = self
                     .probed_metadata_cache
                     .get(&k)
-                    .is_some_and(|e| e.result.extractor == INNERTUBE_EXTRACTOR_NAME);
+                    .is_some_and(|e| {
+                        e.result.extractor == INNERTUBE_EXTRACTOR_NAME
+                            || e.result.extractor == WEBVIEW_DIRECT_EXTRACTOR_NAME
+                    });
                 if is_it {
                     self.probed_metadata_cache.remove(&k);
                 }
@@ -1050,7 +1053,9 @@ impl MediaFetcher {
         }
         let now_secs = now_epoch_secs();
         let is_signed_extractor = |ext: &str| {
-            ext == "yt-dlp" || ext == INNERTUBE_EXTRACTOR_NAME
+            ext == "yt-dlp"
+                || ext == INNERTUBE_EXTRACTOR_NAME
+                || ext == WEBVIEW_DIRECT_EXTRACTOR_NAME
         };
         if let Some(entry) = self.probed_metadata_cache.get(&normalized) {
             if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL
@@ -1381,6 +1386,13 @@ impl MediaFetcher {
 
         let preview = parse_browser_player_response_json(clean_vid, webpage_url, raw_json)?;
         let expected_gen = self.note_active_browser_video(preview.video_id.as_deref());
+        let target_vid_for_wv = preview
+            .video_id
+            .as_deref()
+            .filter(|v| is_valid_youtube_id(v))
+            .or_else(|| is_valid_youtube_id(clean_vid).then_some(clean_vid));
+        let got_rich_wv_hints = target_vid_for_wv
+            .is_some_and(|vid| youtube_innertube::store_webview_player_payload(vid, &canonical_url, raw_json));
         let now = Instant::now();
         if self.browser_preview_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
             self.browser_preview_cache
@@ -1416,9 +1428,13 @@ impl MediaFetcher {
 
         self.index_ytdlp_stream_contexts(&canonical_url, &preview, now);
 
-        // Streams lacked direct unciphered URLs -> kick off lightweight pure-Rust InnerTube
-        // pre-warm (~250–450ms, zero Python!) instead of spawning a 25s speculative `yt-dlp`.
+        // Streams lacked direct unciphered URLs -> immediately race direct WebView `libqjs.so`
+        // decipher (`strategy=-12`, ~120ms) + InnerTube clients instead of waiting 24–28s on yt-dlp.
         if let Some(ref vid) = preview.video_id {
+            if got_rich_wv_hints {
+                let vk = format!("yt:{vid}");
+                self.innertube_blocked_vids.remove(&vk);
+            }
             self.prewarm_innertube_bg(vid, &canonical_url, expected_gen, rt_handle);
         }
 
@@ -5859,7 +5875,7 @@ fn normalize_title_quotes_and_whitespace(raw: &str) -> String {
     let chars: Vec<char> = raw
         .chars()
         .map(|c| match c {
-            '\u{2019}' | '\u{2018}' => '\'',
+            '\u{2019}' | '\u{2018}' | '\u{02BC}' => '\'',
             _ => c,
         })
         .collect();

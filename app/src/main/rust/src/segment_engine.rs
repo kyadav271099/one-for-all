@@ -85,7 +85,7 @@ const YT_AUDIO_CHUNK_SMALL_BYTES: u64 = 524_288; // 512 KiB for small audio/* (1
 const YT_AUDIO_SPC_FALLBACK_CHUNK_BYTES: u64 = 524_288; // 512 KiB fallback on 403 audio
 const YT_VIDEO_CHUNK_MIN_BYTES: u64 = 524_288; // 512 KiB dynamic GVS range floor
 const YT_VIDEO_CHUNK_MAX_BYTES: u64 = 4_194_304; // 4 MiB dynamic GVS range ceiling
-const YT_VIDEO_PARALLEL_CONNS: u8 = MAX_CONNECTIONS;
+const YT_VIDEO_PARALLEL_CONNS: u8 = 16;
 const YT_VIDEO_PARALLEL_MIN_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const YT_VIDEO_WORKER_STAGGER_MS: u64 = 0; // 0ms stagger: all requested workers launch instantly
 const YT_AUDIO_MAX_CONNECTIONS: u8 = 1;
@@ -4689,11 +4689,16 @@ impl SegmentEngine {
             task.url = next_url.clone();
             task.custom_headers = next_headers;
             task.supports_range = true;
-            task.max_connections = if is_youtube_audio_stream_url(&next_url) {
-                let cur_user_conns = self.settings.read().default_connections.clamp(1, 32);
-                gvs_audio_connection_cap(&next_url, resolved_bytes, cur_user_conns)
+            let user_conns = self.settings.read().default_connections.clamp(1, MAX_CONNECTIONS);
+            let target_budget = if task.max_connections > 1 {
+                task.max_connections.min(user_conns)
             } else {
-                gvs_connection_cap(&next_url)
+                user_conns
+            };
+            task.max_connections = if is_youtube_audio_stream_url(&next_url) {
+                gvs_audio_connection_cap(&next_url, resolved_bytes, target_budget)
+            } else {
+                target_budget.clamp(1, YT_VIDEO_PARALLEL_CONNS)
             };
             if resolved_bytes > 0 {
                 task.total_bytes = resolved_bytes;
@@ -4929,16 +4934,16 @@ impl SegmentEngine {
         cancel_rx: &watch::Receiver<bool>,
     ) -> Result<ParallelGvsOutcome, EngineError> {
         let is_audio_stream = is_youtube_audio_stream_url(active_url);
-        let max_cap = if is_audio_stream {
-            YT_AUDIO_PARALLEL_MAX_CONNS
+        let task_conns = state.task.read().max_connections;
+        let max_allowed: usize = if is_audio_stream {
+            compute_yt_audio_conns_for_size_capped(total_bytes, task_conns).clamp(1, 12) as usize
         } else {
-            YT_VIDEO_PARALLEL_CONNS
+            task_conns.clamp(1, 16) as usize
         };
-        let configured_conns = state.task.read().max_connections.clamp(1, max_cap) as usize;
         let chunk_size = if is_audio_stream {
             compute_yt_audio_chunk_bytes(total_bytes)
         } else {
-            compute_yt_video_chunk_bytes(total_bytes, configured_conns as u8)
+            compute_yt_video_chunk_bytes(total_bytes, max_allowed as u8)
         };
         let num_chunks = total_bytes.div_ceil(chunk_size) as usize;
         if num_chunks == 0 {
@@ -4960,9 +4965,8 @@ impl SegmentEngine {
             *flag = true;
         }
 
-        let worker_count = configured_conns
-            .min(num_chunks - precompleted_count)
-            .max(1);
+        let remaining_chunks = num_chunks.saturating_sub(precompleted_count);
+        let worker_count = remaining_chunks.min(max_allowed).max(1);
         let worker_slots: Vec<Arc<WorkerSlot>> = (0..worker_count)
             .map(|idx| {
                 let s = Arc::new(WorkerSlot::new(idx as u8, 0, total_bytes - 1));

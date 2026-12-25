@@ -33,7 +33,13 @@ pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
         return String::new();
     }
 
-    let chars: Vec<char> = trimmed_raw.chars().collect();
+    let chars: Vec<char> = trimmed_raw
+        .chars()
+        .map(|c| match c {
+            '\u{2019}' | '\u{2018}' | '\u{02BC}' => '\'',
+            _ => c,
+        })
+        .collect();
     let mut cleaned = String::with_capacity(trimmed_raw.len() + 16);
 
     for (idx, &ch) in chars.iter().enumerate() {
@@ -41,7 +47,8 @@ pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
             continue;
         }
         match ch {
-            '"' | '*' | '?' | '<' | '>' => continue,
+            '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{00AB}' | '\u{00BB}' | '`'
+            | '*' | '?' | '<' | '>' => continue,
             '|' | ':' => cleaned.push_str(" - "),
             '/' | '\\' => {
                 let prev_alnum = idx > 0 && chars[idx - 1].is_alphanumeric();

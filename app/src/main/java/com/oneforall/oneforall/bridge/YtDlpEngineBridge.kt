@@ -41,10 +41,12 @@ import kotlinx.coroutines.withContext
  *   ONLY on player URL or signature extraction errors (or Strategy 2 recovery).
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
  *   - Strategy 0: Uses `mweb,tv` with `po_token=mweb.gvs+<pot>` when a live WebView PO token is
- *     present, or `youtube:skip=hls,dash,translated_subs` (letting `yt-dlp` pick its own healthy
- *     clients) when absent, plus `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`,
- *     persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`, and QuickJS
- *     (`--js-runtimes quickjs:<libqjs.so>`).
+ *     present, or `youtube:skip=translated_subs,hls;player_skip=configs` (letting `yt-dlp` pick
+ *     its own healthy clients while eliminating translated-subtitle/HLS JSON bloat & config round-trips)
+ *     when absent, plus `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`,
+ *     `--no-write-thumbnail`, `--no-write-comments`, `--no-check-formats`, `--no-call-home`,
+ *     `--socket-timeout 10`, `--retries 1`, persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`,
+ *     and QuickJS (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`) + persistent `--cache-dir`
  *     + QuickJS.
  *   - Strategy 2: Clears `ytdlp_cache`, attaches WebView cookies if present, and runs bare default
@@ -59,7 +61,8 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=hls,dash,translated_subs"
+  private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS =
+    "youtube:skip=translated_subs,hls;player_skip=configs"
   private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
 
   private val LOGIN_COOKIE_NAMES =
@@ -500,12 +503,28 @@ object YtDlpEngineBridge {
   }
 
   /**
+   * Canonicalizes YouTube `watch?v=<id>&list=...` radio/mix URLs down to the single video watch
+   * URL so `yt-dlp` never wastes time inspecting mix/radio playlist parameters.
+   */
+  private fun stripYouTubePlaylistParamIfWatchUrl(cleanUrl: String, videoId: String?): String {
+    if (videoId == null) return cleanUrl
+    if (
+      cleanUrl.contains("/watch?", ignoreCase = true) &&
+        cleanUrl.contains("list=", ignoreCase = true)
+    ) {
+      return "https://www.youtube.com/watch?v=$videoId"
+    }
+    return cleanUrl
+  }
+
+  /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv;po_token=mweb.gvs+<pot>;skip=hls,dash,translated_subs`
-   *   when a live WebView PO token is available, else `youtube:skip=hls,dash,translated_subs`,
-   *   plus `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`, persistent `--cache-dir`,
-   *   and QuickJS `libqjs.so`.
+   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv;po_token=mweb.gvs+<pot>;skip=translated_subs,hls;player_skip=configs`
+   *   when a live WebView PO token is available, else `youtube:skip=translated_subs,hls;player_skip=configs`,
+   *   plus `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`, `--no-write-thumbnail`,
+   *   `--no-write-comments`, `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`,
+   *   `--retries 1`, persistent `--cache-dir`, and QuickJS `libqjs.so`.
    * - `strategy == 1` (Bare `yt-dlp` Default + Cached QuickJS):
    *   NO `--extractor-args` override + persistent `--cache-dir` + QuickJS + `--cookies` ONLY when
    *   real authenticated YouTube session cookies exist.
@@ -530,6 +549,7 @@ object YtDlpEngineBridge {
     }
 
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
+    val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
     val qjsFile = resolveQuickJsBinary(ctx)
     val isDownloadPinned =
       processId.trim().startsWith("yt_dl_") ||
@@ -614,29 +634,33 @@ object YtDlpEngineBridge {
           1 -> exportYouTubeCookiesIfLoggedIn(ctx)
           else -> exportYouTubeCookiesInternal(ctx, requireLoginCookies = false)
         }
-      val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(cleanUrl)
-      val extractorArgs =
+      val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
+      val (extractorArgs, clientLabel) =
         if (!isYouTubeTarget) {
-          null
+          null to "non_yt"
         } else if (strategy == 0) {
           val livePot = BrowserTabManager.latestYoutubePoToken.trim()
           if (livePot.isNotBlank()) {
-            "youtube:player_client=mweb,tv;po_token=mweb.gvs+$livePot;skip=hls,dash,translated_subs"
+            "youtube:player_client=mweb,tv;po_token=mweb.gvs+$livePot;skip=translated_subs,hls;player_skip=configs" to
+              "mweb,tv(pot)"
           } else {
-            DEFAULT_CLIENTS_EXTRACTOR_ARGS
+            DEFAULT_CLIENTS_EXTRACTOR_ARGS to "default(skip=translated_subs,hls;player_skip=configs)"
           }
+        } else if (strategy == 1) {
+          null to "default"
         } else {
-          null
+          null to "default(clean_cache,cookies)"
         }
       if (mySeq != activeFetchSeq.get()) {
         return "__YTDLP_CANCELLED__"
       }
 
       executeDumpSingleJson(
-        cleanUrl = cleanUrl,
+        cleanUrl = effectiveUrl,
         processId = uniqueProcId,
         mySeq = mySeq,
         strategy = strategy,
+        clientLabel = clientLabel,
         cacheDir = cacheDir,
         useNoCacheDir = useNoCacheDir,
         qjsFile = qjsFile,
@@ -660,6 +684,7 @@ object YtDlpEngineBridge {
     processId: String,
     mySeq: Long,
     strategy: Int,
+    clientLabel: String,
     cacheDir: File,
     useNoCacheDir: Boolean,
     qjsFile: File?,
@@ -693,8 +718,10 @@ object YtDlpEngineBridge {
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
           addOption("--no-write-thumbnail")
+          addOption("--no-write-comments")
           addOption("--no-call-home")
           addOption("--socket-timeout", "10")
+          addOption("--retries", "1")
           if (useNoCacheDir) {
             addOption("--no-cache-dir")
           } else {
@@ -726,7 +753,10 @@ object YtDlpEngineBridge {
         return "__YTDLP_CANCELLED__"
       }
       if (out.isNotEmpty()) {
-        Log.i(TAG, "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (bytes=${out.length}) for $cleanUrl")
+        Log.i(
+          TAG,
+          "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (client=$clientLabel, bytes=${out.length}) for $cleanUrl",
+        )
         out
       } else {
         val rawErr = response.err.orEmpty()
@@ -806,7 +836,9 @@ object YtDlpEngineBridge {
     val cacheDir = resolveYtDlpCacheDir(ctx)
     val sanitizedHeaders = sanitizeForwardHeaders(headers)
 
-    val isYouTubeTarget = isYouTubeUrl(cleanUrl)
+    val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
+    val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
+    val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
     // Attempt 1: exact requested single-track format ID using working default YouTube clients
     val attempt1ProcId = allocateDownloadProcessId(taskKey)
     val attempt1 =
@@ -814,7 +846,7 @@ object YtDlpEngineBridge {
         cleanTaskId = cleanTaskId,
         taskKey = taskKey,
         processId = attempt1ProcId,
-        cleanUrl = cleanUrl,
+        cleanUrl = effectiveUrl,
         formatSelector = cleanFormat,
         outFile = outFile,
         cacheDir = cacheDir,
@@ -868,7 +900,7 @@ object YtDlpEngineBridge {
       cleanTaskId = cleanTaskId,
       taskKey = taskKey,
       processId = attempt2ProcId,
-      cleanUrl = cleanUrl,
+      cleanUrl = effectiveUrl,
       formatSelector = retrySelector,
       outFile = outFile,
       cacheDir = resolveYtDlpCacheDir(ctx),
@@ -925,6 +957,10 @@ object YtDlpEngineBridge {
             addOption("--no-mtime")
             addOption("--no-warnings")
             addOption("--no-check-certificates")
+            addOption("--no-write-subs")
+            addOption("--no-write-auto-subs")
+            addOption("--no-write-thumbnail")
+            addOption("--no-write-comments")
             addOption("--no-call-home")
             addOption("--socket-timeout", "10")
             addOption("--cache-dir", cacheDir.absolutePath)

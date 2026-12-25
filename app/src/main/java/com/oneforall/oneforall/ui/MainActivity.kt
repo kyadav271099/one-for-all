@@ -28,11 +28,13 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.ui.theme.OneForAllTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -133,23 +135,26 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onPause() {
-    // Strictly non-blocking: zero JNI, zero pauseTimers(), zero CookieManager.flush() on main thread.
-    attachedViewModel?.onActivityPaused()
+    // Strictly non-blocking: zero JNI, disk, SQLite, SharedPreferences, or WebView flush on main thread.
+    val vm = attachedViewModel
     super.onPause()
+    if (vm != null && !isDestroyed) {
+      lifecycleScope.launch(Dispatchers.IO) {
+        vm.onActivityPaused()
+      }
+    }
   }
 
   override fun onStop() {
-    // Strictly non-blocking: defer lightweight media pause + async cookie flush past the
-    // visibilityChanged frame so App Backgrounding never skips Choreographer frames.
+    // Strictly non-blocking: dispatch deferred background pause + async cookie flush on Dispatchers.IO
+    // (avoiding main-thread decorView.post stalls during visibilityChanged oldVisibility=true -> false).
     val vm = attachedViewModel
+    super.onStop()
     if (vm != null && !isDestroyed) {
-      window.decorView.post {
-        if (!isDestroyed) {
-          vm.onActivityBackgrounded()
-        }
+      lifecycleScope.launch(Dispatchers.IO) {
+        vm.onActivityBackgrounded()
       }
     }
-    super.onStop()
   }
 
   override fun onDestroy() {

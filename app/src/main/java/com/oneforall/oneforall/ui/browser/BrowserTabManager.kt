@@ -235,10 +235,12 @@ class BrowserTabManager {
   private val mediaTeardownTabs = ConcurrentHashMap.newKeySet<String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private val lastInterceptedPot = AtomicReference("")
+  private val lastLoggedPoTokenByVid = ConcurrentHashMap<String, String>()
+  private val pendingGlobalPoToken = AtomicReference("")
   private val cachedActiveYoutubeVideoId = AtomicReference("")
   private val cachedVisitorData = AtomicReference("")
-  private var pendingPauseTimersRunnable: Runnable? = null
-  private var pendingBackgroundPauseRunnable: Runnable? = null
+  private val pendingPauseTimersRef = AtomicReference<Runnable?>(null)
+  private val pendingBackgroundPauseRef = AtomicReference<Runnable?>(null)
 
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
   @Volatile private var hostCallbacks: BrowserHostCallbacks? = null
@@ -295,36 +297,42 @@ class BrowserTabManager {
                 }
                 .ifBlank { _currentYouTubeUrl.value.orEmpty() }
 
-            if (isOnionHost(reqUrl) && !currentSettings.orbotEnabled) {
-              return buildBlockedCorsResponse(request)
-            }
-
+            // Sniff YouTube poToken & X-Goog-Visitor-Id at the VERY TOP before any early return.
+            // Strict Chrome_IOThread invariant: ZERO WebView/CookieManager calls here.
             val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
+            val reqUri = request.url
+            val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
+            val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
+            val isGvsPlayback =
+              (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
+                reqPath.contains("/videoplayback")
+            val isYtPlayer =
+              (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
+                reqPath.contains("/youtubei/v1/player")
             if (!isOptionsPreflight) {
-              val reqUri = request.url
-              val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
-              val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
-              if (
-                (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
-                  reqPath.contains("/videoplayback")
-              ) {
+              if (isGvsPlayback) {
                 sniffYoutubeVideoPlaybackFromIntercept(
                   tabId = _state.value.activeTabId.orEmpty(),
                   pageUrl = sourceUrl,
                   reqUrl = reqUrl,
                   request = request,
+                  source = "sw_gvs",
                 )
-                return null
-              }
-              if (
-                (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
-                  reqPath.contains("/youtubei/v1/player")
-              ) {
+              } else if (isYtPlayer) {
                 sniffYoutubePlayerHeadersFromIntercept(
                   pageUrl = sourceUrl,
+                  reqUrl = reqUrl,
                   request = request,
+                  source = "sw_player",
                 )
               }
+            }
+
+            if (isOnionHost(reqUrl) && !currentSettings.orbotEnabled) {
+              return buildBlockedCorsResponse(request)
+            }
+            if (isGvsPlayback) {
+              return null
             }
 
             if (isBlockedYouTubeAdTelemetryUrl(reqUrl) && isAdblockEnabledForPage(sourceUrl)) {
@@ -687,20 +695,27 @@ class BrowserTabManager {
   fun pauseForBackground() {
     if (!_state.value.initialized) return
     cancelPendingTimerPause()
-    if (isPausedState && pendingBackgroundPauseRunnable != null) return
     isPausedState = true
-    val runnable = Runnable {
-      pendingBackgroundPauseRunnable = null
-      if (!isPausedState) return@Runnable
-      webViews.values.forEach { wv ->
-        runCatching {
-          wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
-          wv.onPause()
+    val activeIds =
+      _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }.mapTo(HashSet()) { it.id }
+    val runnable =
+      object : Runnable {
+        override fun run() {
+          if (!pendingBackgroundPauseRef.compareAndSet(this, null)) return
+          if (!isPausedState) return
+          webViews.forEach { (id, wv) ->
+            runCatching {
+              if (id in activeIds) {
+                wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
+              }
+              wv.onPause()
+            }
+          }
         }
       }
+    if (pendingBackgroundPauseRef.compareAndSet(null, runnable)) {
+      mainHandler.postDelayed(runnable, DEFERRED_PAUSE_TIMERS_MS)
     }
-    pendingBackgroundPauseRunnable = runnable
-    mainHandler.post(runnable)
   }
 
   /**
@@ -710,15 +725,26 @@ class BrowserTabManager {
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
-    cancelPendingTimerPause()
+    if (pendingBackgroundPauseRef.get() != null) return
     if (!isPausedState) {
       isPausedState = true
-      mainHandler.post {
-        if (!isPausedState) return@post
-        webViews.values.forEach { wv ->
-          runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+      val runnable =
+        object : Runnable {
+          override fun run() {
+            if (!pendingPauseTimersRef.compareAndSet(this, null)) return
+            if (!isPausedState) return
+            val activeIds =
+              _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
+                .mapTo(HashSet()) { it.id }
+            webViews.forEach { (id, wv) ->
+              if (id in activeIds) {
+                runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+              }
+            }
+          }
         }
-      }
+      pendingPauseTimersRef.getAndSet(runnable)?.let { mainHandler.removeCallbacks(it) }
+      mainHandler.postDelayed(runnable, DEFERRED_PAUSE_TIMERS_MS)
     }
   }
 
@@ -778,6 +804,8 @@ class BrowserTabManager {
       latestYtVisitorData.clear()
       lastDispatchedYtSession.clear()
       lastJsPoTokenByVid.clear()
+      lastLoggedPoTokenByVid.clear()
+      pendingGlobalPoToken.set("")
       lastIngestedLiveStreamByKey.clear()
       mediaTeardownTabs.clear()
       synchronized(docStartHookLock) { docStartHookWebViews.clear() }
@@ -804,10 +832,8 @@ class BrowserTabManager {
   }
 
   private fun cancelPendingTimerPause() {
-    pendingPauseTimersRunnable?.let { mainHandler.removeCallbacks(it) }
-    pendingPauseTimersRunnable = null
-    pendingBackgroundPauseRunnable?.let { mainHandler.removeCallbacks(it) }
-    pendingBackgroundPauseRunnable = null
+    pendingPauseTimersRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+    pendingBackgroundPauseRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
   }
 
   /**
@@ -1226,44 +1252,47 @@ class BrowserTabManager {
         ): WebResourceResponse? {
           val reqUrl = request.url?.toString() ?: return null
           val pageUrl = lastPageUrlByTab[tabId].orEmpty()
+          val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
+
+          // Capture live YouTube GVS streams, visitorData & PO token (`pot=`) at the VERY TOP
+          // BEFORE any .onion, AdBlock, media, or early-return checks.
+          // Strict Chrome_IOThread invariant: ZERO WebView/CookieManager calls in this method.
+          val reqUri = request.url
+          val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
+          val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
+          val isGvsPlayback =
+            (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
+              reqPath.contains("/videoplayback")
+          val isYtPlayer =
+            (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
+              reqPath.contains("/youtubei/v1/player")
+          if (!isOptionsPreflight) {
+            if (isGvsPlayback) {
+              sniffYoutubeVideoPlaybackFromIntercept(
+                tabId = tabId,
+                pageUrl = pageUrl,
+                reqUrl = reqUrl,
+                request = request,
+                source = "intercept_gvs",
+              )
+            } else if (isYtPlayer) {
+              sniffYoutubePlayerHeadersFromIntercept(
+                pageUrl = pageUrl,
+                reqUrl = reqUrl,
+                request = request,
+                source = "intercept_player",
+              )
+            }
+          }
 
           // Hard DNS-leak guard: never let .onion sub-requests resolve if Orbot is OFF
           if (isOnionHost(reqUrl) && !currentSettings.orbotEnabled) {
             return buildBlockedCorsResponse(request)
           }
 
-          val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
-
-          // Capture live YouTube GVS streams, visitorData & PO token (`pot=`) passively -> Rust
           // Always return null for googlevideo.com/videoplayback so playback is never interrupted.
-          // Strict Chrome_IOThread invariant: ZERO WebView method calls in this method.
-          val reqUri = request.url
-          val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
-          val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
-          if (
-            (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
-              reqPath.contains("/videoplayback")
-          ) {
-            if (!isOptionsPreflight) {
-              sniffYoutubeVideoPlaybackFromIntercept(
-                tabId = tabId,
-                pageUrl = pageUrl,
-                reqUrl = reqUrl,
-                request = request,
-              )
-            }
+          if (isGvsPlayback) {
             return null
-          }
-
-          if (
-            !isOptionsPreflight &&
-              (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
-              reqPath.contains("/youtubei/v1/player")
-          ) {
-            sniffYoutubePlayerHeadersFromIntercept(
-              pageUrl = pageUrl,
-              request = request,
-            )
           }
 
           // Explicit YouTube ad telemetry guard (respects per-site whitelist)
@@ -1778,15 +1807,41 @@ class BrowserTabManager {
       val canonicalUrl = cleanPageUrl ?: "https://www.youtube.com/watch?v=$cleanVid"
 
       ioScope.launch {
-        val visitorData =
+        val parsedMeta =
           runCatching {
-            JSONObject(cleanJson).optJSONObject("responseContext")?.optString("visitorData").orEmpty()
-          }.getOrDefault("")
-        if (visitorData.isNotBlank()) {
+            val root = JSONObject(cleanJson)
+            val visitor = root.optJSONObject("responseContext")?.optString("visitorData").orEmpty().trim()
+            val sidPot =
+              root.optJSONObject("serviceIntegrityDimensions")?.optString("poToken").orEmpty().trim()
+                .ifEmpty { root.optString("poToken").trim() }
+            val playerJsUrl = root.optString("playerJsUrl").trim()
+            val adaptiveCount =
+              root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")?.length() ?: 0
+            Triple(visitor, sidPot, playerJsUrl to adaptiveCount)
+          }.getOrNull()
+        val visitorData = parsedMeta?.first.orEmpty()
+        val embeddedPot = parsedMeta?.second.orEmpty()
+        val playerJsUrl = parsedMeta?.third?.first.orEmpty()
+        val adaptiveCount = parsedMeta?.third?.second ?: 0
+        if (embeddedPot.length >= MIN_PO_TOKEN_LENGTH) {
+          recordCapturedPoToken(
+            videoId = cleanVid,
+            poToken = embeddedPot,
+            visitorData = visitorData,
+            source = "js_player_resp",
+          )
+        } else if (visitorData.isNotBlank()) {
           dispatchYoutubeSessionUpdate(
             videoId = cleanVid,
             visitorData = visitorData,
             poToken = "",
+            source = "js_player_resp",
+          )
+        }
+        if (playerJsUrl.isNotBlank() || adaptiveCount > 0) {
+          Log.i(
+            TAG,
+            "Captured WebView playerResponse (vid=$cleanVid, adaptive=$adaptiveCount, hasPlayerJs=${playerJsUrl.isNotBlank()})",
           )
         }
         val preview =
@@ -1809,6 +1864,72 @@ class BrowserTabManager {
         )
       }
     }
+
+    @Keep
+    @JavascriptInterface
+    fun onSessionTokens(
+      videoId: String?,
+      visitorData: String?,
+      poToken: String?,
+    ) {
+      val cleanPot = poToken?.trim().orEmpty().takeIf { it.length in MIN_PO_TOKEN_LENGTH..1024 }.orEmpty()
+      val cleanVisitor = visitorData?.trim().orEmpty().take(512)
+      if (cleanPot.isEmpty() && cleanVisitor.isEmpty()) return
+
+      val activeTabUrl =
+        lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      val urlVid = extractYouTubeVideoId(activeTabUrl)
+      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid.orEmpty()
+
+      if (cleanVisitor.isNotEmpty()) {
+        cachedVisitorData.set(cleanVisitor)
+        latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
+        if (cleanVid.isNotEmpty()) {
+          latestYtVisitorData[cleanVid] = cleanVisitor
+        }
+      }
+
+      if (cleanVid.isEmpty()) {
+        if (cleanPot.isNotEmpty()) {
+          latestYoutubePoToken = cleanPot
+          pendingGlobalPoToken.set(cleanPot)
+        }
+        return
+      }
+
+      // Guard against cross-video pollution when already watching a specific video.
+      if (isWatchOrShortsVideoUrl(activeTabUrl) && urlVid != null && cleanVid != urlVid) {
+        return
+      }
+
+      if (cleanPot.isNotEmpty()) {
+        recordCapturedPoToken(
+          videoId = cleanVid,
+          poToken = cleanPot,
+          visitorData = cleanVisitor,
+          source = "js_session",
+        )
+        val reqUa =
+          activeTabUserAgent
+            .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
+            .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
+        ioScope.launch {
+          NativeRustBridge.safeIngestLiveYoutubeStream(
+            videoId = cleanVid,
+            streamUrl = "pot://token/$cleanPot",
+            userAgent = reqUa,
+          )
+        }
+      } else if (cleanVisitor.isNotEmpty()) {
+        dispatchYoutubeSessionUpdate(
+          videoId = cleanVid,
+          visitorData = cleanVisitor,
+          poToken = "",
+          source = "js_session",
+        )
+      }
+    }
+
     @Keep
     @JavascriptInterface
     fun onYoutubePoToken(
@@ -1816,41 +1937,35 @@ class BrowserTabManager {
       poToken: String?,
     ) {
       val cleanPot = poToken?.trim().orEmpty()
-      if (cleanPot.isEmpty() || cleanPot.length > 1024) return
-      val activeTabUrl = lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      if (cleanPot.length < MIN_PO_TOKEN_LENGTH || cleanPot.length > 1024) return
+      val activeTabUrl =
+        lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
       val urlVid = extractYouTubeVideoId(activeTabUrl)
-      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid ?: return
-      if (isWatchOrShortsVideoUrl(activeTabUrl)) {
-        if (urlVid == null || cleanVid != urlVid) return
-      } else if (activeTabUrl.isNotBlank()) {
-        // Allow early document-start token capture during redirects to watch/shorts/live only.
-        val isNavToVideo =
-          activeTabUrl.contains("/watch", ignoreCase = true) ||
-            activeTabUrl.contains("/shorts/", ignoreCase = true) ||
-            activeTabUrl.contains("/live/", ignoreCase = true) ||
-            activeTabUrl.contains("youtu.be/", ignoreCase = true)
-        if (!isNavToVideo) return
+      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid
+      if (cleanVid == null) {
+        latestYoutubePoToken = cleanPot
+        pendingGlobalPoToken.set(cleanPot)
+        return
       }
+      if (isWatchOrShortsVideoUrl(activeTabUrl) && urlVid != null && cleanVid != urlVid) return
 
-      latestYoutubePoToken = cleanPot
-      if (lastJsPoTokenByVid.put(cleanVid, cleanPot) == cleanPot) return
+      recordCapturedPoToken(
+        videoId = cleanVid,
+        poToken = cleanPot,
+        visitorData = "",
+        source = "js_hook",
+      )
       val reqUa =
         activeTabUserAgent
           .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
           .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
       ioScope.launch {
-        Log.i(TAG, "Captured JS poToken (vid=$cleanVid, len=${cleanPot.length}, pot=true)")
         NativeRustBridge.safeIngestLiveYoutubeStream(
           videoId = cleanVid,
           streamUrl = "pot://token/$cleanPot",
           userAgent = reqUa,
         )
       }
-      dispatchYoutubeSessionUpdate(
-        videoId = cleanVid,
-        visitorData = "",
-        poToken = cleanPot,
-      )
     }
 
     @Keep
@@ -1869,25 +1984,29 @@ class BrowserTabManager {
         return
       }
       val activeTabUrl = lastPageUrlByTab[tabId].orEmpty()
-      if (!isWatchOrShortsVideoUrl(activeTabUrl)) return
-      val activeVid = extractYouTubeVideoId(activeTabUrl) ?: return
+      val activeVid = extractYouTubeVideoId(activeTabUrl)
       val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: activeVid
-      if (cleanVid != activeVid) return
+      val pot = extractPotParam(runCatching { Uri.parse(cleanStreamUrl) }.getOrNull(), cleanStreamUrl)
+      val hasPot = pot.length >= MIN_PO_TOKEN_LENGTH
+      if (hasPot) {
+        if (cleanVid != null && (activeVid == null || cleanVid == activeVid)) {
+          recordCapturedPoToken(
+            videoId = cleanVid,
+            poToken = pot,
+            visitorData = "",
+            source = "js_gvs",
+          )
+        } else if (cleanVid == null) {
+          latestYoutubePoToken = pot
+          pendingGlobalPoToken.set(pot)
+        }
+      }
+      if (!isWatchOrShortsVideoUrl(activeTabUrl) || activeVid == null || cleanVid != activeVid) return
 
       val parsedUri = runCatching { Uri.parse(cleanStreamUrl) }.getOrNull()
-      val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
       val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty().trim()
       val expire = runCatching { parsedUri?.getQueryParameter("expire") }.getOrNull().orEmpty()
-      val hasPot = pot.isNotEmpty()
       val isUsefulItag = itag.isNotEmpty() && !cleanStreamUrl.contains("ump=1", ignoreCase = true)
-      if (hasPot) {
-        latestYoutubePoToken = pot
-        dispatchYoutubeSessionUpdate(
-          videoId = cleanVid,
-          visitorData = "",
-          poToken = pot,
-        )
-      }
       // Drop empty-itag, empty-pot SABR/UMP multiplexed requests quietly without JNI or log noise.
       if (!hasPot && !isUsefulItag) return
       val liveKey = "$cleanVid|$itag|${pot.take(12)}"
@@ -1916,7 +2035,7 @@ class BrowserTabManager {
       streamUrl: String?,
     ) {
       val cleanPot = poToken?.trim().orEmpty()
-      if (cleanPot.isNotEmpty()) {
+      if (cleanPot.length >= MIN_PO_TOKEN_LENGTH) {
         onYoutubePoToken(videoId = videoId, poToken = cleanPot)
       }
       val cleanStreamUrl = streamUrl?.trim().orEmpty()
@@ -1934,46 +2053,57 @@ class BrowserTabManager {
 
   /**
    * Pure `Chrome_IOThread`-safe sniffer for YouTube `googlevideo.com/videoplayback` subresources.
-   * Performs ZERO `WebView` method calls and deduplicates `pot=` via [lastInterceptedPot].
+   * Performs ZERO `WebView` or `CookieManager` method calls and deduplicates `pot=` logging.
    */
   private fun sniffYoutubeVideoPlaybackFromIntercept(
     tabId: String,
     pageUrl: String,
     reqUrl: String,
     request: WebResourceRequest,
+    source: String = "intercept_gvs",
   ) {
-    val parsedUri = request.url
-    val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
+    val pot = extractPotParam(request.url, reqUrl)
+    val visitor =
+      findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")
+        ?.trim()
+        .orEmpty()
+    if (visitor.isNotBlank()) {
+      cachedVisitorData.set(visitor)
+      latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitor
+    }
+    val refererVid =
+      findRequestHeaderIgnoreCase(request.requestHeaders, "Referer")?.let(::extractYouTubeVideoId)
     val ytVid =
       cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
         ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
         ?: extractYouTubeVideoId(pageUrl)
+        ?: refererVid
         ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
-        ?: return
+    if (ytVid == null) {
+      if (pot.length >= MIN_PO_TOKEN_LENGTH) {
+        latestYoutubePoToken = pot
+        pendingGlobalPoToken.set(pot)
+      }
+      return
+    }
+    if (visitor.isNotBlank()) {
+      latestYtVisitorData[ytVid] = visitor
+    }
 
     if (pot.length >= MIN_PO_TOKEN_LENGTH) {
-      latestYoutubePoToken = pot
-      val prevPot = lastInterceptedPot.get()
-      if (pot != prevPot && lastInterceptedPot.compareAndSet(prevPot, pot)) {
-        val visitor =
-          findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")
-            ?.trim()
-            .orEmpty()
-            .ifBlank { cachedVisitorData.get() }
-            .ifBlank { latestYtVisitorData[ytVid].orEmpty() }
-            .ifBlank { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
-        if (visitor.isNotBlank()) {
-          cachedVisitorData.set(visitor)
-          latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitor
-          latestYtVisitorData[ytVid] = visitor
-        }
-        Log.i(TAG, "Intercepted YouTube pot= in shouldInterceptRequest (vid=$ytVid, len=${pot.length}, pot=true)")
-        dispatchYoutubeSessionUpdate(
-          videoId = ytVid,
-          visitorData = visitor,
-          poToken = pot,
-        )
-      }
+      recordCapturedPoToken(
+        videoId = ytVid,
+        poToken = pot,
+        visitorData = visitor,
+        source = source,
+      )
+    } else if (visitor.isNotBlank()) {
+      dispatchYoutubeSessionUpdate(
+        videoId = ytVid,
+        visitorData = visitor,
+        poToken = "",
+        source = source,
+      )
     }
 
     observeLiveYoutubePlaybackRequest(
@@ -1982,37 +2112,63 @@ class BrowserTabManager {
       pageUrl = pageUrl,
       reqUrl = reqUrl,
       request = request,
+      preParsedPot = pot,
+      preParsedVisitor = visitor,
     )
   }
 
   /**
-   * Pure `Chrome_IOThread`-safe sniffer for YouTube `/youtubei/v1/player` headers.
-   * Caches `X-Goog-Visitor-Id` in [cachedVisitorData] without clobbering any captured `poToken`.
+   * Pure `Chrome_IOThread`-safe sniffer for YouTube `/youtubei/v1/player` headers and `pot=`.
+   * Caches `X-Goog-Visitor-Id` independently of `pot=` without clobbering any captured `poToken`.
    */
   private fun sniffYoutubePlayerHeadersFromIntercept(
     pageUrl: String,
+    reqUrl: String,
     request: WebResourceRequest,
+    source: String = "intercept_player",
   ) {
     val visitorHdr =
       findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")?.trim().orEmpty()
-    if (visitorHdr.isBlank()) return
-    cachedVisitorData.set(visitorHdr)
-    latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
+    val queryPot = extractPotParam(request.url, reqUrl).takeIf { it.length >= MIN_PO_TOKEN_LENGTH }.orEmpty()
+    if (visitorHdr.isBlank() && queryPot.isEmpty()) return
+
+    if (visitorHdr.isNotBlank()) {
+      cachedVisitorData.set(visitorHdr)
+      latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
+    }
+    val refererVid =
+      findRequestHeaderIgnoreCase(request.requestHeaders, "Referer")?.let(::extractYouTubeVideoId)
     val ytVid =
       cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
         ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
         ?: extractYouTubeVideoId(pageUrl)
-        ?: return
-    latestYtVisitorData[ytVid] = visitorHdr
-    val queryPot =
-      runCatching { request.url?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
-        .takeIf { it.length >= MIN_PO_TOKEN_LENGTH }
-        .orEmpty()
-    dispatchYoutubeSessionUpdate(
-      videoId = ytVid,
-      visitorData = visitorHdr,
-      poToken = queryPot,
-    )
+        ?: refererVid
+        ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
+    if (ytVid == null) {
+      if (queryPot.isNotEmpty()) {
+        latestYoutubePoToken = queryPot
+        pendingGlobalPoToken.set(queryPot)
+      }
+      return
+    }
+    if (visitorHdr.isNotBlank()) {
+      latestYtVisitorData[ytVid] = visitorHdr
+    }
+    if (queryPot.isNotEmpty()) {
+      recordCapturedPoToken(
+        videoId = ytVid,
+        poToken = queryPot,
+        visitorData = visitorHdr,
+        source = source,
+      )
+    } else {
+      dispatchYoutubeSessionUpdate(
+        videoId = ytVid,
+        visitorData = visitorHdr,
+        poToken = "",
+        source = source,
+      )
+    }
   }
 
   private fun observeLiveYoutubePlaybackRequest(
@@ -2021,28 +2177,19 @@ class BrowserTabManager {
     pageUrl: String,
     reqUrl: String,
     request: WebResourceRequest,
+    preParsedPot: String = "",
+    preParsedVisitor: String = "",
   ) {
     val parsedUri = request.url
-    val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
+    val pot = preParsedPot.ifEmpty { extractPotParam(parsedUri, reqUrl) }
     val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty().trim()
     val expire = runCatching { parsedUri?.getQueryParameter("expire") }.getOrNull().orEmpty()
     val visitorHdr =
-      findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")?.trim().orEmpty()
+      preParsedVisitor.ifEmpty {
+        findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")?.trim().orEmpty()
+      }
     val hasPot = pot.length >= MIN_PO_TOKEN_LENGTH
     val isUsefulItag = itag.isNotEmpty() && !reqUrl.contains("ump=1", ignoreCase = true)
-    if (hasPot) {
-      latestYoutubePoToken = pot
-    }
-    if (visitorHdr.isNotBlank()) {
-      cachedVisitorData.set(visitorHdr)
-    }
-    if (hasPot || visitorHdr.isNotBlank()) {
-      dispatchYoutubeSessionUpdate(
-        videoId = ytVid,
-        visitorData = visitorHdr,
-        poToken = if (hasPot) pot else "",
-      )
-    }
     // Filter empty-itag, empty-pot SABR/UMP requests quietly (still return null in caller).
     if (!hasPot && !isUsefulItag) return
     val liveKey = "$ytVid|$itag|${pot.take(12)}"
@@ -2063,20 +2210,58 @@ class BrowserTabManager {
         )
       }
     }
+    if (hasPot) {
+      recordCapturedPoToken(
+        videoId = ytVid,
+        poToken = pot,
+        visitorData = visitorHdr,
+        source = "intercept_gvs",
+      )
+    }
+  }
+
+  private fun recordCapturedPoToken(
+    videoId: String,
+    poToken: String,
+    visitorData: String,
+    source: String,
+  ) {
+    val cleanVid = videoId.trim()
+    val cleanPot = poToken.trim()
+    if (cleanVid.isEmpty() || cleanPot.length < MIN_PO_TOKEN_LENGTH) return
+    latestYoutubePoToken = cleanPot
+    lastInterceptedPot.set(cleanPot)
+    lastJsPoTokenByVid[cleanVid] = cleanPot
+    pendingGlobalPoToken.compareAndSet(cleanPot, "")
+    val prevLogged = lastLoggedPoTokenByVid.put(cleanVid, cleanPot)
+    if (prevLogged != cleanPot) {
+      Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
+    }
+    dispatchYoutubeSessionUpdate(
+      videoId = cleanVid,
+      visitorData = visitorData,
+      poToken = cleanPot,
+      source = source,
+    )
   }
 
   private fun dispatchYoutubeSessionUpdate(
     videoId: String,
     visitorData: String,
     poToken: String,
+    source: String = "session",
   ) {
     val cleanVid = videoId.trim()
     if (cleanVid.isEmpty()) return
     val cleanVisitor = visitorData.trim()
-    val cleanPot = poToken.trim()
+    val cleanPot = poToken.trim().takeIf { it.length >= MIN_PO_TOKEN_LENGTH }.orEmpty()
     if (cleanPot.isNotEmpty()) {
       latestYoutubePoToken = cleanPot
       lastJsPoTokenByVid[cleanVid] = cleanPot
+      val prevLogged = lastLoggedPoTokenByVid.put(cleanVid, cleanPot)
+      if (prevLogged != cleanPot) {
+        Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
+      }
     }
     if (cleanVisitor.isNotEmpty()) {
       cachedVisitorData.set(cleanVisitor)
@@ -2141,6 +2326,15 @@ class BrowserTabManager {
       }
     }
     if (vid != null) {
+      val pendingPot = pendingGlobalPoToken.getAndSet("")
+      if (pendingPot.length >= MIN_PO_TOKEN_LENGTH) {
+        recordCapturedPoToken(
+          videoId = vid,
+          poToken = pendingPot,
+          visitorData = cachedVisitorData.get(),
+          source = "pending_early",
+        )
+      }
       val canonical = "https://www.youtube.com/watch?v=$vid"
       if (_currentYouTubeVideoId.value != vid) {
         _currentYouTubeVideoId.value = vid
@@ -2207,6 +2401,16 @@ class BrowserTabManager {
       setOf("range", "bytes", "start", "end", "t", "cb", "_", "cachebust")
     private val CONTENT_RANGE_TOTAL_REGEX =
       Regex("""bytes\s+(?:\d+-\d+|\*)/(\d+)""", RegexOption.IGNORE_CASE)
+    private val POT_QUERY_FALLBACK_REGEX =
+      Regex("""[?&;]pot=([^&#;]+)""", RegexOption.IGNORE_CASE)
+
+    private fun extractPotParam(uri: Uri?, rawUrl: String): String {
+      val parsed = runCatching { uri?.getQueryParameter("pot") }.getOrNull()?.trim()
+      if (!parsed.isNullOrEmpty()) return parsed
+      if (!rawUrl.contains("pot=", ignoreCase = true)) return ""
+      val rawVal = POT_QUERY_FALLBACK_REGEX.find(rawUrl)?.groupValues?.getOrNull(1) ?: return ""
+      return runCatching { java.net.URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal).trim()
+    }
 
     private const val PAUSE_MEDIA_JS =
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();"
@@ -2340,13 +2544,18 @@ class BrowserTabManager {
     /**
      * Document-start YouTube hook injected BEFORE `base.js` executes via
      * `WebViewCompat.addDocumentStartJavaScript` (with idempotent `onPageStarted` fallback).
-     * 1) Wraps `window.fetch`, `XMLHttpRequest.prototype.open`/`send`, and `Response.prototype.json`.
-     * 2) Captures `serviceIntegrityDimensions.poToken` from `/youtubei/v1/player` POST/response JSON
-     *    (`string`, `Uint8Array`, `ArrayBuffer`, `Request.clone().text()`).
-     * 3) Captures `pot=` from `googlevideo.com/videoplayback` (`fetch`, `XHR`, `performance` entries)
-     *    and `window.ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS')`.
-     * 4) Deduplicates in JS via `window.__ofaLastPot` so `OneForAllYtHook.onYoutubePoToken` fires
-     *    only on new non-empty tokens (zero JNI spam).
+     * 1) Wraps `window.fetch`, `XMLHttpRequest.prototype.open`/`send`, and `Response.prototype.json`
+     *    inside `try/catch` without altering arguments, `this`, or return values.
+     * 2) Request hook on `/youtubei/v1/player`: extracts `serviceIntegrityDimensions.poToken`,
+     *    `context.client.visitorData`, and `videoId` from JSON bodies (`string`, `ArrayBuffer`,
+     *    typed arrays, `Request.clone().text()`).
+     * 3) Request hook on `googlevideo.com/videoplayback`: extracts `pot=` query param even on
+     *    `POST` SABR/UMP requests.
+     * 4) Response hook on `/youtubei/v1/player`: asynchronously clones and forwards `videoDetails`,
+     *    raw `streamingData` (`formats` + `adaptiveFormats`), `ytcfg.get('PLAYER_JS_URL')`,
+     *    `ytcfg.get('STS')`, and `ytcfg.get('VISITOR_DATA')` into `OneForAllYtHook.onPlayerResponse`.
+     * 5) Checks `ytcfg.get('PO_TOKEN')`, `WEB_PLAYER_CONTEXT_CONFIGS`, `ytInitialPlayerResponse`,
+     *    and buffered `PerformanceObserver` resource entries as backup.
      */
     private const val YT_DOCUMENT_START_HOOK_JS =
       """
@@ -2357,6 +2566,18 @@ class BrowserTabManager {
         } catch (_hostErr) { return; }
         if (!window.__ofaSentYtVids) {
           window.__ofaSentYtVids = Object.create(null);
+        }
+        if (!window.__ofaSentPoTokens) {
+          window.__ofaSentPoTokens = Object.create(null);
+        }
+        if (!window.__ofaSentLiveStreams) {
+          window.__ofaSentLiveStreams = Object.create(null);
+        }
+        if (!window.__ofaPotCapturedByVid) {
+          window.__ofaPotCapturedByVid = Object.create(null);
+        }
+        if (!window.__ofaPerfPotTimers) {
+          window.__ofaPerfPotTimers = [];
         }
         function extractWatchVid(href){
           try {
@@ -2376,6 +2597,132 @@ class BrowserTabManager {
           } catch (_e) {}
           return '';
         }
+        function readYtCfg(key){
+          try {
+            if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+              var val = window.ytcfg.get(key);
+              return (val !== undefined && val !== null) ? val : '';
+            }
+          } catch (_ycg) {}
+          return '';
+        }
+        function readVisitorData(obj){
+          try {
+            if (obj && typeof obj === 'object') {
+              if (obj.responseContext && typeof obj.responseContext.visitorData === 'string' && obj.responseContext.visitorData) {
+                return obj.responseContext.visitorData;
+              }
+              if (obj.context && obj.context.client && typeof obj.context.client.visitorData === 'string' && obj.context.client.visitorData) {
+                return obj.context.client.visitorData;
+              }
+              if (obj.playerResponse && obj.playerResponse.responseContext && typeof obj.playerResponse.responseContext.visitorData === 'string' && obj.playerResponse.responseContext.visitorData) {
+                return obj.playerResponse.responseContext.visitorData;
+              }
+            }
+            var cfgVd = readYtCfg('VISITOR_DATA');
+            if (typeof cfgVd === 'string' && cfgVd) return cfgVd;
+          } catch (_rv) {}
+          return '';
+        }
+        function readPlayerJsUrl(){
+          try {
+            var direct = readYtCfg('PLAYER_JS_URL');
+            if (typeof direct === 'string' && direct.indexOf('/s/player/') !== -1) {
+              return direct;
+            }
+            var scripts = document.getElementsByTagName('script');
+            for (var i = 0; i < scripts.length; i++) {
+              var src = scripts[i] && scripts[i].src;
+              if (typeof src === 'string' && src.indexOf('/s/player/') !== -1 && src.indexOf('base.js') !== -1) {
+                return src;
+              }
+            }
+          } catch (_pj) {}
+          return '';
+        }
+        function readSts(){
+          try {
+            var sts = readYtCfg('STS');
+            if (sts !== '' && sts !== null && sts !== undefined) return sts;
+            var cfgMap = readYtCfg('WEB_PLAYER_CONTEXT_CONFIGS');
+            if (cfgMap && typeof cfgMap === 'object') {
+              var keys = Object.keys(cfgMap);
+              for (var i = 0; i < keys.length; i++) {
+                var e = cfgMap[keys[i]];
+                if (e && (e.signatureTimestamp || e.sts)) {
+                  return e.signatureTimestamp || e.sts;
+                }
+              }
+            }
+          } catch (_st) {}
+          return '';
+        }
+        function projectFormatEntry(f){
+          if (!f || typeof f !== 'object') return null;
+          var out = {};
+          if (f.itag !== undefined) out.itag = f.itag;
+          if (typeof f.url === 'string' && f.url) out.url = f.url;
+          if (typeof f.signatureCipher === 'string' && f.signatureCipher) out.signatureCipher = f.signatureCipher;
+          if (typeof f.cipher === 'string' && f.cipher) out.cipher = f.cipher;
+          if (typeof f.mimeType === 'string' && f.mimeType) out.mimeType = f.mimeType;
+          if (f.contentLength !== undefined) out.contentLength = f.contentLength;
+          if (f.bitrate !== undefined) out.bitrate = f.bitrate;
+          if (f.averageBitrate !== undefined) out.averageBitrate = f.averageBitrate;
+          if (f.width !== undefined) out.width = f.width;
+          if (f.height !== undefined) out.height = f.height;
+          if (f.fps !== undefined) out.fps = f.fps;
+          if (typeof f.qualityLabel === 'string' && f.qualityLabel) out.qualityLabel = f.qualityLabel;
+          if (typeof f.audioQuality === 'string' && f.audioQuality) out.audioQuality = f.audioQuality;
+          if (f.audioTrack && typeof f.audioTrack === 'object') out.audioTrack = f.audioTrack;
+          if (Array.isArray(f.drmFamilies) && f.drmFamilies.length > 0) out.drmFamilies = f.drmFamilies;
+          return out;
+        }
+        function projectFormatArray(arr){
+          if (!Array.isArray(arr)) return [];
+          var out = [];
+          for (var i = 0; i < arr.length; i++) {
+            var p = projectFormatEntry(arr[i]);
+            if (p) out.push(p);
+          }
+          return out;
+        }
+        function emitSessionTokens(optVid, visitorData, poToken){
+          try {
+            var hook = window.OneForAllYtHook;
+            if (!hook) return;
+            var cleanPot = (typeof poToken === 'string') ? poToken.trim() : '';
+            var cleanVd = (typeof visitorData === 'string') ? visitorData.trim() : '';
+            if (!cleanVd) cleanVd = readVisitorData(null);
+            if ((!cleanPot || cleanPot.length < 16) && !cleanVd) return;
+            var pageVid = extractWatchVid(location && location.href ? location.href : '');
+            var targetVid = (typeof optVid === 'string' && optVid.trim().length >= 6) ? optVid.trim() : pageVid;
+            if (pageVid && targetVid && targetVid !== pageVid) return;
+            if (!targetVid) targetVid = '';
+            if (cleanPot && cleanPot.length >= 16) {
+              if (targetVid) window.__ofaPotCapturedByVid[targetVid] = true;
+              var potKey = targetVid + '|' + cleanPot;
+              if (window.__ofaLastPot === cleanPot && window.__ofaSentPoTokens[potKey]) {
+                return;
+              }
+              window.__ofaLastPot = cleanPot;
+              window.__ofaSentPoTokens[potKey] = true;
+              if (typeof hook.onSessionTokens === 'function') {
+                hook.onSessionTokens(targetVid, cleanVd, cleanPot);
+              } else if (typeof hook.onYoutubePoToken === 'function') {
+                hook.onYoutubePoToken(targetVid, cleanPot);
+              } else if (typeof hook.onPoTokenDetected === 'function') {
+                hook.onPoTokenDetected(targetVid, cleanPot, '');
+              }
+            } else if (cleanVd && targetVid) {
+              var vdKey = targetVid + '|' + cleanVd;
+              if (window.__ofaLastVisitorKey === vdKey) return;
+              window.__ofaLastVisitorKey = vdKey;
+              if (typeof hook.onSessionTokens === 'function') {
+                hook.onSessionTokens(targetVid, cleanVd, '');
+              }
+            }
+          } catch (_stErr) {}
+        }
         function emitPlayerObj(rawObj){
           try {
             if (!window.OneForAllYtHook || typeof window.OneForAllYtHook.onPlayerResponse !== 'function') return false;
@@ -2385,25 +2732,45 @@ class BrowserTabManager {
             if (!pageVid) return false;
             var pr = (rawObj && rawObj.playerResponse) ? rawObj.playerResponse : rawObj;
             if (!pr || !pr.streamingData) return false;
-            var hasAdaptive = Array.isArray(pr.streamingData.adaptiveFormats) && pr.streamingData.adaptiveFormats.length > 0;
-            var hasProg = Array.isArray(pr.streamingData.formats) && pr.streamingData.formats.length > 0;
-            if (!hasAdaptive && !hasProg) return false;
+            var adaptiveRaw = Array.isArray(pr.streamingData.adaptiveFormats) ? pr.streamingData.adaptiveFormats : [];
+            var progRaw = Array.isArray(pr.streamingData.formats) ? pr.streamingData.formats : [];
+            if (adaptiveRaw.length === 0 && progRaw.length === 0) return false;
             var prVid = (pr.videoDetails && pr.videoDetails.videoId) ? String(pr.videoDetails.videoId) : '';
             if (!prVid || prVid !== pageVid) return false;
-            if (window.__ofaSentYtVids[prVid]) return true;
-            var vd = (pr.responseContext && pr.responseContext.visitorData) ? String(pr.responseContext.visitorData) : '';
-            if (!vd && window.ytcfg && typeof window.ytcfg.get === 'function') {
-              try { vd = String(window.ytcfg.get('VISITOR_DATA') || ''); } catch (_vd) {}
-            }
+            var vd = readVisitorData(rawObj) || readVisitorData(pr);
+            var playerJsUrl = readPlayerJsUrl();
+            var sts = readSts();
+            var sig = (adaptiveRaw.length > 0 ? 'A' : 'P') + ':' + (playerJsUrl ? 'J' : '0') + ':' + (vd ? 'V' : '0');
+            if (window.__ofaSentYtVids[prVid] === sig) return true;
+            // Allow upgrading from a partial initial payload to a richer one with playerJsUrl/adaptiveFormats.
+            var prev = window.__ofaSentYtVids[prVid];
+            if (prev && prev.indexOf('A:J:') === 0 && sig.indexOf('A:J:') !== 0) return true;
             var payloadObj = {
               videoDetails: pr.videoDetails || { videoId: prVid },
-              streamingData: pr.streamingData
+              streamingData: {
+                expiresInSeconds: pr.streamingData.expiresInSeconds,
+                formats: projectFormatArray(progRaw),
+                adaptiveFormats: projectFormatArray(adaptiveRaw)
+              }
             };
             if (vd) {
               payloadObj.responseContext = { visitorData: vd };
             }
+            if (playerJsUrl) {
+              payloadObj.playerJsUrl = playerJsUrl;
+            }
+            if (sts !== '' && sts !== null && sts !== undefined) {
+              payloadObj.sts = sts;
+            }
+            var sid = pr.serviceIntegrityDimensions || (rawObj && rawObj.serviceIntegrityDimensions);
+            if (sid && typeof sid.poToken === 'string' && sid.poToken.length >= 16) {
+              payloadObj.serviceIntegrityDimensions = { poToken: sid.poToken };
+              emitSessionTokens(prVid, vd, sid.poToken);
+            } else if (vd) {
+              emitSessionTokens(prVid, vd, '');
+            }
             var compact = JSON.stringify(payloadObj);
-            window.__ofaSentYtVids[prVid] = true;
+            window.__ofaSentYtVids[prVid] = sig;
             window.OneForAllYtHook.onPlayerResponse(prVid, href, compact);
             return true;
           } catch (_e) { return false; }
@@ -2419,21 +2786,30 @@ class BrowserTabManager {
         function inspectYtCfgForPot(){
           try {
             if (!window.ytcfg || typeof window.ytcfg.get !== 'function') return;
-            var cfgMap = window.ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS');
+            var vd = readYtCfg('VISITOR_DATA');
+            var directPot = readYtCfg('PO_TOKEN');
+            if (typeof directPot === 'string' && directPot.length >= 16) {
+              emitSessionTokens('', typeof vd === 'string' ? vd : '', directPot);
+            } else if (typeof vd === 'string' && vd) {
+              emitSessionTokens('', vd, '');
+            }
+            var cfgMap = readYtCfg('WEB_PLAYER_CONTEXT_CONFIGS');
             if (cfgMap && typeof cfgMap === 'object') {
               var keys = Object.keys(cfgMap);
               for (var i = 0; i < keys.length; i++) {
                 var entry = cfgMap[keys[i]];
                 if (!entry || typeof entry !== 'object') continue;
-                if (typeof entry.poToken === 'string' && entry.poToken) {
-                  emitPoToken(entry.poToken, '', '');
+                if (typeof entry.poToken === 'string' && entry.poToken.length >= 16) {
+                  emitSessionTokens('', typeof vd === 'string' ? vd : '', entry.poToken);
                 }
                 if (typeof entry.serializedExperimentFlags === 'string' && entry.serializedExperimentFlags.indexOf('poToken') !== -1) {
                   var m = /"poToken"\s*:\s*"([^"]+)"/.exec(entry.serializedExperimentFlags);
-                  if (m && m[1]) emitPoToken(m[1], '', '');
+                  if (m && m[1] && m[1].length >= 16) {
+                    emitSessionTokens('', typeof vd === 'string' ? vd : '', m[1]);
+                  }
                 }
-                if (entry.serviceIntegrityDimensions && typeof entry.serviceIntegrityDimensions.poToken === 'string' && entry.serviceIntegrityDimensions.poToken) {
-                  emitPoToken(entry.serviceIntegrityDimensions.poToken, '', '');
+                if (entry.serviceIntegrityDimensions && typeof entry.serviceIntegrityDimensions.poToken === 'string' && entry.serviceIntegrityDimensions.poToken.length >= 16) {
+                  emitSessionTokens('', typeof vd === 'string' ? vd : '', entry.serviceIntegrityDimensions.poToken);
                 }
               }
             }
@@ -2471,12 +2847,6 @@ class BrowserTabManager {
           } catch (_e) {}
           return false;
         }
-        if (!window.__ofaPotCapturedByVid) {
-          window.__ofaPotCapturedByVid = Object.create(null);
-        }
-        if (!window.__ofaPerfPotTimers) {
-          window.__ofaPerfPotTimers = [];
-        }
         function clearPerfPotTimers(){
           try {
             var timers = window.__ofaPerfPotTimers || [];
@@ -2512,7 +2882,7 @@ class BrowserTabManager {
           var pageVid = extractWatchVid(location && location.href ? location.href : '');
           if (!pageVid || window.__ofaPotCapturedByVid[pageVid]) return;
           if (scanPerformanceResourcesForPot()) return;
-          var delays = [1000, 2000, 3000, 4000];
+          var delays = [800, 1800, 3000, 4500];
           for (var i = 0; i < delays.length; i++) {
             window.__ofaPerfPotTimers.push(setTimeout(function(){
               scanPerformanceResourcesForPot();
@@ -2531,12 +2901,6 @@ class BrowserTabManager {
           setTimeout(inspectGlobals, 800);
         }
         window.__ofaScheduleYtInspect = scheduleYtInspect;
-        if (!window.__ofaSentPoTokens) {
-          window.__ofaSentPoTokens = Object.create(null);
-        }
-        if (!window.__ofaSentLiveStreams) {
-          window.__ofaSentLiveStreams = Object.create(null);
-        }
         function extractFetchUrl(input){
           try {
             if (typeof input === 'string') return input;
@@ -2560,27 +2924,9 @@ class BrowserTabManager {
           } catch (_db) {}
           return '';
         }
-        function emitPoToken(pot, streamUrl, optVid){
+        function emitPoToken(pot, streamUrl, optVid, optVd){
           try {
-            if (!pot || typeof pot !== 'string') return;
-            var cleanPot = pot.trim();
-            if (!cleanPot) return;
-            if (!window.OneForAllYtHook) return;
-            var pageVid = extractWatchVid(location && location.href ? location.href : '');
-            if (!pageVid) return;
-            var targetVid = (optVid && typeof optVid === 'string' && optVid.length >= 6) ? optVid : pageVid;
-            if (targetVid !== pageVid) return;
-            window.__ofaPotCapturedByVid[pageVid] = true;
-            var key = pageVid + '|' + cleanPot;
-            if (!(window.__ofaLastPot === cleanPot && window.__ofaSentPoTokens[key])) {
-              window.__ofaLastPot = cleanPot;
-              window.__ofaSentPoTokens[key] = true;
-              if (typeof window.OneForAllYtHook.onYoutubePoToken === 'function') {
-                window.OneForAllYtHook.onYoutubePoToken(pageVid, cleanPot);
-              } else if (typeof window.OneForAllYtHook.onPoTokenDetected === 'function') {
-                window.OneForAllYtHook.onPoTokenDetected(pageVid, cleanPot, streamUrl || '');
-              }
-            }
+            emitSessionTokens(optVid, optVd, pot);
             if (streamUrl && streamUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
               emitLiveStream(streamUrl);
             }
@@ -2590,15 +2936,15 @@ class BrowserTabManager {
           try {
             if (!u || typeof u !== 'string') return;
             if (u.indexOf('googlevideo.com/videoplayback') === -1) return;
-            var pageVid = extractWatchVid(location && location.href ? location.href : '');
-            if (!pageVid) return;
             var parsed = new URL(u, location.href);
             var pot = parsed.searchParams.get('pot') || '';
             var itag = parsed.searchParams.get('itag') || '';
             var isUmp = u.indexOf('ump=1') !== -1;
-            if (pot) {
-              emitPoToken(pot, '', pageVid);
+            var pageVid = extractWatchVid(location && location.href ? location.href : '');
+            if (pot && pot.length >= 16) {
+              emitSessionTokens(pageVid, readVisitorData(null), pot);
             }
+            if (!pageVid) return;
             if (!pot && (!itag || isUmp)) return;
             var sKey = pageVid + '|' + itag + '|' + (pot ? pot.slice(0, 12) : '');
             if (window.__ofaSentLiveStreams[sKey]) return;
@@ -2621,15 +2967,17 @@ class BrowserTabManager {
               (obj.videoDetails && typeof obj.videoDetails.videoId === 'string' && obj.videoDetails.videoId) ||
               (obj.playerResponse && obj.playerResponse.videoDetails && typeof obj.playerResponse.videoDetails.videoId === 'string' && obj.playerResponse.videoDetails.videoId) ||
               '';
+            var vd = readVisitorData(obj);
             var sid =
               obj.serviceIntegrityDimensions ||
               (obj.playerResponse && obj.playerResponse.serviceIntegrityDimensions) ||
               (obj.playerRequest && obj.playerRequest.serviceIntegrityDimensions);
-            if (sid && typeof sid.poToken === 'string' && sid.poToken) {
-              emitPoToken(sid.poToken, '', optVid);
-            }
-            if (typeof obj.poToken === 'string' && obj.poToken) {
-              emitPoToken(obj.poToken, '', optVid);
+            var pot =
+              (sid && typeof sid.poToken === 'string' && sid.poToken) ||
+              (typeof obj.poToken === 'string' && obj.poToken) ||
+              '';
+            if ((pot && pot.length >= 16) || (vd && optVid)) {
+              emitSessionTokens(optVid, vd, pot);
             }
             var sd = obj.streamingData || (obj.playerResponse && obj.playerResponse.streamingData);
             if (sd) {
@@ -2645,7 +2993,12 @@ class BrowserTabManager {
         }
         function scanJsonBodyForPot(txt){
           try {
-            if (txt && txt.indexOf('poToken') !== -1) {
+            if (!txt || typeof txt !== 'string') return;
+            if (
+              txt.indexOf('poToken') !== -1 ||
+              txt.indexOf('serviceIntegrityDimensions') !== -1 ||
+              txt.indexOf('visitorData') !== -1
+            ) {
               scanPlayerObjForPot(JSON.parse(txt));
             }
           } catch (_sb) {}
@@ -2657,41 +3010,43 @@ class BrowserTabManager {
             var origFetch = window.fetch;
             if (typeof origFetch === 'function') {
               window.fetch = function(input, init){
-                var reqUrl = extractFetchUrl(input);
-                var onWatch = !!extractWatchVid(location && location.href ? location.href : '');
-                if (onWatch && reqUrl) {
-                  if (reqUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
-                    emitLiveStream(reqUrl);
-                  }
-                  if (reqUrl.indexOf('/youtubei/v1/player') !== -1) {
-                    if (init && init.body) {
-                      scanJsonBodyForPot(decodeBodyText(init.body));
-                    } else if (typeof Request !== 'undefined' && input instanceof Request && typeof input.clone === 'function') {
-                      try {
+                var reqUrl = '';
+                try {
+                  reqUrl = extractFetchUrl(input);
+                  if (reqUrl) {
+                    if (reqUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
+                      emitLiveStream(reqUrl);
+                    }
+                    if (reqUrl.indexOf('/youtubei/v1/player') !== -1) {
+                      if (init && init.body) {
+                        scanJsonBodyForPot(decodeBodyText(init.body));
+                      } else if (typeof Request !== 'undefined' && input instanceof Request && typeof input.clone === 'function') {
                         input.clone().text().then(function(reqTxt){
                           scanJsonBodyForPot(reqTxt);
                         }).catch(function(){});
-                      } catch (_rc) {}
+                      }
                     }
                   }
-                }
+                } catch (_fr) {}
                 var promise = origFetch.apply(this, arguments);
-                if (
-                  onWatch &&
-                  reqUrl.indexOf('/youtubei/v1/player') !== -1 &&
-                  promise && typeof promise.then === 'function'
-                ) {
-                  promise.then(function(resp){
-                    try {
-                      if (resp && resp.ok && typeof resp.clone === 'function') {
-                        resp.clone().text().then(function(txt){
-                          emitFromText(txt);
-                          scanJsonBodyForPot(txt);
-                        }).catch(function(){});
-                      }
-                    } catch (_c) {}
-                  }).catch(function(){});
-                }
+                try {
+                  if (
+                    reqUrl &&
+                    reqUrl.indexOf('/youtubei/v1/player') !== -1 &&
+                    promise && typeof promise.then === 'function'
+                  ) {
+                    promise.then(function(resp){
+                      try {
+                        if (resp && resp.ok && typeof resp.clone === 'function') {
+                          resp.clone().text().then(function(txt){
+                            emitFromText(txt);
+                            scanJsonBodyForPot(txt);
+                          }).catch(function(){});
+                        }
+                      } catch (_c) {}
+                    }).catch(function(){});
+                  }
+                } catch (_fp) {}
                 return promise;
               };
             }
@@ -2704,7 +3059,7 @@ class BrowserTabManager {
                 try {
                   var sUrl = extractFetchUrl(url);
                   this.__ofaYtUrl = sUrl;
-                  if (sUrl && sUrl.indexOf('googlevideo.com/videoplayback') !== -1 && extractWatchVid(location && location.href ? location.href : '')) {
+                  if (sUrl && sUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
                     emitLiveStream(sUrl);
                   }
                 } catch (_o) {}
@@ -2712,11 +3067,12 @@ class BrowserTabManager {
               };
               XMLHttpRequest.prototype.send = function(body){
                 try {
-                  if (this.__ofaYtUrl && extractWatchVid(location && location.href ? location.href : '')) {
-                    if (this.__ofaYtUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
-                      emitLiveStream(this.__ofaYtUrl);
+                  var u = this.__ofaYtUrl || '';
+                  if (u) {
+                    if (u.indexOf('googlevideo.com/videoplayback') !== -1) {
+                      emitLiveStream(u);
                     }
-                    if (this.__ofaYtUrl.indexOf('/youtubei/v1/player') !== -1) {
+                    if (u.indexOf('/youtubei/v1/player') !== -1) {
                       if (body) {
                         scanJsonBodyForPot(decodeBodyText(body));
                       }
@@ -2724,7 +3080,6 @@ class BrowserTabManager {
                         this.__ofaYtXhrBound = true;
                         this.addEventListener('load', function(){
                           try {
-                            if (!extractWatchVid(location && location.href ? location.href : '')) return;
                             if (this.status >= 200 && this.status < 300) {
                               if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string') {
                                 emitFromText(this.responseText);
@@ -2756,13 +3111,13 @@ class BrowserTabManager {
                     p.then(function(data){
                       try {
                         if (!data || typeof data !== 'object') return;
-                        if (!extractWatchVid(location && location.href ? location.href : '')) return;
                         if (data.streamingData || (data.playerResponse && data.playerResponse.streamingData)) {
                           emitPlayerObj(data);
                         }
                         if (
                           data.poToken ||
                           data.serviceIntegrityDimensions ||
+                          data.responseContext ||
                           (data.playerResponse && (data.playerResponse.poToken || data.playerResponse.serviceIntegrityDimensions))
                         ) {
                           scanPlayerObjForPot(data);
@@ -2779,7 +3134,6 @@ class BrowserTabManager {
             if (typeof PerformanceObserver === 'function') {
               var potObserver = new PerformanceObserver(function(list){
                 try {
-                  if (!extractWatchVid(location && location.href ? location.href : '')) return;
                   var entries = list && typeof list.getEntries === 'function' ? list.getEntries() : [];
                   for (var i = 0; i < entries.length; i++) {
                     var name = entries[i] && entries[i].name;
