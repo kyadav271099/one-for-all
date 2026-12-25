@@ -24,9 +24,9 @@ use crate::integrity_engine::is_strong_etag;
 use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
 use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME, WEBVIEW_DIRECT_EXTRACTOR_NAME};
 use crate::network::{
-    format_error_chain, get_tor_http1_client, is_poisoned_browser_header_name,
-    resolve_client_hints_for_ua, resolve_user_agent_for_url, strip_poisoned_browser_headers,
-    NetworkManager,
+    format_error_chain, is_poisoned_browser_header_name, is_socks5_auth_rejected_error,
+    mark_tor_socks_auth_rejected, resolve_client_hints_for_ua, resolve_user_agent_for_url,
+    strip_poisoned_browser_headers, NetworkError, NetworkManager,
 };
 use crate::protocols::{parse_ed2k_uri, run_supervised_tool, ProtocolError};
 pub use crate::storage::{resolve_display_extension, resolve_display_extension_with_size};
@@ -51,9 +51,11 @@ const SPECULATIVE_YTDLP_DEBOUNCE_MS: u64 = 2500;
 const POT_LATE_WAIT_UNPINNED_MS: u64 = 1600;
 /// Maximum Phase 2 wait for a late `poToken` on pinned downloads ONLY while WebView is actively loading the same video.
 const POT_LATE_WAIT_PINNED_MS: u64 = 900;
-/// Realistic probe timeouts: cold Tor v3 rendezvous circuits need up to 25s; clearnet answers within 10s.
-const UNIVERSAL_PROBE_TIMEOUT_ONION: Duration = Duration::from_secs(25);
+/// Realistic probe timeouts: cold Tor v3 rendezvous circuits need up to 30s; clearnet answers within 10s.
+const UNIVERSAL_PROBE_TIMEOUT_ONION: Duration = Duration::from_secs(30);
 const UNIVERSAL_PROBE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(10);
+/// Up to 2 automatic `.onion` probe attempts (rotating `circuit_epoch` on timeout/SOCKS errors).
+const ONION_PROBE_MAX_ATTEMPTS: u32 = 2;
 /// Maximum initial payload bytes sniffed for magic-byte & manifest classification.
 const UNIVERSAL_SNIFF_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum HTML bytes scanned natively for `<meta refresh>`, `<video>`, `<audio>`, `<source>`, og:video, JSON-LD, and links.
@@ -1287,6 +1289,23 @@ impl MediaFetcher {
             source_url.trim().to_string()
         };
 
+        let audio_headers_by_url: HashMap<String, &HashMap<String, String>> = result
+            .adaptive_audio_streams
+            .iter()
+            .filter(|a| !a.url.trim().is_empty() && !a.required_headers.is_empty())
+            .map(|a| (strip_gvs_transient_params(&a.url), &a.required_headers))
+            .collect();
+        let audio_headers_by_fid: HashMap<&str, &HashMap<String, String>> = result
+            .adaptive_audio_streams
+            .iter()
+            .filter_map(|a| {
+                a.audio_format_id
+                    .as_deref()
+                    .filter(|fid| !fid.trim().is_empty() && !a.required_headers.is_empty())
+                    .map(|fid| (fid, &a.required_headers))
+            })
+            .collect();
+
         let all_formats = result
             .adaptive_video_streams
             .iter()
@@ -1382,6 +1401,12 @@ impl MediaFetcher {
                         .or_else(|| extract_gvs_itag(trimmed_audio).map(|i| i.to_string()))
                         .unwrap_or_else(|| "bestaudio".to_string());
                     let audio_is_hls = is_sabr_or_youtube_hls_url(trimmed_audio, DownloadProtocol::YouTube);
+                    let clean_au = strip_gvs_transient_params(trimmed_audio);
+                    let audio_headers = audio_headers_by_url
+                        .get(&clean_au)
+                        .or_else(|| audio_headers_by_fid.get(audio_fid.as_str()))
+                        .map(|h| (*h).clone())
+                        .unwrap_or_else(|| fmt.required_headers.clone());
                     let audio_ctx = YtDlpStreamContext {
                         video_id: vid.clone(),
                         webpage_url: webpage.clone(),
@@ -1394,10 +1419,9 @@ impl MediaFetcher {
                             "https".to_string()
                         },
                         total_bytes: fmt.paired_audio_bytes,
-                        headers: fmt.required_headers.clone(),
+                        headers: audio_headers,
                         cached_at: now,
                     };
-                    let clean_au = strip_gvs_transient_params(trimmed_audio);
                     self.stream_context_cache.insert(clean_au, audio_ctx.clone());
                     self.stream_context_cache
                         .insert(trimmed_audio.to_string(), audio_ctx);
@@ -2069,33 +2093,41 @@ impl MediaFetcher {
         // Phase 0: WebView-Direct (`strategy=-12`) — immediately decipher WebView's stored
         // `adaptiveFormats` + `playerJsUrl` via batched `libqjs.so` without waiting for `poToken`.
         let fetch_started = tokio::time::Instant::now();
+        let mut tried_webview_seq: Option<u64> = None;
+        let mut tried_webview_with_pot = false;
         if let Some(ref vid) = vid_opt {
-            if is_valid_youtube_id(vid) && youtube_innertube::has_webview_player_payload(vid) {
-                let wv_client = self.network.clearnet_client();
-                match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
-                    Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
-                        let final_res = self.store_innertube_resolved(
-                            vid,
-                            &canonical_url,
-                            yt_url,
-                            resolved,
-                        );
-                        self.yt_urgent_keys.remove(&flight_key);
-                        guard.finish(Ok(final_res.clone()));
-                        return final_res;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(
-                            "Rust WebView-Direct Phase 0 skipped for {} (prewarm={}): {}",
-                            vid, is_prewarm, err
-                        );
+            if is_valid_youtube_id(vid) {
+                if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
+                    let pot_now = youtube_innertube::has_fresh_po_token(vid);
+                    tried_webview_seq = Some(seq);
+                    tried_webview_with_pot = pot_now;
+                    let wv_client = self.network.clearnet_client();
+                    match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
+                        Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
+                            let final_res = self.store_innertube_resolved(
+                                vid,
+                                &canonical_url,
+                                yt_url,
+                                resolved,
+                            );
+                            self.yt_urgent_keys.remove(&flight_key);
+                            guard.finish(Ok(final_res.clone()));
+                            return final_res;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                "Rust WebView-Direct Phase 0 skipped for {} (prewarm={}, pot={}): {}",
+                                vid, is_prewarm, pot_now, err
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // Phase 1: brief pot/session wait (150ms unpinned, 0ms pinned) + immediate parallel InnerTube race.
+        // Phase 1: brief pot/WebView-player wait (150ms unpinned, 0ms pinned) + immediate parallel
+        // InnerTube race.
         let mut got_pot = false;
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) {
@@ -2105,13 +2137,20 @@ impl MediaFetcher {
                 } else {
                     Duration::from_millis(150)
                 };
-                got_pot = youtube_innertube::wait_for_pot_or_session(vid, pot_wait).await;
+                let (pot_now, wv_seq_now) =
+                    youtube_innertube::wait_for_pot_or_webview_player(
+                        vid,
+                        tried_webview_seq,
+                        pot_wait,
+                    )
+                    .await;
+                got_pot = pot_now;
                 if !is_pinned
                     && !self.is_video_pinned(Some(vid), &canonical_url)
                     && !self.should_continue_yt_fetch(Some(vid), &canonical_url, expected_gen)
                 {
                     info!(
-                        "Aborting YouTube format fetch for '{}' (superseded during {}ms pot wait, prewarm={})",
+                        "Aborting YouTube format fetch for '{}' (superseded during {}ms pot/player wait, prewarm={})",
                         vid,
                         pot_wait.as_millis(),
                         is_prewarm
@@ -2133,6 +2172,42 @@ impl MediaFetcher {
                     self.yt_urgent_keys.remove(&flight_key);
                     guard.finish(Ok(cached.clone()));
                     return cached;
+                }
+                if let Some(seq) =
+                    wv_seq_now.or_else(|| youtube_innertube::webview_player_payload_seq(vid))
+                {
+                    if Some(seq) != tried_webview_seq {
+                        tried_webview_seq = Some(seq);
+                        tried_webview_with_pot = got_pot;
+                        info!(
+                            "WebView playerResponse arrived during Phase 1 wait for '{}' after {}ms (seq={}, pot={}); running WebView-Direct (libqjs)",
+                            vid,
+                            fetch_started.elapsed().as_millis(),
+                            seq,
+                            got_pot
+                        );
+                        let wv_client = self.network.clearnet_client();
+                        match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
+                            Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
+                                let final_res = self.store_innertube_resolved(
+                                    vid,
+                                    &canonical_url,
+                                    yt_url,
+                                    resolved,
+                                );
+                                self.yt_urgent_keys.remove(&flight_key);
+                                guard.finish(Ok(final_res.clone()));
+                                return final_res;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(
+                                    "Rust WebView-Direct Phase 1 skipped for {} (prewarm={}, pot={}): {}",
+                                    vid, is_prewarm, got_pot, err
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2160,10 +2235,52 @@ impl MediaFetcher {
             }
         }
 
-        // Phase 2: if Phase 1 failed without a poToken, wait for PlayCore/WebView to mint poToken
-        // (up to 1600ms unpinned; up to 900ms pinned ONLY if WebView is actively loading the same video;
-        // 0ms if poToken already exists or arrived during Phase 1). On arrival, clear the 403 cooldown
-        // and immediately re-run the pure-Rust InnerTube race to avoid spawning Python yt-dlp.
+        // Immediately re-check the WebView player slot after Phase 1 finishes (catches payloads
+        // delivered during InnerTube network flight even if `poToken` already existed).
+        if let Some(ref vid) = vid_opt {
+            if is_valid_youtube_id(vid) {
+                if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
+                    let pot_now = youtube_innertube::has_fresh_po_token(vid);
+                    if Some(seq) != tried_webview_seq || (pot_now && !tried_webview_with_pot) {
+                        tried_webview_seq = Some(seq);
+                        tried_webview_with_pot = pot_now;
+                        info!(
+                            "WebView playerResponse ready after Phase 1 for '{}' ({}ms, seq={}, pot={}); running WebView-Direct (libqjs)",
+                            vid,
+                            fetch_started.elapsed().as_millis(),
+                            seq,
+                            pot_now
+                        );
+                        let wv_client = self.network.clearnet_client();
+                        match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
+                            Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
+                                let final_res = self.store_innertube_resolved(
+                                    vid,
+                                    &canonical_url,
+                                    yt_url,
+                                    resolved,
+                                );
+                                self.yt_urgent_keys.remove(&flight_key);
+                                guard.finish(Ok(final_res.clone()));
+                                return final_res;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(
+                                    "Rust WebView-Direct post-Phase-1 failed for {} (pot={}): {}",
+                                    vid, pot_now, err
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: if Phase 1 failed without a poToken, wait for EITHER a newly arrived WebView
+        // `playerResponse` OR a PlayCore/WebView `poToken` (up to 1600ms unpinned; up to 900ms
+        // pinned ONLY if WebView is actively loading the same video; 0ms if poToken already exists
+        // or arrived during Phase 1). Poll in <=150ms slices and wake immediately on notification.
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) && !got_pot {
                 let mut late_pot_ready = youtube_innertube::has_fresh_po_token(vid);
@@ -2180,7 +2297,7 @@ impl MediaFetcher {
                     };
                     if !late_wait.is_zero() {
                         info!(
-                            "Waiting up to {}ms for late WebView poToken for '{}' (pinned={})",
+                            "Waiting up to {}ms for late WebView playerResponse/poToken for '{}' (pinned={})",
                             late_wait.as_millis(),
                             vid,
                             is_pinned_phase2
@@ -2195,6 +2312,51 @@ impl MediaFetcher {
                                 late_pot_ready = true;
                                 break;
                             }
+                            if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
+                                if Some(seq) != tried_webview_seq {
+                                    let pot_now = youtube_innertube::has_fresh_po_token(vid);
+                                    tried_webview_seq = Some(seq);
+                                    tried_webview_with_pot = pot_now;
+                                    info!(
+                                        "Late WebView playerResponse arrived during Phase 2 for '{}' after {}ms (seq={}, pot={}); running WebView-Direct (libqjs)",
+                                        vid,
+                                        fetch_started.elapsed().as_millis(),
+                                        seq,
+                                        pot_now
+                                    );
+                                    let wv_client = self.network.clearnet_client();
+                                    match youtube_innertube::try_resolve_webview_direct(
+                                        &wv_client, vid,
+                                    )
+                                    .await
+                                    {
+                                        Ok(resolved)
+                                            if youtube_total_format_count(&resolved.result) > 0 =>
+                                        {
+                                            let final_res = self.store_innertube_resolved(
+                                                vid,
+                                                &canonical_url,
+                                                yt_url,
+                                                resolved,
+                                            );
+                                            self.yt_urgent_keys.remove(&flight_key);
+                                            guard.finish(Ok(final_res.clone()));
+                                            return final_res;
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            warn!(
+                                                "Rust WebView-Direct Phase 2 failed for {} (pot={}): {}",
+                                                vid, pot_now, err
+                                            );
+                                        }
+                                    }
+                                    if youtube_innertube::has_fresh_po_token(vid) {
+                                        late_pot_ready = true;
+                                        break;
+                                    }
+                                }
+                            }
                             if !is_pinned_phase2
                                 && !self.is_video_pinned(Some(vid), &canonical_url)
                                 && !self.should_continue_yt_fetch(
@@ -2204,7 +2366,7 @@ impl MediaFetcher {
                                 )
                             {
                                 info!(
-                                    "Aborting YouTube format fetch for '{}' (superseded during Phase 2 poToken wait)",
+                                    "Aborting YouTube format fetch for '{}' (superseded during Phase 2 poToken/player wait)",
                                     vid
                                 );
                                 let cancelled = "__YTDLP_CANCELLED__".to_string();
@@ -2224,11 +2386,22 @@ impl MediaFetcher {
                             if now_inst >= deadline {
                                 break;
                             }
-                            let remaining = deadline.saturating_duration_since(now_inst);
+                            let remaining = deadline
+                                .saturating_duration_since(now_inst)
+                                .min(Duration::from_millis(150));
                             tokio::select! {
-                                pot_arrived = youtube_innertube::wait_for_pot_or_session(vid, remaining) => {
-                                    late_pot_ready = pot_arrived;
-                                    break;
+                                (pot_arrived, seq_arrived) = youtube_innertube::wait_for_pot_or_webview_player(
+                                    vid,
+                                    tried_webview_seq,
+                                    remaining,
+                                ) => {
+                                    if pot_arrived {
+                                        late_pot_ready = true;
+                                        break;
+                                    }
+                                    if seq_arrived.is_some() && seq_arrived != tried_webview_seq {
+                                        continue;
+                                    }
                                 }
                                 _ = &mut notified => {
                                     if youtube_innertube::has_fresh_po_token(vid) {
@@ -2271,26 +2444,34 @@ impl MediaFetcher {
                         vid,
                         fetch_started.elapsed().as_millis()
                     );
-                    if youtube_innertube::has_webview_player_payload(vid) {
-                        let wv_client = self.network.clearnet_client();
-                        match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
-                            Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
-                                let final_res = self.store_innertube_resolved(
-                                    vid,
-                                    &canonical_url,
-                                    yt_url,
-                                    resolved,
-                                );
-                                self.yt_urgent_keys.remove(&flight_key);
-                                guard.finish(Ok(final_res.clone()));
-                                return final_res;
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                warn!(
-                                    "Rust WebView-Direct Phase 2 (pot=true) failed for {}: {}",
-                                    vid, err
-                                );
+                    if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
+                        if Some(seq) != tried_webview_seq || !tried_webview_with_pot {
+                            tried_webview_seq = Some(seq);
+                            tried_webview_with_pot = true;
+                            let wv_client = self.network.clearnet_client();
+                            match youtube_innertube::try_resolve_webview_direct(&wv_client, vid)
+                                .await
+                            {
+                                Ok(resolved)
+                                    if youtube_total_format_count(&resolved.result) > 0 =>
+                                {
+                                    let final_res = self.store_innertube_resolved(
+                                        vid,
+                                        &canonical_url,
+                                        yt_url,
+                                        resolved,
+                                    );
+                                    self.yt_urgent_keys.remove(&flight_key);
+                                    guard.finish(Ok(final_res.clone()));
+                                    return final_res;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(
+                                        "Rust WebView-Direct Phase 2 (pot=true) failed for {}: {}",
+                                        vid, err
+                                    );
+                                }
                             }
                         }
                     }
@@ -3691,42 +3872,11 @@ impl MediaFetcher {
             };
             let resolved_ua = resolve_user_agent_for_url(&current_url, settings);
 
-            let (probe_client, active_tor_proxy) = if is_onion {
-                match get_tor_http1_client().await {
-                    Ok((client, proxy_url)) => {
-                        self.network.sync_active_orbot_proxy(&proxy_url, &client);
-                        (client, Some(proxy_url))
-                    }
-                    Err(msg) => {
-                        warn!(
-                            "Tor .onion probe could not initialize client ({msg}) for '{}'; returning direct-download fallback candidate",
-                            truncate_url_for_log(&current_url)
-                        );
-                        return build_auto_detect_outcome(
-                            &current_url,
-                            &forwarded_headers,
-                            "Auto-detect on download",
-                        );
-                    }
-                }
+            let max_probe_attempts = if is_onion {
+                ONION_PROBE_MAX_ATTEMPTS
             } else {
-                match self.network.probe_client_for_url(&current_url) {
-                    Ok(c) => (c, None),
-                    Err(e) => {
-                        let chain = format_error_chain(&e);
-                        warn!(
-                            "Probe client init failed for '{}' ({chain}); returning direct-download fallback candidate",
-                            truncate_url_for_log(&current_url)
-                        );
-                        return build_auto_detect_outcome(
-                            &current_url,
-                            &forwarded_headers,
-                            "Auto-detect on download",
-                        );
-                    }
-                }
+                1
             };
-
             let has_custom_referer = forwarded_headers
                 .keys()
                 .any(|k| k.trim().eq_ignore_ascii_case("referer"));
@@ -3742,147 +3892,248 @@ impl MediaFetcher {
                     end_inclusive: 65_535,
                 }
             };
+
             let mut active_mode = initial_mode;
-            let (mut send_res, mut effective_hdrs) = execute_probe_pass(
-                &probe_client,
-                &current_url,
-                &forwarded_headers,
-                &resolved_ua,
-                probe_timeout,
-                initial_mode,
-                false,
-            )
-            .await;
+            let mut active_tor_proxy: Option<String> = None;
+            let mut effective_hdrs = forwarded_headers.clone();
+            let mut probe_resp: Option<reqwest::Response> = None;
 
-            // Pass 2:
-            // - On `.onion` if `Range: bytes=0-0` is rejected (400/405/416/501), fall back to `HEAD`
-            //   (and plain GET only if `HEAD` itself returns 405/501).
-            // - On clearnet if `Range: bytes=0-65535` is rejected, retry plain GET without Range.
-            if let Ok(Ok(ref resp)) = send_res {
-                let code = resp.status().as_u16();
-                if matches!(code, 400 | 405 | 416 | 501) {
-                    if is_onion {
-                        info!(
-                            "Universal probe Pass 1 (bytes=0-0) hit HTTP {code} for '{}'; falling back to HEAD",
-                            truncate_url_for_log(&current_url)
-                        );
-                        active_mode = ProbeRequestMode::Head;
-                        let (r_head, h_head) = execute_probe_pass(
-                            &probe_client,
-                            &current_url,
-                            &forwarded_headers,
-                            &resolved_ua,
-                            probe_timeout,
-                            ProbeRequestMode::Head,
-                            false,
-                        )
-                        .await;
-                        send_res = r_head;
-                        effective_hdrs = h_head;
-                        if let Ok(Ok(ref head_resp)) = send_res {
-                            let h_code = head_resp.status().as_u16();
-                            if matches!(h_code, 405 | 501) {
-                                info!(
-                                    "Universal probe HEAD hit HTTP {h_code} for '{}'; falling back to plain GET",
-                                    truncate_url_for_log(&current_url)
-                                );
-                                active_mode = ProbeRequestMode::PlainGet;
-                                let (r2, h2) = execute_probe_pass(
-                                    &probe_client,
-                                    &current_url,
-                                    &forwarded_headers,
-                                    &resolved_ua,
-                                    probe_timeout,
-                                    ProbeRequestMode::PlainGet,
-                                    false,
-                                )
-                                .await;
-                                send_res = r2;
-                                effective_hdrs = h2;
-                            }
+            for probe_attempt in 0..max_probe_attempts {
+                let probe_client = if is_onion {
+                    match self
+                        .network
+                        .tor_client_for_worker(0, probe_attempt)
+                        .await
+                    {
+                        Ok((client, proxy_url)) => {
+                            active_tor_proxy = Some(proxy_url);
+                            client
                         }
-                    } else {
-                        info!(
-                            "Universal probe Pass 1 hit HTTP {code} for '{}'; retrying Pass 2 plain GET without Range",
-                            truncate_url_for_log(&current_url)
-                        );
-                        active_mode = ProbeRequestMode::PlainGet;
-                        let (r2, h2) = execute_probe_pass(
-                            &probe_client,
-                            &current_url,
-                            &forwarded_headers,
-                            &resolved_ua,
-                            probe_timeout,
-                            ProbeRequestMode::PlainGet,
-                            false,
-                        )
-                        .await;
-                        send_res = r2;
-                        effective_hdrs = h2;
+                        Err(NetworkError::OrbotUnavailable(msg)) => {
+                            warn!(
+                                "Tor .onion probe attempt {}/{} saw Orbot unavailable ({msg}) for '{}'; returning direct-download fallback candidate",
+                                probe_attempt + 1,
+                                max_probe_attempts,
+                                truncate_url_for_log(&current_url)
+                            );
+                            return build_auto_detect_outcome(
+                                &current_url,
+                                &forwarded_headers,
+                                "Auto-detect on download",
+                            );
+                        }
+                        Err(err) => {
+                            let chain = format_error_chain(&err);
+                            warn!(
+                                "Tor .onion probe client init failed on attempt {}/{} ({chain}) for '{}'; returning direct-download fallback candidate",
+                                probe_attempt + 1,
+                                max_probe_attempts,
+                                truncate_url_for_log(&current_url)
+                            );
+                            return build_auto_detect_outcome(
+                                &current_url,
+                                &forwarded_headers,
+                                "Auto-detect on download",
+                            );
+                        }
                     }
-                }
-            }
+                } else {
+                    match self.network.probe_client_for_url(&current_url) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let chain = format_error_chain(&e);
+                            warn!(
+                                "Probe client init failed for '{}' ({chain}); returning direct-download fallback candidate",
+                                truncate_url_for_log(&current_url)
+                            );
+                            return build_auto_detect_outcome(
+                                &current_url,
+                                &forwarded_headers,
+                                "Auto-detect on download",
+                            );
+                        }
+                    }
+                };
 
-            // Pass 3: On 401/403 when Referer was absent, retry once with Referer/Origin/Chrome Mobile UA
-            if !has_custom_referer {
+                active_mode = initial_mode;
+                let (mut send_res, mut pass_hdrs) = execute_probe_pass(
+                    &probe_client,
+                    &current_url,
+                    &forwarded_headers,
+                    &resolved_ua,
+                    probe_timeout,
+                    initial_mode,
+                    false,
+                )
+                .await;
+
+                // Pass 2:
+                // - On `.onion` if `Range: bytes=0-0` is rejected (400/405/416/501), fall back to `HEAD`
+                //   (and plain GET only if `HEAD` itself returns 405/501).
+                // - On clearnet if `Range: bytes=0-65535` is rejected, retry plain GET without Range.
                 if let Ok(Ok(ref resp)) = send_res {
                     let code = resp.status().as_u16();
-                    if matches!(code, 401 | 403) {
-                        info!(
-                            "Universal probe hit HTTP {code} without Referer for '{}'; retrying Pass 3 with Referer/Origin/Chrome Mobile UA",
+                    if matches!(code, 400 | 405 | 416 | 501) {
+                        if is_onion {
+                            info!(
+                                "Universal probe Pass 1 (bytes=0-0) hit HTTP {code} for '{}'; falling back to HEAD",
+                                truncate_url_for_log(&current_url)
+                            );
+                            active_mode = ProbeRequestMode::Head;
+                            let (r_head, h_head) = execute_probe_pass(
+                                &probe_client,
+                                &current_url,
+                                &forwarded_headers,
+                                &resolved_ua,
+                                probe_timeout,
+                                ProbeRequestMode::Head,
+                                false,
+                            )
+                            .await;
+                            send_res = r_head;
+                            pass_hdrs = h_head;
+                            if let Ok(Ok(ref head_resp)) = send_res {
+                                let h_code = head_resp.status().as_u16();
+                                if matches!(h_code, 405 | 501) {
+                                    info!(
+                                        "Universal probe HEAD hit HTTP {h_code} for '{}'; falling back to plain GET",
+                                        truncate_url_for_log(&current_url)
+                                    );
+                                    active_mode = ProbeRequestMode::PlainGet;
+                                    let (r2, h2) = execute_probe_pass(
+                                        &probe_client,
+                                        &current_url,
+                                        &forwarded_headers,
+                                        &resolved_ua,
+                                        probe_timeout,
+                                        ProbeRequestMode::PlainGet,
+                                        false,
+                                    )
+                                    .await;
+                                    send_res = r2;
+                                    pass_hdrs = h2;
+                                }
+                            }
+                        } else {
+                            info!(
+                                "Universal probe Pass 1 hit HTTP {code} for '{}'; retrying Pass 2 plain GET without Range",
+                                truncate_url_for_log(&current_url)
+                            );
+                            active_mode = ProbeRequestMode::PlainGet;
+                            let (r2, h2) = execute_probe_pass(
+                                &probe_client,
+                                &current_url,
+                                &forwarded_headers,
+                                &resolved_ua,
+                                probe_timeout,
+                                ProbeRequestMode::PlainGet,
+                                false,
+                            )
+                            .await;
+                            send_res = r2;
+                            pass_hdrs = h2;
+                        }
+                    }
+                }
+
+                // Pass 3: On 401/403 when Referer was absent, retry once with Referer/Origin/Chrome Mobile UA
+                if !has_custom_referer {
+                    if let Ok(Ok(ref resp)) = send_res {
+                        let code = resp.status().as_u16();
+                        if matches!(code, 401 | 403) {
+                            info!(
+                                "Universal probe hit HTTP {code} without Referer for '{}'; retrying Pass 3 with Referer/Origin/Chrome Mobile UA",
+                                truncate_url_for_log(&current_url)
+                            );
+                            active_mode = initial_mode;
+                            let (r3, h3) = execute_probe_pass(
+                                &probe_client,
+                                &current_url,
+                                &forwarded_headers,
+                                &resolved_ua,
+                                probe_timeout,
+                                initial_mode,
+                                true,
+                            )
+                            .await;
+                            send_res = r3;
+                            pass_hdrs = h3;
+                        }
+                    }
+                }
+
+                effective_hdrs = pass_hdrs;
+                match send_res {
+                    Ok(Ok(r)) => {
+                        probe_resp = Some(r);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        let err_chain = format_error_chain(&e);
+                        let msg_lower = err_chain.to_ascii_lowercase();
+                        if is_onion && is_socks5_auth_rejected_error(&msg_lower) {
+                            mark_tor_socks_auth_rejected();
+                        }
+                        let proxy_note = active_tor_proxy
+                            .as_deref()
+                            .map(|p| format!(" via {p}"))
+                            .unwrap_or_default();
+                        if is_onion && probe_attempt + 1 < max_probe_attempts {
+                            warn!(
+                                "Universal .onion probe attempt {}/{} failed for '{}'{proxy_note} ({err_chain}); rotating Tor circuit_epoch={} and retrying",
+                                probe_attempt + 1,
+                                max_probe_attempts,
+                                truncate_url_for_log(&current_url),
+                                probe_attempt + 1
+                            );
+                            continue;
+                        }
+                        warn!(
+                            "Universal probe request failed for '{}'{proxy_note} ({err_chain}); returning direct-download candidate",
                             truncate_url_for_log(&current_url)
                         );
-                        active_mode = initial_mode;
-                        let (r3, h3) = execute_probe_pass(
-                            &probe_client,
+                        return build_auto_detect_outcome(
                             &current_url,
-                            &forwarded_headers,
-                            &resolved_ua,
-                            probe_timeout,
-                            initial_mode,
-                            true,
-                        )
-                        .await;
-                        send_res = r3;
-                        effective_hdrs = h3;
+                            &effective_hdrs,
+                            "Auto-detect on download",
+                        );
+                    }
+                    Err(_) => {
+                        let proxy_note = active_tor_proxy
+                            .as_deref()
+                            .map(|p| format!(" via {p}"))
+                            .unwrap_or_default();
+                        if is_onion && probe_attempt + 1 < max_probe_attempts {
+                            info!(
+                                "Universal .onion probe attempt {}/{} timed out after {}s for '{}'{proxy_note}; rotating Tor circuit_epoch={} and retrying",
+                                probe_attempt + 1,
+                                max_probe_attempts,
+                                probe_timeout.as_secs(),
+                                truncate_url_for_log(&current_url),
+                                probe_attempt + 1
+                            );
+                            continue;
+                        }
+                        info!(
+                            "Universal probe timed out after {}s for '{}'{proxy_note}; returning immediate direct-download candidate",
+                            probe_timeout.as_secs(),
+                            truncate_url_for_log(&current_url)
+                        );
+                        return build_auto_detect_outcome(
+                            &current_url,
+                            &effective_hdrs,
+                            "Auto-detect on download",
+                        );
                     }
                 }
             }
 
-            let mut resp = match send_res {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    let err_chain = format_error_chain(&e);
-                    let proxy_note = active_tor_proxy
-                        .as_deref()
-                        .map(|p| format!(" via {p}"))
-                        .unwrap_or_default();
-                    warn!(
-                        "Universal probe request failed for '{}'{proxy_note} ({err_chain}); returning direct-download candidate",
-                        truncate_url_for_log(&current_url)
-                    );
-                    return build_auto_detect_outcome(
-                        &current_url,
-                        &effective_hdrs,
-                        "Auto-detect on download",
-                    );
-                }
-                Err(_) => {
-                    let proxy_note = active_tor_proxy
-                        .as_deref()
-                        .map(|p| format!(" via {p}"))
-                        .unwrap_or_default();
-                    info!(
-                        "Universal probe timed out after {}s for '{}'{proxy_note}; returning immediate direct-download candidate",
-                        probe_timeout.as_secs(),
-                        truncate_url_for_log(&current_url)
-                    );
-                    return build_auto_detect_outcome(
-                        &current_url,
-                        &effective_hdrs,
-                        "Auto-detect on download",
-                    );
-                }
+            let Some(mut resp) = probe_resp else {
+                return build_auto_detect_outcome(
+                    &current_url,
+                    &effective_hdrs,
+                    "Auto-detect on download",
+                );
             };
 
             let status = resp.status();
@@ -3957,7 +4208,7 @@ impl MediaFetcher {
                 {
                     (cr, true)
                 } else {
-                    (0, accept_ranges_bytes)
+                    (0, accept_ranges_bytes || is_onion)
                 }
             } else {
                 let cl = resp
@@ -3970,24 +4221,35 @@ impl MediaFetcher {
             };
 
             // Read initial sniff window (up to 64 KiB) BEFORE trusting Content-Type.
-            // Skip body reads for HEAD fallbacks and exit immediately on 1-byte `.onion` 206 probes
-            // so we finish in 1 Tor roundtrip without risking read-idle stalls.
+            // Skip body reads for HEAD fallbacks, exit immediately on 1-byte `.onion` 206 probes,
+            // and skip body drain on `.onion` HTTP 200 responses that already expose attachment/file
+            // headers so we finish in 1 Tor roundtrip without risking read-idle stalls.
             let is_head_response = active_mode == ProbeRequestMode::Head;
             let is_single_byte_range = matches!(
                 active_mode,
                 ProbeRequestMode::RangeGet { end_inclusive: 0 }
             ) && status == StatusCode::PARTIAL_CONTENT;
-            let mut sniff_buf: Vec<u8> = Vec::with_capacity(if is_head_response || is_single_byte_range {
-                16
-            } else {
-                16 * 1024
-            });
+            let is_onion_direct_http200 = is_onion
+                && status == StatusCode::OK
+                && (cd_has_attachment
+                    || content_disp_name.is_some()
+                    || (!mime_type.is_empty()
+                        && mime_type != "text/html"
+                        && mime_type != "application/xhtml+xml"
+                        && mime_type != "text/plain"));
+            let mut sniff_buf: Vec<u8> = Vec::with_capacity(
+                if is_head_response || is_single_byte_range || is_onion_direct_http200 {
+                    16
+                } else {
+                    16 * 1024
+                },
+            );
             let body_read_timeout = if is_onion {
                 Duration::from_secs(6)
             } else {
                 Duration::from_secs(4)
             };
-            if !is_head_response {
+            if !is_head_response && !is_onion_direct_http200 {
                 while sniff_buf.len() < UNIVERSAL_SNIFF_BODY_MAX_BYTES {
                     match tokio::time::timeout(body_read_timeout, resp.chunk()).await {
                         Ok(Ok(Some(chunk))) => {
@@ -4508,7 +4770,13 @@ pub fn parse_ytdlp_info_json_with_strategy(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "yt-dlp JSON missing 'formats' array".to_string())?;
 
+    let mut base_http_headers: HashMap<String, String> = HashMap::new();
+    if let Some(root_hdrs) = root.get("http_headers").and_then(|v| v.as_object()) {
+        collect_sanitized_http_headers(&mut base_http_headers, root_hdrs);
+    }
+
     let mut raw_formats: Vec<RawYtDlpFormat> = Vec::with_capacity(formats_arr.len());
+    let mut checked_video_ua = false;
 
     for entry in formats_arr {
         let format_id = entry
@@ -4689,15 +4957,35 @@ pub fn parse_ytdlp_info_json_with_strategy(
                 }
             });
 
-        let mut http_headers: HashMap<String, String> = HashMap::new();
+        let mut http_headers = base_http_headers.clone();
         if let Some(hdr_obj) = entry.get("http_headers").and_then(|v| v.as_object()) {
-            for (k, v) in hdr_obj {
-                if let Some(val_s) = v.as_str() {
-                    let kt = k.trim();
-                    let vt = val_s.trim();
-                    if !kt.is_empty() && !vt.is_empty() {
-                        http_headers.insert(kt.to_string(), vt.to_string());
+            collect_sanitized_http_headers(&mut http_headers, hdr_obj);
+        }
+        if has_video && !checked_video_ua {
+            checked_video_ua = true;
+            let ua_val = http_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if let Some(gvs_client) = extract_gvs_client_name(&url) {
+                let ua_lower = ua_val.to_ascii_lowercase();
+                let mismatched = if ua_val.is_empty() {
+                    true
+                } else {
+                    match gvs_client.as_str() {
+                        "IOS" => !ua_lower.contains("iphone") && !ua_lower.contains("ios") && !ua_lower.contains("cfnetwork"),
+                        "ANDROID" | "ANDROID_VR" => !ua_lower.contains("android") && !ua_lower.contains("youtube"),
+                        _ => false,
                     }
+                };
+                if mismatched {
+                    warn!(
+                        "yt-dlp video format '{}' (c={}) has missing/mismatched User-Agent (present={})",
+                        format_id,
+                        gvs_client,
+                        !ua_val.is_empty()
+                    );
                 }
             }
         }
@@ -6118,6 +6406,46 @@ pub fn set_gvs_range_rn_query(base_url: &str, start: u64, end: u64, rn: u32) -> 
 /// keys such as `User-Agent` vs `user-agent`, so an InnerTube client UA is never shadowed by a
 /// stale lowercase browser header), stripping any conflicting HTTP `Range` header (GVS uses
 /// `&range=` query params), and ensuring `Accept-Encoding: identity` for exact byte offsets.
+fn insert_sanitized_http_header(map: &mut HashMap<String, String>, raw_key: &str, raw_val: &str) {
+    let kt = raw_key.trim();
+    let vt = raw_val.trim();
+    if kt.is_empty()
+        || vt.is_empty()
+        || kt
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == b':' || b.is_ascii_whitespace())
+        || vt.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return;
+    }
+    map.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(kt));
+    map.insert(kt.to_string(), vt.to_string());
+}
+
+fn collect_sanitized_http_headers(
+    dst: &mut HashMap<String, String>,
+    hdr_obj: &serde_json::Map<String, Value>,
+) {
+    for (k, v) in hdr_obj {
+        if let Some(val_s) = v.as_str() {
+            insert_sanitized_http_header(dst, k, val_s);
+        }
+    }
+}
+
+fn extract_gvs_client_name(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "c" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
 pub fn sanitize_youtube_stream_headers(
     _url: &str,
     headers: &HashMap<String, String>,
@@ -6127,7 +6455,13 @@ pub fn sanitize_youtube_stream_headers(
     for (k, v) in headers {
         let key_trim = k.trim();
         let val_trim = v.trim();
-        if key_trim.is_empty() || val_trim.is_empty() {
+        if key_trim.is_empty()
+            || val_trim.is_empty()
+            || key_trim
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == b':' || b.is_ascii_whitespace())
+            || val_trim.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
             continue;
         }
         let kl = key_trim.to_ascii_lowercase();
@@ -6262,6 +6596,23 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     (total > 0 && total > r_end).then_some(total)
 }
 
+fn sanitize_content_disposition_name(raw: &str) -> Option<String> {
+    let base = raw
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
     // Priority 1: RFC 5987 `filename*=UTF-8''...`
     for part in header_val.split(';') {
@@ -6276,9 +6627,8 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
                 cleaned
             };
             let decoded = percent_decode_utf8(encoded);
-            let name = decoded.trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
+            if let Some(name) = sanitize_content_disposition_name(&decoded) {
+                return Some(name);
             }
         }
     }
@@ -6290,9 +6640,8 @@ fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
             let orig_val = &trimmed[trimmed.len() - rest.len()..];
             let cleaned = orig_val.trim().trim_matches('"');
             let decoded = percent_decode_utf8(cleaned);
-            let name = decoded.trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
+            if let Some(name) = sanitize_content_disposition_name(&decoded) {
+                return Some(name);
             }
         }
     }
@@ -6433,6 +6782,7 @@ fn build_auto_detect_outcome(
         label,
         hdrs,
     );
+    let tentative_supports_range = is_onion_probe_host(url);
     UniversalProbeOutcome {
         is_media_page: false,
         cacheable_direct: false,
@@ -6443,7 +6793,7 @@ fn build_auto_detect_outcome(
         extension: dot_ext,
         mime_type: effective_mime,
         total_bytes: 0,
-        supports_range: false,
+        supports_range: tentative_supports_range,
         resolved_url: url.to_string(),
         etag: None,
         last_modified: None,
@@ -6637,7 +6987,7 @@ fn resolve_universal_filename(
         if !from_mime.is_empty() {
             normalize_extension(from_mime)
         } else {
-            String::new()
+            ".bin".to_string()
         }
     } else {
         normalize_extension(&prelim_ext)

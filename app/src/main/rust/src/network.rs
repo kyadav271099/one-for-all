@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +18,10 @@ use crate::models::{AppSettings, NetworkType};
 
 const ORBOT_DEFAULT_SOCKS_PORT: u16 = 9050;
 const ORBOT_DEFAULT_HTTP_PORT: u16 = 8118;
-const ORBOT_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const ORBOT_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const TOR_WORKER_CACHE_MAX_ENTRIES: usize = 64;
+const TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
+const TOR_REDIRECT_LIMIT: usize = 10;
 const ORBOT_NOT_RUNNING_ERROR: &str =
     "Orbot Tor proxy is not running on 127.0.0.1:9050 or 127.0.0.1:8118 — open Orbot and tap Connect";
 /// Coalesces redundant back-to-back same-`NetworkType` rebinds (e.g. cold-start `onAvailable` +
@@ -26,15 +29,60 @@ const ORBOT_NOT_RUNNING_ERROR: &str =
 const NETWORK_REBIND_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 static TOR_HTTP1_CACHE: OnceLock<RwLock<Option<(String, Client)>>> = OnceLock::new();
+static TOR_WORKER_CLIENT_CACHE: OnceLock<Mutex<VecDeque<(String, Client)>>> = OnceLock::new();
+static TOR_SOCKS_AUTH_REJECTED: AtomicBool = AtomicBool::new(false);
 
 fn tor_http1_cache() -> &'static RwLock<Option<(String, Client)>> {
     TOR_HTTP1_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-/// Invalidates the cached Tor HTTP/1.1 client so the next Tor request probes and rebuilds cleanly.
+fn tor_worker_client_cache() -> &'static Mutex<VecDeque<(String, Client)>> {
+    TOR_WORKER_CLIENT_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(TOR_WORKER_CACHE_MAX_ENTRIES)))
+}
+
+/// Invalidates both the shared Tor HTTP/1.1 client and all per-worker `IsolateSOCKSAuth` clients
+/// so the next Tor request probes and rebuilds cleanly.
 pub fn invalidate_tor_http1_client_cache() {
-    let mut guard = tor_http1_cache().write();
-    *guard = None;
+    {
+        let mut guard = tor_http1_cache().write();
+        *guard = None;
+    }
+    tor_worker_client_cache().lock().clear();
+}
+
+/// Records that the active SOCKS5 proxy rejected username/password auth (`IsolateSOCKSAuth`),
+/// falling back cleanly to unauthenticated `socks5h://host:port` for subsequent Tor requests.
+pub fn mark_tor_socks_auth_rejected() {
+    if !TOR_SOCKS_AUTH_REJECTED.swap(true, Ordering::AcqRel) {
+        warn!("SOCKS5 proxy rejected IsolateSOCKSAuth credentials; switching to unauthenticated socks5h://");
+        tor_worker_client_cache().lock().clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrbotProxyHealth {
+    Socks5h {
+        host: String,
+        port: u16,
+        supports_auth: bool,
+    },
+    HttpFallback {
+        host: String,
+        port: u16,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Checks whether a SOCKS5/proxy error string indicates rejected username/password authentication.
+pub fn is_socks5_auth_rejected_error(msg_lower: &str) -> bool {
+    msg_lower.contains("auth")
+        || msg_lower.contains("method not acceptable")
+        || msg_lower.contains("no acceptable authentication")
+        || msg_lower.contains("socks5: invalid username")
+        || msg_lower.contains("authentication failed")
 }
 
 /// Walks `err.source()` and joins all nested causes with `" -> "` so TCP, SOCKS5, DNS, and TLS
@@ -68,6 +116,8 @@ pub enum NetworkError {
     QuicSocket(#[from] std::io::Error),
     #[error("Onion address requires Orbot SOCKS5h proxy to prevent DNS leaks")]
     OnionRequiresOrbot,
+    #[error("Orbot proxy unavailable: {0}")]
+    OrbotUnavailable(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,7 +305,8 @@ pub async fn resolve_active_orbot_proxy() -> Result<String, String> {
 }
 
 /// Builds a Tor HTTP/1.1 client for `proxy_url` with 32 pooled idle sockets per host,
-/// 30s TCP keepalive, 45s connect timeout, and no total transfer timeout.
+/// 30s TCP keepalive, 40s connect timeout, `limited(10)` redirect policy inside Tor,
+/// and NO total transfer timeout (so multi-hour large `.onion` files never hit wall-clock limits).
 fn build_tor_http1_client_for_proxy(proxy_url: &str) -> Result<Client, NetworkError> {
     let proxy = Proxy::all(proxy_url).map_err(|e| {
         NetworkError::InvalidProxy(format!("{proxy_url}: {}", format_error_chain(&e)))
@@ -269,11 +320,71 @@ fn build_tor_http1_client_for_proxy(proxy_url: &str) -> Result<Client, NetworkEr
         .pool_idle_timeout(Duration::from_secs(120))
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(45))
+        .connect_timeout(TOR_CONNECT_TIMEOUT)
         .no_gzip()
         .no_brotli()
-        .redirect(reqwest::redirect::Policy::limited(12))
+        .redirect(reqwest::redirect::Policy::limited(TOR_REDIRECT_LIMIT))
         .build()?;
+    Ok(client)
+}
+
+async fn probe_tcp_endpoint(host: &str, port: u16, timeout: Duration) -> bool {
+    if port == 0 || host.trim().is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.trim().parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        return matches!(
+            tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        );
+    }
+    let target = (host.trim(), port);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        timeout,
+        tokio::net::lookup_host(target),
+    )
+    .await
+    {
+        for addr in addrs {
+            if matches!(
+                tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inserts/retrieves a Tor HTTP/1.1 client from the bounded 64-entry LRU cache keyed by exact
+/// `proxy_url` (including `IsolateSOCKSAuth` credentials `w{worker_id}_{circuit_epoch}:1`).
+fn get_or_build_cached_tor_worker_client(proxy_url: &str) -> Result<Client, NetworkError> {
+    {
+        let mut cache = tor_worker_client_cache().lock();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == proxy_url) {
+            if let Some(entry) = cache.remove(pos) {
+                let client = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(client);
+            }
+        }
+    }
+
+    let client = build_tor_http1_client_for_proxy(proxy_url)?;
+    let mut cache = tor_worker_client_cache().lock();
+    if let Some(pos) = cache.iter().position(|(k, _)| k == proxy_url) {
+        if let Some(entry) = cache.remove(pos) {
+            let existing = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(existing);
+        }
+    }
+    while cache.len() >= TOR_WORKER_CACHE_MAX_ENTRIES {
+        let _ = cache.pop_front();
+    }
+    cache.push_back((proxy_url.to_string(), client.clone()));
     Ok(client)
 }
 
@@ -466,7 +577,8 @@ fn build_fresh_single_socket_client_for_proxy(
         })?;
         builder = builder
             .proxy(proxy)
-            .connect_timeout(Duration::from_secs(45));
+            .connect_timeout(TOR_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::limited(TOR_REDIRECT_LIMIT));
     } else {
         builder = builder.connect_timeout(Duration::from_secs(12));
     }
@@ -712,6 +824,9 @@ impl NetworkManager {
         };
 
         if endpoint_changed || toggled {
+            if endpoint_changed {
+                TOR_SOCKS_AUTH_REJECTED.store(false, Ordering::Release);
+            }
             invalidate_tor_http1_client_cache();
             let target_proxy = format!(
                 "socks5h://{}:{}",
@@ -928,6 +1043,18 @@ impl NetworkManager {
         self.direct_client.read().clone()
     }
 
+    /// Direct pooled clearnet multi-socket HTTP/1.1 client bypassing Tor, used by tasks pinned
+    /// to clearnet even if global Orbot is toggled ON mid-download.
+    pub fn direct_multisocket_http1_client(&self) -> Client {
+        self.multisocket_direct_client.read().clone()
+    }
+
+    /// Direct unpooled single-socket HTTP/1.1 client bypassing Tor, used when retrying a task
+    /// pinned to clearnet even if global Orbot is toggled ON mid-download.
+    pub fn direct_fresh_single_socket_client(&self) -> Result<Client, NetworkError> {
+        build_fresh_single_socket_client_for_proxy(None)
+    }
+
     /// Shared warm clearnet probe client (`pool_max_idle_per_host(32)`, `tcp_nodelay(true)`).
     pub fn clearnet_probe_client(&self) -> Client {
         self.clearnet_probe_client.read().clone()
@@ -1001,6 +1128,122 @@ impl NetworkManager {
             return Err(NetworkError::OnionRequiresOrbot);
         }
         build_fresh_single_socket_client_for_proxy(None)
+    }
+
+    /// Fast async Orbot proxy health probe (`1.5s` TCP timeout):
+    /// 1. Prefers configured SOCKS5h endpoint (default `127.0.0.1:9050`).
+    /// 2. Automatically falls over to HTTP proxy (`127.0.0.1:8118`) if SOCKS5 is unreachable.
+    /// 3. Returns `Unavailable` when both are temporarily down (e.g. Orbot restarting).
+    pub async fn check_orbot_proxy_health(&self) -> OrbotProxyHealth {
+        let (cfg_host, cfg_socks_port, cfg_http_port) = {
+            let state = self.orbot_state.read();
+            (state.host.clone(), state.port, state.http_port)
+        };
+        let host = cfg_host.trim().to_string();
+        let socks_port = if cfg_socks_port > 0 {
+            cfg_socks_port
+        } else {
+            ORBOT_DEFAULT_SOCKS_PORT
+        };
+        let http_port = if cfg_http_port > 0 {
+            cfg_http_port
+        } else {
+            ORBOT_DEFAULT_HTTP_PORT
+        };
+
+        if !host.is_empty() && probe_tcp_endpoint(&host, socks_port, ORBOT_PORT_PROBE_TIMEOUT).await {
+            return OrbotProxyHealth::Socks5h {
+                host,
+                port: socks_port,
+                supports_auth: !TOR_SOCKS_AUTH_REJECTED.load(Ordering::Acquire),
+            };
+        }
+        if (host != "127.0.0.1" || socks_port != ORBOT_DEFAULT_SOCKS_PORT)
+            && probe_tcp_endpoint("127.0.0.1", ORBOT_DEFAULT_SOCKS_PORT, ORBOT_PORT_PROBE_TIMEOUT)
+                .await
+        {
+            return OrbotProxyHealth::Socks5h {
+                host: "127.0.0.1".to_string(),
+                port: ORBOT_DEFAULT_SOCKS_PORT,
+                supports_auth: !TOR_SOCKS_AUTH_REJECTED.load(Ordering::Acquire),
+            };
+        }
+        if !host.is_empty() && probe_tcp_endpoint(&host, http_port, ORBOT_PORT_PROBE_TIMEOUT).await {
+            return OrbotProxyHealth::HttpFallback {
+                host,
+                port: http_port,
+            };
+        }
+        if (host != "127.0.0.1" || http_port != ORBOT_DEFAULT_HTTP_PORT)
+            && probe_tcp_endpoint("127.0.0.1", ORBOT_DEFAULT_HTTP_PORT, ORBOT_PORT_PROBE_TIMEOUT)
+                .await
+        {
+            return OrbotProxyHealth::HttpFallback {
+                host: "127.0.0.1".to_string(),
+                port: ORBOT_DEFAULT_HTTP_PORT,
+            };
+        }
+
+        OrbotProxyHealth::Unavailable {
+            reason: ORBOT_NOT_RUNNING_ERROR.to_string(),
+        }
+    }
+
+    /// Returns a dedicated Tor HTTP/1.1 client for `(worker_id, circuit_epoch)` using Tor's
+    /// native `IsolateSOCKSAuth` (`socks5h://w{worker_id}_{circuit_epoch}:1@127.0.0.1:9050`) so
+    /// each parallel `.onion` worker runs on its own Tor circuit and incrementing `circuit_epoch`
+    /// forces Orbot to build a brand-new circuit after a stall or error.
+    ///
+    /// Automatically falls back to:
+    /// - unauthenticated `socks5h://host:port` if the proxy rejects SOCKS5 auth,
+    /// - `http://127.0.0.1:8118` if port 9050 is closed,
+    /// - `Err(NetworkError::OrbotUnavailable(_))` when both ports are temporarily down.
+    pub async fn tor_client_for_worker(
+        &self,
+        worker_id: usize,
+        circuit_epoch: u32,
+    ) -> Result<(Client, String), NetworkError> {
+        let proxy_url = match self.check_orbot_proxy_health().await {
+            OrbotProxyHealth::Socks5h {
+                host,
+                port,
+                supports_auth: true,
+            } => format!("socks5h://w{worker_id}_{circuit_epoch}:1@{host}:{port}"),
+            OrbotProxyHealth::Socks5h {
+                host,
+                port,
+                supports_auth: false,
+            } => format!("socks5h://{host}:{port}"),
+            OrbotProxyHealth::HttpFallback { host, port } => format!("http://{host}:{port}"),
+            OrbotProxyHealth::Unavailable { reason } => {
+                return Err(NetworkError::OrbotUnavailable(reason));
+            }
+        };
+
+        let client = get_or_build_cached_tor_worker_client(&proxy_url)?;
+        // Record unauthenticated base proxy endpoint in OrbotConfigState for diagnostics while
+        // keeping per-worker credentials strictly inside the worker LRU cache.
+        let diag_proxy = match proxy_url.split_once('@') {
+            Some((_, rest)) => {
+                if let Some((scheme, _)) = proxy_url.split_once("://") {
+                    format!("{scheme}://{rest}")
+                } else {
+                    proxy_url.clone()
+                }
+            }
+            None => proxy_url.clone(),
+        };
+        let mut state = self.orbot_state.write();
+        if state.active_proxy_url != diag_proxy {
+            info!(
+                "Active Orbot proxy switched from '{}' to '{}'",
+                state.active_proxy_url, diag_proxy
+            );
+            state.active_proxy_url = diag_proxy;
+        }
+        drop(state);
+
+        Ok((client, proxy_url))
     }
 
     /// Builds a zero-pooling single-socket HTTP/1.1 client bound to the explicitly resolved Tor

@@ -2379,7 +2379,57 @@ fn is_media_extension(ext: &str) -> bool {
     )
 }
 
-fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
+#[derive(Debug, Clone)]
+pub struct ContainerVerifyFailure {
+    pub message: String,
+    pub box_offset: Option<u64>,
+    pub box_fourcc: Option<[u8; 4]>,
+    pub declared_end: Option<u64>,
+    pub file_len: u64,
+    pub has_ftyp: bool,
+    pub has_moov: bool,
+    pub is_structural_box_error: bool,
+}
+
+impl ContainerVerifyFailure {
+    fn non_structural(message: String, file_len: u64) -> Self {
+        Self {
+            message,
+            box_offset: None,
+            box_fourcc: None,
+            declared_end: None,
+            file_len,
+            has_ftyp: false,
+            has_moov: false,
+            is_structural_box_error: false,
+        }
+    }
+
+    pub fn fourcc_display(&self) -> String {
+        match self.box_fourcc {
+            Some(bytes) => {
+                let mut out = String::with_capacity(4);
+                for b in bytes {
+                    if b.is_ascii_graphic() || b == b' ' {
+                        out.push(b as char);
+                    } else {
+                        out.push('?');
+                    }
+                }
+                out
+            }
+            None => "none".to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for ContainerVerifyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), ContainerVerifyFailure> {
     let mut offset = 0u64;
     let mut seen_ftyp = false;
     let mut seen_moov = false;
@@ -2390,14 +2440,47 @@ fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
     while offset < file_len && box_count < 8192 {
         let remaining = file_len - offset;
         if remaining < 8 {
-            return Err(format!(
-                "Corrupt or truncated MP4/MOV: trailing {remaining} bytes at offset {offset}"
-            ));
+            if seen_ftyp && seen_moov {
+                warn!(
+                    "MP4/MOV has {remaining} trailing padding bytes at offset {offset} (file_len={file_len}) after valid ftyp+moov; accepting"
+                );
+                return Ok(());
+            }
+            return Err(ContainerVerifyFailure {
+                message: format!(
+                    "Corrupt or truncated MP4/MOV: trailing {remaining} bytes at offset {offset}"
+                ),
+                box_offset: Some(offset),
+                box_fourcc: None,
+                declared_end: None,
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: true,
+            });
         }
         file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("MP4/MOV seek failed at offset {offset}: {e}"))?;
+            .map_err(|e| ContainerVerifyFailure {
+                message: format!("MP4/MOV seek failed at offset {offset}: {e}"),
+                box_offset: Some(offset),
+                box_fourcc: None,
+                declared_end: None,
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: false,
+            })?;
         file.read_exact(&mut hdr)
-            .map_err(|e| format!("MP4/MOV header read failed at offset {offset}: {e}"))?;
+            .map_err(|e| ContainerVerifyFailure {
+                message: format!("MP4/MOV header read failed at offset {offset}: {e}"),
+                box_offset: Some(offset),
+                box_fourcc: None,
+                declared_end: None,
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: false,
+            })?;
 
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
@@ -2407,38 +2490,6 @@ fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
             seen_moov = true;
         }
 
-        let box_size = if size32 == 1 {
-            if remaining < 16 {
-                return Err("Corrupt or truncated MP4/MOV: incomplete 64-bit box header".to_string());
-            }
-            file.read_exact(&mut ext_buf)
-                .map_err(|e| format!("MP4/MOV largesize read failed at offset {offset}: {e}"))?;
-            let large = u64::from_be_bytes(ext_buf);
-            if large < 16 {
-                return Err(format!(
-                    "Corrupt MP4/MOV: invalid 64-bit box size {large} at offset {offset}"
-                ));
-            }
-            large
-        } else if size32 == 0 {
-            remaining
-        } else if size32 < 8 {
-            return Err(format!(
-                "Corrupt MP4/MOV: invalid box size {size32} at offset {offset}"
-            ));
-        } else {
-            size32
-        };
-
-        let next_offset = offset
-            .checked_add(box_size)
-            .ok_or_else(|| "Corrupt MP4/MOV: box size overflow".to_string())?;
-        if next_offset > file_len {
-            return Err(format!(
-                "Corrupt or truncated MP4/MOV: box extends past end of file ({next_offset} > {file_len})"
-            ));
-        }
-
         // First box must be a recognizable ISO BMFF atom (`ftyp`, `wide`, `free`, `skip`, `moov`, `mdat`, `styp`)
         if box_count == 0
             && !matches!(
@@ -2446,7 +2497,141 @@ fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
                 b"ftyp" | b"wide" | b"free" | b"skip" | b"moov" | b"mdat" | b"styp"
             )
         {
-            return Err("Downloaded file is not a valid MP4/MOV container (missing ftyp header)".to_string());
+            return Err(ContainerVerifyFailure {
+                message:
+                    "Downloaded file is not a valid MP4/MOV container (missing ftyp header)"
+                        .to_string(),
+                box_offset: Some(offset),
+                box_fourcc: Some(box_type),
+                declared_end: offset.checked_add(size32),
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: true,
+            });
+        }
+
+        // ISO/IEC 14496-12: size == 0 means this box extends to the end of the file.
+        if size32 == 0 {
+            box_count += 1;
+            break;
+        }
+
+        let box_size = if size32 == 1 {
+            if remaining < 16 {
+                if seen_ftyp && seen_moov {
+                    warn!(
+                        "MP4/MOV trailing incomplete 64-bit box header at offset {offset} (remaining={remaining}, file_len={file_len}) after valid ftyp+moov; accepting"
+                    );
+                    return Ok(());
+                }
+                return Err(ContainerVerifyFailure {
+                    message: "Corrupt or truncated MP4/MOV: incomplete 64-bit box header"
+                        .to_string(),
+                    box_offset: Some(offset),
+                    box_fourcc: Some(box_type),
+                    declared_end: None,
+                    file_len,
+                    has_ftyp: seen_ftyp,
+                    has_moov: seen_moov,
+                    is_structural_box_error: true,
+                });
+            }
+            file.read_exact(&mut ext_buf)
+                .map_err(|e| ContainerVerifyFailure {
+                    message: format!("MP4/MOV largesize read failed at offset {offset}: {e}"),
+                    box_offset: Some(offset),
+                    box_fourcc: Some(box_type),
+                    declared_end: None,
+                    file_len,
+                    has_ftyp: seen_ftyp,
+                    has_moov: seen_moov,
+                    is_structural_box_error: false,
+                })?;
+            let large = u64::from_be_bytes(ext_buf);
+            if large < 16 {
+                return Err(ContainerVerifyFailure {
+                    message: format!(
+                        "Corrupt MP4/MOV: invalid 64-bit box size {large} at offset {offset}"
+                    ),
+                    box_offset: Some(offset),
+                    box_fourcc: Some(box_type),
+                    declared_end: offset.checked_add(large),
+                    file_len,
+                    has_ftyp: seen_ftyp,
+                    has_moov: seen_moov,
+                    is_structural_box_error: true,
+                });
+            }
+            large
+        } else if size32 < 8 {
+            if seen_ftyp && seen_moov && box_count >= 2 {
+                warn!(
+                    "MP4/MOV trailing padding/tail box (size={size32}) at offset {offset} (file_len={file_len}) after valid ftyp+moov; accepting"
+                );
+                return Ok(());
+            }
+            return Err(ContainerVerifyFailure {
+                message: format!(
+                    "Corrupt MP4/MOV: invalid box size {size32} at offset {offset}"
+                ),
+                box_offset: Some(offset),
+                box_fourcc: Some(box_type),
+                declared_end: offset.checked_add(size32),
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: true,
+            });
+        } else {
+            size32
+        };
+
+        let next_offset = match offset.checked_add(box_size) {
+            Some(v) => v,
+            None => {
+                if seen_ftyp && seen_moov && box_count >= 2 {
+                    warn!(
+                        "MP4/MOV trailing box size overflow at offset {offset} (box_size={box_size}, file_len={file_len}) after valid ftyp+moov; accepting"
+                    );
+                    return Ok(());
+                }
+                return Err(ContainerVerifyFailure {
+                    message: "Corrupt MP4/MOV: box size overflow".to_string(),
+                    box_offset: Some(offset),
+                    box_fourcc: Some(box_type),
+                    declared_end: None,
+                    file_len,
+                    has_ftyp: seen_ftyp,
+                    has_moov: seen_moov,
+                    is_structural_box_error: true,
+                });
+            }
+        };
+        if next_offset > file_len {
+            if seen_ftyp
+                && seen_moov
+                && box_count >= 3
+                && !matches!(&box_type, b"mdat" | b"moof" | b"moov" | b"ftyp" | b"styp")
+            {
+                warn!(
+                    "MP4/MOV trailing non-media tail at offset {offset} ({:?}, declared={next_offset} > file={file_len}) after valid ftyp+moov; accepting",
+                    box_type
+                );
+                return Ok(());
+            }
+            return Err(ContainerVerifyFailure {
+                message: format!(
+                    "Corrupt or truncated MP4/MOV: box extends past end of file ({next_offset} > {file_len})"
+                ),
+                box_offset: Some(offset),
+                box_fourcc: Some(box_type),
+                declared_end: Some(next_offset),
+                file_len,
+                has_ftyp: seen_ftyp,
+                has_moov: seen_moov,
+                is_structural_box_error: true,
+            });
         }
 
         offset = next_offset;
@@ -2454,36 +2639,69 @@ fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), String> {
     }
 
     if !seen_ftyp {
-        return Err("Corrupt MP4/MOV: missing ftyp container header".to_string());
+        return Err(ContainerVerifyFailure {
+            message: "Corrupt MP4/MOV: missing ftyp container header".to_string(),
+            box_offset: Some(offset),
+            box_fourcc: None,
+            declared_end: None,
+            file_len,
+            has_ftyp: false,
+            has_moov: seen_moov,
+            is_structural_box_error: true,
+        });
     }
     if !seen_moov {
-        return Err("Corrupt or truncated MP4/MOV: missing moov metadata atom".to_string());
+        return Err(ContainerVerifyFailure {
+            message: "Corrupt or truncated MP4/MOV: missing moov metadata atom".to_string(),
+            box_offset: Some(offset),
+            box_fourcc: None,
+            declared_end: None,
+            file_len,
+            has_ftyp: true,
+            has_moov: false,
+            is_structural_box_error: true,
+        });
     }
     Ok(())
 }
 
 /// Zero-allocation sanity check executed on staged downloads after `fsync()` and before
 /// atomic publication into the public Downloads directory.
-/// Rejects HTML/XML/JSON error pages, truncated lengths, bad container magic bytes,
-/// and corrupt/truncated MP4/MOV atom layouts (missing `ftyp` or `moov`, boxes past EOF).
-pub fn verify_media_container_integrity(
+/// Returns structured box diagnostics on failure so the download engine can spot-check
+/// the offending offset against the origin server or auto-repair genuine corruption.
+pub fn verify_media_container_integrity_detailed(
     path: &str,
     expected_name: &str,
     expected_total_bytes: u64,
-) -> Result<(), String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Failed to open staged file for verification: {e}"))?;
+) -> Result<(), ContainerVerifyFailure> {
+    let mut file = File::open(path).map_err(|e| {
+        ContainerVerifyFailure::non_structural(
+            format!("Failed to open staged file for verification: {e}"),
+            0,
+        )
+    })?;
     let file_len = file
         .metadata()
-        .map_err(|e| format!("Failed to stat staged file for verification: {e}"))?
+        .map_err(|e| {
+            ContainerVerifyFailure::non_structural(
+                format!("Failed to stat staged file for verification: {e}"),
+                0,
+            )
+        })?
         .len();
 
     if file_len == 0 {
-        return Err("Download completed with 0 bytes on disk".to_string());
+        return Err(ContainerVerifyFailure::non_structural(
+            "Download completed with 0 bytes on disk".to_string(),
+            0,
+        ));
     }
     if expected_total_bytes > 0 && file_len != expected_total_bytes {
-        return Err(format!(
-            "File size mismatch after download (got {file_len} bytes, expected {expected_total_bytes} bytes)"
+        return Err(ContainerVerifyFailure::non_structural(
+            format!(
+                "File size mismatch after download (got {file_len} bytes, expected {expected_total_bytes} bytes)"
+            ),
+            file_len,
         ));
     }
 
@@ -2495,7 +2713,12 @@ pub fn verify_media_container_integrity(
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Failed to read header bytes for verification: {e}")),
+            Err(e) => {
+                return Err(ContainerVerifyFailure::non_structural(
+                    format!("Failed to read header bytes for verification: {e}"),
+                    file_len,
+                ))
+            }
         }
     }
     let header = &head[..filled];
@@ -2511,43 +2734,56 @@ pub fn verify_media_container_integrity(
 
     if is_media_extension(&ext) {
         if looks_like_html_or_xml_prefix(header) {
-            return Err(
+            return Err(ContainerVerifyFailure::non_structural(
                 "Server returned an HTML/XML error page instead of the video file".to_string(),
-            );
+                file_len,
+            ));
         }
         if looks_like_json_prefix(header) {
-            return Err(
+            return Err(ContainerVerifyFailure::non_structural(
                 "Server returned a JSON error response instead of the video file".to_string(),
-            );
+                file_len,
+            ));
         }
     } else if ext == "bin" && looks_like_html_or_xml_prefix(header) {
-        return Err("Server returned an HTML/XML error page instead of binary content".to_string());
+        return Err(ContainerVerifyFailure::non_structural(
+            "Server returned an HTML/XML error page instead of binary content".to_string(),
+            file_len,
+        ));
     }
 
     match ext.as_str() {
         "mp4" | "m4v" | "mov" | "m4a" | "3gp" | "f4v" => {
             if header.len() < 12 {
-                return Err("Downloaded MP4/MOV file is too small to be valid".to_string());
+                return Err(ContainerVerifyFailure::non_structural(
+                    "Downloaded MP4/MOV file is too small to be valid".to_string(),
+                    file_len,
+                ));
             }
             verify_isobmff_boxes(&mut file, file_len)?;
         }
         "webm" | "mkv" => {
             if header.len() < 4 || header[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
-                return Err(
+                return Err(ContainerVerifyFailure::non_structural(
                     "Corrupt WebM/MKV file: missing EBML container magic bytes".to_string(),
-                );
+                    file_len,
+                ));
             }
         }
         "avi" => {
             if header.len() < 12 || &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
-                return Err(
+                return Err(ContainerVerifyFailure::non_structural(
                     "Corrupt AVI file: missing RIFF/AVI container magic bytes".to_string(),
-                );
+                    file_len,
+                ));
             }
         }
         "flv" => {
             if header.len() < 4 || &header[0..3] != b"FLV" {
-                return Err("Corrupt FLV file: missing FLV container magic bytes".to_string());
+                return Err(ContainerVerifyFailure::non_structural(
+                    "Corrupt FLV file: missing FLV container magic bytes".to_string(),
+                    file_len,
+                ));
             }
         }
         "ts" | "m2ts" | "mts" => {
@@ -2559,13 +2795,290 @@ pub fn verify_media_container_integrity(
                 && (header.len() <= 196 || header[196] == 0x47)
                 && (header.len() <= 388 || header[388] == 0x47);
             if !sync_ts && !sync_m2ts {
-                return Err(
+                return Err(ContainerVerifyFailure::non_structural(
                     "Corrupt MPEG-TS file: missing 0x47 transport stream sync cadence".to_string(),
-                );
+                    file_len,
+                ));
             }
         }
         _ => {}
     }
 
     Ok(())
+}
+
+/// Thin string-error wrapper over `verify_media_container_integrity_detailed`.
+pub fn verify_media_container_integrity(
+    path: &str,
+    expected_name: &str,
+    expected_total_bytes: u64,
+) -> Result<(), String> {
+    verify_media_container_integrity_detailed(path, expected_name, expected_total_bytes)
+        .map_err(|e| e.message)
+}
+
+/// Structured post-download container integrity outcome enabling zero-false-positive
+/// Origin-Match verification on clipped/non-strict `.onion` files while catching genuine corruption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerCheckOutcome {
+    Ok,
+    OriginVerifyRequired {
+        offending_offset: u64,
+        reason: String,
+        has_valid_magic: bool,
+    },
+    CorruptChunk {
+        offset: u64,
+        reason: String,
+    },
+}
+
+fn read_tail_window(file: &mut File, file_len: u64, max_len: u64) -> Option<(u64, Vec<u8>)> {
+    let take = file_len.min(max_len);
+    let start = file_len.saturating_sub(take);
+    let mut buf = vec![0u8; take as usize];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some((start, buf))
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Full container integrity verifier covering MP4/MOV, WebM/MKV, ZIP/APK, PDF, AVI/FLV/TS,
+/// and generic binary files. Returns `OriginVerifyRequired` (instead of a hard failure) when
+/// a byte-complete file has valid magic bytes but a clipped/non-strict box, segment, EOCD, or EOF.
+pub fn verify_container_outcome(
+    path: &str,
+    expected_name: &str,
+    expected_total_bytes: u64,
+) -> ContainerCheckOutcome {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            return ContainerCheckOutcome::CorruptChunk {
+                offset: 0,
+                reason: format!("Failed to open staged file for verification: {e}"),
+            };
+        }
+    };
+    let file_len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => {
+            return ContainerCheckOutcome::CorruptChunk {
+                offset: 0,
+                reason: format!("Failed to stat staged file for verification: {e}"),
+            };
+        }
+    };
+
+    if file_len == 0 {
+        return ContainerCheckOutcome::CorruptChunk {
+            offset: 0,
+            reason: "Download completed with 0 bytes on disk".to_string(),
+        };
+    }
+    if expected_total_bytes > 0 && file_len != expected_total_bytes {
+        return ContainerCheckOutcome::CorruptChunk {
+            offset: file_len.min(expected_total_bytes),
+            reason: format!(
+                "File size mismatch after download (got {file_len} bytes, expected {expected_total_bytes} bytes)"
+            ),
+        };
+    }
+
+    let mut head = [0u8; 4096];
+    let want = (file_len as usize).min(head.len());
+    let mut filled = 0usize;
+    while filled < want {
+        match file.read(&mut head[filled..want]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: format!("Failed to read header bytes for verification: {e}"),
+                };
+            }
+        }
+    }
+    let header = &head[..filled];
+
+    let ext = {
+        let from_name = extract_lower_ext(expected_name);
+        if !from_name.is_empty() {
+            from_name
+        } else {
+            extract_lower_ext(path)
+        }
+    };
+
+    if is_media_extension(&ext) {
+        if looks_like_html_or_xml_prefix(header) {
+            return ContainerCheckOutcome::CorruptChunk {
+                offset: 0,
+                reason: "Server returned an HTML/XML error page instead of the video file"
+                    .to_string(),
+            };
+        }
+        if looks_like_json_prefix(header) {
+            return ContainerCheckOutcome::CorruptChunk {
+                offset: 0,
+                reason: "Server returned a JSON error response instead of the video file"
+                    .to_string(),
+            };
+        }
+    } else if ext == "bin" && looks_like_html_or_xml_prefix(header) {
+        return ContainerCheckOutcome::CorruptChunk {
+            offset: 0,
+            reason: "Server returned an HTML/XML error page instead of binary content".to_string(),
+        };
+    }
+
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" | "m4a" | "3gp" | "f4v" => {
+            if header.len() < 12 {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Downloaded MP4/MOV file is too small to be valid".to_string(),
+                };
+            }
+            let has_bmff_magic = matches!(
+                &header[4..8],
+                b"ftyp" | b"wide" | b"free" | b"skip" | b"moov" | b"mdat" | b"styp"
+            );
+            match verify_isobmff_boxes(&mut file, file_len) {
+                Ok(()) => ContainerCheckOutcome::Ok,
+                Err(err) if err.is_structural_box_error && (err.has_ftyp || has_bmff_magic) => {
+                    ContainerCheckOutcome::OriginVerifyRequired {
+                        offending_offset: err.box_offset.unwrap_or(0),
+                        reason: err.message,
+                        has_valid_magic: err.has_ftyp || has_bmff_magic,
+                    }
+                }
+                Err(err) => ContainerCheckOutcome::CorruptChunk {
+                    offset: err.box_offset.unwrap_or(0),
+                    reason: err.message,
+                },
+            }
+        }
+        "webm" | "mkv" => {
+            if header.len() < 4 || header[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt WebM/MKV file: missing EBML container magic bytes".to_string(),
+                };
+            }
+            // Check for Matroska/WebM Segment element ID (0x18538067) near head; if absent or
+            // unusual, ask for Origin-Match spot-check instead of failing a byte-complete file.
+            if file_len > 64 && !contains_subslice(header, &[0x18, 0x53, 0x80, 0x67]) {
+                return ContainerCheckOutcome::OriginVerifyRequired {
+                    offending_offset: 4,
+                    reason: "WebM/MKV EBML header valid, Segment element not in first 4 KiB"
+                        .to_string(),
+                    has_valid_magic: true,
+                };
+            }
+            ContainerCheckOutcome::Ok
+        }
+        "zip" | "apk" | "jar" | "aab" | "xapk" => {
+            if header.len() < 4 {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Downloaded ZIP/APK file is too small to be valid".to_string(),
+                };
+            }
+            let magic = &header[0..4];
+            let valid_zip_magic = magic == b"PK\x03\x04"
+                || magic == b"PK\x05\x06"
+                || magic == b"PK\x07\x08";
+            if !valid_zip_magic {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt ZIP/APK file: missing PK header magic bytes".to_string(),
+                };
+            }
+            if let Some((tail_start, tail)) = read_tail_window(&mut file, file_len, 65_557) {
+                if !contains_subslice(&tail, b"PK\x05\x06") {
+                    return ContainerCheckOutcome::OriginVerifyRequired {
+                        offending_offset: tail_start.max(file_len.saturating_sub(22)),
+                        reason: "ZIP/APK header valid, EOCD marker missing in tail window"
+                            .to_string(),
+                        has_valid_magic: true,
+                    };
+                }
+            }
+            ContainerCheckOutcome::Ok
+        }
+        "pdf" => {
+            let head_probe = &header[..header.len().min(1024)];
+            if !contains_subslice(head_probe, b"%PDF-") {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt PDF file: missing %PDF- header magic".to_string(),
+                };
+            }
+            if let Some((tail_start, tail)) = read_tail_window(&mut file, file_len, 2048) {
+                if !contains_subslice(&tail, b"%%EOF") {
+                    return ContainerCheckOutcome::OriginVerifyRequired {
+                        offending_offset: tail_start,
+                        reason: "PDF header valid, %%EOF trailer not found in tail window"
+                            .to_string(),
+                        has_valid_magic: true,
+                    };
+                }
+            }
+            ContainerCheckOutcome::Ok
+        }
+        "avi" => {
+            if header.len() < 12 || &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt AVI file: missing RIFF/AVI container magic bytes".to_string(),
+                };
+            }
+            ContainerCheckOutcome::Ok
+        }
+        "flv" => {
+            if header.len() < 4 || &header[0..3] != b"FLV" {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt FLV file: missing FLV container magic bytes".to_string(),
+                };
+            }
+            ContainerCheckOutcome::Ok
+        }
+        "ts" | "m2ts" | "mts" => {
+            let sync_ts = header.first() == Some(&0x47)
+                && (header.len() <= 188 || header[188] == 0x47)
+                && (header.len() <= 376 || header[376] == 0x47);
+            let sync_m2ts = header.len() > 4
+                && header[4] == 0x47
+                && (header.len() <= 196 || header[196] == 0x47)
+                && (header.len() <= 388 || header[388] == 0x47);
+            if !sync_ts && !sync_m2ts {
+                return ContainerCheckOutcome::CorruptChunk {
+                    offset: 0,
+                    reason: "Corrupt MPEG-TS file: missing 0x47 transport stream sync cadence"
+                        .to_string(),
+                };
+            }
+            ContainerCheckOutcome::Ok
+        }
+        _ => ContainerCheckOutcome::Ok,
+    }
 }

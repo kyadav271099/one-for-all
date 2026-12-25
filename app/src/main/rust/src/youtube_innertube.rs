@@ -30,8 +30,7 @@ use crate::models::{now_epoch_secs, DownloadProtocol};
 
 const INNERTUBE_PLAYER_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-const INNERTUBE_VISITOR_ID_ENDPOINT: &str =
-    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+const YOUTUBE_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 const YOUTUBE_IFRAME_API_URL: &str = "https://www.youtube.com/iframe_api";
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const VISITOR_ID_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
@@ -248,6 +247,17 @@ struct WebViewRawPlayerSlot {
     visitor_data: Option<String>,
     po_token: Option<String>,
     stored_at_epoch: u64,
+    slot_seq: u64,
+}
+
+fn next_webview_player_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn webview_player_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
 }
 
 fn webview_player_store() -> &'static RwLock<HashMap<String, WebViewRawPlayerSlot>> {
@@ -389,6 +399,7 @@ pub fn store_webview_player_payload(video_id: &str, webpage_url: &str, raw_json:
     let existing_vd = store.get(clean_vid).and_then(|s| s.visitor_data.clone());
     let existing_pot = store.get(clean_vid).and_then(|s| s.po_token.clone());
 
+    let slot_seq = next_webview_player_seq();
     store.insert(
         clean_vid.to_string(),
         WebViewRawPlayerSlot {
@@ -400,21 +411,86 @@ pub fn store_webview_player_payload(video_id: &str, webpage_url: &str, raw_json:
             visitor_data: visitor_data.or(existing_vd),
             po_token: po_token.or(existing_pot),
             stored_at_epoch: now,
+            slot_seq,
         },
     );
+    drop(store);
+    webview_player_notify().notify_waiters();
     has_rich_hints
 }
 
-pub fn has_webview_player_payload(video_id: &str) -> bool {
+/// Returns the monotonic sequence number for a fresh WebView player payload slot, if present.
+pub fn webview_player_payload_seq(video_id: &str) -> Option<u64> {
     let clean_vid = video_id.trim();
     if !is_valid_youtube_id(clean_vid) {
-        return false;
+        return None;
     }
     let now = now_epoch_secs();
     let store = webview_player_store().read();
     store
         .get(clean_vid)
-        .is_some_and(|s| now.saturating_sub(s.stored_at_epoch) < WEBVIEW_PLAYER_TTL_SECS)
+        .filter(|s| now.saturating_sub(s.stored_at_epoch) < WEBVIEW_PLAYER_TTL_SECS)
+        .map(|s| s.slot_seq)
+}
+
+/// Returns the WebView-captured `playerJsUrl` hint for `video_id`, if present and non-expired.
+pub fn get_webview_player_js_url_hint(video_id: &str) -> Option<String> {
+    let clean_vid = video_id.trim();
+    if !is_valid_youtube_id(clean_vid) {
+        return None;
+    }
+    let now = now_epoch_secs();
+    let store = webview_player_store().read();
+    store
+        .get(clean_vid)
+        .filter(|s| now.saturating_sub(s.stored_at_epoch) < WEBVIEW_PLAYER_TTL_SECS)
+        .and_then(|s| s.player_js_url.clone())
+}
+
+/// Waits up to `max_wait` for either a fresh `poToken` or a newer WebView player payload slot
+/// (`slot_seq != seen_seq`), waking immediately on arrival.
+pub async fn wait_for_pot_or_webview_player(
+    video_id: &str,
+    seen_seq: Option<u64>,
+    max_wait: Duration,
+) -> (bool, Option<u64>) {
+    let clean_vid = video_id.trim();
+    let check_now = || -> (bool, Option<u64>) {
+        let pot = has_fresh_po_token(clean_vid);
+        let seq = webview_player_payload_seq(clean_vid);
+        (pot, seq)
+    };
+    if max_wait.is_zero() {
+        return check_now();
+    }
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let pot_notified = session_token_notify().notified();
+        let wv_notified = webview_player_notify().notified();
+        tokio::pin!(pot_notified);
+        tokio::pin!(wv_notified);
+        pot_notified.as_mut().enable();
+        wv_notified.as_mut().enable();
+
+        let (pot, seq) = check_now();
+        if pot || (seq.is_some() && seq != seen_seq) {
+            return (pot, seq);
+        }
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            return (pot, seq);
+        }
+        let remaining = deadline.saturating_duration_since(now_inst);
+        tokio::select! {
+            _ = &mut pot_notified => continue,
+            _ = &mut wv_notified => continue,
+            _ = tokio::time::sleep(remaining) => return check_now(),
+        }
+    }
+}
+
+pub fn has_webview_player_payload(video_id: &str) -> bool {
+    webview_player_payload_seq(video_id).is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -1573,11 +1649,6 @@ async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
     None
 }
 
-/// Ensures YouTube's active `base.js` and `signatureTimestamp` (`sts`) are cached (RAM -> disk -> network).
-async fn ensure_player_js(client: &Client, video_id: &str) -> Option<CachedPlayerJs> {
-    ensure_player_js_with_hint(client, video_id, None).await
-}
-
 /// Ensures `base.js` is cached, preferring a WebView-supplied `playerJsUrl` when provided so
 /// direct WebView deciphering skips scraping `iframe_api` completely.
 async fn ensure_player_js_with_hint(
@@ -2099,8 +2170,145 @@ fn build_request_body(
     body
 }
 
-/// Ensures `session.visitor_data` is populated using either the 30-minute in-memory cache
-/// or a single lightweight POST to `/youtubei/v1/visitor_id?prettyPrint=false`.
+fn is_valid_visitor_data(raw: &str) -> bool {
+    let len = raw.len();
+    (16..=512).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'%' | b'='))
+}
+
+fn find_visitor_data_in_json(val: &Value, depth: u8) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("Cg") && trimmed.len() >= 20 && is_valid_visitor_data(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(found) = find_visitor_data_in_json(item, depth.saturating_add(1)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("visitorData") {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| is_valid_visitor_data(s))
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_visitor_data_in_json(v, depth.saturating_add(1)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Fetches a fresh `X-Goog-Visitor-Id` once from YouTube's `sw.js_data` endpoint when neither
+/// WebView's live `visitorData` nor the 30-minute in-memory cache is populated.
+async fn fetch_visitor_data_from_sw_js_data(client: &Client) -> Option<String> {
+    let started = Instant::now();
+    let resp = match client
+        .get(YOUTUBE_SW_JS_DATA_URL)
+        .timeout(VISITOR_ID_FETCH_TIMEOUT)
+        .header(ACCEPT, "application/json,text/plain,*/*")
+        .header(USER_AGENT, DEFAULT_LIVE_STREAM_UA)
+        .header(REFERER, "https://www.youtube.com/")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(
+                "Rust InnerTube sw.js_data visitorData fetch returned HTTP {} in {}ms",
+                r.status().as_u16(),
+                started.elapsed().as_millis()
+            );
+            return None;
+        }
+        Err(err) => {
+            warn!(
+                "Rust InnerTube sw.js_data visitorData fetch failed in {}ms: {}",
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let raw_body = match resp.text().await {
+        Ok(text) => text,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube sw.js_data read failed in {}ms: {}",
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let trimmed = raw_body.trim_start();
+    let json_slice = trimmed
+        .strip_prefix(")]}'")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let json_val: Value = match serde_json::from_str(json_slice) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube sw.js_data JSON parse failed in {}ms: {}",
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let standard_vd = json_val
+        .get(0)
+        .and_then(|v| v.get(2))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(13))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_visitor_data(s))
+        .map(str::to_string);
+
+    let fresh_vd = standard_vd.or_else(|| find_visitor_data_in_json(&json_val, 0));
+    if let Some(ref vd) = fresh_vd {
+        info!(
+            "Rust InnerTube fetched visitorData from sw.js_data (len={}) in {}ms (cached 30m)",
+            vd.len(),
+            started.elapsed().as_millis()
+        );
+    } else {
+        warn!(
+            "Rust InnerTube sw.js_data did not contain a valid VISITOR_DATA token ({}ms)",
+            started.elapsed().as_millis()
+        );
+    }
+    fresh_vd
+}
+
+/// Ensures `session.visitor_data` is populated using WebView's live token, the 30-minute
+/// in-memory cache, or a single fallback GET to `https://www.youtube.com/sw.js_data`.
 async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens) {
     let has_session_vd = session
         .visitor_data
@@ -2121,75 +2329,7 @@ async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens
         }
     }
 
-    let started = Instant::now();
-    let payload = json!({
-        "context": {
-            "client": {
-                "clientName": ANDROID_VR_PROFILE.client_name,
-                "clientVersion": ANDROID_VR_PROFILE.client_version,
-                "deviceMake": ANDROID_VR_PROFILE.device_make,
-                "deviceModel": ANDROID_VR_PROFILE.device_model,
-                "osName": ANDROID_VR_PROFILE.os_name,
-                "osVersion": ANDROID_VR_PROFILE.os_version,
-                "androidSdkVersion": ANDROID_VR_PROFILE.android_sdk_version.unwrap_or(32),
-                "hl": "en",
-                "gl": "US"
-            }
-        }
-    });
-
-    let resp = match client
-        .post(INNERTUBE_VISITOR_ID_ENDPOINT)
-        .timeout(VISITOR_ID_FETCH_TIMEOUT)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "application/json")
-        .header(USER_AGENT, ANDROID_VR_PROFILE.user_agent)
-        .header("X-YouTube-Client-Name", ANDROID_VR_PROFILE.client_name_id)
-        .header("X-YouTube-Client-Version", ANDROID_VR_PROFILE.client_version)
-        .json(&payload)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            warn!(
-                "Rust InnerTube visitor_id refresh returned HTTP {} in {}ms",
-                r.status().as_u16(),
-                started.elapsed().as_millis()
-            );
-            return;
-        }
-        Err(err) => {
-            warn!(
-                "Rust InnerTube visitor_id refresh failed in {}ms: {}",
-                started.elapsed().as_millis(),
-                err
-            );
-            return;
-        }
-    };
-
-    let json_val: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(err) => {
-            warn!(
-                "Rust InnerTube visitor_id JSON decode failed in {}ms: {}",
-                started.elapsed().as_millis(),
-                err
-            );
-            return;
-        }
-    };
-
-    let fresh_vd = json_val
-        .get("responseContext")
-        .and_then(|rc| rc.get("visitorData"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    if let Some(vd) = fresh_vd {
+    if let Some(vd) = fetch_visitor_data_from_sw_js_data(client).await {
         let expires_at = now_epoch_secs().saturating_add(VISITOR_DATA_CACHE_TTL_SECS);
         *visitor_data_cache().write() = Some((vd.clone(), expires_at));
         {
@@ -2204,22 +2344,21 @@ async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens
                 store.latest.updated_at_epoch = now_epoch_secs();
             }
         }
-        info!(
-            "Rust InnerTube refreshed visitorData (len={}) in {}ms (cached 30m)",
-            vd.len(),
-            started.elapsed().as_millis()
-        );
         session.visitor_data = Some(vd);
     }
 }
 
-/// Fetches a dedicated cookieless `visitorData` for `TVHTML5`, falling back cleanly to WebView's
-/// `visitorData` if the `visitor_id` endpoint rejects the request or times out.
+/// Resolves `visitorData` for `TVHTML5` by reusing WebView's live `visitorData` immediately
+/// (avoiding wasted `/youtubei/v1/visitor_id` HTTP 400 calls), falling back to the 30-minute
+/// cache or a single `sw.js_data` GET only when no cached token exists yet.
 async fn ensure_tv_visitor_data(client: &Client, fallback_vd: Option<&str>) -> Option<String> {
-    let fallback = fallback_vd
+    if let Some(live_vd) = fallback_vd
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+    {
+        return Some(live_vd);
+    }
     let now = now_epoch_secs();
     {
         let cache = tv_visitor_data_cache().read();
@@ -2229,79 +2368,19 @@ async fn ensure_tv_visitor_data(client: &Client, fallback_vd: Option<&str>) -> O
             }
         }
     }
-
-    let started = Instant::now();
-    let payload = json!({
-        "context": {
-            "client": {
-                "clientName": TVHTML5_PROFILE.client_name,
-                "clientVersion": TVHTML5_PROFILE.client_version,
-                "hl": "en",
-                "gl": "US"
+    {
+        let cache = visitor_data_cache().read();
+        if let Some((ref cached_vd, expires_at)) = *cache {
+            if now < expires_at && !cached_vd.trim().is_empty() {
+                return Some(cached_vd.clone());
             }
         }
-    });
-    let resp = match client
-        .post(INNERTUBE_VISITOR_ID_ENDPOINT)
-        .timeout(VISITOR_ID_FETCH_TIMEOUT)
-        .header(CONTENT_TYPE, "application/json")
-        .header("X-YouTube-Client-Name", TVHTML5_PROFILE.client_name_id)
-        .header("X-YouTube-Client-Version", TVHTML5_PROFILE.client_version)
-        .header(ORIGIN, TVHTML5_PROFILE.origin)
-        .json(&payload)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            let status_code = r.status().as_u16();
-            let err_snippet = r
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect::<String>()
-                .replace('\n', " ");
-            warn!(
-                "Rust InnerTube TVHTML5 visitor_id refresh returned HTTP {} in {}ms (fallback_vd={}): {}",
-                status_code,
-                started.elapsed().as_millis(),
-                fallback.is_some(),
-                err_snippet.trim()
-            );
-            return fallback;
-        }
-        Err(err) => {
-            warn!(
-                "Rust InnerTube TVHTML5 visitor_id refresh failed in {}ms (fallback_vd={}): {}",
-                started.elapsed().as_millis(),
-                fallback.is_some(),
-                err
-            );
-            return fallback;
-        }
-    };
-    let Ok(json_val) = resp.json::<Value>().await else {
-        return fallback;
-    };
-    let Some(fresh_vd) = json_val
-        .get("responseContext")
-        .and_then(|rc| rc.get("visitorData"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return fallback;
-    };
+    }
+
+    let fresh_vd = fetch_visitor_data_from_sw_js_data(client).await?;
     let expires_at = now_epoch_secs().saturating_add(VISITOR_DATA_CACHE_TTL_SECS);
     *tv_visitor_data_cache().write() = Some((fresh_vd.clone(), expires_at));
-    info!(
-        "Rust InnerTube refreshed cookieless TVHTML5 visitorData (len={}) in {}ms (cached 30m)",
-        fresh_vd.len(),
-        started.elapsed().as_millis()
-    );
+    *visitor_data_cache().write() = Some((fresh_vd.clone(), expires_at));
     Some(fresh_vd)
 }
 
@@ -3014,7 +3093,7 @@ async fn resolve_single_client_profile(
     initial_sts: Option<u32>,
 ) -> Result<InnerTubeResolved, InnerTubeError> {
     let started = Instant::now();
-    // TVHTML5 prefers a fresh cookieless TV visitorData, falling back to WebView visitorData on error.
+    // TVHTML5 reuses WebView visitorData when available (avoiding broken visitor_id HTTP 400).
     if profile.client_name == "TVHTML5" {
         session.visitor_data =
             ensure_tv_visitor_data(&client, session.visitor_data.as_deref()).await;
@@ -3023,7 +3102,12 @@ async fn resolve_single_client_profile(
     let sts = if profile.send_sts {
         match initial_sts {
             Some(s) => Some(s),
-            None => ensure_player_js(&client, &clean_vid).await.and_then(|p| p.sts),
+            None => {
+                let player_js_hint = get_webview_player_js_url_hint(&clean_vid);
+                ensure_player_js_with_hint(&client, &clean_vid, player_js_hint.as_deref())
+                    .await
+                    .and_then(|p| p.sts)
+            }
         }
     } else {
         None

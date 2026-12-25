@@ -67,6 +67,9 @@ class DownloadForegroundService : Service() {
   private val isInForeground = AtomicBoolean(false)
   private val idleTicksCounter = AtomicInteger(0)
   private val lastNetworkWakeNotifyMs = AtomicLong(0L)
+  private val lastActiveSeenMs = AtomicLong(0L)
+  private val lastNotificationMs = AtomicLong(0L)
+  @Volatile private var lastNotificationMode: String = ""
   private val lockGuard = Any()
   private val resourceGuard = Any()
 
@@ -133,13 +136,15 @@ class DownloadForegroundService : Service() {
           pauseActiveTasks(snap)
           val updated = NativeRustBridge.safeGetSnapshot()
           if (countActiveDownloads(updated) == 0) {
+            lastActiveSeenMs.set(0L)
             releaseLocks("user paused all")
           }
-          updateNotification(updated)
+          updateNotification(updated, force = true)
         }
       }
       ACTION_RESUME_ALL -> {
         idleTicksCounter.set(0)
+        lastActiveSeenMs.set(SystemClock.elapsedRealtime())
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
           acquireLocksIfNeeded("resume all")
@@ -148,11 +153,12 @@ class DownloadForegroundService : Service() {
             .filter { it.isPaused && !it.internalHidden }
             .ifEmpty { snap.tasks.filter { it.isPaused } }
             .forEach { NativeRustBridge.safePauseResume(it.id) }
-          updateNotification(NativeRustBridge.safeGetSnapshot())
+          updateNotification(NativeRustBridge.safeGetSnapshot(), force = true)
         }
       }
       else -> {
         idleTicksCounter.set(0)
+        lastActiveSeenMs.set(SystemClock.elapsedRealtime())
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
           acquireLocksIfNeeded("download active")
@@ -190,6 +196,7 @@ class DownloadForegroundService : Service() {
 
   internal fun onSyncRequested() {
     idleTicksCounter.set(0)
+    lastActiveSeenMs.set(SystemClock.elapsedRealtime())
     ensureForegroundPromoted(EngineSnapshotDto())
     registerNetworkCallbackIfNeeded()
     registerScreenOffReceiverIfNeeded()
@@ -200,9 +207,17 @@ class DownloadForegroundService : Service() {
     startProgressMonitor()
   }
 
+  private fun isTaskInFlight(task: com.oneforall.oneforall.nativebridge.DownloadTaskDto): Boolean {
+    if (task.isActive || task.isMuxing) return true
+    val st = task.status.lowercase()
+    if (st in ACTIVE_TASK_STATUSES) return true
+    if (task.isPaused || task.isCompleted || task.isFailed) return false
+    return task.segments.any { seg -> seg.status.lowercase() in IN_FLIGHT_SEGMENT_STATUSES }
+  }
+
   private fun countActiveDownloads(snapshot: EngineSnapshotDto): Int {
-    val visibleActive = snapshot.tasks.count { !it.internalHidden && (it.isActive || it.isMuxing) }
-    val anyActive = snapshot.tasks.count { it.isActive || it.isMuxing }
+    val visibleActive = snapshot.tasks.count { !it.internalHidden && isTaskInFlight(it) }
+    val anyActive = snapshot.tasks.count { isTaskInFlight(it) }
     val pendingMuxCount = snapshot.tasks.count { AndroidMediaMuxerBridge.isTaskPendingMux(it) }
     val taskActive = maxOf(if (visibleActive > 0) visibleActive else anyActive, pendingMuxCount)
     return maxOf(snapshot.activeDownloads, taskActive, AndroidMediaMuxerBridge.activeMuxCount())
@@ -235,9 +250,12 @@ class DownloadForegroundService : Service() {
       }
       val updated = NativeRustBridge.safeGetSnapshot()
       if (countActiveDownloads(updated) == 0 && !AndroidMediaMuxerBridge.hasActiveMuxJobs()) {
-        releaseLocks("muxing finished and active work = 0")
+        val lastSeen = lastActiveSeenMs.get()
+        if (lastSeen > 0L && (SystemClock.elapsedRealtime() - lastSeen) >= LOCK_RELEASE_DEBOUNCE_MS) {
+          releaseLocks("muxing finished and active work = 0")
+        }
       }
-      updateNotification(updated)
+      updateNotification(updated, force = true)
     }
   }
 
@@ -275,28 +293,48 @@ class DownloadForegroundService : Service() {
 
             if (activeCount > 0) {
               idleTicksCounter.set(0)
+              lastActiveSeenMs.set(SystemClock.elapsedRealtime())
               acquireLocksIfNeeded("active=$activeCount, muxing=${AndroidMediaMuxerBridge.activeMuxCount()}")
               refreshWakeLockIfNeeded()
               updateNotification(snapshot)
             } else {
-              // Release WakeLock + WifiLock immediately once active downloads + active muxing == 0
-              releaseLocks("active downloads & muxing = 0")
-              if (hasPaused) {
+              val nowMs = SystemClock.elapsedRealtime()
+              val lastSeen = lastActiveSeenMs.get()
+              val inGraceWindow = lastSeen > 0L && (nowMs - lastSeen) < LOCK_RELEASE_DEBOUNCE_MS
+              if (inGraceWindow) {
                 idleTicksCounter.set(0)
-                updateNotification(snapshot)
+                refreshWakeLockIfNeeded()
+              } else {
+                releaseLocks("active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)")
+                if (hasPaused) {
+                  idleTicksCounter.set(0)
+                  updateNotification(snapshot, force = true)
+                } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
+                  stopSelfCleanly()
+                  break
+                }
+              }
+            }
+          } else if (lastActiveCount > 0) {
+            idleTicksCounter.set(0)
+            lastActiveSeenMs.set(SystemClock.elapsedRealtime())
+            refreshWakeLockIfNeeded()
+          } else {
+            val nowMs = SystemClock.elapsedRealtime()
+            val lastSeen = lastActiveSeenMs.get()
+            val inGraceWindow = lastSeen > 0L && (nowMs - lastSeen) < LOCK_RELEASE_DEBOUNCE_MS
+            if (inGraceWindow) {
+              idleTicksCounter.set(0)
+              refreshWakeLockIfNeeded()
+            } else {
+              releaseLocks("active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)")
+              if (lastHasPaused) {
+                idleTicksCounter.set(0)
               } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
                 stopSelfCleanly()
                 break
               }
             }
-          } else if (lastActiveCount > 0) {
-            idleTicksCounter.set(0)
-            refreshWakeLockIfNeeded()
-          } else if (lastHasPaused) {
-            idleTicksCounter.set(0)
-          } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
-            stopSelfCleanly()
-            break
           }
           delay(MONITOR_POLL_INTERVAL_MS)
         }
@@ -460,17 +498,23 @@ class DownloadForegroundService : Service() {
       if (!ready) return@launch
       val snapshot = NativeRustBridge.safeGetSnapshot()
       val activeCount = countActiveDownloads(snapshot)
-      if (activeCount <= 0) {
+      val nowMs = SystemClock.elapsedRealtime()
+      val lastSeen = lastActiveSeenMs.get()
+      val inGraceWindow = lastSeen > 0L && (nowMs - lastSeen) < LOCK_RELEASE_DEBOUNCE_MS
+      if (activeCount <= 0 && !inGraceWindow) {
         releaseLocks("screen_off no active downloads")
         return@launch
       }
 
+      if (activeCount > 0) {
+        lastActiveSeenMs.set(nowMs)
+      }
       acquireLocksIfNeeded("screen_off")
       refreshWakeLockIfNeeded(forceRenew = true)
-      updateNotification(snapshot)
+      updateNotification(snapshot, force = true)
       Log.i(
         TAG,
-        "DownloadFgService: Screen OFF — maintaining active background downloads (count=$activeCount)",
+        "DownloadFgService: Screen OFF — maintaining active background downloads (count=$activeCount, grace=$inGraceWindow)",
       )
     }
   }
@@ -622,13 +666,56 @@ class DownloadForegroundService : Service() {
     }
   }
 
-  private fun updateNotification(snapshot: EngineSnapshotDto) {
+  private fun detectNotificationMode(snapshot: EngineSnapshotDto): String {
+    val activeTasks =
+      snapshot.tasks
+        .filter { !it.internalHidden && isTaskInFlight(it) }
+        .ifEmpty { snapshot.tasks.filter { isTaskInFlight(it) } }
+    val hasActiveMux =
+      activeTasks.any {
+        it.isMuxing || AndroidMediaMuxerBridge.muxingInProgress.contains(it.id)
+      } || AndroidMediaMuxerBridge.hasActiveMuxJobs()
+    if (hasActiveMux && snapshot.totalSpeedBps <= 0L) return "muxing"
+    if (activeTasks.isNotEmpty() || snapshot.activeDownloads > 0) {
+      val waitingTor =
+        activeTasks.any { t ->
+          val st = t.status.lowercase()
+          val err = t.errorMessage?.lowercase().orEmpty()
+          st == "waiting_for_tor" ||
+            st == "waitingfortor" ||
+            (snapshot.totalSpeedBps <= 0L && (err.contains("orbot") || err.contains("waiting for tor")))
+        }
+      if (waitingTor && snapshot.totalSpeedBps <= 0L) return "waiting_tor"
+      val retrying =
+        activeTasks.any { t ->
+          t.status.equals("retrying", ignoreCase = true) ||
+            (snapshot.totalSpeedBps <= 0L &&
+              t.segments.isNotEmpty() &&
+              t.segments.all { it.status.equals("retrying", ignoreCase = true) || it.status.equals("idle", ignoreCase = true) || it.status.equals("completed", ignoreCase = true) } &&
+              t.segments.any { it.status.equals("retrying", ignoreCase = true) })
+        }
+      if (retrying && snapshot.totalSpeedBps <= 0L) return "retrying"
+      return "downloading"
+    }
+    return "paused"
+  }
+
+  private fun updateNotification(snapshot: EngineSnapshotDto, force: Boolean = false) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val granted =
         ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
           PackageManager.PERMISSION_GRANTED
       if (!granted) return
     }
+    val mode = detectNotificationMode(snapshot)
+    val nowMs = SystemClock.elapsedRealtime()
+    val prevMs = lastNotificationMs.get()
+    val modeChanged = mode != lastNotificationMode
+    if (!force && !modeChanged && prevMs > 0L && (nowMs - prevMs) < NOTIFICATION_THROTTLE_MS) {
+      return
+    }
+    lastNotificationMode = mode
+    lastNotificationMs.set(nowMs)
     val nm = getSystemService(NotificationManager::class.java) ?: return
     runCatching {
       nm.notify(NOTIFICATION_ID, buildNotification(snapshot))
@@ -666,8 +753,8 @@ class DownloadForegroundService : Service() {
   private fun buildNotification(snapshot: EngineSnapshotDto): Notification {
     val activeTasks =
       snapshot.tasks
-        .filter { !it.internalHidden && (it.isActive || it.isMuxing) }
-        .ifEmpty { snapshot.tasks.filter { it.isActive || it.isMuxing } }
+        .filter { !it.internalHidden && isTaskInFlight(it) }
+        .ifEmpty { snapshot.tasks.filter { isTaskInFlight(it) } }
     val pausedTasks =
       snapshot.tasks
         .filter { !it.internalHidden && it.isPaused }
@@ -680,11 +767,16 @@ class DownloadForegroundService : Service() {
     val hasActiveMux = muxingTasks.isNotEmpty() || AndroidMediaMuxerBridge.hasActiveMuxJobs()
     val isDownloading = activeTasks.isNotEmpty() || snapshot.activeDownloads > 0 || hasActiveMux
     val activeCount = maxOf(activeTasks.size, snapshot.activeDownloads, AndroidMediaMuxerBridge.activeMuxCount())
+    val mode = detectNotificationMode(snapshot)
 
     val title =
       when {
-        hasActiveMux && snapshot.totalSpeedBps <= 0L ->
+        mode == "muxing" ->
           getString(R.string.notif_muxing_title, maxOf(muxingTasks.size, AndroidMediaMuxerBridge.activeMuxCount()))
+        mode == "waiting_tor" ->
+          getString(R.string.notif_waiting_tor_title, activeCount.coerceAtLeast(1))
+        mode == "retrying" ->
+          getString(R.string.notif_retrying_title, activeCount.coerceAtLeast(1))
         isDownloading ->
           getString(
             R.string.notif_downloading_title,
@@ -802,7 +894,24 @@ class DownloadForegroundService : Service() {
     private const val WAKE_LOCK_REFRESH_INTERVAL_MS = 10L * 60L * 1000L
     private const val NETWORK_NOTIFY_DEBOUNCE_MS = 1500L
     private const val MONITOR_POLL_INTERVAL_MS = 500L
-    private const val IDLE_SHUTDOWN_TICKS = 6
+    // 5-second grace window before releasing WakeLock/WifiLock or exiting foreground dataSync
+    private const val LOCK_RELEASE_DEBOUNCE_MS = 5_000L
+    private const val NOTIFICATION_THROTTLE_MS = 750L
+    private const val IDLE_SHUTDOWN_TICKS = 4
+    private val ACTIVE_TASK_STATUSES =
+      setOf(
+        "queued",
+        "probing",
+        "resolving",
+        "downloading",
+        "retrying",
+        "waiting_for_tor",
+        "waitingfortor",
+        "verifying",
+        "muxing",
+        "muxing_ready",
+      )
+    private val IN_FLIGHT_SEGMENT_STATUSES = setOf("active", "connecting", "retrying", "stolen")
 
     private const val ACTION_SYNC = "com.oneforall.oneforall.action.SYNC"
     private const val ACTION_PAUSE_ALL = "com.oneforall.oneforall.action.PAUSE_ALL"

@@ -262,6 +262,8 @@
     <string name="notif_downloading_title">%1$d active • %2$s</string>
     <string name="notif_downloading_subtitle_eta">%1$s • ETA %2$s</string>
     <string name="notif_muxing_title">Merging video &amp; audio (%1$d)…</string>
+    <string name="notif_waiting_tor_title">Waiting for Tor / Orbot (%1$d)…</string>
+    <string name="notif_retrying_title">Retrying download (%1$d)…</string>
     <string name="notif_paused_title">Downloads paused</string>
     <string name="notif_pause_all">Pause</string>
     <string name="notif_resume_all">Resume</string>

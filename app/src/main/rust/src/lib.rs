@@ -37,7 +37,9 @@ use crate::models::{
     DownloadProtocol, DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux,
     PendingMuxStatus, PieceHashManifest, DEFAULT_MAX_FILENAME_STEM_CHARS,
 };
-use crate::network::{is_onion_url, strip_poisoned_browser_headers, NetworkManager};
+use crate::network::{
+    canonicalize_media_url, is_onion_url, strip_poisoned_browser_headers, NetworkManager,
+};
 use crate::protocols::{
     build_ed2k_task, cancel_all_native_tools, fetch_and_cache_favicon, parse_ed2k_uri,
     Aria2RpcClient, DEFAULT_ARIA2_RPC_PORT,
@@ -1483,21 +1485,34 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             });
         let mut single_needs_resolve = is_ytdlp_resolve_uri(url_trimmed);
         let mut resolved_single_fid = payload.yt_video_format_id.or(payload.yt_audio_format_id);
-        let cached_probe = early_cached_probe;
+        let mut cached_probe = early_cached_probe;
         let mut effective_single_url = cached_probe
             .as_ref()
             .map(|p| p.resolved_url.trim())
             .filter(|u| !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")))
             .unwrap_or(url_trimmed)
             .to_string();
-        let effective_mime = effective_incoming_mime;
+        if cached_probe.is_none()
+            && !is_ytdlp_resolve_uri(&effective_single_url)
+            && effective_single_url != url_trimmed
+        {
+            cached_probe = app.media_fetcher.lookup_probed_metadata(&effective_single_url);
+        }
+        let is_onion_single = is_onion_url(url_trimmed) || is_onion_url(&effective_single_url);
+        let effective_mime = effective_incoming_mime.or_else(|| {
+            cached_probe
+                .as_ref()
+                .map(|p| p.mime_type.clone())
+                .filter(|m| !m.trim().is_empty())
+        });
         let mut known_total_bytes = payload
             .known_total_bytes
             .filter(|&b| b > 0)
             .or_else(|| cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0));
         let mut known_supports_range = payload
             .known_supports_range
-            .or_else(|| cached_probe.as_ref().map(|p| p.supports_range));
+            .or_else(|| cached_probe.as_ref().map(|p| p.supports_range))
+            .or(if is_onion_single { Some(true) } else { None });
         if single_needs_resolve {
             if let Some(res_s) = app.media_fetcher.lookup_resolved_youtube_format(
                 source_video_id.as_deref(),
@@ -1571,8 +1586,18 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     .map(|p| p.filename.clone())
                     .filter(|s| !s.trim().is_empty())
             });
+        let effective_orig_ext = payload
+            .original_ext
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                cached_probe
+                    .as_ref()
+                    .map(|p| p.extension.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
         let single_orig_ext = resolve_enqueue_original_ext(
-            payload.original_ext.as_deref(),
+            effective_orig_ext,
             effective_mime.as_deref(),
             &effective_single_url,
             "",
@@ -1631,6 +1656,63 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
         } else {
             Some(single_user_conns)
         };
+        // Auto-resume existing Paused/Failed `.onion` tasks when their preserved staging `.ofapart`/`.part`
+        // file still exists on disk and `Content-Length` matches (or is unknown) so retries never wipe progress.
+        if is_onion_single && !has_yt_context {
+            let target_canonical = canonicalize_media_url(&effective_single_url);
+            let orig_canonical = canonicalize_media_url(url_trimmed);
+            let requested_id = payload.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let resumable = app.segment_engine.snapshot_tasks().into_iter().find(|t| {
+                if t.internal_hidden
+                    || !matches!(t.status, DownloadStatus::Paused | DownloadStatus::Failed)
+                {
+                    return false;
+                }
+                let id_match = requested_id.is_some_and(|rid| rid == t.id);
+                let url_canon = canonicalize_media_url(&t.url);
+                let url_match = is_onion_url(&t.url)
+                    && (url_canon == target_canonical || url_canon == orig_canonical);
+                if !id_match && !url_match {
+                    return false;
+                }
+                let staging_len = std::fs::metadata(t.active_disk_path())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let size_ok = match known_total_bytes {
+                    Some(kb) if kb > 0 && t.total_bytes > 0 => kb == t.total_bytes,
+                    _ => true,
+                };
+                staging_len > 0 && size_ok
+            });
+            if let Some(existing) = resumable {
+                let resumed_ok = if existing.url.trim() != effective_single_url.trim() {
+                    app.segment_engine
+                        .update_task_url(
+                            app.runtime.handle(),
+                            &existing.id,
+                            &effective_single_url,
+                            Some(primary_headers.clone()),
+                            true,
+                        )
+                        .is_ok()
+                } else {
+                    app.segment_engine
+                        .resume_task(app.runtime.handle(), &existing.id)
+                        .is_ok()
+                };
+                if resumed_ok {
+                    info!(
+                        "nativeEnqueueDownload auto-resumed .onion task_id={} force_tor=true ({}/{} bytes preserved) url='{}'",
+                        existing.id,
+                        existing.downloaded_bytes,
+                        existing.total_bytes,
+                        truncate_url_for_log(&effective_single_url)
+                    );
+                    return encode_enqueue_response(&env, EnqueueResponse::success(existing.id));
+                }
+            }
+        }
+
         let req = CreateTaskRequest {
             id: payload.id,
             url: effective_single_url,
@@ -1664,11 +1746,16 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             .create_and_start_task(app.runtime.handle(), req)
         {
             Ok(task) => {
+                let forced_tor = is_onion_single || is_onion_url(&task.url);
                 info!(
-                    "nativeEnqueueDownload started task_id={} protocol={:?} conns={} final_path='{}' url='{}'",
+                    "nativeEnqueueDownload started task_id={} protocol={:?} conns={} onion={} force_tor={} known_bytes={} range={} final_path='{}' url='{}'",
                     task.id,
                     task.protocol,
                     task.max_connections,
+                    forced_tor,
+                    forced_tor,
+                    task.total_bytes,
+                    task.supports_range,
                     task.final_path,
                     truncate_url_for_log(&task.url)
                 );
@@ -1708,6 +1795,20 @@ pub(crate) extern "system" fn native_pause_resume_jni(
                 app.segment_engine.pause_task(&id)
             }
             DownloadStatus::Paused | DownloadStatus::Failed => {
+                let is_onion_task = is_onion_url(&task.url);
+                let staging_bytes = std::fs::metadata(task.active_disk_path())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                info!(
+                    "nativePauseResume resuming task_id={} onion={} force_tor={} preserved_bytes={}/{} staging_bytes={} url='{}'",
+                    id,
+                    is_onion_task,
+                    is_onion_task,
+                    task.downloaded_bytes,
+                    task.total_bytes,
+                    staging_bytes,
+                    truncate_url_for_log(&task.url)
+                );
                 app.segment_engine.resume_task(app.runtime.handle(), &id)
             }
             DownloadStatus::Completed => Ok(()),
