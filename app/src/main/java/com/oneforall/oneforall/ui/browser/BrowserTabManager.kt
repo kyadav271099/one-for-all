@@ -30,6 +30,7 @@ import androidx.webkit.ProxyController
 import androidx.webkit.ServiceWorkerClientCompat
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
@@ -41,8 +42,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
@@ -225,6 +228,10 @@ class BrowserTabManager {
   private val lastJsPoTokenByVid = ConcurrentHashMap<String, String>()
   private val lastIngestedLiveStreamByKey = ConcurrentHashMap<String, String>()
   private val serviceWorkerInstalled = AtomicBoolean(false)
+  private val docStartHookLock = Any()
+  private val docStartHookWebViews: MutableSet<WebView> =
+    Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
+  private val mediaTeardownTabs = ConcurrentHashMap.newKeySet<String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private var pendingPauseTimersRunnable: Runnable? = null
   private var pendingBackgroundPauseRunnable: Runnable? = null
@@ -481,6 +488,7 @@ class BrowserTabManager {
     sniffedAssetsByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
     lastUserAgentByTab.remove(tabId)
+    mediaTeardownTabs.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
     if (remaining.isEmpty()) {
@@ -613,10 +621,12 @@ class BrowserTabManager {
     activeTabUserAgent = resolvedUa
     wv.settings.userAgentString = resolvedUa
     updateTab(active.id) { it.copy(isLoading = true, progress = 10) }
+    mediaTeardownTabs.add(active.id)
     runCatching {
       wv.evaluateJavascript(TEARDOWN_MEDIA_BEFORE_RELOAD_JS, null)
     }
     wv.postDelayed({
+      mediaTeardownTabs.remove(active.id)
       if (webViews[active.id] === wv) {
         runCatching { wv.reload() }
       }
@@ -751,6 +761,8 @@ class BrowserTabManager {
       lastDispatchedYtSession.clear()
       lastJsPoTokenByVid.clear()
       lastIngestedLiveStreamByKey.clear()
+      mediaTeardownTabs.clear()
+      synchronized(docStartHookLock) { docStartHookWebViews.clear() }
       activeTabUrl = ""
       activeTabYoutubeVideoId = ""
       activeTabUserAgent = ""
@@ -883,6 +895,19 @@ class BrowserTabManager {
 
     webView.addJavascriptInterface(BrowserJsBridge(tabId), JS_BRIDGE_NAME)
     webView.addJavascriptInterface(OneForAllYtHook(tabId), YT_HOOK_BRIDGE_NAME)
+
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+      runCatching {
+        WebViewCompat.addDocumentStartJavaScript(
+          webView,
+          YT_DOCUMENT_START_HOOK_JS,
+          YT_DOCUMENT_START_ORIGINS,
+        )
+        synchronized(docStartHookLock) { docStartHookWebViews.add(webView) }
+      }.onFailure { err ->
+        Log.w(TAG, "addDocumentStartJavaScript unavailable, using onPageStarted fallback: ${err.message}")
+      }
+    }
 
     webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
       val atTop = scrollY <= 0 && !webView.canScrollVertically(-1) && webView.pageScrollTopZero
@@ -1082,7 +1107,7 @@ class BrowserTabManager {
             )
           }
           if (isYouTubeUrl(safeUrl)) {
-            injectYouTubePlayerHook(view)
+            injectYouTubePlayerHook(view, tabId, safeUrl)
           }
         }
 
@@ -1117,20 +1142,20 @@ class BrowserTabManager {
                 detectedDownloadHeaders = if (changedLogicalPage) emptyMap() else it.detectedDownloadHeaders,
               )
             }
-            injectLightweightUrlObserver(view)
+            injectLightweightUrlObserver(view, tabId)
             if (isYouTubeUrl(safeUrl)) {
-              injectYouTubePlayerHook(view)
+              injectYouTubePlayerHook(view, tabId, safeUrl)
             }
           }
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {
-          injectLightweightUrlObserver(view)
+          injectLightweightUrlObserver(view, tabId)
           if (!url.isNullOrBlank()) {
             if (isYouTubeUrl(url)) {
-              injectYouTubePlayerHook(view)
+              injectYouTubePlayerHook(view, tabId, url)
             }
-            injectAdblockCosmeticsAsync(view, url)
+            injectAdblockCosmeticsAsync(view, tabId, url)
           }
         }
 
@@ -1139,13 +1164,13 @@ class BrowserTabManager {
           if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) {
             lastPageUrlByTab[tabId] = safeUrl
           }
-          injectLightweightUrlObserver(view)
+          injectLightweightUrlObserver(view, tabId)
           if (safeUrl.isNotBlank()) {
-            injectAdblockCosmeticsAsync(view, safeUrl)
+            injectAdblockCosmeticsAsync(view, tabId, safeUrl)
           }
           val effectiveUrl = if (safeUrl.isNotBlank()) safeUrl else lastPageUrlByTab[tabId].orEmpty()
           if (isYouTubeUrl(effectiveUrl)) {
-            injectYouTubePlayerHook(view)
+            injectYouTubePlayerHook(view, tabId, effectiveUrl)
           }
           val ytVid = extractYouTubeVideoId(effectiveUrl)
           if (tabId == _state.value.activeTabId) {
@@ -1334,18 +1359,40 @@ class BrowserTabManager {
     return webView
   }
 
-  private fun injectLightweightUrlObserver(webView: WebView) {
+  private fun hasDocumentStartHookForUrl(webView: WebView, url: String): Boolean {
+    val installed = synchronized(docStartHookLock) { webView in docStartHookWebViews }
+    if (!installed) return false
+    val host = extractHostDomain(url)
+    return host == "m.youtube.com" || host == "www.youtube.com" || host == "music.youtube.com"
+  }
+
+  private fun injectLightweightUrlObserver(webView: WebView, tabId: String) {
+    if (tabId in mediaTeardownTabs) return
     runCatching {
       webView.evaluateJavascript(SPA_URL_OBSERVER_JS, null)
       webView.evaluateJavascript(SCROLL_TOP_OBSERVER_JS, null)
     }
   }
 
-  private fun injectYouTubePlayerHook(webView: WebView) {
-    runCatching { webView.evaluateJavascript(YOUTUBE_PLAYER_HOOK_JS, null) }
+  private fun injectYouTubePlayerHook(webView: WebView, tabId: String, pageUrl: String) {
+    if (tabId in mediaTeardownTabs) return
+    if (hasDocumentStartHookForUrl(webView, pageUrl)) {
+      // Document-start script is already active before base.js; only re-run inspection on SPA hops.
+      if (extractYouTubeVideoId(pageUrl) != null) {
+        runCatching {
+          webView.evaluateJavascript(
+            "if(window.__ofaScheduleYtInspect){window.__ofaScheduleYtInspect();}",
+            null,
+          )
+        }
+      }
+      return
+    }
+    runCatching { webView.evaluateJavascript(YT_DOCUMENT_START_HOOK_JS, null) }
   }
 
-  private fun injectAdblockCosmeticsAsync(webView: WebView, pageUrl: String) {
+  private fun injectAdblockCosmeticsAsync(webView: WebView, tabId: String, pageUrl: String) {
+    if (tabId in mediaTeardownTabs) return
     ioScope.launch {
       val cosmetic = NativeRustBridge.safeAdblockCosmetic(pageUrl)
       if (!cosmetic.enabled) return@launch
@@ -1375,7 +1422,9 @@ class BrowserTabManager {
 
       val finalJs = jsBuilder.toString()
       mainHandler.post {
-        runCatching { webView.evaluateJavascript(finalJs, null) }
+        if (tabId !in mediaTeardownTabs) {
+          runCatching { webView.evaluateJavascript(finalJs, null) }
+        }
       }
     }
   }
@@ -1626,7 +1675,7 @@ class BrowserTabManager {
           )
         }
         if (wv != null && isYouTubeUrl(trimmed)) {
-          injectYouTubePlayerHook(wv)
+          injectYouTubePlayerHook(wv, tabId, trimmed)
         }
       }
     }
@@ -1747,11 +1796,20 @@ class BrowserTabManager {
     ) {
       val cleanPot = poToken?.trim().orEmpty()
       if (cleanPot.isEmpty() || cleanPot.length > 1024) return
-      val activeTabUrl = lastPageUrlByTab[tabId].orEmpty()
-      if (!isWatchOrShortsVideoUrl(activeTabUrl)) return
-      val activeVid = extractYouTubeVideoId(activeTabUrl) ?: return
-      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: activeVid
-      if (cleanVid != activeVid) return
+      val activeTabUrl = lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      val urlVid = extractYouTubeVideoId(activeTabUrl)
+      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid ?: return
+      if (isWatchOrShortsVideoUrl(activeTabUrl)) {
+        if (urlVid == null || cleanVid != urlVid) return
+      } else if (activeTabUrl.isNotBlank()) {
+        // Allow early document-start token capture during redirects to watch/shorts/live only.
+        val isNavToVideo =
+          activeTabUrl.contains("/watch", ignoreCase = true) ||
+            activeTabUrl.contains("/shorts/", ignoreCase = true) ||
+            activeTabUrl.contains("/live/", ignoreCase = true) ||
+            activeTabUrl.contains("youtu.be/", ignoreCase = true)
+        if (!isNavToVideo) return
+      }
 
       latestYoutubePoToken = cleanPot
       if (lastJsPoTokenByVid.put(cleanVid, cleanPot) == cleanPot) return
@@ -1760,7 +1818,7 @@ class BrowserTabManager {
           .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
           .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
       ioScope.launch {
-        Log.i(TAG, "Captured JS poToken (vid=$cleanVid, len=${cleanPot.length})")
+        Log.i(TAG, "Captured JS poToken (vid=$cleanVid, len=${cleanPot.length}, pot=true)")
         NativeRustBridge.safeIngestLiveYoutubeStream(
           videoId = cleanVid,
           streamUrl = "pot://token/$cleanPot",
@@ -1989,6 +2047,7 @@ class BrowserTabManager {
 
   private fun destroyWebViewSafely(webView: WebView) {
     try {
+      synchronized(docStartHookLock) { docStartHookWebViews.remove(webView) }
       runCatching { webView.visibility = View.INVISIBLE }
       runCatching { webView.stopLoading() }
       runCatching { webView.onPause() }
@@ -2158,14 +2217,25 @@ class BrowserTabManager {
       })();
       """
 
+    private val YT_DOCUMENT_START_ORIGINS =
+      setOf(
+        "https://m.youtube.com",
+        "https://www.youtube.com",
+        "https://music.youtube.com",
+      )
+
     /**
-     * Idempotent YouTube-only hook injected on `youtube.com` / `m.youtube.com`:
-     * 1) Clones `/youtubei/v1/player` `fetch` and `XMLHttpRequest` responses asynchronously.
-     * 2) Inspects `window.ytInitialPlayerResponse` and `#movie_player.getPlayerResponse()`.
-     * Strictly watch/shorts/live only: hover/inline previews on `/results`, `/feed`, or home are
-     * dropped completely before crossing JNI.
+     * Document-start YouTube hook injected BEFORE `base.js` executes via
+     * `WebViewCompat.addDocumentStartJavaScript` (with idempotent `onPageStarted` fallback).
+     * 1) Wraps `window.fetch`, `XMLHttpRequest.prototype.open`/`send`, and `Response.prototype.json`.
+     * 2) Captures `serviceIntegrityDimensions.poToken` from `/youtubei/v1/player` POST/response JSON
+     *    (`string`, `Uint8Array`, `ArrayBuffer`, `Request.clone().text()`).
+     * 3) Captures `pot=` from `googlevideo.com/videoplayback` (`fetch`, `XHR`, `performance` entries)
+     *    and `window.ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS')`.
+     * 4) Deduplicates in JS via `window.__ofaLastPot` so `OneForAllYtHook.onYoutubePoToken` fires
+     *    only on new non-empty tokens (zero JNI spam).
      */
-    private const val YOUTUBE_PLAYER_HOOK_JS =
+    private const val YT_DOCUMENT_START_HOOK_JS =
       """
       (function(){
         try {
@@ -2389,7 +2459,8 @@ class BrowserTabManager {
             if (targetVid !== pageVid) return;
             window.__ofaPotCapturedByVid[pageVid] = true;
             var key = pageVid + '|' + cleanPot;
-            if (!window.__ofaSentPoTokens[key]) {
+            if (!(window.__ofaLastPot === cleanPot && window.__ofaSentPoTokens[key])) {
+              window.__ofaLastPot = cleanPot;
               window.__ofaSentPoTokens[key] = true;
               if (typeof window.OneForAllYtHook.onYoutubePoToken === 'function') {
                 window.OneForAllYtHook.onYoutubePoToken(pageVid, cleanPot);
@@ -2560,6 +2631,37 @@ class BrowserTabManager {
               };
             }
           } catch (_x) {}
+          try {
+            if (typeof Response !== 'undefined' && Response.prototype && typeof Response.prototype.json === 'function') {
+              var origRespJson = Response.prototype.json;
+              Response.prototype.json = function(){
+                var p = origRespJson.apply(this, arguments);
+                try {
+                  var respUrl = (this && typeof this.url === 'string') ? this.url : '';
+                  var isPlayerLike = respUrl.indexOf('/youtubei/v1/player') !== -1 || respUrl === '';
+                  if (isPlayerLike && p && typeof p.then === 'function') {
+                    p.then(function(data){
+                      try {
+                        if (!data || typeof data !== 'object') return;
+                        if (!extractWatchVid(location && location.href ? location.href : '')) return;
+                        if (data.streamingData || (data.playerResponse && data.playerResponse.streamingData)) {
+                          emitPlayerObj(data);
+                        }
+                        if (
+                          data.poToken ||
+                          data.serviceIntegrityDimensions ||
+                          (data.playerResponse && (data.playerResponse.poToken || data.playerResponse.serviceIntegrityDimensions))
+                        ) {
+                          scanPlayerObjForPot(data);
+                        }
+                      } catch (_rjData) {}
+                    }).catch(function(){});
+                  }
+                } catch (_rj) {}
+                return p;
+              };
+            }
+          } catch (_rjWrap) {}
           window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           window.addEventListener('popstate', scheduleYtInspect, true);

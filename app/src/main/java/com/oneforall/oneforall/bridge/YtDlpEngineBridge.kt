@@ -35,15 +35,15 @@ import kotlinx.coroutines.withContext
  * - ZERO JSON parsing, ZERO format ranking/sorting, ZERO metadata caching, and ZERO speed math
  *   live in Kotlin — raw `--dump-single-json` stdout and raw progress byte counts are forwarded
  *   directly into the native Rust core.
- * - Uses a persistent on-disk `--cache-dir <cacheDir>/ytdlp_cache` so `yt-dlp` + `yt-dlp-ejs`
- *   reuse YouTube's `base.js` and solved JS challenge functions across videos instead of
- *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
- *   signature extraction errors.
+ * - Uses a persistent on-disk `--cache-dir <noBackupFilesDir>/ytdlp_cache` so `yt-dlp` + `yt-dlp-ejs`
+ *   reuse YouTube's `base.js` and solved JS challenge functions across runs instead of
+ *   re-downloading/re-solving (~22s) on every fetch. Cache is NOT cleared on startup; it is cleared
+ *   ONLY on player URL or signature extraction errors (or Strategy 2 recovery).
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: Uses `mweb,tv_simply,web` with `po_token=mweb.gvs+<pot>,web.gvs+<pot>` when a
- *     live WebView PO token is present, or `youtube:skip=hls,dash,translated_subs` (letting `yt-dlp`
- *     pick its own healthy clients) when absent, plus `--no-check-formats`, `--no-call-home`,
- *     `--socket-timeout 10`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS
+ *   - Strategy 0: Uses `mweb,tv` with `po_token=mweb.gvs+<pot>` when a live WebView PO token is
+ *     present, or `youtube:skip=hls,dash,translated_subs` (letting `yt-dlp` pick its own healthy
+ *     clients) when absent, plus `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`,
+ *     persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`, and QuickJS
  *     (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`) + persistent `--cache-dir`
  *     + QuickJS.
@@ -89,6 +89,7 @@ object YtDlpEngineBridge {
 
   private data class TrackAttemptResult(
     val succeeded: Boolean,
+    val cancelled: Boolean = false,
     val errorText: String = "",
   )
 
@@ -156,7 +157,7 @@ object YtDlpEngineBridge {
   }
 
   private fun resolveYtDlpCacheDir(ctx: Context): File =
-    File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME).apply {
+    File(ctx.noBackupFilesDir, YTDLP_CACHE_DIR_NAME).apply {
       if (!exists()) {
         mkdirs()
       }
@@ -164,7 +165,7 @@ object YtDlpEngineBridge {
 
   private fun clearYtDlpCacheDir(ctx: Context) {
     runCatching {
-      val dir = File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME)
+      val dir = File(ctx.noBackupFilesDir, YTDLP_CACHE_DIR_NAME)
       if (dir.exists()) {
         dir.listFiles()?.forEach { child -> child.deleteRecursively() }
       } else {
@@ -501,7 +502,7 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv_simply,web;po_token=mweb.gvs+<pot>,web.gvs+<pot>;skip=hls,dash,translated_subs`
+   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv;po_token=mweb.gvs+<pot>;skip=hls,dash,translated_subs`
    *   when a live WebView PO token is available, else `youtube:skip=hls,dash,translated_subs`,
    *   plus `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`, persistent `--cache-dir`,
    *   and QuickJS `libqjs.so`.
@@ -620,7 +621,7 @@ object YtDlpEngineBridge {
         } else if (strategy == 0) {
           val livePot = BrowserTabManager.latestYoutubePoToken.trim()
           if (livePot.isNotBlank()) {
-            "youtube:player_client=mweb,tv_simply,web;po_token=mweb.gvs+$livePot,web.gvs+$livePot;skip=hls,dash,translated_subs"
+            "youtube:player_client=mweb,tv;po_token=mweb.gvs+$livePot;skip=hls,dash,translated_subs"
           } else {
             DEFAULT_CLIENTS_EXTRACTOR_ARGS
           }
@@ -764,7 +765,7 @@ object YtDlpEngineBridge {
    *
    * - Always downloads a SINGLE video or audio track (NEVER passes a `+` merge selector requiring
    *   `ffmpeg`) so `AndroidMediaMuxerBridge` performs zero-reencode MP4/WebM muxing cleanly.
-   * - Uses persistent `--cache-dir <cacheDir>/ytdlp_cache`, QuickJS `libqjs.so`, and
+   * - Uses persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`, QuickJS `libqjs.so`, and
    *   `--concurrent-fragments 8` with zero `player_client=tv` lock-in.
    * - Assigns a strictly unique monotonic process ID (`dl_<taskKey>_<seq>`) to every attempt so
    *   `Process ID already exists` can never occur on retries or resumes.
@@ -825,6 +826,10 @@ object YtDlpEngineBridge {
       )
     if (attempt1.succeeded) {
       return true
+    }
+
+    if (attempt1.cancelled) {
+      return false
     }
 
     if (attempt1.errorText.contains("unsupported url", ignoreCase = true)) {
@@ -996,20 +1001,45 @@ object YtDlpEngineBridge {
           )
           TrackAttemptResult(succeeded = true)
         } else {
-          val errDetail = sanitizeShortError(response.err.orEmpty())
-          Log.w(
-            TAG,
-            "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, format=$formatSelector): $errDetail",
-          )
-          TrackAttemptResult(succeeded = false, errorText = errDetail)
+          val rawErr = response.err.orEmpty()
+          val lowerErr = rawErr.lowercase(Locale.US)
+          val wasCancelled =
+            cancelledProcessIds.remove(processId) ||
+              lowerErr.contains("canceled") ||
+              lowerErr.contains("cancelled") ||
+              lowerErr.contains("interrupted")
+          if (wasCancelled) {
+            Log.i(
+              TAG,
+              "yt-dlp track fallback cancelled (task=$cleanTaskId, format=$formatSelector)",
+            )
+            TrackAttemptResult(succeeded = false, cancelled = true)
+          } else {
+            val errDetail = sanitizeShortError(rawErr)
+            Log.w(
+              TAG,
+              "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, format=$formatSelector): $errDetail",
+            )
+            TrackAttemptResult(succeeded = false, errorText = errDetail)
+          }
         }
       }.getOrElse { err ->
-        val errMsg = sanitizeShortError(err.message.orEmpty())
-        Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId, format=$formatSelector): $errMsg")
-        TrackAttemptResult(succeeded = false, errorText = errMsg)
+        if (isCancellationThrowable(processId, err)) {
+          cancelledProcessIds.remove(processId)
+          Log.i(
+            TAG,
+            "yt-dlp track fallback cancelled (task=$cleanTaskId, format=$formatSelector)",
+          )
+          TrackAttemptResult(succeeded = false, cancelled = true)
+        } else {
+          val errMsg = sanitizeShortError(err.message.orEmpty())
+          Log.w(TAG, "yt-dlp track fallback failed (task=$cleanTaskId, format=$formatSelector): $errMsg")
+          TrackAttemptResult(succeeded = false, errorText = errMsg)
+        }
       }
     } finally {
       activeDownloadProcs.remove(taskKey, processId)
+      cancelledProcessIds.remove(processId)
     }
   }
 

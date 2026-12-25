@@ -1,14 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use parking_lot::RwLock;
+use regex::Regex;
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -24,11 +29,15 @@ const INNERTUBE_PLAYER_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const INNERTUBE_VISITOR_ID_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+const YOUTUBE_IFRAME_API_URL: &str = "https://www.youtube.com/iframe_api";
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const VISITOR_ID_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const PLAYER_JS_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
+const PLAYER_JS_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PLAYER_JS_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const VISITOR_DATA_CACHE_TTL_SECS: u64 = 30 * 60;
 const INNERTUBE_EXPIRE_SAFETY_MARGIN_SECS: u64 = 120;
-const INNERTUBE_DEFAULT_TTL_SECS: u64 = 20 * 60;
+const INNERTUBE_DEFAULT_TTL_SECS: u64 = 30 * 60;
 const LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS: u64 = 60;
 const DEFAULT_LIVE_STREAM_UA: &str =
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
@@ -37,6 +46,8 @@ const DEFAULT_LIVE_STREAM_UA: &str =
 const PREFLIGHT_RANGE_START: u64 = 1_048_576;
 const PREFLIGHT_RANGE_END: u64 = 1_048_703;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const QJS_EXEC_TIMEOUT: Duration = Duration::from_millis(3_500);
+const MAX_QJS_CACHE_ENTRIES: usize = 512;
 const MAX_SESSION_VIDEOS: usize = 64;
 const FRESH_GLOBAL_POT_MAX_AGE_SECS: u64 = 5 * 60;
 const POT_TOKEN_SIGNAL_PREFIX: &str = "pot://token/";
@@ -45,6 +56,115 @@ const POT_TOKEN_SIGNAL_PREFIX: &str = "pot://token/";
 pub const INNERTUBE_EXTRACTOR_NAME: &str = "youtube-innertube";
 /// Extractor tag for live signed+PO-token GVS streams captured directly from Chromium playback.
 pub const LIVE_WEBVIEW_EXTRACTOR_NAME: &str = "youtube-webview-live";
+
+// ============================================================================
+// Native Runtime Directory Registration & QuickJS Discovery
+// ============================================================================
+
+fn registered_tools_dir() -> &'static RwLock<Option<PathBuf>> {
+    static DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+    DIR.get_or_init(|| RwLock::new(None))
+}
+
+/// Registers the Android app's native library directory (holding `libqjs.so`) without
+/// requiring any JNI signature changes.
+pub fn register_tools_dir(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    *registered_tools_dir().write() = Some(dir.to_path_buf());
+}
+
+fn find_qjs_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in ["libqjs.so", "qjs"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Discovers the bundled QuickJS executable (`libqjs.so`) from the registered native library
+/// directory, `/proc/self/maps` (sibling of `liboneforall_rust.so`), or `current_exe()`.
+fn discover_qjs_binary() -> Option<PathBuf> {
+    if let Some(ref dir) = *registered_tools_dir().read() {
+        if let Some(found) = find_qjs_in_dir(dir) {
+            return Some(found);
+        }
+    }
+
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            if !line.contains("liboneforall_rust.so") {
+                continue;
+            }
+            if let Some(idx) = line.find('/') {
+                let so_path = line[idx..].trim();
+                let clean = so_path
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(so_path);
+                if let Some(parent) = Path::new(clean).parent() {
+                    if let Some(found) = find_qjs_in_dir(parent) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = find_qjs_in_dir(parent) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+/// Discovers a writable cache directory for YouTube's active player JS (`24h` disk cache)
+/// and short-lived QuickJS solver scripts without changing JNI signatures.
+fn discover_player_js_cache_dir() -> PathBuf {
+    if let Ok(bytes) = std::fs::read("/proc/self/cmdline") {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        if let Ok(raw_pkg) = std::str::from_utf8(&bytes[..end]) {
+            let pkg = raw_pkg.trim();
+            let valid_pkg = !pkg.is_empty()
+                && pkg.len() <= 128
+                && pkg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_');
+            if valid_pkg {
+                for base in ["/data/user/0", "/data/data"] {
+                    let candidate = Path::new(base)
+                        .join(pkg)
+                        .join("cache")
+                        .join("yt_player_js");
+                    if std::fs::create_dir_all(&candidate).is_ok() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    let fallback = std::env::temp_dir().join("oneforall_yt_player_js");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// RAII cleanup guard that deletes a temporary QuickJS script file on drop (even on timeout/abort).
+struct TempScriptGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 // ============================================================================
 // WebView YouTube Session Token & Live Verified GVS Stream Store
@@ -104,6 +224,40 @@ fn visitor_data_cache() -> &'static RwLock<Option<(String, u64)>> {
     CACHE.get_or_init(|| RwLock::new(None))
 }
 
+#[derive(Debug, Clone)]
+struct CachedPlayerJs {
+    hash: String,
+    sts: Option<u32>,
+    js_source: String,
+    fetched_at_epoch: u64,
+}
+
+fn player_js_cache() -> &'static RwLock<Option<CachedPlayerJs>> {
+    static CACHE: OnceLock<RwLock<Option<CachedPlayerJs>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn player_js_fetch_lock() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+#[derive(Default)]
+struct QjsSolvedCache {
+    sigs: HashMap<(String, String), String>,
+    ns: HashMap<(String, String), String>,
+}
+
+fn qjs_solved_cache() -> &'static RwLock<QjsSolvedCache> {
+    static CACHE: OnceLock<RwLock<QjsSolvedCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(QjsSolvedCache::default()))
+}
+
+fn next_script_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 #[inline]
 fn has_fresh_po_token_locked(store: &SessionTokenStore, clean_vid: &str, now: u64) -> bool {
     if is_valid_youtube_id(clean_vid) {
@@ -140,7 +294,6 @@ pub async fn wait_for_pot_or_session(video_id: &str, max_wait: Duration) -> bool
     loop {
         let notified = session_token_notify().notified();
         tokio::pin!(notified);
-        // Enable waiter registration BEFORE checking the store so no notify_waiters() is missed.
         notified.as_mut().enable();
         {
             let now = now_epoch_secs();
@@ -185,7 +338,6 @@ fn extract_pot_token_signal(raw_input: &str) -> Option<String> {
     if token_part.is_empty() {
         return None;
     }
-    // Decode any `%XX` percent-escapes safely without external crates or panics.
     let bytes = token_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -293,6 +445,54 @@ fn append_pot_param_if_missing(clean_url: &str, po_token: Option<&str>) -> Strin
     format!("{clean_url}{sep}pot={}", percent_encode_query_value(pot))
 }
 
+fn extract_query_param(url: &str, target: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case(target) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn replace_or_append_query_param(url: &str, key: &str, value: &str) -> String {
+    let encoded_key = percent_encode_query_value(key);
+    let encoded_val = percent_encode_query_value(value);
+    let Some((base, rest)) = url.split_once('?') else {
+        return format!("{url}?{encoded_key}={encoded_val}");
+    };
+    let (query, frag) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(16);
+    let mut replaced = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let pair_key = pair.split('=').next().unwrap_or("");
+        if pair_key.eq_ignore_ascii_case(key) || pair_key.eq_ignore_ascii_case(&encoded_key) {
+            if !replaced {
+                parts.push(format!("{encoded_key}={encoded_val}"));
+                replaced = true;
+            }
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+    if !replaced {
+        parts.push(format!("{encoded_key}={encoded_val}"));
+    }
+    match frag {
+        Some(f) => format!("{base}?{}#{f}", parts.join("&")),
+        None => format!("{base}?{}", parts.join("&")),
+    }
+}
+
 /// Updates per-`video_id` and global latest WebView YouTube session tokens.
 /// Empty arguments preserve previously captured non-empty values.
 pub fn update_youtube_session(
@@ -354,17 +554,8 @@ pub fn update_youtube_session(
     );
 }
 
-/// Captures EITHER:
-/// 1. A direct `pot://token/<raw_po_token>` synthetic signal delivered immediately from
-///    `POST /youtubei/v1/player` (`serviceIntegrityDimensions.poToken`) without changing JNI signatures;
-/// 2. A live `googlevideo.com/videoplayback` URL directly from Chromium playback:
-///    - Strips ephemeral playback params (`range`, `rn`, `rbuf`, `ump`, `srfvp`, `alr`, `cpn`)
-///    - Extracts `itag`, `pot`, `clen`, `mime`, and `expire`
-///    - Immediately updates `SessionTokenStore` with any non-empty `pot`
-///    - Stores the clean verified GVS stream in the per-`(video_id, itag)` Live Verified Stream Cache
-///
-/// Always wakes any awaiting `wait_for_pot_or_session(...)` tasks whenever a `poToken` is captured
-/// or a live GVS stream is cached.
+/// Captures EITHER a synthetic `pot://token/<raw_po_token>` signal OR a live verified
+/// `googlevideo.com/videoplayback` URL directly from Chromium playback.
 pub fn ingest_live_youtube_stream(
     video_id: &str,
     stream_url: &str,
@@ -376,7 +567,6 @@ pub fn ingest_live_youtube_stream(
         return LiveStreamIngestOutcome::default();
     }
 
-    // Fast path: direct synthetic `pot://token/<raw_po_token>` delivery
     if let Some(raw_pot) = extract_pot_token_signal(raw_url) {
         let now = now_epoch_secs();
         let pot_len = raw_pot.len();
@@ -460,7 +650,6 @@ pub fn ingest_live_youtube_stream(
         }
     }
 
-    // Ignore empty-itag, empty-pot SABR/UMP multiplexed endpoints without caching or log spam.
     if itag.is_none() && pot.is_none() {
         return LiveStreamIngestOutcome::default();
     }
@@ -594,9 +783,6 @@ pub fn record_webview_playback_url(video_id: &str, itag: u32, url: &str, user_ag
 }
 
 /// Looks up a fresh verified live WebView GVS stream by `(video_id, itag)`.
-/// For audio tracks (`is_audio == true`), falls back to any fresh captured live audio stream
-/// for the same `video_id`. For video tracks, requires an exact `itag` match so requested
-/// resolution is never downgraded silently.
 pub fn lookup_live_youtube_stream(
     video_id: &str,
     itag: Option<u32>,
@@ -764,7 +950,7 @@ impl fmt::Display for InnerTubeError {
                 }
             }
             InnerTubeError::NoDirectFormats { client } => {
-                write!(f, "InnerTube ({client}) returned no direct unciphered formats")
+                write!(f, "InnerTube ({client}) returned no direct/solved formats")
             }
             InnerTubeError::PreflightRejected { client, status } => {
                 write!(
@@ -806,7 +992,66 @@ struct InnerTubeClientProfile {
     append_pot_to_url: bool,
     send_cookies: bool,
     send_pot: bool,
+    send_sts: bool,
+    embed_third_party: bool,
 }
+
+/// Proven direct-URL Oculus Quest 3 profile (1.60.19 / Android 12L / SDK 32 — avoids 1.71.26 cipher regression).
+const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "ANDROID_VR",
+    client_name_id: "28",
+    client_version: "1.60.19",
+    android_sdk_version: Some(32),
+    device_make: "Oculus",
+    device_model: "Quest 3",
+    os_name: "Android",
+    os_version: "12L",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    strategy_id: -13,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+    send_sts: false,
+    embed_third_party: false,
+};
+
+/// TV client: highest 4K/1080p compatibility without `poToken` (pairs with cached `sts` + batched `libqjs.so`).
+const TVHTML5_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "TVHTML5",
+    client_name_id: "7",
+    client_version: "7.20260301.10.00",
+    android_sdk_version: None,
+    device_make: "",
+    device_model: "",
+    os_name: "",
+    os_version: "",
+    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+    strategy_id: -15,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+    send_sts: true,
+    embed_third_party: false,
+};
+
+/// Embedded TV peer for music/age-checked videos where primary TVHTML5 returns ciphered or gated streams.
+const TVHTML5_SIMPLY_EMBEDDED_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+    client_name_id: "85",
+    client_version: "2.0",
+    android_sdk_version: None,
+    device_make: "",
+    device_model: "",
+    os_name: "",
+    os_version: "",
+    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+    strategy_id: -16,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+    send_sts: true,
+    embed_third_party: true,
+};
 
 const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "MWEB",
@@ -822,38 +1067,8 @@ const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     append_pot_to_url: true,
     send_cookies: true,
     send_pot: true,
-};
-
-const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "ANDROID_VR",
-    client_name_id: "28",
-    client_version: "1.71.26",
-    android_sdk_version: Some(34),
-    device_make: "Oculus",
-    device_model: "Quest 3",
-    os_name: "Android",
-    os_version: "14",
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 14; eureka-user Build/UP1A.231005.007) gzip",
-    strategy_id: -13,
-    append_pot_to_url: false,
-    send_cookies: false,
-    send_pot: false,
-};
-
-const WEB_EMBEDDED_PLAYER_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "WEB_EMBEDDED_PLAYER",
-    client_name_id: "56",
-    client_version: "1.20260301.01.00",
-    android_sdk_version: None,
-    device_make: "",
-    device_model: "",
-    os_name: "Windows",
-    os_version: "10.0",
-    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-    strategy_id: -14,
-    append_pot_to_url: false,
-    send_cookies: false,
-    send_pot: false,
+    send_sts: true,
+    embed_third_party: false,
 };
 
 const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
@@ -870,24 +1085,590 @@ const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     append_pot_to_url: true,
     send_cookies: true,
     send_pot: true,
+    send_sts: false,
+    embed_third_party: false,
 };
 
-/// Client profiles raced concurrently when a fresh WebView `poToken` is present:
-/// `MWEB` (with `poToken` + cookies + `&pot=`), `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`.
-const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 4] = [
+/// Client profiles raced concurrently when a fresh WebView `poToken` is present.
+const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 5] = [
     &MWEB_PROFILE,
     &ANDROID_VR_PROFILE,
-    &WEB_EMBEDDED_PLAYER_PROFILE,
+    &TVHTML5_PROFILE,
+    &TVHTML5_SIMPLY_EMBEDDED_PROFILE,
     &IOS_PROFILE,
 ];
 
-/// Client profiles raced concurrently when `poToken` is absent:
-/// `ANDROID_VR` (Oculus Quest 3, no cookies/no pot), `WEB_EMBEDDED_PLAYER` (no cookies/no pot), `IOS`.
-const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
+/// Client profiles raced concurrently when `poToken` is absent.
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 4] = [
     &ANDROID_VR_PROFILE,
-    &WEB_EMBEDDED_PLAYER_PROFILE,
+    &TVHTML5_PROFILE,
+    &TVHTML5_SIMPLY_EMBEDDED_PROFILE,
     &IOS_PROFILE,
 ];
+
+// ============================================================================
+// YouTube Player JS Cache (`24h` TTL) & Batched `libqjs.so` Solver
+// ============================================================================
+
+fn re_player_hash_iframe() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"player\\/([0-9a-fA-F]{6,16})\\/|/s/player/([0-9a-fA-F]{6,16})/"#).ok())
+        .as_ref()
+}
+
+fn re_sts() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:"sts"|signatureTimestamp)\s*[:=]\s*(\d{5,6})"#).ok())
+        .as_ref()
+}
+
+fn re_sig_func_name() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\b[a-zA-Z0-9$]+\s*&&\s*[a-zA-Z0-9$]+\.set\(\s*[a-zA-Z0-9$]+\s*,\s*(?:encodeURIComponent\s*\(\s*)?([a-zA-Z0-9$]+)\("#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn re_sig_inline_def() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"([a-zA-Z0-9$]+)=function\(a\)\{a=a\.split\(""\);([a-zA-Z0-9$]+)\."#).ok()
+    })
+    .as_ref()
+}
+
+fn re_n_func_ref() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\.get\("n"\)\)\s*&&\s*\([a-zA-Z0-9$]+=([a-zA-Z0-9$]+)(?:\[(\d+)\])?\("#).ok()
+    })
+    .as_ref()
+}
+
+fn re_helper_ref() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"([a-zA-Z0-9$]+)\.[a-zA-Z0-9$]+\(a,"#).ok())
+        .as_ref()
+}
+
+fn extract_sts_from_js(js: &str) -> Option<u32> {
+    let re = re_sts()?;
+    re.captures(js)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
+fn get_cached_player_js_mem() -> Option<CachedPlayerJs> {
+    let now = now_epoch_secs();
+    let guard = player_js_cache().read();
+    let entry = guard.as_ref()?;
+    if now.saturating_sub(entry.fetched_at_epoch) < PLAYER_JS_CACHE_TTL_SECS {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+fn get_cached_sts_fast() -> Option<u32> {
+    if let Some(mem) = get_cached_player_js_mem() {
+        return mem.sts;
+    }
+    let meta_path = discover_player_js_cache_dir().join("latest.meta");
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let mut lines = raw.lines();
+    let _hash = lines.next()?.trim();
+    let sts_str = lines.next()?.trim();
+    let fetched_epoch = lines.next()?.trim().parse::<u64>().ok()?;
+    if now_epoch_secs().saturating_sub(fetched_epoch) >= PLAYER_JS_CACHE_TTL_SECS {
+        return None;
+    }
+    sts_str.parse::<u32>().ok().filter(|&s| s > 0)
+}
+
+fn load_player_js_from_disk() -> Option<CachedPlayerJs> {
+    let dir = discover_player_js_cache_dir();
+    let meta_raw = std::fs::read_to_string(dir.join("latest.meta")).ok()?;
+    let mut lines = meta_raw.lines();
+    let hash = lines.next()?.trim().to_string();
+    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return None;
+    }
+    let sts = lines.next().and_then(|s| s.trim().parse::<u32>().ok()).filter(|&s| s > 0);
+    let fetched_at_epoch = lines.next()?.trim().parse::<u64>().ok()?;
+    if now_epoch_secs().saturating_sub(fetched_at_epoch) >= PLAYER_JS_CACHE_TTL_SECS {
+        return None;
+    }
+    let js_path = dir.join(format!("{hash}.js"));
+    let js_source = std::fs::read_to_string(js_path).ok()?;
+    if js_source.len() < 10_000 || js_source.len() > PLAYER_JS_MAX_BYTES {
+        return None;
+    }
+    Some(CachedPlayerJs {
+        hash,
+        sts: sts.or_else(|| extract_sts_from_js(&js_source)),
+        js_source,
+        fetched_at_epoch,
+    })
+}
+
+fn save_player_js_to_disk(entry: &CachedPlayerJs) {
+    let dir = discover_player_js_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let js_tmp = dir.join(format!("{}.js.tmp", entry.hash));
+    let js_final = dir.join(format!("{}.js", entry.hash));
+    if std::fs::write(&js_tmp, entry.js_source.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&js_tmp, &js_final);
+    }
+    let meta_content = format!(
+        "{}\n{}\n{}\n",
+        entry.hash,
+        entry.sts.unwrap_or(0),
+        entry.fetched_at_epoch
+    );
+    let meta_tmp = dir.join("latest.meta.tmp");
+    if std::fs::write(&meta_tmp, meta_content.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&meta_tmp, dir.join("latest.meta"));
+    }
+}
+
+async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
+    let re = re_player_hash_iframe()?;
+    if let Ok(resp) = client
+        .get(YOUTUBE_IFRAME_API_URL)
+        .timeout(PLAYER_JS_FETCH_TIMEOUT)
+        .header(USER_AGENT, TVHTML5_PROFILE.user_agent)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Some(caps) = re.captures(&text) {
+                    if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                        return Some(m.as_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if is_valid_youtube_id(video_id) {
+        let watch_url = format!(
+            "https://www.youtube.com/watch?v={video_id}&bpctr=9999999999&has_verified=1"
+        );
+        if let Ok(resp) = client
+            .get(&watch_url)
+            .timeout(PLAYER_JS_FETCH_TIMEOUT)
+            .header(USER_AGENT, MWEB_PROFILE.user_agent)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if let Some(caps) = re.captures(&text) {
+                        if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                            return Some(m.as_str().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Ensures YouTube's active `base.js` and `signatureTimestamp` (`sts`) are cached (RAM -> disk -> network).
+async fn ensure_player_js(client: &Client, video_id: &str) -> Option<CachedPlayerJs> {
+    if let Some(mem) = get_cached_player_js_mem() {
+        return Some(mem);
+    }
+    let _guard = player_js_fetch_lock().lock().await;
+    if let Some(mem) = get_cached_player_js_mem() {
+        return Some(mem);
+    }
+    if let Some(disk) = load_player_js_from_disk() {
+        *player_js_cache().write() = Some(disk.clone());
+        return Some(disk);
+    }
+
+    let started = Instant::now();
+    let hash = fetch_player_hash(client, video_id).await?;
+    let player_urls = [
+        format!("https://www.youtube.com/s/player/{hash}/player_ias.vflset/en_US/base.js"),
+        format!("https://www.youtube.com/s/player/{hash}/tv-player-ias.vflset/tv-player-ias.js"),
+    ];
+
+    for url in &player_urls {
+        let Ok(resp) = client
+            .get(url)
+            .timeout(PLAYER_JS_FETCH_TIMEOUT)
+            .header(USER_AGENT, TVHTML5_PROFILE.user_agent)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.len() < 10_000 || bytes.len() > PLAYER_JS_MAX_BYTES {
+            continue;
+        }
+        let Ok(js_source) = String::from_utf8(bytes.to_vec()) else {
+            continue;
+        };
+        let sts = extract_sts_from_js(&js_source);
+        let entry = CachedPlayerJs {
+            hash: hash.clone(),
+            sts,
+            js_source,
+            fetched_at_epoch: now_epoch_secs(),
+        };
+        save_player_js_to_disk(&entry);
+        *player_js_cache().write() = Some(entry.clone());
+        info!(
+            "Cached YouTube player JS (hash={}, sts={:?}, bytes={}) in {}ms",
+            entry.hash,
+            entry.sts,
+            entry.js_source.len(),
+            started.elapsed().as_millis()
+        );
+        return Some(entry);
+    }
+
+    None
+}
+
+/// Scans forward from an opening `{` or `[` to its matching closing delimiter while skipping
+/// string literals, escape sequences, and single/multi-line comments safely.
+fn find_matching_delimiter(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if open_idx >= bytes.len() || bytes[open_idx] != open_ch {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut i = open_idx;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single || in_double || in_backtick {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if (in_single && b == b'\'')
+                || (in_double && b == b'"')
+                || (in_backtick && b == b'`')
+            {
+                in_single = false;
+                in_double = false;
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'`' {
+            in_backtick = true;
+        } else if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_js_function_by_name(js: &str, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let patterns = [
+        format!("{name}=function("),
+        format!("var {name}=function("),
+        format!("function {name}("),
+    ];
+    for pat in &patterns {
+        let mut search_from = 0;
+        while let Some(rel) = js[search_from..].find(pat.as_str()) {
+            let start = search_from + rel;
+            let body_search = start + pat.len();
+            let Some(rel_brace) = js[body_search..].find('{') else {
+                break;
+            };
+            let brace_idx = body_search + rel_brace;
+            if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
+                if end_brace > brace_idx && end_brace - start <= 180_000 {
+                    let snippet = &js[start..=end_brace];
+                    return Some(if snippet.starts_with("function ") {
+                        snippet.to_string()
+                    } else if snippet.starts_with("var ") {
+                        format!("{snippet};")
+                    } else {
+                        format!("var {snippet};")
+                    });
+                }
+            }
+            search_from = body_search;
+        }
+    }
+    None
+}
+
+fn extract_js_object_by_name(js: &str, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let pat = format!("var {name}={{");
+    if let Some(start) = js.find(&pat) {
+        let brace_idx = start + pat.len() - 1;
+        if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
+            if end_brace - start <= 32_768 {
+                return Some(format!("{};", &js[start..=end_brace]));
+            }
+        }
+    }
+    None
+}
+
+fn extract_sig_solver_js(js: &str) -> Option<String> {
+    let mut func_name = re_sig_func_name()
+        .and_then(|re| re.captures(js))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+
+    let mut helper_name: Option<String> = None;
+    if func_name.is_none() {
+        if let Some(caps) = re_sig_inline_def().and_then(|re| re.captures(js)) {
+            func_name = caps.get(1).map(|m| m.as_str().to_string());
+            helper_name = caps.get(2).map(|m| m.as_str().to_string());
+        }
+    }
+
+    let fn_name = func_name?;
+    let fn_def = extract_js_function_by_name(js, &fn_name)?;
+    if !fn_def.contains("split(\"\")") || !fn_def.contains("join(\"\")") {
+        return None;
+    }
+    let helper = helper_name.or_else(|| {
+        re_helper_ref()
+            .and_then(|re| re.captures(&fn_def))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+    })?;
+    let helper_def = extract_js_object_by_name(js, &helper)?;
+    Some(format!("{helper_def}\n{fn_def}\nvar __ofa_sig = {fn_name};\n"))
+}
+
+fn extract_n_solver_js(js: &str) -> Option<String> {
+    let caps = re_n_func_ref().and_then(|re| re.captures(js))?;
+    let arr_or_fn = caps.get(1)?.as_str();
+    let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
+
+    let real_fn_name = if let Some(idx) = idx_opt {
+        let pat = format!("var {arr_or_fn}=[");
+        let start = js.find(&pat)?;
+        let bracket = start + pat.len() - 1;
+        let end_bracket = find_matching_delimiter(js, bracket, b'[', b']')?;
+        let inner = &js[bracket + 1..end_bracket];
+        inner
+            .split(',')
+            .nth(idx)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string()
+    } else {
+        arr_or_fn.to_string()
+    };
+
+    let fn_def = extract_js_function_by_name(js, &real_fn_name)?;
+    Some(format!("{fn_def}\nvar __ofa_n = {real_fn_name};\n"))
+}
+
+/// Runs ONE single batched QuickJS (`libqjs.so`) invocation to decrypt all uncached `signatureCipher`
+/// values and transform all uncached `n=` challenge values for a video in ~80–250ms.
+async fn solve_ciphers_with_qjs_batched(
+    player_js: &CachedPlayerJs,
+    sig_inputs: &[String],
+    n_inputs: &[String],
+) -> Option<(HashMap<String, String>, HashMap<String, String>)> {
+    if sig_inputs.is_empty() && n_inputs.is_empty() {
+        return Some((HashMap::new(), HashMap::new()));
+    }
+    let qjs_path = discover_qjs_binary()?;
+
+    let mut script_parts: Vec<String> = Vec::with_capacity(4);
+    script_parts.push("\"use strict\";".to_string());
+
+    if !sig_inputs.is_empty() {
+        if let Some(sig_js) = extract_sig_solver_js(&player_js.js_source) {
+            script_parts.push(sig_js);
+        }
+    }
+    if !n_inputs.is_empty() {
+        if let Some(n_js) = extract_n_solver_js(&player_js.js_source) {
+            script_parts.push(n_js);
+        }
+    }
+    if script_parts.len() == 1 {
+        return None;
+    }
+
+    let sig_json = serde_json::to_string(sig_inputs).ok()?;
+    let n_json = serde_json::to_string(n_inputs).ok()?;
+    script_parts.push(format!(
+        "(function(){{\
+var si={sig_json};\
+var ni={n_json};\
+var s={{}};\
+var n={{}};\
+if(typeof __ofa_sig==='function'){{for(var i=0;i<si.length;i++){{try{{s[si[i]]=String(__ofa_sig(si[i]));}}catch(e){{}}}}}}\
+if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{n[ni[j]]=String(__ofa_n(ni[j]));}}catch(e){{}}}}}}\
+var out=JSON.stringify({{sigs:s,ns:n}});\
+if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&std.out){{std.out.puts(out+'\\n');}}\
+}})();"
+    ));
+
+    let full_script = script_parts.join("\n");
+    let cache_dir = discover_player_js_cache_dir();
+    let script_path = cache_dir.join(format!(
+        "solve_{}_{}.js",
+        std::process::id(),
+        next_script_seq()
+    ));
+    if std::fs::write(&script_path, full_script.as_bytes()).is_err() {
+        return None;
+    }
+    let _tmp_guard = TempScriptGuard {
+        path: script_path.clone(),
+    };
+
+    let started = Instant::now();
+    let output_res = tokio::time::timeout(
+        QJS_EXEC_TIMEOUT,
+        Command::new(&qjs_path)
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let output = match output_res {
+        Ok(Ok(o)) if o.status.success() => o,
+        Ok(Ok(o)) => {
+            warn!(
+                "libqjs.so exited status={:?} in {}ms: {}",
+                o.status.code(),
+                started.elapsed().as_millis(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            return None;
+        }
+        Ok(Err(err)) => {
+            warn!("Failed spawning libqjs.so at {:?}: {}", qjs_path, err);
+            return None;
+        }
+        Err(_) => {
+            warn!(
+                "libqjs.so cipher batch timed out after {}ms",
+                QJS_EXEC_TIMEOUT.as_millis()
+            );
+            return None;
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))?;
+    let parsed: Value = serde_json::from_str(json_line).ok()?;
+
+    let mut sigs_out = HashMap::new();
+    if let Some(obj) = parsed.get("sigs").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                sigs_out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    let mut ns_out = HashMap::new();
+    if let Some(obj) = parsed.get("ns").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                ns_out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    info!(
+        "libqjs.so solved batch (sigs={}/{}, ns={}/{}) in {}ms (player={})",
+        sigs_out.len(),
+        sig_inputs.len(),
+        ns_out.len(),
+        n_inputs.len(),
+        started.elapsed().as_millis(),
+        player_js.hash
+    );
+
+    Some((sigs_out, ns_out))
+}
+
+// ============================================================================
+// InnerTube Request / Response Helpers
+// ============================================================================
 
 /// Extracts the `expire=<unix_epoch_secs>` query parameter from a `googlevideo.com` URL.
 pub fn extract_url_expire_epoch(url: &str) -> Option<u64> {
@@ -905,9 +1686,10 @@ pub fn extract_url_expire_epoch(url: &str) -> Option<u64> {
 }
 
 /// Computes a safe cache expiration epoch from the earliest stream `expire=` parameter
-/// minus a 120-second safety margin, defaulting to 20 minutes from now when absent.
+/// minus a 120-second safety margin, defaulting to 30 minutes from now when absent.
 fn compute_cache_expiry_epoch(raw_formats: &[RawYtDlpFormat]) -> u64 {
     let now = now_epoch_secs();
+    let max_ttl_cap = now.saturating_add(INNERTUBE_DEFAULT_TTL_SECS);
     let min_expire = raw_formats
         .iter()
         .filter_map(|f| extract_url_expire_epoch(&f.url))
@@ -915,9 +1697,10 @@ fn compute_cache_expiry_epoch(raw_formats: &[RawYtDlpFormat]) -> u64 {
     match min_expire {
         Some(exp) if exp > now.saturating_add(INNERTUBE_EXPIRE_SAFETY_MARGIN_SECS) => {
             exp.saturating_sub(INNERTUBE_EXPIRE_SAFETY_MARGIN_SECS)
+                .min(max_ttl_cap)
         }
         Some(exp) if exp > now => now.saturating_add(30).min(exp),
-        _ => now.saturating_add(INNERTUBE_DEFAULT_TTL_SECS),
+        _ => max_ttl_cap,
     }
 }
 
@@ -925,16 +1708,21 @@ fn build_request_body(
     video_id: &str,
     profile: &InnerTubeClientProfile,
     session: &YoutubeSessionTokens,
+    sts: Option<u32>,
 ) -> Value {
     let mut client_obj = json!({
         "clientName": profile.client_name,
         "clientVersion": profile.client_version,
-        "osName": profile.os_name,
-        "osVersion": profile.os_version,
         "hl": "en",
         "gl": "US"
     });
     if let Some(map) = client_obj.as_object_mut() {
+        if !profile.os_name.is_empty() {
+            map.insert("osName".to_string(), json!(profile.os_name));
+        }
+        if !profile.os_version.is_empty() {
+            map.insert("osVersion".to_string(), json!(profile.os_version));
+        }
         if !profile.device_make.is_empty() {
             map.insert("deviceMake".to_string(), json!(profile.device_make));
         }
@@ -952,7 +1740,7 @@ fn build_request_body(
     let mut context_obj = json!({
         "client": client_obj
     });
-    if profile.client_name == "WEB_EMBEDDED_PLAYER" {
+    if profile.embed_third_party {
         if let Some(ctx_map) = context_obj.as_object_mut() {
             ctx_map.insert(
                 "thirdParty".to_string(),
@@ -967,6 +1755,19 @@ fn build_request_body(
         "racyCheckOk": true,
         "context": context_obj
     });
+    if profile.send_sts {
+        if let (Some(sts_val), Some(root_map)) = (sts, body.as_object_mut()) {
+            root_map.insert(
+                "playbackContext".to_string(),
+                json!({
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS",
+                        "signatureTimestamp": sts_val
+                    }
+                }),
+            );
+        }
+    }
     if profile.send_pot {
         if let (Some(ref pot), Some(root_map)) = (session.po_token.as_ref(), body.as_object_mut()) {
             root_map.insert(
@@ -980,7 +1781,6 @@ fn build_request_body(
 
 /// Ensures `session.visitor_data` is populated using either the 30-minute in-memory cache
 /// or a single lightweight POST to `/youtubei/v1/visitor_id?prettyPrint=false`.
-/// Never fails hard: if the endpoint times out or rejects, callers proceed without it.
 async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens) {
     let has_session_vd = session
         .visitor_data
@@ -1011,7 +1811,7 @@ async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens
                 "deviceModel": ANDROID_VR_PROFILE.device_model,
                 "osName": ANDROID_VR_PROFILE.os_name,
                 "osVersion": ANDROID_VR_PROFILE.os_version,
-                "androidSdkVersion": ANDROID_VR_PROFILE.android_sdk_version.unwrap_or(34),
+                "androidSdkVersion": ANDROID_VR_PROFILE.android_sdk_version.unwrap_or(32),
                 "hl": "en",
                 "gl": "US"
             }
@@ -1101,7 +1901,6 @@ fn build_preflight_url(clean_url: &str, start: u64, end: u64) -> String {
 /// Mandatory 1 MiB PO-token 403 preflight gate:
 /// Fires ONE lightweight 128-byte GET past YouTube's 1 MiB wall (`1048576-1048703&rn=3`)
 /// using the exact matching client `User-Agent` (and `Cookie` if captured).
-/// Returns `Ok(())` on HTTP `200`/`206`, or `Err(InnerTubeError::PreflightRejected)` otherwise.
 async fn verify_1mib_preflight(
     client: &Client,
     profile: &InnerTubeClientProfile,
@@ -1214,13 +2013,52 @@ async fn verify_1mib_preflight(
     }
 }
 
-fn parse_innertube_player_response(
+struct PendingFormatCandidate {
+    raw_url: String,
+    cipher_sig: Option<String>,
+    sig_param: String,
+    n_param: Option<String>,
+    is_progressive_bucket: bool,
+    format: RawYtDlpFormat,
+}
+
+fn parse_signature_cipher(cipher_str: &str) -> Option<(String, String, String)> {
+    let mut url_val: Option<String> = None;
+    let mut sig_val: Option<String> = None;
+    let mut sp_val: String = "signature".to_string();
+    for (k, v) in url::form_urlencoded::parse(cipher_str.as_bytes()) {
+        match k.as_ref() {
+            "url" => {
+                let t = v.trim();
+                if !t.is_empty() {
+                    url_val = Some(t.to_string());
+                }
+            }
+            "s" => {
+                let t = v.trim();
+                if !t.is_empty() {
+                    sig_val = Some(t.to_string());
+                }
+            }
+            "sp" => {
+                let t = v.trim();
+                if !t.is_empty() {
+                    sp_val = t.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((url_val?, sig_val?, sp_val))
+}
+
+fn parse_innertube_candidates(
     video_id: &str,
     canonical_webpage: &str,
     profile: &InnerTubeClientProfile,
     session: &YoutubeSessionTokens,
     root: &Value,
-) -> Result<(Vec<RawYtDlpFormat>, ParsedYouTubeMeta, usize, u64), InnerTubeError> {
+) -> Result<(Vec<PendingFormatCandidate>, ParsedYouTubeMeta), InnerTubeError> {
     let playability = root.get("playabilityStatus");
     let playability_status = playability
         .and_then(|p| p.get("status"))
@@ -1288,11 +2126,10 @@ fn parse_innertube_player_response(
         .max(0.0);
     let duration_secs = duration_f64.round() as u64;
 
-    let mut raw_formats: Vec<RawYtDlpFormat> =
+    let mut candidates: Vec<PendingFormatCandidate> =
         Vec::with_capacity(adaptive_arr.len() + progressive_arr.len());
-    let mut adaptive_direct_count: usize = 0;
 
-    let mut push_direct_entry = |entry: &Value, is_progressive_bucket: bool| {
+    let mut push_entry = |entry: &Value, is_progressive_bucket: bool| {
         let Some(itag_u64) = entry.get("itag").and_then(|v| v.as_u64()) else {
             return;
         };
@@ -1304,26 +2141,35 @@ fn parse_innertube_player_response(
         {
             return;
         }
-        // Strictly reject ciphered / signatureCipher entries — pure-Rust InnerTube accepts ONLY direct URLs.
-        let has_cipher = entry
-            .get("signatureCipher")
-            .or_else(|| entry.get("cipher"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_cipher {
-            return;
-        }
-        let Some(raw_url) = entry
+
+        let (raw_url, cipher_sig, sig_param) = if let Some(direct) = entry
             .get("url")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| {
-                (s.starts_with("https://") || s.starts_with("http://"))
-                    && !is_sabr_or_youtube_hls_url(s, DownloadProtocol::YouTube)
-            })
-        else {
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        {
+            (direct.to_string(), None, "signature".to_string())
+        } else if let Some(cipher_str) = entry
+            .get("signatureCipher")
+            .or_else(|| entry.get("cipher"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some((u, s, sp)) = parse_signature_cipher(cipher_str) else {
+                return;
+            };
+            if !u.starts_with("https://") && !u.starts_with("http://") {
+                return;
+            }
+            (u, Some(s), sp)
+        } else {
             return;
         };
+
+        if is_sabr_or_youtube_hls_url(&raw_url, DownloadProtocol::YouTube) {
+            return;
+        }
 
         let mime_raw = entry
             .get("mimeType")
@@ -1419,15 +2265,6 @@ fn parse_innertube_player_response(
                 }
             });
 
-        // Strip ephemeral playback params so segment_engine controls `&range=&rn=&rbuf=0`,
-        // append `&pot=<encoded>` when missing on PO-token-aware clients, and preserve the
-        // exact matching client `User-Agent` (plus `Cookie` if captured).
-        let stripped = strip_gvs_transient_params(raw_url);
-        let clean_url = if profile.append_pot_to_url {
-            append_pot_param_if_missing(&stripped, session.po_token.as_deref())
-        } else {
-            stripped
-        };
         let mut headers = HashMap::with_capacity(4);
         headers.insert("User-Agent".to_string(), profile.user_agent.to_string());
         headers.insert("Accept".to_string(), "*/*".to_string());
@@ -1438,47 +2275,49 @@ fn parse_innertube_player_response(
             }
         }
 
-        if !is_progressive_bucket {
-            adaptive_direct_count += 1;
-        }
-
-        raw_formats.push(RawYtDlpFormat {
-            format_id: itag_u32.to_string(),
-            itag: Some(itag_u32),
-            url: clean_url,
-            ext,
-            vcodec,
-            acodec,
-            width,
-            height: tier_height,
-            fps,
-            tbr_kbps: kbps,
-            abr_kbps: if has_audio && !has_video { kbps } else { 0.0 },
-            total_bytes,
-            protocol: "https".to_string(),
-            is_hls: false,
-            has_video,
-            has_audio,
-            needs_ytdlp_url_resolve: false,
-            http_headers: headers,
+        let n_param = extract_query_param(&raw_url, "n");
+        candidates.push(PendingFormatCandidate {
+            raw_url: raw_url.clone(),
+            cipher_sig,
+            sig_param,
+            n_param,
+            is_progressive_bucket,
+            format: RawYtDlpFormat {
+                format_id: itag_u32.to_string(),
+                itag: Some(itag_u32),
+                url: raw_url,
+                ext,
+                vcodec,
+                acodec,
+                width,
+                height: tier_height,
+                fps,
+                tbr_kbps: kbps,
+                abr_kbps: if has_audio && !has_video { kbps } else { 0.0 },
+                total_bytes,
+                protocol: "https".to_string(),
+                is_hls: false,
+                has_video,
+                has_audio,
+                needs_ytdlp_url_resolve: false,
+                http_headers: headers,
+            },
         });
     };
 
     for entry in adaptive_arr {
-        push_direct_entry(entry, false);
+        push_entry(entry, false);
     }
     for entry in progressive_arr {
-        push_direct_entry(entry, true);
+        push_entry(entry, true);
     }
 
-    if raw_formats.is_empty() || adaptive_direct_count == 0 {
+    if candidates.is_empty() {
         return Err(InnerTubeError::NoDirectFormats {
             client: profile.client_name,
         });
     }
 
-    let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
-    let direct_count = raw_formats.len();
     let meta = ParsedYouTubeMeta {
         extractor: INNERTUBE_EXTRACTOR_NAME.to_string(),
         video_id: Some(video_id.to_string()),
@@ -1490,7 +2329,114 @@ fn parse_innertube_player_response(
         strategy: profile.strategy_id,
     };
 
-    Ok((raw_formats, meta, direct_count, expires_at_epoch_secs))
+    Ok((candidates, meta))
+}
+
+/// Applies batched `libqjs.so` cipher + `n`-challenge solving to candidate formats when needed.
+async fn finalize_candidates_with_qjs(
+    client: &Client,
+    clean_vid: &str,
+    profile: &InnerTubeClientProfile,
+    session: &YoutubeSessionTokens,
+    candidates: Vec<PendingFormatCandidate>,
+) -> Result<(Vec<RawYtDlpFormat>, usize), InnerTubeError> {
+    let needs_any_sig = candidates.iter().any(|c| c.cipher_sig.is_some());
+    let needs_any_n = candidates.iter().any(|c| c.n_param.is_some());
+
+    let mut solved_sigs: HashMap<String, String> = HashMap::new();
+    let mut solved_ns: HashMap<String, String> = HashMap::new();
+
+    if needs_any_sig || needs_any_n {
+        if let Some(player_js) = ensure_player_js(client, clean_vid).await {
+            let mut missing_sigs: Vec<String> = Vec::new();
+            let mut seen_sigs: HashSet<String> = HashSet::new();
+            let mut missing_ns: Vec<String> = Vec::new();
+            let mut seen_ns: HashSet<String> = HashSet::new();
+
+            {
+                let cache = qjs_solved_cache().read();
+                for c in &candidates {
+                    if let Some(ref s) = c.cipher_sig {
+                        if let Some(val) = cache.sigs.get(&(player_js.hash.clone(), s.clone())) {
+                            solved_sigs.insert(s.clone(), val.clone());
+                        } else if seen_sigs.insert(s.clone()) {
+                            missing_sigs.push(s.clone());
+                        }
+                    }
+                    if let Some(ref n) = c.n_param {
+                        if let Some(val) = cache.ns.get(&(player_js.hash.clone(), n.clone())) {
+                            solved_ns.insert(n.clone(), val.clone());
+                        } else if seen_ns.insert(n.clone()) {
+                            missing_ns.push(n.clone());
+                        }
+                    }
+                }
+            }
+
+            if !missing_sigs.is_empty() || !missing_ns.is_empty() {
+                if let Some((batch_sigs, batch_ns)) =
+                    solve_ciphers_with_qjs_batched(&player_js, &missing_sigs, &missing_ns).await
+                {
+                    let mut cache = qjs_solved_cache().write();
+                    if cache.sigs.len() >= MAX_QJS_CACHE_ENTRIES {
+                        cache.sigs.clear();
+                    }
+                    if cache.ns.len() >= MAX_QJS_CACHE_ENTRIES {
+                        cache.ns.clear();
+                    }
+                    for (k, v) in batch_sigs {
+                        cache.sigs.insert((player_js.hash.clone(), k.clone()), v.clone());
+                        solved_sigs.insert(k, v);
+                    }
+                    for (k, v) in batch_ns {
+                        cache.ns.insert((player_js.hash.clone(), k.clone()), v.clone());
+                        solved_ns.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut raw_formats: Vec<RawYtDlpFormat> = Vec::with_capacity(candidates.len());
+    let mut adaptive_count: usize = 0;
+
+    for mut cand in candidates {
+        let mut url = cand.raw_url;
+        if let Some(ref s) = cand.cipher_sig {
+            let Some(decrypted) = solved_sigs.get(s) else {
+                continue;
+            };
+            url = replace_or_append_query_param(&url, &cand.sig_param, decrypted);
+        }
+        if let Some(ref n_val) = cand.n_param {
+            let Some(solved_n) = solved_ns.get(n_val) else {
+                continue;
+            };
+            url = replace_or_append_query_param(&url, "n", solved_n);
+        }
+        let stripped = strip_gvs_transient_params(&url);
+        if stripped.is_empty() {
+            continue;
+        }
+        let final_url = if profile.append_pot_to_url {
+            append_pot_param_if_missing(&stripped, session.po_token.as_deref())
+        } else {
+            stripped
+        };
+        cand.format.url = final_url;
+        if !cand.is_progressive_bucket {
+            adaptive_count += 1;
+        }
+        raw_formats.push(cand.format);
+    }
+
+    if raw_formats.is_empty() || adaptive_count == 0 {
+        return Err(InnerTubeError::NoDirectFormats {
+            client: profile.client_name,
+        });
+    }
+
+    Ok((raw_formats, raw_formats.len()))
 }
 
 async fn resolve_single_client_profile(
@@ -1500,9 +2446,19 @@ async fn resolve_single_client_profile(
     canonical_webpage: String,
     session: YoutubeSessionTokens,
     has_pot: bool,
+    initial_sts: Option<u32>,
 ) -> Result<InnerTubeResolved, InnerTubeError> {
     let started = Instant::now();
-    let body = build_request_body(&clean_vid, profile, &session);
+    let sts = if profile.send_sts {
+        match initial_sts {
+            Some(s) => Some(s),
+            None => ensure_player_js(&client, &clean_vid).await.and_then(|p| p.sts),
+        }
+    } else {
+        None
+    };
+
+    let body = build_request_body(&clean_vid, profile, &session, sts);
     let mut req = client
         .post(INNERTUBE_PLAYER_ENDPOINT)
         .timeout(INNERTUBE_REQUEST_TIMEOUT)
@@ -1511,7 +2467,7 @@ async fn resolve_single_client_profile(
         .header(USER_AGENT, profile.user_agent)
         .header("X-YouTube-Client-Name", profile.client_name_id)
         .header("X-YouTube-Client-Version", profile.client_version);
-    if profile.client_name == "WEB_EMBEDDED_PLAYER" {
+    if profile.embed_third_party {
         req = req
             .header(ORIGIN, "https://www.youtube.com")
             .header(REFERER, "https://www.youtube.com/");
@@ -1573,18 +2529,33 @@ async fn resolve_single_client_profile(
         }
     };
 
-    let (raw_formats, meta, direct_count, expires_at_epoch_secs) =
-        match parse_innertube_player_response(
-            &clean_vid,
-            &canonical_webpage,
-            profile,
-            &session,
-            &json_val,
-        ) {
-            Ok(parsed) => parsed,
+    let (candidates, meta) = match parse_innertube_candidates(
+        &clean_vid,
+        &canonical_webpage,
+        profile,
+        &session,
+        &json_val,
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube ({}) unusable for {} in {}ms: {}",
+                profile.client_name,
+                clean_vid,
+                started.elapsed().as_millis(),
+                err
+            );
+            return Err(err);
+        }
+    };
+
+    let (raw_formats, direct_count) =
+        match finalize_candidates_with_qjs(&client, &clean_vid, profile, &session, candidates).await
+        {
+            Ok(res) => res,
             Err(err) => {
                 warn!(
-                    "Rust InnerTube ({}) unusable for {} in {}ms: {}",
+                    "Rust InnerTube ({}) cipher/n solve produced no usable formats for {} in {}ms: {}",
                     profile.client_name,
                     clean_vid,
                     started.elapsed().as_millis(),
@@ -1601,12 +2572,13 @@ async fn resolve_single_client_profile(
         return Err(preflight_err);
     }
 
+    let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
     match build_youtube_media_result(meta, raw_formats) {
         Ok(result) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             info!(
-                "Rust InnerTube ({}) VERIFIED {} direct formats for {} (pot={}) in {}ms",
-                profile.client_name, direct_count, clean_vid, has_pot, elapsed_ms
+                "Rust InnerTube ({}) VERIFIED {} formats for {} (pot={}, sts={:?}) in {}ms",
+                profile.client_name, direct_count, clean_vid, has_pot, sts, elapsed_ms
             );
             Ok(InnerTubeResolved {
                 result,
@@ -1630,18 +2602,15 @@ async fn resolve_single_client_profile(
     }
 }
 
-/// Resolves direct, cipher-free YouTube stream URLs in pure Rust by **racing** InnerTube
+/// Resolves direct or QuickJS-solved YouTube stream URLs in pure Rust by **racing** InnerTube
 /// `/youtubei/v1/player?prettyPrint=false` client profiles concurrently via `tokio::task::JoinSet`:
-/// - With `poToken`: `MWEB`, `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`
-/// - Without `poToken`: `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`
+/// - With `poToken`: `MWEB`, `ANDROID_VR` (1.60.19 SDK 32), `TVHTML5`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `IOS`
+/// - Without `poToken`: `ANDROID_VR` (1.60.19 SDK 32), `TVHTML5`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `IOS`
 ///
-/// Auto-refreshes a 30-minute cached `X-Goog-Visitor-Id` via `/youtubei/v1/visitor_id` whenever
-/// `visitorData` is empty. `ANDROID_VR` (Oculus Quest 3, `1.71.26` / Android 14 SDK 34) and
-/// `WEB_EMBEDDED_PLAYER` run strictly unauthenticated (no browser `Cookie` or `poToken`), while
-/// cookie/PO-token-aware clients attach captured WebView `visitorData`, `poToken`, and `Cookie`.
-///
+/// Auto-refreshes a 30-minute cached `X-Goog-Visitor-Id` and a 24-hour cached player JS (`sts`).
+/// Batched `libqjs.so` solves all `signatureCipher` + `n=` challenges in ONE invocation when needed.
 /// Returns immediately on the **first** profile passing the 1 MiB (`1048576-1048703&rn=3`)
-/// preflight gate (HTTP `200`/`206` with `>= 1` body byte) and aborts remaining in-flight tasks.
+/// preflight gate and aborts remaining in-flight tasks.
 pub async fn resolve_youtube_formats(
     client: &Client,
     video_id: &str,
@@ -1656,7 +2625,11 @@ pub async fn resolve_youtube_formats(
     let mut session = get_youtube_session(clean_vid);
     ensure_visitor_data(client, &mut session).await;
 
-    let has_pot = session.po_token.as_ref().is_some_and(|p| !p.trim().is_empty());
+    let cached_sts = get_cached_sts_fast();
+    let has_pot = session
+        .po_token
+        .as_ref()
+        .is_some_and(|p| !p.trim().is_empty());
     let profile_order: &[&'static InnerTubeClientProfile] = if has_pot {
         &CLIENT_ORDER_WITH_POT
     } else {
@@ -1677,6 +2650,7 @@ pub async fn resolve_youtube_formats(
                 webpage_owned,
                 session_clone,
                 has_pot,
+                cached_sts,
             )
             .await
         });

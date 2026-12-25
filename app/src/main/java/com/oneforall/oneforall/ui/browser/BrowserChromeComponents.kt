@@ -683,30 +683,45 @@ internal class TopOnlySwipeRefreshLayout(context: Context) : SwipeRefreshLayout(
       hideWebViewSafely()
       return
     }
-    val currentChild = container.getChildAt(0)
-    if (currentChild === webView) {
-      attachedWebView = webView
-      if (webView.visibility != View.VISIBLE) {
-        webView.visibility = View.VISIBLE
-      }
-      return
+    if (webView.parent !== container) {
+      (webView.parent as? ViewGroup)?.removeView(webView)
+      container.addView(
+        webView,
+        FrameLayout.LayoutParams(
+          FrameLayout.LayoutParams.MATCH_PARENT,
+          FrameLayout.LayoutParams.MATCH_PARENT,
+        ),
+      )
     }
-    container.removeAllViews()
-    (webView.parent as? ViewGroup)?.removeView(webView)
-    webView.visibility = View.VISIBLE
-    container.addView(
-      webView,
-      FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.MATCH_PARENT,
-        FrameLayout.LayoutParams.MATCH_PARENT,
-      ),
-    )
+    for (i in 0 until container.childCount) {
+      val child = container.getChildAt(i)
+      val isActive = child === webView
+      if (isActive) {
+        if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
+        if (child.alpha != 1f) child.alpha = 1f
+        if (!child.isEnabled) child.isEnabled = true
+        child.isFocusable = true
+        child.isFocusableInTouchMode = true
+        child.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+      } else {
+        // Keep inactive tab WebViews attached (alpha=0f, never View.INVISIBLE / removeAllViews)
+        // so Chromium Viz GPU mailboxes stay intact across rapid tab switches.
+        if (child.alpha != 0f) child.alpha = 0f
+        if (child.isEnabled) child.isEnabled = false
+        child.isFocusable = false
+        child.isFocusableInTouchMode = false
+        child.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+      }
+    }
+    if (container.childCount > 1 && container.getChildAt(container.childCount - 1) !== webView) {
+      container.bringChildToFront(webView)
+    }
     attachedWebView = webView
   }
 
   /**
-   * Detaches reference cleanly without toggling `View.INVISIBLE` or calling destructive
-   * `webView.onPause()` mid-frame (`SharedImageManager::ProduceSkia` mailbox safe).
+   * Detaches reference cleanly without toggling `View.INVISIBLE`, calling `removeAllViews()`, or
+   * destructive `webView.onPause()` mid-frame (`SharedImageManager::ProduceSkia` mailbox safe).
    */
   fun hideWebViewSafely() {
     attachedWebView = null

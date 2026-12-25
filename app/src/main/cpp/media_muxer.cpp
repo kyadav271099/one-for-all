@@ -17,6 +17,7 @@
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -26,12 +27,18 @@ namespace oneforall {
 namespace {
 
 constexpr const char* kTag = "OneForAllMediaMuxer";
-constexpr size_t kReadAheadBytes = 1u * 1024u * 1024u;        // 1 MiB per-track buffered pread
-constexpr size_t kMinSampleBufferBytes = 2u * 1024u * 1024u;  // 2 MiB baseline for fallback
-constexpr size_t kMaxSampleBufferBytes = 64u * 1024u * 1024u; // 64 MiB per-sample safety cap
-constexpr size_t kMaxMetadataBoxBytes = 128u * 1024u * 1024u; // 128 MiB moov/moof safety cap
-constexpr size_t kMaxSamplesPerTrack = 10'000'000u;           // Malformed-file OOM guard
-constexpr size_t kFallbackAlignmentBytes = 16384u;            // 16 KB Android alignment
+// 8 MiB sliding mmap window per track (safe on 64-bit arm64-v8a and 32-bit armeabi-v7a, >4 GB files).
+constexpr size_t kMmapWindowBytes = 8u * 1024u * 1024u;
+// 4 MiB contiguous heap ring buffer fallback if mmap64 is unavailable on the underlying filesystem.
+constexpr size_t kFallbackRingBytes = 4u * 1024u * 1024u;
+// 1.5-second PTS-aligned track runs minimize MPEG4Writer mutex/condvar contention while preserving sync.
+constexpr int64_t kInterleaveChunkUs = 1'500'000;
+constexpr size_t kMinSampleBufferBytes = 2u * 1024u * 1024u;   // 2 MiB baseline for extractor fallback
+constexpr size_t kMaxSampleBufferBytes = 64u * 1024u * 1024u;  // 64 MiB per-sample safety cap
+constexpr size_t kMaxMetadataBoxBytes = 128u * 1024u * 1024u;  // 128 MiB moov/moof safety cap
+constexpr size_t kMaxSamplesPerTrack = 10'000'000u;            // Malformed-file OOM guard
+constexpr size_t kMinValidPageBytes = size_t{1} << 12;         // Runtime page-size sanity floor
+constexpr size_t kFallbackAlignmentBytes = 16384u;             // 16 KB Android alignment fallback
 
 // Matches android.media.MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME (absent from NdkMediaExtractor.h).
 constexpr uint32_t kExtractorSampleFlagPartialFrame = 4u;
@@ -135,6 +142,13 @@ inline bool CheckedAddSigned(uint64_t base, int64_t delta, uint64_t& out) noexce
   }
   out = base - mag;
   return true;
+}
+
+inline int64_t AddPtsClamped(int64_t base_us, int64_t delta_us) noexcept {
+  if (delta_us > 0 && base_us > std::numeric_limits<int64_t>::max() - delta_us) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return base_us + delta_us;
 }
 
 // Overflow-free portable conversion for both arm64-v8a and 32-bit armeabi-v7a (no __int128).
@@ -244,20 +258,27 @@ class ScopedMuxer {
 size_t QueryRuntimePageSize() noexcept {
   const long sys_page = ::sysconf(_SC_PAGESIZE);
   if (sys_page > 0) {
-    return static_cast<size_t>(sys_page);
+    const size_t ps = static_cast<size_t>(sys_page);
+    if (ps >= kMinValidPageBytes && (ps & (ps - 1u)) == 0u) {
+      return ps;
+    }
   }
   return kFallbackAlignmentBytes;
 }
 
 size_t AlignUp(size_t value, size_t alignment) noexcept {
-  if (alignment == 0) {
+  if (alignment == 0u) {
     return value;
   }
   const size_t rem = value % alignment;
-  return rem == 0 ? value : (value + (alignment - rem));
+  return rem == 0u ? value : (value + (alignment - rem));
 }
 
-// Reusable page-aligned native buffer allocated via sysconf(_SC_PAGESIZE) + posix_memalign.
+inline uint64_t AlignDownPage(uint64_t offset, size_t page_size) noexcept {
+  return offset & ~static_cast<uint64_t>(page_size - 1u);
+}
+
+// Reusable page-aligned native buffer allocated via runtime sysconf(_SC_PAGESIZE) + posix_memalign.
 class PageAlignedBuffer {
  public:
   explicit PageAlignedBuffer(size_t page_size) noexcept
@@ -273,8 +294,8 @@ class PageAlignedBuffer {
   PageAlignedBuffer(const PageAlignedBuffer&) = delete;
   PageAlignedBuffer& operator=(const PageAlignedBuffer&) = delete;
 
-  bool EnsureCapacity(size_t requested_bytes) noexcept {
-    if (requested_bytes > kMaxSampleBufferBytes) {
+  bool EnsureCapacity(size_t requested_bytes, size_t max_bytes = kMaxSampleBufferBytes) noexcept {
+    if (requested_bytes > max_bytes) {
       return false;
     }
     const size_t aligned = AlignUp(std::max(requested_bytes, page_size_), page_size_);
@@ -317,13 +338,13 @@ int RetryFsync(int fd) noexcept {
 }
 
 bool PreadExact(int fd, uint64_t offset, uint8_t* dst, size_t len, uint64_t file_size) noexcept {
-  if (len == 0) {
+  if (len == 0u) {
     return true;
   }
   if (offset > file_size || len > file_size - offset) {
     return false;
   }
-  size_t done = 0;
+  size_t done = 0u;
   while (done < len) {
     const off64_t cur_off = static_cast<off64_t>(offset + done);
     const ssize_t n = ::pread64(fd, dst + done, len - done, cur_off);
@@ -338,93 +359,221 @@ bool PreadExact(int fd, uint64_t offset, uint8_t* dst, size_t len, uint64_t file
   return true;
 }
 
-// Page-aligned 1 MiB buffered read-ahead reader over a POSIX fd (zero Binder IPC).
-class BufferedFdReader {
+// RAII zero-copy sliding 8 MiB mmap64 window reader aligned strictly to runtime sysconf(_SC_PAGESIZE).
+// Automatically falls back to a 4 MiB contiguous heap ring buffer (POSIX_FADV_SEQUENTIAL) if mmap64
+// fails on any mount (e.g., FUSE/SAF). Safe for 32-bit armeabi-v7a and >4 GB files.
+class SequentialSampleReader {
  public:
-  BufferedFdReader(int fd, uint64_t file_size, size_t page_size) noexcept
+  SequentialSampleReader(int fd, uint64_t file_size, size_t page_size) noexcept
       : fd_(fd),
         file_size_(file_size),
-        page_size_(std::max(page_size, sizeof(void*))),
+        page_size_(std::max(page_size, kMinValidPageBytes)),
         ring_buf_(page_size_),
         overflow_buf_(page_size_) {}
 
-  bool Init(size_t window_bytes) noexcept {
-    const size_t aligned = AlignUp(std::max(window_bytes, page_size_), page_size_);
-    return ring_buf_.EnsureCapacity(aligned);
+  ~SequentialSampleReader() noexcept { UnmapWindow(); }
+
+  SequentialSampleReader(const SequentialSampleReader&) = delete;
+  SequentialSampleReader& operator=(const SequentialSampleReader&) = delete;
+
+  bool Init() noexcept {
+    window_bytes_ = AlignUp(std::max(kMmapWindowBytes, page_size_), page_size_);
+    fallback_ring_bytes_ = AlignUp(std::max(kFallbackRingBytes, page_size_), page_size_);
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+    if (file_size_ == 0u) {
+      return false;
+    }
+    if (TryMapWindowAt(0u)) {
+      return true;
+    }
+    return EnableRingFallback();
   }
 
-  // Returned pointer stays valid until the next ReadSample() call on this reader.
-  const uint8_t* ReadSample(uint64_t offset, uint32_t size, bool& out_ok) noexcept {
+  // Returned pointer remains valid until the next ReadRange() call on this reader.
+  // When the requested range fits within the active mmap window, zero syscalls and zero copies occur.
+  const uint8_t* ReadRange(uint64_t offset, size_t len, bool& out_ok) noexcept {
     out_ok = false;
-    if (size == 0 || offset > file_size_ || static_cast<uint64_t>(size) > file_size_ - offset) {
+    if (len == 0u || offset > file_size_ || static_cast<uint64_t>(len) > file_size_ - offset) {
+      return nullptr;
+    }
+    uint64_t end_off = 0u;
+    if (!CheckedAdd(offset, len, end_off)) {
       return nullptr;
     }
 
-    const size_t req_len = static_cast<size_t>(size);
-    uint64_t end_off = 0;
-    if (!CheckedAdd(offset, req_len, end_off)) {
-      return nullptr;
+    // Fast path: wholly resident inside the active 8 MiB mmap window (0 syscalls, 0 copies).
+    if (!mmap_disabled_ && mapped_ != nullptr && offset >= map_offset_ &&
+        end_off <= map_offset_ + map_len_) {
+      out_ok = true;
+      return mapped_ + static_cast<size_t>(offset - map_offset_);
     }
 
-    // Fast path: sample is already resident inside the 1 MiB read-ahead window.
-    if (buf_valid_len_ > 0 && offset >= buf_file_offset_ &&
+    // Sliding mmap path: advance the page-aligned 8 MiB window to cover [offset, end_off).
+    if (!mmap_disabled_) {
+      if (len <= window_bytes_) {
+        const uint64_t aligned_off = AlignDownPage(offset, page_size_);
+        const size_t rel_off = static_cast<size_t>(offset - aligned_off);
+        if (rel_off <= window_bytes_ && len <= window_bytes_ - rel_off) {
+          if (TryMapWindowAt(aligned_off)) {
+            if (rel_off <= map_len_ && len <= map_len_ - rel_off) {
+              out_ok = true;
+              return mapped_ + rel_off;
+            }
+            return nullptr;
+          }
+          // Mount rejected mmap mid-stream: seamlessly drop to the 4 MiB ring buffer.
+          if (!EnableRingFallback()) {
+            return nullptr;
+          }
+        } else {
+          // Rare tail-straddle where rel_off + len exceeds the 8 MiB window: use overflow buffer.
+          if (!overflow_buf_.EnsureCapacity(len, kMaxMetadataBoxBytes)) {
+            return nullptr;
+          }
+          if (!PreadExact(fd_, offset, overflow_buf_.data(), len, file_size_)) {
+            return nullptr;
+          }
+          out_ok = true;
+          return overflow_buf_.data();
+        }
+      } else {
+        // Oversized single read (>8 MiB, e.g., huge 4K/8K IDR frame or massive moov box).
+        if (!overflow_buf_.EnsureCapacity(len, kMaxMetadataBoxBytes)) {
+          return nullptr;
+        }
+        if (!PreadExact(fd_, offset, overflow_buf_.data(), len, file_size_)) {
+          return nullptr;
+        }
+        out_ok = true;
+        return overflow_buf_.data();
+      }
+    }
+
+    // Fallback 4 MiB contiguous heap ring buffer path.
+    return ReadRangeFromRing(offset, len, end_off, out_ok);
+  }
+
+  uint64_t file_size() const noexcept { return file_size_; }
+  size_t active_window_bytes() const noexcept {
+    return mmap_disabled_ ? ring_buf_.capacity() : window_bytes_;
+  }
+  bool using_mmap() const noexcept { return !mmap_disabled_; }
+  uint64_t window_advances() const noexcept { return window_advances_; }
+
+ private:
+  void UnmapWindow() noexcept {
+    if (mapped_ != nullptr) {
+      (void)::munmap(mapped_, map_len_);
+      mapped_ = nullptr;
+      map_offset_ = 0u;
+      map_len_ = 0u;
+    }
+  }
+
+  bool TryMapWindowAt(uint64_t aligned_off) noexcept {
+    if (aligned_off >= file_size_) {
+      return false;
+    }
+    const size_t new_len =
+        static_cast<size_t>(std::min<uint64_t>(window_bytes_, file_size_ - aligned_off));
+    if (new_len == 0u) {
+      return false;
+    }
+    UnmapWindow();
+    void* addr = ::mmap64(nullptr, new_len, PROT_READ, MAP_PRIVATE, fd_,
+                          static_cast<off64_t>(aligned_off));
+    if (addr == MAP_FAILED || addr == nullptr) {
+      return false;
+    }
+    // Issue sequential + willneed advisories separately (Linux madvise advice is not a bitmask).
+    (void)::madvise(addr, new_len, MADV_SEQUENTIAL);
+    (void)::madvise(addr, new_len, MADV_WILLNEED);
+    mapped_ = static_cast<uint8_t*>(addr);
+    map_offset_ = aligned_off;
+    map_len_ = new_len;
+    ++window_advances_;
+    return true;
+  }
+
+  bool EnableRingFallback() noexcept {
+    UnmapWindow();
+    mmap_disabled_ = true;
+    buf_file_offset_ = 0u;
+    buf_valid_len_ = 0u;
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+    return ring_buf_.EnsureCapacity(fallback_ring_bytes_, fallback_ring_bytes_);
+  }
+
+  const uint8_t* ReadRangeFromRing(uint64_t offset, size_t len, uint64_t end_off,
+                                   bool& out_ok) noexcept {
+    out_ok = false;
+    if (buf_valid_len_ > 0u && offset >= buf_file_offset_ &&
         end_off <= buf_file_offset_ + buf_valid_len_) {
       out_ok = true;
       return ring_buf_.data() + static_cast<size_t>(offset - buf_file_offset_);
     }
 
-    // Oversized sample (larger than ring buffer, e.g., huge 4K/8K IDR frame).
-    if (req_len > ring_buf_.capacity()) {
-      if (!overflow_buf_.EnsureCapacity(req_len)) {
+    if (len > ring_buf_.capacity()) {
+      if (!overflow_buf_.EnsureCapacity(len, kMaxMetadataBoxBytes)) {
         return nullptr;
       }
-      if (!PreadExact(fd_, offset, overflow_buf_.data(), req_len, file_size_)) {
+      if (!PreadExact(fd_, offset, overflow_buf_.data(), len, file_size_)) {
         return nullptr;
       }
       out_ok = true;
       return overflow_buf_.data();
     }
 
-    // Refill read-ahead window starting at a runtime-page-aligned offset.
-    const uint64_t aligned_off = (offset / page_size_) * page_size_;
+    const uint64_t aligned_off = AlignDownPage(offset, page_size_);
     const size_t rel_off = static_cast<size_t>(offset - aligned_off);
-    if (rel_off + req_len <= ring_buf_.capacity()) {
+    if (rel_off <= ring_buf_.capacity() && len <= ring_buf_.capacity() - rel_off) {
       const size_t to_read =
           static_cast<size_t>(std::min<uint64_t>(ring_buf_.capacity(), file_size_ - aligned_off));
       if (!PreadExact(fd_, aligned_off, ring_buf_.data(), to_read, file_size_)) {
-        buf_valid_len_ = 0;
+        buf_valid_len_ = 0u;
         return nullptr;
       }
       buf_file_offset_ = aligned_off;
       buf_valid_len_ = to_read;
-      if (rel_off + req_len <= buf_valid_len_) {
+      ++window_advances_;
+      if (rel_off <= buf_valid_len_ && len <= buf_valid_len_ - rel_off) {
         out_ok = true;
         return ring_buf_.data() + rel_off;
       }
       return nullptr;
     }
 
-    // Rare tail-straddle where rel_off + req_len > ring capacity: read sample directly from offset.
     const size_t to_read =
         static_cast<size_t>(std::min<uint64_t>(ring_buf_.capacity(), file_size_ - offset));
     if (!PreadExact(fd_, offset, ring_buf_.data(), to_read, file_size_)) {
-      buf_valid_len_ = 0;
+      buf_valid_len_ = 0u;
       return nullptr;
     }
     buf_file_offset_ = offset;
     buf_valid_len_ = to_read;
-    out_ok = (req_len <= buf_valid_len_);
+    ++window_advances_;
+    out_ok = (len <= buf_valid_len_);
     return out_ok ? ring_buf_.data() : nullptr;
   }
 
- private:
   int fd_ = -1;
-  uint64_t file_size_ = 0;
+  uint64_t file_size_ = 0u;
   size_t page_size_ = kFallbackAlignmentBytes;
+  size_t window_bytes_ = kMmapWindowBytes;
+  size_t fallback_ring_bytes_ = kFallbackRingBytes;
+
+  // Sliding mmap window state.
+  uint8_t* mapped_ = nullptr;
+  uint64_t map_offset_ = 0u;
+  size_t map_len_ = 0u;
+  bool mmap_disabled_ = false;
+
+  // Fallback ring + oversized sample buffer.
   PageAlignedBuffer ring_buf_;
   PageAlignedBuffer overflow_buf_;
-  uint64_t buf_file_offset_ = 0;
-  size_t buf_valid_len_ = 0;
+  uint64_t buf_file_offset_ = 0u;
+  size_t buf_valid_len_ = 0u;
+  uint64_t window_advances_ = 0u;
 };
 
 UniqueFd OpenReadOnlyCloexec(const std::string& path, int64_t& out_size,
@@ -511,12 +660,16 @@ struct BoxHeader {
   uint64_t payload_size = 0;
 };
 
-bool ReadBoxHeaderAt(int fd, uint64_t file_size, uint64_t offset, BoxHeader& out) noexcept {
+// Reads top-level ISO-BMFF box headers directly from the 8 MiB sliding mmap window (zero pread syscalls).
+bool ReadBoxHeaderFromReader(SequentialSampleReader& reader, uint64_t offset,
+                             BoxHeader& out) noexcept {
+  const uint64_t file_size = reader.file_size();
   if (offset > file_size || file_size - offset < 8u) {
     return false;
   }
-  uint8_t hdr[8]{};
-  if (!PreadExact(fd, offset, hdr, 8u, file_size)) {
+  bool ok = false;
+  const uint8_t* hdr = reader.ReadRange(offset, 8u, ok);
+  if (!ok || hdr == nullptr) {
     return false;
   }
   const uint32_t size32 = ReadU32BE(hdr);
@@ -528,8 +681,8 @@ bool ReadBoxHeaderAt(int fd, uint64_t file_size, uint64_t offset, BoxHeader& out
     if (file_size - offset < 16u) {
       return false;
     }
-    uint8_t ext[8]{};
-    if (!PreadExact(fd, offset + 8u, ext, 8u, file_size)) {
+    const uint8_t* ext = reader.ReadRange(offset + 8u, 8u, ok);
+    if (!ok || ext == nullptr) {
       return false;
     }
     total_size = ReadU64BE(ext);
@@ -611,6 +764,20 @@ struct TrackSampleIndex {
   uint32_t timescale = 0;
 };
 
+inline void ReserveSamplesGeometric(std::vector<SampleEntry>& vec, size_t add_count) {
+  if (add_count == 0u) {
+    return;
+  }
+  const size_t cur_size = vec.size();
+  const size_t needed = cur_size + add_count;
+  if (needed > vec.capacity()) {
+    const size_t cur_cap = vec.capacity();
+    const size_t grown = cur_cap + (cur_cap / 2u) + 4096u;
+    const size_t next_cap = std::min<size_t>(kMaxSamplesPerTrack, std::max(needed, grown));
+    vec.reserve(next_cap);
+  }
+}
+
 struct TrexDefaults {
   uint32_t track_id = 0;
   uint32_t default_sample_duration = 0;
@@ -661,12 +828,13 @@ bool ParseMvhdTimescale(const uint8_t* p, size_t len, uint32_t& out_timescale) n
   }
   const uint8_t version = p[0];
   if (version == 0u) {
-    if (len < 16u) return false;
     out_timescale = ReadU32BE(p + 12);
     return out_timescale > 0u;
   }
   if (version == 1u) {
-    if (len < 24u) return false;
+    if (len < 24u) {
+      return false;
+    }
     out_timescale = ReadU32BE(p + 20);
     return out_timescale > 0u;
   }
@@ -685,7 +853,6 @@ bool ParseMvexTrex(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
       const uint8_t* p = buf + static_cast<size_t>(hdr.payload_offset);
       TrexDefaults t{};
       t.track_id = ReadU32BE(p + 4);
-      // p + 8 = default_sample_description_index
       t.default_sample_duration = ReadU32BE(p + 12);
       t.default_sample_size = ReadU32BE(p + 16);
       t.default_sample_flags = ReadU32BE(p + 20);
@@ -890,7 +1057,8 @@ bool ParseElst(const uint8_t* p, size_t plen, MoovTrackInfo& info) noexcept {
     return true;
   }
   const size_t entry_bytes = (version == 1u) ? 20u : 12u;
-  if (version > 1u || static_cast<uint64_t>(count) > static_cast<uint64_t>(plen - 8u) / entry_bytes) {
+  if (version > 1u ||
+      static_cast<uint64_t>(count) > static_cast<uint64_t>(plen - 8u) / entry_bytes) {
     return false;
   }
 
@@ -913,8 +1081,7 @@ bool ParseElst(const uint8_t* p, size_t plen, MoovTrackInfo& info) noexcept {
 }
 
 bool ParseTrak(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
-               uint32_t target_handler, uint32_t movie_timescale,
-               MoovTrackInfo& out_info) {
+               uint32_t target_handler, uint32_t movie_timescale, MoovTrackInfo& out_info) {
   MoovTrackInfo candidate{};
   candidate.movie_timescale = movie_timescale;
   uint32_t handler_type = 0u;
@@ -934,7 +1101,7 @@ bool ParseTrak(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
     if (hdr.type == kBoxTkhd) {
       if (plen >= 16u) {
         const uint8_t version = p[0];
-        if (version == 0u && plen >= 16u) {
+        if (version == 0u) {
           candidate.track_id = ReadU32BE(p + 12);
         } else if (version == 1u && plen >= 24u) {
           candidate.track_id = ReadU32BE(p + 20);
@@ -1040,45 +1207,45 @@ void RebaseNegativePts(std::vector<SampleEntry>& samples) noexcept {
   }
 }
 
-bool ValidateAvccSampleBounds(int fd, uint64_t file_size, const SampleEntry& sample,
-                              uint8_t nal_len_size) {
+bool ValidateAvccSampleBounds(SequentialSampleReader& reader, const SampleEntry& sample,
+                              uint8_t nal_len_size) noexcept {
   if (nal_len_size < 1u || nal_len_size > 4u) {
     return false;
   }
   if (sample.size == 0u || sample.size > kMaxSampleBufferBytes) {
     return false;
   }
-  // Inspect first sample directly to confirm avcC/hvcC length prefix matches actual mdat bytes.
-  const size_t probe_len = std::min<size_t>(sample.size, 256u * 1024u);
-  if (probe_len < sample.size) {
-    // Only validate the leading NAL length when sample exceeds 256 KiB.
-    uint8_t prefix[4]{};
-    if (!PreadExact(fd, sample.file_offset, prefix, nal_len_size, file_size)) {
+  // Inspect first sample directly through the sliding mmap window (zero heap allocation).
+  if (sample.size > 256u * 1024u) {
+    bool ok = false;
+    const uint8_t* prefix = reader.ReadRange(sample.file_offset, nal_len_size, ok);
+    if (!ok || prefix == nullptr) {
       return false;
     }
     uint32_t nal_len = 0u;
-    for (uint8_t i = 0; i < nal_len_size; ++i) {
+    for (uint8_t i = 0u; i < nal_len_size; ++i) {
       nal_len = (nal_len << 8) | prefix[i];
     }
     return nal_len <= sample.size - nal_len_size;
   }
-  std::vector<uint8_t> tmp(sample.size);
-  if (!PreadExact(fd, sample.file_offset, tmp.data(), sample.size, file_size)) {
+  bool ok = false;
+  const uint8_t* data = reader.ReadRange(sample.file_offset, sample.size, ok);
+  if (!ok || data == nullptr) {
     return false;
   }
-  size_t pos = 0;
-  while (pos + nal_len_size <= tmp.size()) {
+  size_t pos = 0u;
+  while (pos + nal_len_size <= sample.size) {
     uint32_t nal_len = 0u;
-    for (uint8_t i = 0; i < nal_len_size; ++i) {
-      nal_len = (nal_len << 8) | tmp[pos + i];
+    for (uint8_t i = 0u; i < nal_len_size; ++i) {
+      nal_len = (nal_len << 8) | data[pos + i];
     }
     pos += nal_len_size;
-    if (nal_len > tmp.size() - pos) {
+    if (nal_len > sample.size - pos) {
       return false;
     }
     pos += nal_len;
   }
-  return pos == tmp.size();
+  return pos == sample.size;
 }
 
 bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want_video,
@@ -1115,7 +1282,8 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
   for (size_t chunk_idx = 0; chunk_idx < info.chunk_offsets.size() && sample_idx < total_samples;
        ++chunk_idx) {
     const uint32_t chunk_1based = static_cast<uint32_t>(chunk_idx + 1u);
-    while (stsc_idx + 1u < info.stsc.size() && chunk_1based >= info.stsc[stsc_idx + 1u].first_chunk) {
+    while (stsc_idx + 1u < info.stsc.size() &&
+           chunk_1based >= info.stsc[stsc_idx + 1u].first_chunk) {
       ++stsc_idx;
     }
     if (chunk_1based < info.stsc[stsc_idx].first_chunk) {
@@ -1140,7 +1308,6 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
         return false;
       }
 
-      // Advance stts
       while (stts_rem == 0u && stts_idx + 1u < info.stts.size()) {
         ++stts_idx;
         stts_rem = info.stts[stts_idx].sample_count;
@@ -1151,7 +1318,6 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
         --stts_rem;
       }
 
-      // Advance ctts
       while (ctts_rem == 0u && ctts_idx + 1u < info.ctts.size()) {
         ++ctts_idx;
         ctts_rem = info.ctts[ctts_idx].sample_count;
@@ -1162,7 +1328,6 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
         --ctts_rem;
       }
 
-      // Sync / keyframe lookup (stss is 1-based sorted list).
       bool is_key = true;
       if (want_video && info.has_stss) {
         const uint32_t sample_1based = sample_idx + 1u;
@@ -1177,7 +1342,7 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
 
       const int64_t pts_ticks =
           static_cast<int64_t>(dts_ticks) + static_cast<int64_t>(cur_cto) - elst_media_time;
-      int64_t pts_us = ScaleTicksToUs(pts_ticks, info.timescale) + empty_delay_us;
+      const int64_t pts_us = ScaleTicksToUs(pts_ticks, info.timescale) + empty_delay_us;
 
       SampleEntry entry{};
       entry.file_offset = cursor_off;
@@ -1218,7 +1383,6 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
       const size_t tstart = static_cast<size_t>(hdr.payload_offset);
       const size_t tend = static_cast<size_t>(hdr.payload_offset + hdr.payload_size);
 
-      // First pass inside traf: read tfhd + optional tfdt.
       bool has_tfhd = false;
       uint32_t tf_track_id = 0u;
       uint64_t base_data_offset = prev_traf_end;
@@ -1257,7 +1421,7 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
           }
           if ((flags & 0x000002u) != 0u) {
             if (cur + 4u > tlen) return false;
-            cur += 4u;  // sample_description_index
+            cur += 4u;
           }
           if ((flags & 0x000008u) != 0u) {
             if (cur + 4u > tlen) return false;
@@ -1306,7 +1470,6 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
         const int64_t elst_media_time = info.has_elst ? info.elst_media_time_ticks : 0;
         uint64_t cursor_off = base_data_offset;
 
-        // Second pass inside traf: emit samples from every trun box in order.
         toff = tstart;
         while (toff < tend) {
           BoxHeader th{};
@@ -1359,7 +1522,7 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
             }
 
             if (!duration_is_empty) {
-              out_index.samples.reserve(out_index.samples.size() + sample_count);
+              ReserveSamplesGeometric(out_index.samples, sample_count);
               for (uint32_t s = 0; s < sample_count; ++s) {
                 uint32_t dur = def_duration;
                 if (has_dur) {
@@ -1422,23 +1585,23 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
   return true;
 }
 
-bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
+bool BuildIsoBmffSampleIndex(SequentialSampleReader& reader, bool want_video,
                              bool expect_avc_or_hevc, TrackSampleIndex& out_index) {
   out_index = TrackSampleIndex{};
+  const uint64_t file_size = reader.file_size();
   const uint32_t target_handler = want_video ? kHandlerVide : kHandlerSoun;
 
   MoovTrackInfo track_info{};
   std::vector<TrexDefaults> trex_list;
   bool found_moov = false;
   bool has_moof = false;
-  std::vector<uint8_t> meta_buf;
   uint64_t running_decode_time = 0u;
   bool has_decode_time = false;
 
   uint64_t offset = 0u;
   while (offset < file_size) {
     BoxHeader hdr{};
-    if (!ReadBoxHeaderAt(fd, file_size, offset, hdr)) {
+    if (!ReadBoxHeaderFromReader(reader, offset, hdr)) {
       return false;
     }
 
@@ -1446,25 +1609,27 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
       if (hdr.payload_size == 0u || hdr.payload_size > kMaxMetadataBoxBytes) {
         return false;
       }
-      meta_buf.resize(static_cast<size_t>(hdr.payload_size));
-      if (!PreadExact(fd, hdr.payload_offset, meta_buf.data(), meta_buf.size(), file_size)) {
+      bool ok = false;
+      const uint8_t* meta_ptr =
+          reader.ReadRange(hdr.payload_offset, static_cast<size_t>(hdr.payload_size), ok);
+      if (!ok || meta_ptr == nullptr) {
         return false;
       }
+      const size_t meta_len = static_cast<size_t>(hdr.payload_size);
       found_moov = true;
 
       uint32_t movie_timescale = 1000u;
       size_t moff = 0u;
-      while (moff < meta_buf.size()) {
+      while (moff < meta_len) {
         BoxHeader ch{};
-        if (!ReadBoxHeaderMem(meta_buf.data(), meta_buf.size(), moff, meta_buf.size(), ch)) {
+        if (!ReadBoxHeaderMem(meta_ptr, meta_len, moff, meta_len, ch)) {
           return false;
         }
         if (ch.type == kBoxMvhd) {
-          (void)ParseMvhdTimescale(meta_buf.data() + static_cast<size_t>(ch.payload_offset),
+          (void)ParseMvhdTimescale(meta_ptr + static_cast<size_t>(ch.payload_offset),
                                    static_cast<size_t>(ch.payload_size), movie_timescale);
         } else if (ch.type == kBoxMvex) {
-          if (!ParseMvexTrex(meta_buf.data(), meta_buf.size(),
-                             static_cast<size_t>(ch.payload_offset),
+          if (!ParseMvexTrex(meta_ptr, meta_len, static_cast<size_t>(ch.payload_offset),
                              static_cast<size_t>(ch.payload_offset + ch.payload_size),
                              trex_list)) {
             return false;
@@ -1474,26 +1639,22 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
       }
 
       moff = 0u;
-      while (moff < meta_buf.size() && !track_info.found) {
+      while (moff < meta_len && !track_info.found) {
         BoxHeader ch{};
-        if (!ReadBoxHeaderMem(meta_buf.data(), meta_buf.size(), moff, meta_buf.size(), ch)) {
+        if (!ReadBoxHeaderMem(meta_ptr, meta_len, moff, meta_len, ch)) {
           return false;
         }
         if (ch.type == kBoxTrak) {
-          if (!ParseTrak(meta_buf.data(), meta_buf.size(),
-                         static_cast<size_t>(ch.payload_offset),
-                         static_cast<size_t>(ch.payload_offset + ch.payload_size),
-                         target_handler, movie_timescale, track_info)) {
+          if (!ParseTrak(meta_ptr, meta_len, static_cast<size_t>(ch.payload_offset),
+                         static_cast<size_t>(ch.payload_offset + ch.payload_size), target_handler,
+                         movie_timescale, track_info)) {
             return false;
           }
         }
         moff = static_cast<size_t>(ch.offset + ch.total_size);
       }
 
-      if (!track_info.found) {
-        return false;
-      }
-      if (track_info.has_stz2) {
+      if (!track_info.found || track_info.has_stz2) {
         return false;
       }
       if ((expect_avc_or_hevc || track_info.is_avc_or_hevc) &&
@@ -1501,13 +1662,12 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
         return false;
       }
 
-      // Standard non-fragmented MP4: full sample table lives in moov.
       if (track_info.sample_count > 0u) {
         if (!ExpandStandardStbl(track_info, file_size, want_video, out_index)) {
           return false;
         }
         if (out_index.nal_length_size > 0u && !out_index.samples.empty()) {
-          if (!ValidateAvccSampleBounds(fd, file_size, out_index.samples.front(),
+          if (!ValidateAvccSampleBounds(reader, out_index.samples.front(),
                                         out_index.nal_length_size)) {
             return false;
           }
@@ -1526,10 +1686,13 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
         return false;
       }
       has_moof = true;
-      meta_buf.resize(static_cast<size_t>(hdr.payload_size));
-      if (!PreadExact(fd, hdr.payload_offset, meta_buf.data(), meta_buf.size(), file_size)) {
+      bool ok = false;
+      const uint8_t* meta_ptr =
+          reader.ReadRange(hdr.payload_offset, static_cast<size_t>(hdr.payload_size), ok);
+      if (!ok || meta_ptr == nullptr) {
         return false;
       }
+      const size_t meta_len = static_cast<size_t>(hdr.payload_size);
       TrexDefaults trex{};
       for (const auto& t : trex_list) {
         if (t.track_id == track_info.track_id) {
@@ -1537,8 +1700,8 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
           break;
         }
       }
-      if (!ParseMoofBox(meta_buf.data(), meta_buf.size(), hdr.offset, file_size, track_info, trex,
-                        want_video, running_decode_time, has_decode_time, out_index)) {
+      if (!ParseMoofBox(meta_ptr, meta_len, hdr.offset, file_size, track_info, trex, want_video,
+                        running_decode_time, has_decode_time, out_index)) {
         return false;
       }
     }
@@ -1553,29 +1716,57 @@ bool BuildIsoBmffSampleIndex(int fd, uint64_t file_size, bool want_video,
   RebaseNegativePts(out_index.samples);
 
   if (out_index.nal_length_size > 0u && !out_index.samples.empty()) {
-    if (!ValidateAvccSampleBounds(fd, file_size, out_index.samples.front(),
-                                  out_index.nal_length_size)) {
+    if (!ValidateAvccSampleBounds(reader, out_index.samples.front(), out_index.nal_length_size)) {
       return false;
     }
   }
   return true;
 }
 
-// Converts ISO-BMFF AVCC/HVCC length-prefixed NALUs into Annex-B (00 00 00 01) byte stream
-// matching what Android's MPEG4Writer expects for video/avc and video/hevc tracks.
+// Fast raw-pointer AVCC/HVCC length-prefixed -> Annex-B (00 00 00 01) converter.
+// Zero heap allocations per sample when out_buf is pre-sized before the mux loop.
 bool ConvertLengthPrefixedToAnnexB(const uint8_t* src, size_t src_len, uint8_t nal_len_size,
-                                   std::vector<uint8_t>& out_buf) {
+                                   std::vector<uint8_t>& out_buf, size_t& out_len) {
+  out_len = 0u;
   if (nal_len_size < 1u || nal_len_size > 4u || src_len < nal_len_size) {
     return false;
   }
-  out_buf.clear();
-  // Fast reserve: for 4-byte prefixes output length equals input length; smaller prefixes expand.
-  const size_t extra_est = (nal_len_size < 4u) ? (src_len / 2u) : 0u;
-  if (out_buf.capacity() < src_len + extra_est) {
-    out_buf.reserve(src_len + extra_est);
+
+  static constexpr uint8_t kStartCode[4] = {0x00u, 0x00u, 0x00u, 0x01u};
+
+  // Common fast path: 4-byte NALU prefixes yield output length <= input length strictly.
+  if (nal_len_size == 4u) {
+    if (out_buf.size() < src_len) {
+      out_buf.resize(src_len);
+    }
+    uint8_t* dst = out_buf.data();
+    size_t pos = 0u;
+    size_t written = 0u;
+    while (pos + 4u <= src_len) {
+      const uint32_t nal_len = ReadU32BE(src + pos);
+      pos += 4u;
+      if (nal_len > src_len - pos) {
+        return false;
+      }
+      if (nal_len == 0u) {
+        continue;
+      }
+      std::memcpy(dst + written, kStartCode, 4u);
+      written += 4u;
+      std::memcpy(dst + written, src + pos, nal_len);
+      written += nal_len;
+      pos += nal_len;
+    }
+    if (written == 0u || pos != src_len) {
+      return false;
+    }
+    out_len = written;
+    return true;
   }
 
+  // General path for 1/2/3-byte prefixes: validate and compute exact output byte count first.
   size_t pos = 0u;
+  size_t total_out = 0u;
   while (pos + nal_len_size <= src_len) {
     uint32_t nal_len = 0u;
     for (uint8_t i = 0u; i < nal_len_size; ++i) {
@@ -1585,120 +1776,214 @@ bool ConvertLengthPrefixedToAnnexB(const uint8_t* src, size_t src_len, uint8_t n
     if (nal_len > src_len - pos) {
       return false;
     }
+    if (nal_len > 0u) {
+      if (total_out > kMaxSampleBufferBytes - 4u || nal_len > kMaxSampleBufferBytes - 4u - total_out) {
+        return false;
+      }
+      total_out += 4u + nal_len;
+    }
+    pos += nal_len;
+  }
+  if (total_out == 0u || pos != src_len) {
+    return false;
+  }
+  if (out_buf.size() < total_out) {
+    out_buf.resize(total_out);
+  }
+  uint8_t* dst = out_buf.data();
+  pos = 0u;
+  size_t written = 0u;
+  while (pos + nal_len_size <= src_len) {
+    uint32_t nal_len = 0u;
+    for (uint8_t i = 0u; i < nal_len_size; ++i) {
+      nal_len = (nal_len << 8) | src[pos + i];
+    }
+    pos += nal_len_size;
     if (nal_len == 0u) {
       continue;
     }
-    static constexpr uint8_t kStartCode[4] = {0x00u, 0x00u, 0x00u, 0x01u};
-    out_buf.insert(out_buf.end(), kStartCode, kStartCode + 4);
-    out_buf.insert(out_buf.end(), src + pos, src + pos + nal_len);
+    std::memcpy(dst + written, kStartCode, 4u);
+    written += 4u;
+    std::memcpy(dst + written, src + pos, nal_len);
+    written += nal_len;
     pos += nal_len;
   }
-  return !out_buf.empty() && pos == src_len;
+  out_len = written;
+  return true;
 }
 
-int32_t MuxInterleavedZeroIpc(int video_fd, uint64_t video_file_size,
-                              const TrackSampleIndex& video_idx, size_t mux_video_track,
-                              int audio_fd, uint64_t audio_file_size,
-                              const TrackSampleIndex& audio_idx, size_t mux_audio_track,
-                              size_t page_size, AMediaMuxer* muxer,
-                              uint64_t& out_video_samples, uint64_t& out_audio_samples,
-                              size_t& out_buf_bytes) {
-  const size_t window_bytes = AlignUp(std::max(kReadAheadBytes, page_size * 16u), page_size);
-  BufferedFdReader video_reader(video_fd, video_file_size, page_size);
-  BufferedFdReader audio_reader(audio_fd, audio_file_size, page_size);
-  if (!video_reader.Init(window_bytes) || !audio_reader.Init(window_bytes)) {
-    return -ENOMEM;
+inline int32_t WriteZeroIpcVideoSample(SequentialSampleReader& video_reader,
+                                       const TrackSampleIndex& video_idx, size_t vi,
+                                       size_t mux_video_track, AMediaMuxer* muxer,
+                                       std::vector<uint8_t>& annexb_buf) {
+  const SampleEntry& s = video_idx.samples[vi];
+  bool ok = false;
+  const uint8_t* ptr = video_reader.ReadRange(s.file_offset, s.size, ok);
+  if (!ok || ptr == nullptr) {
+    __android_log_print(ANDROID_LOG_ERROR, kTag,
+                        "Zero-IPC video read failed (idx=%zu, off=%llu, size=%u)", vi,
+                        static_cast<unsigned long long>(s.file_offset), s.size);
+    return -EIO;
   }
-  out_buf_bytes = window_bytes * 2u;
 
+  const uint8_t* write_ptr = ptr;
+  size_t write_len = s.size;
+  if (video_idx.nal_length_size > 0u) {
+    if (!ConvertLengthPrefixedToAnnexB(ptr, s.size, video_idx.nal_length_size, annexb_buf,
+                                       write_len)) {
+      __android_log_print(ANDROID_LOG_ERROR, kTag,
+                          "AVCC/HVCC -> Annex-B conversion failed (idx=%zu, size=%u, lenSz=%u)", vi,
+                          s.size, static_cast<unsigned>(video_idx.nal_length_size));
+      return kErrWriteSample;
+    }
+    write_ptr = annexb_buf.data();
+  }
+
+  AMediaCodecBufferInfo info{};
+  info.offset = 0;
+  info.size = static_cast<int32_t>(write_len);
+  info.presentationTimeUs = s.pts_us;
+  info.flags = s.flags;
+  const media_status_t st = AMediaMuxer_writeSampleData(muxer, mux_video_track, write_ptr, &info);
+  if (st != AMEDIA_OK) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, kTag,
+        "AMediaMuxer_writeSampleData failed (status=%d, track=video, pts=%lld, size=%zu)",
+        static_cast<int>(st), static_cast<long long>(s.pts_us), write_len);
+    return kErrWriteSample;
+  }
+  return 0;
+}
+
+inline int32_t WriteZeroIpcAudioSample(SequentialSampleReader& audio_reader,
+                                       const TrackSampleIndex& audio_idx, size_t ai,
+                                       size_t mux_audio_track, AMediaMuxer* muxer) {
+  const SampleEntry& s = audio_idx.samples[ai];
+  bool ok = false;
+  const uint8_t* ptr = audio_reader.ReadRange(s.file_offset, s.size, ok);
+  if (!ok || ptr == nullptr) {
+    __android_log_print(ANDROID_LOG_ERROR, kTag,
+                        "Zero-IPC audio read failed (idx=%zu, off=%llu, size=%u)", ai,
+                        static_cast<unsigned long long>(s.file_offset), s.size);
+    return -EIO;
+  }
+
+  AMediaCodecBufferInfo info{};
+  info.offset = 0;
+  info.size = static_cast<int32_t>(s.size);
+  info.presentationTimeUs = s.pts_us;
+  info.flags = s.flags;
+  const media_status_t st = AMediaMuxer_writeSampleData(muxer, mux_audio_track, ptr, &info);
+  if (st != AMEDIA_OK) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, kTag,
+        "AMediaMuxer_writeSampleData failed (status=%d, track=audio, pts=%lld, size=%u)",
+        static_cast<int>(st), static_cast<long long>(s.pts_us), s.size);
+    return kErrWriteSample;
+  }
+  return 0;
+}
+
+// Writes samples in 1.5-second PTS-aligned track runs directly from sliding 8 MiB mmap windows.
+int32_t MuxChunkedZeroIpc(SequentialSampleReader& video_reader, const TrackSampleIndex& video_idx,
+                          size_t mux_video_track, SequentialSampleReader& audio_reader,
+                          const TrackSampleIndex& audio_idx, size_t mux_audio_track,
+                          AMediaMuxer* muxer, uint64_t& out_video_samples,
+                          uint64_t& out_audio_samples, uint64_t& out_runs) {
   std::vector<uint8_t> annexb_buf;
   if (video_idx.nal_length_size > 0u) {
-    annexb_buf.reserve(std::min<size_t>(video_idx.max_sample_size + 64u, kMaxSampleBufferBytes));
+    const size_t base_cap = video_idx.max_sample_size;
+    const size_t pre_size =
+        (video_idx.nal_length_size == 4u)
+            ? base_cap
+            : std::min<size_t>(base_cap + std::max<size_t>(base_cap / 2u, 256u),
+                               kMaxSampleBufferBytes);
+    annexb_buf.resize(pre_size);
   }
 
   size_t vi = 0u;
   size_t ai = 0u;
+  uint64_t runs = 0u;
   const size_t v_total = video_idx.samples.size();
   const size_t a_total = audio_idx.samples.size();
 
   while (vi < v_total || ai < a_total) {
-    const bool take_video =
-        (ai >= a_total) ||
-        (vi < v_total && video_idx.samples[vi].pts_us <= audio_idx.samples[ai].pts_us);
+    int64_t anchor_pts = 0;
+    if (vi < v_total && ai < a_total) {
+      anchor_pts = std::min(video_idx.samples[vi].pts_us, audio_idx.samples[ai].pts_us);
+    } else if (vi < v_total) {
+      anchor_pts = video_idx.samples[vi].pts_us;
+    } else {
+      anchor_pts = audio_idx.samples[ai].pts_us;
+    }
+    const int64_t bucket_end_us = AddPtsClamped(anchor_pts, kInterleaveChunkUs);
 
-    if (take_video) {
+    // Run 1: consecutive video samples within the 1.5s PTS bucket (zero-copy for AV1/VP9).
+    const size_t vi_start = vi;
+    while (vi < v_total) {
       const SampleEntry& s = video_idx.samples[vi];
-      bool ok = false;
-      const uint8_t* ptr = video_reader.ReadSample(s.file_offset, s.size, ok);
-      if (!ok || ptr == nullptr) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "Zero-IPC video read failed (idx=%zu, off=%llu, size=%u)", vi,
-                            static_cast<unsigned long long>(s.file_offset), s.size);
-        return -EIO;
+      if (s.pts_us >= bucket_end_us && (vi > vi_start || ai < a_total)) {
+        break;
       }
-
-      const uint8_t* write_ptr = ptr;
-      size_t write_len = s.size;
-      if (video_idx.nal_length_size > 0u) {
-        if (!ConvertLengthPrefixedToAnnexB(ptr, s.size, video_idx.nal_length_size, annexb_buf)) {
-          __android_log_print(ANDROID_LOG_ERROR, kTag,
-                              "AVCC/HVCC -> Annex-B conversion failed (idx=%zu, size=%u, lenSz=%u)",
-                              vi, s.size, static_cast<unsigned>(video_idx.nal_length_size));
-          return kErrWriteSample;
-        }
-        write_ptr = annexb_buf.data();
-        write_len = annexb_buf.size();
-      }
-
-      AMediaCodecBufferInfo info{};
-      info.offset = 0;
-      info.size = static_cast<int32_t>(write_len);
-      info.presentationTimeUs = s.pts_us;
-      info.flags = s.flags;
-      const media_status_t st =
-          AMediaMuxer_writeSampleData(muxer, mux_video_track, write_ptr, &info);
-      if (st != AMEDIA_OK) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "AMediaMuxer_writeSampleData failed (status=%d, track=video, pts=%lld, size=%zu)",
-                            static_cast<int>(st), static_cast<long long>(s.pts_us), write_len);
-        return kErrWriteSample;
+      const int32_t rc = WriteZeroIpcVideoSample(video_reader, video_idx, vi, mux_video_track,
+                                                 muxer, annexb_buf);
+      if (rc != 0) {
+        return rc;
       }
       ++vi;
-    } else {
-      const SampleEntry& s = audio_idx.samples[ai];
-      bool ok = false;
-      const uint8_t* ptr = audio_reader.ReadSample(s.file_offset, s.size, ok);
-      if (!ok || ptr == nullptr) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "Zero-IPC audio read failed (idx=%zu, off=%llu, size=%u)", ai,
-                            static_cast<unsigned long long>(s.file_offset), s.size);
-        return -EIO;
-      }
+    }
+    if (vi > vi_start) {
+      ++runs;
+    }
 
-      AMediaCodecBufferInfo info{};
-      info.offset = 0;
-      info.size = static_cast<int32_t>(s.size);
-      info.presentationTimeUs = s.pts_us;
-      info.flags = s.flags;
-      const media_status_t st =
-          AMediaMuxer_writeSampleData(muxer, mux_audio_track, ptr, &info);
-      if (st != AMEDIA_OK) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "AMediaMuxer_writeSampleData failed (status=%d, track=audio, pts=%lld, size=%u)",
-                            static_cast<int>(st), static_cast<long long>(s.pts_us), s.size);
-        return kErrWriteSample;
+    // Run 2: consecutive audio samples within the 1.5s PTS bucket (zero-copy mmap pointer).
+    const size_t ai_start = ai;
+    while (ai < a_total) {
+      const SampleEntry& s = audio_idx.samples[ai];
+      if (s.pts_us >= bucket_end_us && (ai > ai_start || vi < v_total)) {
+        break;
+      }
+      const int32_t rc =
+          WriteZeroIpcAudioSample(audio_reader, audio_idx, ai, mux_audio_track, muxer);
+      if (rc != 0) {
+        return rc;
       }
       ++ai;
+    }
+    if (ai > ai_start) {
+      ++runs;
+    }
+
+    // Strict forward-progress guarantee even on extreme INT64_MAX PTS outliers.
+    if (vi == vi_start && ai == ai_start) {
+      if (vi < v_total) {
+        const int32_t rc = WriteZeroIpcVideoSample(video_reader, video_idx, vi, mux_video_track,
+                                                   muxer, annexb_buf);
+        if (rc != 0) {
+          return rc;
+        }
+        ++vi;
+        ++runs;
+      } else if (ai < a_total) {
+        const int32_t rc =
+            WriteZeroIpcAudioSample(audio_reader, audio_idx, ai, mux_audio_track, muxer);
+        if (rc != 0) {
+          return rc;
+        }
+        ++ai;
+        ++runs;
+      }
     }
   }
 
   out_video_samples = vi;
   out_audio_samples = ai;
+  out_runs = runs;
   return (vi > 0u && ai > 0u) ? 0 : kErrNoSamples;
 }
 
 // ============================================================================
-// PTS-Interleaved AMediaExtractor Fallback (WebM / non-standard containers)
+// Chunked PTS-Interleaved AMediaExtractor Fallback (WebM / non-standard containers)
 // ============================================================================
 
 uint32_t MapExtractorFlagsToCodecFlags(uint32_t sample_flags) noexcept {
@@ -1792,10 +2077,10 @@ struct ExtractorCursor {
       const media_status_t st =
           AMediaMuxer_writeSampleData(muxer, dest_track_idx, buffer.data(), &info);
       if (st != AMEDIA_OK) {
-        __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "AMediaMuxer_writeSampleData fallback failed (status=%d, track=%zu, pts=%lld, size=%zd)",
-                            static_cast<int>(st), dest_track_idx,
-                            static_cast<long long>(next_pts_us), sample_size);
+        __android_log_print(
+            ANDROID_LOG_ERROR, kTag,
+            "AMediaMuxer_writeSampleData fallback failed (status=%d, track=%zu, pts=%lld, size=%zd)",
+            static_cast<int>(st), dest_track_idx, static_cast<long long>(next_pts_us), sample_size);
         return kErrWriteSample;
       }
       ++samples_written;
@@ -1810,11 +2095,11 @@ struct ExtractorCursor {
   }
 };
 
-int32_t MuxInterleavedExtractorFallback(AMediaExtractor* video_extractor, int32_t v_src_idx,
-                                        size_t v_dst_idx, AMediaExtractor* audio_extractor,
-                                        int32_t a_src_idx, size_t a_dst_idx, AMediaMuxer* muxer,
-                                        PageAlignedBuffer& buffer, uint64_t& out_video_samples,
-                                        uint64_t& out_audio_samples) noexcept {
+int32_t MuxChunkedExtractorFallback(AMediaExtractor* video_extractor, int32_t v_src_idx,
+                                    size_t v_dst_idx, AMediaExtractor* audio_extractor,
+                                    int32_t a_src_idx, size_t a_dst_idx, AMediaMuxer* muxer,
+                                    PageAlignedBuffer& buffer, uint64_t& out_video_samples,
+                                    uint64_t& out_audio_samples, uint64_t& out_runs) noexcept {
   ExtractorCursor v{};
   v.extractor = video_extractor;
   v.source_track_idx = v_src_idx;
@@ -1829,18 +2114,66 @@ int32_t MuxInterleavedExtractorFallback(AMediaExtractor* video_extractor, int32_
   a.clamp_monotonic = true;
   a.SeekStart();
 
+  uint64_t runs = 0u;
   while (v.has_sample || a.has_sample) {
-    const bool take_video =
-        !a.has_sample || (v.has_sample && v.next_pts_us <= a.next_pts_us);
-    const int32_t rc = take_video ? v.WriteAndAdvance(muxer, buffer)
-                                  : a.WriteAndAdvance(muxer, buffer);
-    if (rc != 0) {
-      return rc;
+    int64_t anchor_pts = 0;
+    if (v.has_sample && a.has_sample) {
+      anchor_pts = std::min(v.next_pts_us, a.next_pts_us);
+    } else if (v.has_sample) {
+      anchor_pts = v.next_pts_us;
+    } else {
+      anchor_pts = a.next_pts_us;
+    }
+    const int64_t bucket_end_us = AddPtsClamped(anchor_pts, kInterleaveChunkUs);
+
+    const uint64_t v_before = v.samples_written;
+    while (v.has_sample) {
+      if (v.next_pts_us >= bucket_end_us && (v.samples_written > v_before || a.has_sample)) {
+        break;
+      }
+      const int32_t rc = v.WriteAndAdvance(muxer, buffer);
+      if (rc != 0) {
+        return rc;
+      }
+    }
+    if (v.samples_written > v_before) {
+      ++runs;
+    }
+
+    const uint64_t a_before = a.samples_written;
+    while (a.has_sample) {
+      if (a.next_pts_us >= bucket_end_us && (a.samples_written > a_before || v.has_sample)) {
+        break;
+      }
+      const int32_t rc = a.WriteAndAdvance(muxer, buffer);
+      if (rc != 0) {
+        return rc;
+      }
+    }
+    if (a.samples_written > a_before) {
+      ++runs;
+    }
+
+    if (v.samples_written == v_before && a.samples_written == a_before) {
+      if (v.has_sample) {
+        const int32_t rc = v.WriteAndAdvance(muxer, buffer);
+        if (rc != 0) {
+          return rc;
+        }
+        ++runs;
+      } else if (a.has_sample) {
+        const int32_t rc = a.WriteAndAdvance(muxer, buffer);
+        if (rc != 0) {
+          return rc;
+        }
+        ++runs;
+      }
     }
   }
 
   out_video_samples = v.samples_written;
   out_audio_samples = a.samples_written;
+  out_runs = runs;
   return (out_video_samples > 0u && out_audio_samples > 0u) ? 0 : kErrNoSamples;
 }
 
@@ -1939,22 +2272,31 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
     const size_t page_size = QueryRuntimePageSize();
     uint64_t video_samples = 0u;
     uint64_t audio_samples = 0u;
+    uint64_t interleave_runs = 0u;
+    uint64_t total_win_advances = 0u;
     size_t reported_buf_bytes = 0u;
     bool used_zero_ipc = false;
+    bool used_mmap_io = false;
     bool v_fragmented = false;
     bool a_fragmented = false;
     long long index_ms = 0;
     int32_t rc = 0;
 
+    SequentialSampleReader video_reader(video_fd.get(), static_cast<uint64_t>(video_size),
+                                        page_size);
+    SequentialSampleReader audio_reader(audio_fd.get(), static_cast<uint64_t>(audio_size),
+                                        page_size);
     TrackSampleIndex video_idx{};
     TrackSampleIndex audio_idx{};
+
     if (!is_webm) {
       const auto idx_start = std::chrono::steady_clock::now();
-      const bool v_ok = BuildIsoBmffSampleIndex(
-          video_fd.get(), static_cast<uint64_t>(video_size), true, video_track.is_avc_or_hevc,
-          video_idx);
-      const bool a_ok = BuildIsoBmffSampleIndex(
-          audio_fd.get(), static_cast<uint64_t>(audio_size), false, false, audio_idx);
+      const bool readers_ready = video_reader.Init() && audio_reader.Init();
+      const bool v_ok =
+          readers_ready &&
+          BuildIsoBmffSampleIndex(video_reader, true, video_track.is_avc_or_hevc, video_idx);
+      const bool a_ok =
+          readers_ready && BuildIsoBmffSampleIndex(audio_reader, false, false, audio_idx);
       index_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - idx_start)
                      .count();
@@ -1969,7 +2311,7 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
       } else {
         __android_log_print(
             ANDROID_LOG_WARN, kTag,
-            "ISO-BMFF sample index unavailable (vOk=%d/%zu, aOk=%d/%zu); falling back to PTS-interleaved AMediaExtractor",
+            "ISO-BMFF sample index unavailable (vOk=%d/%zu, aOk=%d/%zu); falling back to chunked AMediaExtractor",
             v_ok ? 1 : 0, video_idx.samples.size(), a_ok ? 1 : 0, audio_idx.samples.size());
       }
     }
@@ -1981,11 +2323,13 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
     }
 
     if (used_zero_ipc) {
-      rc = MuxInterleavedZeroIpc(
-          video_fd.get(), static_cast<uint64_t>(video_size), video_idx,
-          static_cast<size_t>(mux_video_track), audio_fd.get(),
-          static_cast<uint64_t>(audio_size), audio_idx, static_cast<size_t>(mux_audio_track),
-          page_size, muxer.get(), video_samples, audio_samples, reported_buf_bytes);
+      rc = MuxChunkedZeroIpc(video_reader, video_idx, static_cast<size_t>(mux_video_track),
+                             audio_reader, audio_idx, static_cast<size_t>(mux_audio_track),
+                             muxer.get(), video_samples, audio_samples, interleave_runs);
+      used_mmap_io = video_reader.using_mmap() && audio_reader.using_mmap();
+      reported_buf_bytes =
+          video_reader.active_window_bytes() + audio_reader.active_window_bytes();
+      total_win_advances = video_reader.window_advances() + audio_reader.window_advances();
       video_fd.Reset();
       audio_fd.Reset();
     } else {
@@ -2002,10 +2346,10 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
       }
       reported_buf_bytes = sample_buffer.capacity();
 
-      rc = MuxInterleavedExtractorFallback(
+      rc = MuxChunkedExtractorFallback(
           video_extractor.get(), video_track.index, static_cast<size_t>(mux_video_track),
           audio_extractor.get(), audio_track.index, static_cast<size_t>(mux_audio_track),
-          muxer.get(), sample_buffer, video_samples, audio_samples);
+          muxer.get(), sample_buffer, video_samples, audio_samples, interleave_runs);
       video_extractor.reset();
       audio_extractor.reset();
       video_fd.Reset();
@@ -2042,11 +2386,14 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
                                 .count();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Native C++20 mux complete (path=%s, format=%s, vSamples=%llu, aSamples=%llu, vFrag=%d, aFrag=%d, idxMs=%lld, buf=%zu, page=%zu, elapsed=%lldms)",
-        used_zero_ipc ? "isobmff-zero-ipc" : "extractor-interleaved", is_webm ? "webm" : "mp4",
-        static_cast<unsigned long long>(video_samples),
+        "Native C++20 mux complete (path=%s, io=%s, format=%s, vSamples=%llu, aSamples=%llu, vFrag=%d, aFrag=%d, idxMs=%lld, runs=%llu, buf=%zu, winAdv=%llu, page=%zu, elapsed=%lldms)",
+        used_zero_ipc ? "isobmff-zero-ipc" : "extractor-chunked",
+        used_zero_ipc ? (used_mmap_io ? "mmap8m" : "ring4m") : "extractor",
+        is_webm ? "webm" : "mp4", static_cast<unsigned long long>(video_samples),
         static_cast<unsigned long long>(audio_samples), v_fragmented ? 1 : 0, a_fragmented ? 1 : 0,
-        index_ms, reported_buf_bytes, page_size, static_cast<long long>(elapsed_ms));
+        index_ms, static_cast<unsigned long long>(interleave_runs), reported_buf_bytes,
+        static_cast<unsigned long long>(total_win_advances), page_size,
+        static_cast<long long>(elapsed_ms));
     return 0;
   } catch (const std::bad_alloc&) {
     cleanup_partial_output();

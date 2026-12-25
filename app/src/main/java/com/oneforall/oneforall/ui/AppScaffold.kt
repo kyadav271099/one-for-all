@@ -35,6 +35,8 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -75,6 +78,9 @@ import com.oneforall.oneforall.ui.settings.SettingsCategory
 import com.oneforall.oneforall.ui.settings.SettingsHubScreen
 import com.oneforall.oneforall.ui.settings.SettingsSubScreenHost
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 enum class RootDestination(
   val titleRes: Int,
@@ -87,6 +93,11 @@ enum class RootDestination(
 
 /**
  * Adaptive Material 3 Expressive root scaffold for One for all.
+ *
+ * Performance invariant: `AppScaffold` itself NEVER collects the full 250ms `viewModel.snapshot`
+ * `StateFlow` (or toast/refresh/banner flows). All high-frequency observations are isolated into
+ * tiny leaf `@Composable` hosts so active downloads never trigger root recompositions or ART JIT
+ * churn.
  *
  * - Compact Small Top Bar (`50.dp` + status bar insets)
  * - Compact Small Bottom Navigation Bar (`56.dp` + navigation bar insets) with ONLY Downloads & Settings
@@ -101,18 +112,12 @@ fun AppScaffold(
   onRequestNotificationPermission: () -> Unit,
   browserContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
 ) {
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
-  val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
-  val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
-  val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
-  val batteryOptBannerDismissed by viewModel.batteryOptBannerDismissed.collectAsStateWithLifecycle()
-
   val snackbarHostState = remember { SnackbarHostState() }
-  LaunchedEffect(toastMessage) {
-    val msg = toastMessage ?: return@LaunchedEffect
-    snackbarHostState.showSnackbar(msg)
-    viewModel.clearToastMessage()
-  }
+  ToastSnackbarEffect(
+    toastMessageFlow = viewModel.toastMessage,
+    snackbarHostState = snackbarHostState,
+    onClearToast = viewModel::clearToastMessage,
+  )
 
   var activeRoot by rememberSaveable { mutableStateOf(RootDestination.DOWNLOADS) }
   var selectedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -135,187 +140,132 @@ fun AppScaffold(
 
   val shouldMountBrowser = browserMounted || isBrowserOpen
   val useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact
-  val inspectedTask =
-    selectedTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
+  val openTaskId = selectedTaskId
   val openCategory = selectedSettingsCategory
-
-  if (!isBrowserOpen && selectedTaskId != null && inspectedTask == null) {
-    selectedTaskId = null
-  }
 
   Box(modifier = Modifier.fillMaxSize()) {
     // Primary app content (kept above hidden BrowserScreen so touches and semantics route cleanly)
     Box(modifier = Modifier.fillMaxSize().zIndex(if (isBrowserOpen) -1f else 0f)) {
-      if (!isBrowserOpen && selectedTaskId != null && inspectedTask != null) {
-        TaskDetailsScreen(
-          task = inspectedTask,
-          snapshot = snapshot,
-          liveStatsFlow = viewModel.observedTaskStats,
+      if (!isBrowserOpen && openTaskId != null) {
+        TaskDetailsHost(
+          viewModel = viewModel,
+          taskId = openTaskId,
           onBack = { selectedTaskId = null },
-          onPauseResume = viewModel::pauseOrResume,
-          onSetExpectedChecksum = viewModel::setExpectedChecksum,
-          onTriggerVerifyAndRepair = viewModel::triggerChecksumVerifyAndRepair,
+          onMissingTask = {
+            if (selectedTaskId == openTaskId) {
+              selectedTaskId = null
+            }
+          },
         )
       } else if (!isBrowserOpen && openCategory != null) {
-        SettingsSubScreenHost(
+        SettingsSubScreenLeafHost(
+          viewModel = viewModel,
           category = openCategory,
-          snapshot = snapshot,
-          isRefreshingTrackers = isRefreshingTrackers,
-          isRefreshingFilters = isRefreshingFilters,
           onBack = { selectedSettingsCategory = null },
-          onSaveSettings = viewModel::saveSettings,
-          onRefreshTrackers = viewModel::refreshTrackers,
-          onAddTrackerSub = viewModel::addTrackerSub,
-          onRemoveTrackerSub = viewModel::removeTrackerSub,
-          onToggleTrackerSub = viewModel::toggleTrackerSub,
-          onSaveCustomTrackers = viewModel::saveCustomTrackers,
-          onSetSiteAdblock = viewModel::setSiteAdblock,
-          onRefreshAdblockFilters = viewModel::refreshAdblockFilters,
         )
       } else if (!isBrowserOpen) {
         Scaffold(
           snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
           contentWindowInsets = WindowInsets(0, 0, 0, 0),
           topBar = {
-            CompactMainTopBar(
-              title =
-                when (activeRoot) {
-                  RootDestination.DOWNLOADS -> stringResource(R.string.app_name)
-                  RootDestination.SETTINGS -> stringResource(R.string.nav_settings)
-                },
-              showDownloadActions = activeRoot == RootDestination.DOWNLOADS,
-              orbotEnabled = snapshot.torSocks5hEnabled,
-              onToggleOrbot = { viewModel.setOrbotEnabled(!snapshot.torSocks5hEnabled) },
+            MainTopBarHost(
+              viewModel = viewModel,
+              activeRoot = activeRoot,
               onOpenBrowser = {
                 browserMounted = true
                 isBrowserOpen = true
               },
             )
           },
-    bottomBar = {
-      if (!useNavigationRail) {
-        CompactBottomNavBar(
-          selected = activeRoot,
-          onSelect = { activeRoot = it },
-        )
-      }
-    },
-    floatingActionButton = {
-      if (activeRoot == RootDestination.DOWNLOADS) {
-        FloatingActionButton(
-          onClick = {
-            // Capture RAM-cached clipboard URL & sniffed browser assets in <0.1ms (zero Binder IPC!)
-            fabLaunchContext =
-              FabOverlayLaunchContext(
-                initialClipboardUrl = viewModel.cachedClipboardUrl.value,
-                defaultConnections = snapshot.settings.defaultConnections,
-                savePath = snapshot.settings.defaultDownloadDir,
-                sniffedAssets = viewModel.getInstantSniffedAssets(),
+          bottomBar = {
+            if (!useNavigationRail) {
+              CompactBottomNavBar(
+                viewModel = viewModel,
+                selected = activeRoot,
+                onSelect = { activeRoot = it },
               )
-            showAddDownloadDialog = true
+            }
           },
-          containerColor = MaterialTheme.colorScheme.primaryContainer,
-          contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-          modifier = Modifier.testTag("add_download_fab"),
-        ) {
-          Icon(
-            imageVector = Icons.Filled.Add,
-            contentDescription = stringResource(R.string.action_add_download),
-          )
-        }
-      }
-    },
-  ) { innerPadding ->
-    Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-      if (useNavigationRail) {
-        NavigationRail(
-          containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-          modifier = Modifier.fillMaxHeight().testTag("adaptive_navigation_rail"),
-        ) {
-          Spacer(modifier = Modifier.height(8.dp))
-          RootDestination.entries.forEach { dest ->
-            val isSelected = activeRoot == dest
-            NavigationRailItem(
-              selected = isSelected,
-              onClick = { activeRoot = dest },
-              icon = {
-                Icon(
-                  imageVector = if (isSelected) dest.selectedIcon else dest.unselectedIcon,
-                  contentDescription = stringResource(dest.titleRes),
-                )
+          floatingActionButton = {
+            if (activeRoot == RootDestination.DOWNLOADS) {
+              AddDownloadFabHost(
+                viewModel = viewModel,
+                onLaunch = { launchContext ->
+                  fabLaunchContext = launchContext
+                  showAddDownloadDialog = true
+                },
+              )
+            }
+          },
+        ) { innerPadding ->
+          Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (useNavigationRail) {
+              AdaptiveNavRail(
+                viewModel = viewModel,
+                selected = activeRoot,
+                onSelect = { activeRoot = it },
+              )
+            }
+
+            AnimatedContent(
+              targetState = activeRoot,
+              transitionSpec = {
+                val movingForward = targetState.ordinal > initialState.ordinal
+                val offsetSign = if (movingForward) 1 else -1
+                (fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) +
+                  slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) {
+                    offsetSign * (it / 16)
+                  }) togetherWith
+                  (fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing)) +
+                    slideOutHorizontally(animationSpec = tween(160, easing = FastOutSlowInEasing)) {
+                      -offsetSign * (it / 16)
+                    })
               },
-              label = { Text(stringResource(dest.titleRes)) },
-              modifier = Modifier.testTag("rail_item_${dest.name.lowercase()}"),
-            )
+              label = "root_destination_transition",
+              modifier = Modifier.weight(1f).fillMaxSize(),
+            ) { destination ->
+              when (destination) {
+                RootDestination.DOWNLOADS ->
+                  DownloadsTabHost(
+                    viewModel = viewModel,
+                    onOpenTaskDetails = { id -> selectedTaskId = id },
+                  )
+                RootDestination.SETTINGS ->
+                  SettingsTabHost(
+                    viewModel = viewModel,
+                    onSelectCategory = { cat -> selectedSettingsCategory = cat },
+                  )
+              }
+            }
           }
         }
       }
 
-      AnimatedContent(
-        targetState = activeRoot,
-        transitionSpec = {
-          val movingForward = targetState.ordinal > initialState.ordinal
-          val offsetSign = if (movingForward) 1 else -1
-          (fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) +
-            slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) {
-              offsetSign * (it / 16)
-            }) togetherWith
-            (fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing)) +
-              slideOutHorizontally(animationSpec = tween(160, easing = FastOutSlowInEasing)) {
-                -offsetSign * (it / 16)
-              })
-        },
-        label = "root_destination_transition",
-        modifier = Modifier.weight(1f).fillMaxSize(),
-      ) { destination ->
-        when (destination) {
-          RootDestination.DOWNLOADS ->
-            DownloadsScreen(
-              tasks = snapshot.tasks,
-              continueDownloadsScreenOff = snapshot.settings.continueDownloadsScreenOff,
-              batteryOptBannerDismissed = batteryOptBannerDismissed,
-              onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
-              onOpenTaskDetails = { id -> selectedTaskId = id },
-              onPauseResumeTask = viewModel::pauseOrResume,
-              onPauseResumeTasks = viewModel::pauseOrResumeTasks,
-              onDeleteTasks = viewModel::deleteTasks,
-              onUpdateTaskUrl = viewModel::updateTaskUrl,
-              onRenameTask = viewModel::renameTask,
-            )
-          RootDestination.SETTINGS ->
-            SettingsHubScreen(
-              snapshot = snapshot,
-              onSelectCategory = { cat -> selectedSettingsCategory = cat },
-              onSaveSettings = viewModel::saveSettings,
-            )
+      // Isolated leaf overlay host so 250ms download ticks NEVER recompose the open FAB sheet!
+      if (!isBrowserOpen && showAddDownloadDialog) {
+        val launchCtx =
+          fabLaunchContext
+            ?: remember(viewModel) {
+              val settings = viewModel.snapshot.value.settings
+              FabOverlayLaunchContext(
+                initialClipboardUrl = viewModel.cachedClipboardUrl.value,
+                defaultConnections = settings.defaultConnections,
+                savePath = settings.defaultDownloadDir,
+                sniffedAssets = viewModel.getInstantSniffedAssets(),
+              )
+            }
+        Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+          AddDownloadOverlayHost(
+            viewModel = viewModel,
+            launchContext = launchCtx,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            onDismiss = {
+              showAddDownloadDialog = false
+              fabLaunchContext = null
+            },
+          )
         }
       }
-    }
-  }
-      }
-
-  // Isolated leaf overlay host so 250ms download ticks NEVER recompose the open FAB sheet!
-  if (!isBrowserOpen && showAddDownloadDialog) {
-    val launchCtx =
-      fabLaunchContext
-        ?: FabOverlayLaunchContext(
-          initialClipboardUrl = viewModel.cachedClipboardUrl.value,
-          defaultConnections = snapshot.settings.defaultConnections,
-          savePath = snapshot.settings.defaultDownloadDir,
-          sniffedAssets = viewModel.getInstantSniffedAssets(),
-        )
-    Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
-      AddDownloadOverlayHost(
-        viewModel = viewModel,
-        launchContext = launchCtx,
-        onRequestNotificationPermission = onRequestNotificationPermission,
-        onDismiss = {
-          showAddDownloadDialog = false
-          fabLaunchContext = null
-        },
-      )
-    }
-  }
     }
 
     // On-demand lazy Browser overlay: stays uninitialized until first Browser tap, then remains
@@ -354,6 +304,164 @@ private data class FabOverlayLaunchContext(
   val savePath: String,
   val sniffedAssets: List<LocalSniffedAssetUi>,
 )
+
+@Composable
+private fun ToastSnackbarEffect(
+  toastMessageFlow: StateFlow<String?>,
+  snackbarHostState: SnackbarHostState,
+  onClearToast: () -> Unit,
+) {
+  val toastMessage by toastMessageFlow.collectAsStateWithLifecycle()
+  LaunchedEffect(toastMessage) {
+    val msg = toastMessage ?: return@LaunchedEffect
+    snackbarHostState.showSnackbar(msg)
+    onClearToast()
+  }
+}
+
+@Composable
+private fun MainTopBarHost(
+  viewModel: OneForAllViewModel,
+  activeRoot: RootDestination,
+  onOpenBrowser: () -> Unit,
+) {
+  val orbotEnabledFlow =
+    remember(viewModel) {
+      viewModel.snapshot.map { it.torSocks5hEnabled }.distinctUntilChanged()
+    }
+  val initialOrbotEnabled = remember(viewModel) { viewModel.snapshot.value.torSocks5hEnabled }
+  val orbotEnabled by orbotEnabledFlow.collectAsStateWithLifecycle(initialValue = initialOrbotEnabled)
+
+  CompactMainTopBar(
+    title =
+      when (activeRoot) {
+        RootDestination.DOWNLOADS -> stringResource(R.string.app_name)
+        RootDestination.SETTINGS -> stringResource(R.string.nav_settings)
+      },
+    showDownloadActions = activeRoot == RootDestination.DOWNLOADS,
+    orbotEnabled = orbotEnabled,
+    onToggleOrbot = { viewModel.setOrbotEnabled(!orbotEnabled) },
+    onOpenBrowser = onOpenBrowser,
+  )
+}
+
+@Composable
+private fun AddDownloadFabHost(
+  viewModel: OneForAllViewModel,
+  onLaunch: (FabOverlayLaunchContext) -> Unit,
+) {
+  FloatingActionButton(
+    onClick = {
+      // Capture RAM-cached clipboard URL & sniffed browser assets in <0.1ms (zero Binder IPC!)
+      val settings = viewModel.snapshot.value.settings
+      onLaunch(
+        FabOverlayLaunchContext(
+          initialClipboardUrl = viewModel.cachedClipboardUrl.value,
+          defaultConnections = settings.defaultConnections,
+          savePath = settings.defaultDownloadDir,
+          sniffedAssets = viewModel.getInstantSniffedAssets(),
+        )
+      )
+    },
+    containerColor = MaterialTheme.colorScheme.primaryContainer,
+    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    modifier = Modifier.testTag("add_download_fab"),
+  ) {
+    Icon(
+      imageVector = Icons.Filled.Add,
+      contentDescription = stringResource(R.string.action_add_download),
+    )
+  }
+}
+
+@Composable
+private fun DownloadsTabHost(
+  viewModel: OneForAllViewModel,
+  onOpenTaskDetails: (String) -> Unit,
+) {
+  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val batteryOptBannerDismissed by viewModel.batteryOptBannerDismissed.collectAsStateWithLifecycle()
+
+  DownloadsScreen(
+    tasks = snapshot.tasks,
+    continueDownloadsScreenOff = snapshot.settings.continueDownloadsScreenOff,
+    batteryOptBannerDismissed = batteryOptBannerDismissed,
+    onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
+    onOpenTaskDetails = onOpenTaskDetails,
+    onPauseResumeTask = viewModel::pauseOrResume,
+    onPauseResumeTasks = viewModel::pauseOrResumeTasks,
+    onDeleteTasks = viewModel::deleteTasks,
+    onUpdateTaskUrl = viewModel::updateTaskUrl,
+    onRenameTask = viewModel::renameTask,
+  )
+}
+
+@Composable
+private fun SettingsTabHost(
+  viewModel: OneForAllViewModel,
+  onSelectCategory: (SettingsCategory) -> Unit,
+) {
+  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+
+  SettingsHubScreen(
+    snapshot = snapshot,
+    onSelectCategory = onSelectCategory,
+    onSaveSettings = viewModel::saveSettings,
+  )
+}
+
+@Composable
+private fun TaskDetailsHost(
+  viewModel: OneForAllViewModel,
+  taskId: String,
+  onBack: () -> Unit,
+  onMissingTask: () -> Unit,
+) {
+  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val inspectedTask = snapshot.tasks.firstOrNull { it.id == taskId }
+
+  if (inspectedTask == null) {
+    LaunchedEffect(taskId) { onMissingTask() }
+    return
+  }
+
+  TaskDetailsScreen(
+    task = inspectedTask,
+    snapshot = snapshot,
+    liveStatsFlow = viewModel.observedTaskStats,
+    onBack = onBack,
+    onPauseResume = viewModel::pauseOrResume,
+    onSetExpectedChecksum = viewModel::setExpectedChecksum,
+    onTriggerVerifyAndRepair = viewModel::triggerChecksumVerifyAndRepair,
+  )
+}
+
+@Composable
+private fun SettingsSubScreenLeafHost(
+  viewModel: OneForAllViewModel,
+  category: SettingsCategory,
+  onBack: () -> Unit,
+) {
+  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
+  val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
+
+  SettingsSubScreenHost(
+    category = category,
+    snapshot = snapshot,
+    isRefreshingTrackers = isRefreshingTrackers,
+    isRefreshingFilters = isRefreshingFilters,
+    onBack = onBack,
+    onSaveSettings = viewModel::saveSettings,
+    onRefreshTrackers = viewModel::refreshTrackers,
+    onAddTrackerSub = viewModel::addTrackerSub,
+    onRemoveTrackerSub = viewModel::removeTrackerSub,
+    onToggleTrackerSub = viewModel::toggleTrackerSub,
+    onSaveCustomTrackers = viewModel::saveCustomTrackers,
+    onSetSiteAdblock = viewModel::setSiteAdblock,
+    onRefreshAdblockFilters = viewModel::refreshAdblockFilters,
+  )
+}
 
 @Composable
 private fun AddDownloadOverlayHost(
@@ -425,6 +533,93 @@ private fun AddDownloadOverlayHost(
       onDismiss()
     },
   )
+}
+
+@Composable
+private fun AdaptiveNavRail(
+  viewModel: OneForAllViewModel,
+  selected: RootDestination,
+  onSelect: (RootDestination) -> Unit,
+) {
+  NavigationRail(
+    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = Modifier.fillMaxHeight().testTag("adaptive_navigation_rail"),
+  ) {
+    Spacer(modifier = Modifier.height(8.dp))
+    RootDestination.entries.forEach { dest ->
+      val isSelected = selected == dest
+      NavigationRailItem(
+        selected = isSelected,
+        onClick = { onSelect(dest) },
+        icon = {
+          NavDestinationBadgeIcon(
+            viewModel = viewModel,
+            dest = dest,
+            isSelected = isSelected,
+            tint = null,
+            modifier = Modifier,
+          )
+        },
+        label = { Text(stringResource(dest.titleRes)) },
+        modifier = Modifier.testTag("rail_item_${dest.name.lowercase()}"),
+      )
+    }
+  }
+}
+
+@Composable
+private fun NavDestinationBadgeIcon(
+  viewModel: OneForAllViewModel,
+  dest: RootDestination,
+  isSelected: Boolean,
+  tint: Color?,
+  modifier: Modifier = Modifier,
+) {
+  val iconContent: @Composable () -> Unit = {
+    if (tint != null) {
+      Icon(
+        imageVector = if (isSelected) dest.selectedIcon else dest.unselectedIcon,
+        contentDescription = stringResource(dest.titleRes),
+        tint = tint,
+        modifier = modifier,
+      )
+    } else {
+      Icon(
+        imageVector = if (isSelected) dest.selectedIcon else dest.unselectedIcon,
+        contentDescription = stringResource(dest.titleRes),
+        modifier = modifier,
+      )
+    }
+  }
+
+  if (dest != RootDestination.DOWNLOADS) {
+    iconContent()
+    return
+  }
+
+  val activeCountFlow =
+    remember(viewModel) {
+      viewModel.snapshot.map { snap -> snap.tasks.count { it.isActive } }.distinctUntilChanged()
+    }
+  val initialCount = remember(viewModel) { viewModel.snapshot.value.tasks.count { it.isActive } }
+  val activeCount by activeCountFlow.collectAsStateWithLifecycle(initialValue = initialCount)
+
+  if (activeCount > 0) {
+    BadgedBox(
+      badge = {
+        Badge(modifier = Modifier.testTag("active_downloads_badge")) {
+          Text(
+            text = if (activeCount > 99) "99+" else activeCount.toString(),
+            style = MaterialTheme.typography.labelSmall,
+          )
+        }
+      },
+    ) {
+      iconContent()
+    }
+  } else {
+    iconContent()
+  }
 }
 
 @Composable
@@ -533,6 +728,7 @@ private fun CompactMainTopBar(
 
 @Composable
 private fun CompactBottomNavBar(
+  viewModel: OneForAllViewModel,
   selected: RootDestination,
   onSelect: (RootDestination) -> Unit,
 ) {
@@ -575,11 +771,11 @@ private fun CompactBottomNavBar(
                 if (isSelected) MaterialTheme.colorScheme.primaryContainer
                 else MaterialTheme.colorScheme.surfaceContainer,
             ) {
-              Icon(
-                imageVector = if (isSelected) dest.selectedIcon else dest.unselectedIcon,
-                contentDescription = stringResource(dest.titleRes),
-                tint =
-                  if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else tint,
+              NavDestinationBadgeIcon(
+                viewModel = viewModel,
+                dest = dest,
+                isSelected = isSelected,
+                tint = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else tint,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 3.dp).size(20.dp),
               )
             }
