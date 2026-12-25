@@ -45,8 +45,12 @@ const MAX_YTDLP_CACHE_ENTRIES: usize = 64;
 const MAX_DIRECT_PROBE_ENTRIES: usize = 128;
 /// Cooldown after a video's InnerTube stream URL returns HTTP 403/410 so retries go straight to yt-dlp.
 const INNERTUBE_403_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-/// Cancelable debounce before spawning heavy Python `yt-dlp` on speculative (`pinned=false`) prewarms.
-const SPECULATIVE_YTDLP_DEBOUNCE_MS: u64 = 1800;
+/// Total cancelable dwell time before spawning heavy Python `yt-dlp` on speculative (`pinned=false`) prewarms.
+const SPECULATIVE_YTDLP_DEBOUNCE_MS: u64 = 2500;
+/// Maximum Phase 2 wait for a late PlayCore/WebView `poToken` on speculative (`pinned=false`) prewarms.
+const POT_LATE_WAIT_UNPINNED_MS: u64 = 1600;
+/// Maximum Phase 2 wait for a late `poToken` on pinned downloads ONLY while WebView is actively loading the same video.
+const POT_LATE_WAIT_PINNED_MS: u64 = 900;
 /// Realistic probe timeouts: Tor circuits typically need 5–8s for rendezvous; clearnet answers fast.
 const UNIVERSAL_PROBE_TIMEOUT_ONION: Duration = Duration::from_secs(10);
 const UNIVERSAL_PROBE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(6);
@@ -538,6 +542,14 @@ impl MediaFetcher {
             return next_gen;
         }
         self.active_fetch_gen.load(Ordering::Acquire)
+    }
+
+    fn is_active_browser_video(&self, vid: &str) -> bool {
+        let clean = vid.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.active_yt_vid.read().as_deref() == Some(clean)
     }
 
     fn should_continue_yt_fetch(
@@ -1948,8 +1960,8 @@ impl MediaFetcher {
             return cached;
         }
 
-        // Step A: brief pot/session wait (150ms unpinned, 0ms pinned).
-        // Parallel InnerTube race (ANDROID_VR / WEB_EMBEDDED_PLAYER / IOS) launches right after.
+        // Phase 1: brief pot/session wait (150ms unpinned, 0ms pinned) + immediate parallel InnerTube race.
+        let fetch_started = tokio::time::Instant::now();
         let mut got_pot = false;
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) {
@@ -1991,7 +2003,7 @@ impl MediaFetcher {
             }
         }
 
-        // Step B: pure-Rust InnerTube direct resolver (ANDROID_VR first when no pot; MWEB first with pot)
+        // Phase 1b: pure-Rust InnerTube race (MWEB + ANDROID_VR + TVHTML5 + IOS with pot; cookieless trio without pot)
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
                 match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
@@ -2006,7 +2018,7 @@ impl MediaFetcher {
                     Ok(_) => {}
                     Err(err) => {
                         warn!(
-                            "Rust InnerTube failed for {} (got_pot={}, prewarm={}): {}; falling back to yt-dlp",
+                            "Rust InnerTube Phase 1 failed for {} (got_pot={}, prewarm={}): {}",
                             vid, got_pot, is_prewarm, err
                         );
                     }
@@ -2014,8 +2026,140 @@ impl MediaFetcher {
             }
         }
 
-        // Step C: fallback to yt-dlp ladder reusing the SAME single-flight guard
-        // (1800ms cancelable debounce if unpinned/speculative, 0ms if pinned or user-requested)
+        // Phase 2: if Phase 1 failed without a poToken, wait for PlayCore/WebView to mint poToken
+        // (up to 1600ms unpinned; up to 900ms pinned ONLY if WebView is actively loading the same video;
+        // 0ms if poToken already exists or arrived during Phase 1). On arrival, clear the 403 cooldown
+        // and immediately re-run the pure-Rust InnerTube race to avoid spawning Python yt-dlp.
+        if let Some(ref vid) = vid_opt {
+            if is_valid_youtube_id(vid) && !got_pot {
+                let mut late_pot_ready = youtube_innertube::has_fresh_po_token(vid);
+                if !late_pot_ready {
+                    let is_pinned_phase2 = self.is_video_pinned(Some(vid), &canonical_url);
+                    let late_wait = if is_pinned_phase2 {
+                        if self.is_active_browser_video(vid) {
+                            Duration::from_millis(POT_LATE_WAIT_PINNED_MS)
+                        } else {
+                            Duration::ZERO
+                        }
+                    } else {
+                        Duration::from_millis(POT_LATE_WAIT_UNPINNED_MS)
+                    };
+                    if !late_wait.is_zero() {
+                        info!(
+                            "Waiting up to {}ms for late WebView poToken for '{}' (pinned={})",
+                            late_wait.as_millis(),
+                            vid,
+                            is_pinned_phase2
+                        );
+                        let wakeup = self.wakeup_notify_for(&flight_key);
+                        let deadline = tokio::time::Instant::now() + late_wait;
+                        loop {
+                            let notified = wakeup.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if youtube_innertube::has_fresh_po_token(vid) {
+                                late_pot_ready = true;
+                                break;
+                            }
+                            if !is_pinned_phase2
+                                && !self.is_video_pinned(Some(vid), &canonical_url)
+                                && !self.should_continue_yt_fetch(
+                                    Some(vid),
+                                    &canonical_url,
+                                    expected_gen,
+                                )
+                            {
+                                info!(
+                                    "Aborting YouTube format fetch for '{}' (superseded during Phase 2 poToken wait)",
+                                    vid
+                                );
+                                let cancelled = "__YTDLP_CANCELLED__".to_string();
+                                self.yt_urgent_keys.remove(&flight_key);
+                                guard.finish(Err(cancelled.clone()));
+                                return make_cancelled_result(cancelled);
+                            }
+                            if self.lookup_cached_innertube(vid).is_some()
+                                || self
+                                    .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                                    .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+                                    .is_some()
+                            {
+                                break;
+                            }
+                            let now_inst = tokio::time::Instant::now();
+                            if now_inst >= deadline {
+                                break;
+                            }
+                            let remaining = deadline.saturating_duration_since(now_inst);
+                            tokio::select! {
+                                pot_arrived = youtube_innertube::wait_for_pot_or_session(vid, remaining) => {
+                                    late_pot_ready = pot_arrived;
+                                    break;
+                                }
+                                _ = &mut notified => {
+                                    if youtube_innertube::has_fresh_po_token(vid) {
+                                        late_pot_ready = true;
+                                        break;
+                                    }
+                                    if !is_pinned_phase2
+                                        && self.is_video_pinned(Some(vid), &canonical_url)
+                                        && (!self.is_active_browser_video(vid)
+                                            || fetch_started.elapsed()
+                                                >= Duration::from_millis(POT_LATE_WAIT_PINNED_MS))
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                    self.yt_urgent_keys.remove(&flight_key);
+                    guard.finish(Ok(cached_it.clone()));
+                    return cached_it;
+                }
+                if let Some(cached) = self
+                    .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                    .or_else(|| self.lookup_cached_ytdlp_with_mode(yt_url, true))
+                {
+                    self.yt_urgent_keys.remove(&flight_key);
+                    guard.finish(Ok(cached.clone()));
+                    return cached;
+                }
+
+                if late_pot_ready {
+                    let vk = format!("yt:{vid}");
+                    self.innertube_blocked_vids.remove(&vk);
+                    info!(
+                        "Late poToken arrived for '{}' after {}ms; clearing cooldown and re-racing Rust InnerTube",
+                        vid,
+                        fetch_started.elapsed().as_millis()
+                    );
+                    match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
+                        Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
+                            if normalize_cache_key(yt_url) != normalize_cache_key(&canonical_url) {
+                                self.cache_ytdlp_result(yt_url, &it_res);
+                            }
+                            self.yt_urgent_keys.remove(&flight_key);
+                            guard.finish(Ok(it_res.clone()));
+                            return it_res;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                "Rust InnerTube Phase 2 (pot=true) failed for {}: {}; falling back to yt-dlp",
+                                vid, err
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: fallback to yt-dlp ladder reusing the SAME single-flight guard
+        // (total 2500ms cancelable dwell from `fetch_started` if unpinned/speculative, 0ms if pinned)
         let is_pinned_now = self.is_video_pinned(vid_opt.as_deref(), &canonical_url);
         self.execute_ytdlp_ladder_locked(
             yt_url,
@@ -2025,6 +2169,7 @@ impl MediaFetcher {
             expected_gen,
             is_pinned_now,
             true,
+            fetch_started,
             guard,
         )
         .await
@@ -2208,6 +2353,7 @@ impl MediaFetcher {
             expected_gen,
             is_pinned_download,
             require_signed_ytdlp,
+            tokio::time::Instant::now(),
             guard,
         )
         .await
@@ -2223,6 +2369,7 @@ impl MediaFetcher {
         expected_gen: u64,
         is_pinned_download: bool,
         require_signed_ytdlp: bool,
+        debounce_started: tokio::time::Instant,
         guard: InflightYtGuard<'_>,
     ) -> MediaFetchResult {
         let canonical_url = canonical_url.to_string();
@@ -2255,7 +2402,7 @@ impl MediaFetcher {
                 )
         };
 
-        // Mandatory 1800ms debounce for ALL speculative (`pinned=false`) Python yt-dlp requests:
+        // Mandatory 2500ms total dwell debounce for ALL speculative (`pinned=false`) Python yt-dlp requests:
         // completely eliminates wasted CPython spawns & cancellations when quickly skipping videos,
         // and gives late WebView poToken/InnerTube time to win first.
         // Any download pin or urgent wake breaks out of this wait immediately (0ms remaining).
@@ -2264,8 +2411,7 @@ impl MediaFetcher {
             && !self.yt_urgent_keys.contains_key(&flight_key_for_wake)
         {
             let wakeup = self.wakeup_notify_for(&flight_key_for_wake);
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_millis(SPECULATIVE_YTDLP_DEBOUNCE_MS);
+            let deadline = debounce_started + Duration::from_millis(SPECULATIVE_YTDLP_DEBOUNCE_MS);
             loop {
                 let notified = wakeup.notified();
                 tokio::pin!(notified);
@@ -2319,7 +2465,7 @@ impl MediaFetcher {
         self.yt_urgent_keys.remove(&flight_key_for_wake);
 
         // Re-check caches after debounce: if a late poToken InnerTube or `youtube-instant` arrived
-        // during the 1800ms window, return immediately without ever spawning yt-dlp.
+        // during the 2500ms dwell window, return immediately without ever spawning yt-dlp.
         if let Some(cached_it) = video_id
             .as_deref()
             .and_then(|v| self.lookup_cached_innertube(v))
@@ -5706,9 +5852,44 @@ fn normalize_cache_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Strips ASCII/Unicode quotes (`"`, `“`, `”`, `„`, `«`, `»`, `` ` ``, and non-apostrophe `'`),
+/// normalizes curly apostrophes (`’`, `‘` -> `'`), and collapses repeated whitespace so saved
+/// filenames never contain unbalanced smart quotes before appending `_1080p` / `_2160p60`.
+fn normalize_title_quotes_and_whitespace(raw: &str) -> String {
+    let chars: Vec<char> = raw
+        .chars()
+        .map(|c| match c {
+            '\u{2019}' | '\u{2018}' => '\'',
+            _ => c,
+        })
+        .collect();
+    let mut cleaned = String::with_capacity(raw.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{00AB}' | '\u{00BB}' | '`' => continue,
+            '\'' => {
+                // Keep `'` only when it behaves as an internal word apostrophe (e.g. `It's`, `Rock'n'Roll`).
+                let prev_alnum = idx > 0 && chars[idx - 1].is_alphanumeric();
+                let next_alnum = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
+                if prev_alnum && next_alnum {
+                    cleaned.push('\'');
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cleaned.ends_with(' ') {
+                    cleaned.push(' ');
+                }
+            }
+            c => cleaned.push(c),
+        }
+    }
+    cleaned.trim().to_string()
+}
+
 fn sanitize_title_for_filename(title: &str) -> String {
+    let normalized = normalize_title_quotes_and_whitespace(title);
     let clean = crate::models::sanitize_download_filename(
-        title,
+        &normalized,
         crate::models::DEFAULT_MAX_FILENAME_STEM_CHARS,
     );
     if clean.is_empty() {

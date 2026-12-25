@@ -29,16 +29,23 @@ namespace {
 constexpr const char* kTag = "OneForAllMediaMuxer";
 // 8 MiB sliding mmap window per track (safe on 64-bit arm64-v8a and 32-bit armeabi-v7a, >4 GB files).
 constexpr size_t kMmapWindowBytes = 8u * 1024u * 1024u;
+// 8 MiB contiguous output write buffer (~36 write() syscalls for 289 MB, ~153 for 1.22 GB).
+constexpr size_t kOutputBufferBytes = 8u * 1024u * 1024u;
+// Maximum contiguous run coalesced per ReadRange() inside the 8 MiB sliding mmap window.
+constexpr size_t kMaxCoalesceReadBytes = 4u * 1024u * 1024u;
 // 4 MiB contiguous heap ring buffer fallback if mmap64 is unavailable on the underlying filesystem.
 constexpr size_t kFallbackRingBytes = 4u * 1024u * 1024u;
-// 1.5-second PTS-aligned track runs minimize MPEG4Writer mutex/condvar contention while preserving sync.
+// 1.5-second PTS-aligned track runs minimize seek distance and MPEG4Writer mutex contention.
 constexpr int64_t kInterleaveChunkUs = 1'500'000;
 constexpr size_t kMinSampleBufferBytes = 2u * 1024u * 1024u;   // 2 MiB baseline for extractor fallback
 constexpr size_t kMaxSampleBufferBytes = 64u * 1024u * 1024u;  // 64 MiB per-sample safety cap
 constexpr size_t kMaxMetadataBoxBytes = 128u * 1024u * 1024u;  // 128 MiB moov/moof safety cap
+constexpr size_t kMaxStsdBoxBytes = 16u * 1024u * 1024u;       // 16 MiB raw stsd safety cap
+constexpr size_t kMaxElstEntries = 64u;                        // Edit list entry safety cap
 constexpr size_t kMaxSamplesPerTrack = 10'000'000u;            // Malformed-file OOM guard
 constexpr size_t kMinValidPageBytes = size_t{1} << 12;         // Runtime page-size sanity floor
 constexpr size_t kFallbackAlignmentBytes = 16384u;             // 16 KB Android alignment fallback
+constexpr uint16_t kDefaultMdhdLanguageUnd = 0x55C4u;          // Packed ISO-639-2/T "und"
 
 // Matches android.media.MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME (absent from NdkMediaExtractor.h).
 constexpr uint32_t kExtractorSampleFlagPartialFrame = 4u;
@@ -65,6 +72,8 @@ constexpr uint32_t FourCC(char a, char b, char c, char d) noexcept {
          static_cast<uint32_t>(static_cast<uint8_t>(d));
 }
 
+constexpr uint32_t kBoxFtyp = FourCC('f', 't', 'y', 'p');
+constexpr uint32_t kBoxMdat = FourCC('m', 'd', 'a', 't');
 constexpr uint32_t kBoxMoov = FourCC('m', 'o', 'o', 'v');
 constexpr uint32_t kBoxMvhd = FourCC('m', 'v', 'h', 'd');
 constexpr uint32_t kBoxTrak = FourCC('t', 'r', 'a', 'k');
@@ -75,6 +84,11 @@ constexpr uint32_t kBoxMdia = FourCC('m', 'd', 'i', 'a');
 constexpr uint32_t kBoxMdhd = FourCC('m', 'd', 'h', 'd');
 constexpr uint32_t kBoxHdlr = FourCC('h', 'd', 'l', 'r');
 constexpr uint32_t kBoxMinf = FourCC('m', 'i', 'n', 'f');
+constexpr uint32_t kBoxVmhd = FourCC('v', 'm', 'h', 'd');
+constexpr uint32_t kBoxSmhd = FourCC('s', 'm', 'h', 'd');
+constexpr uint32_t kBoxDinf = FourCC('d', 'i', 'n', 'f');
+constexpr uint32_t kBoxDref = FourCC('d', 'r', 'e', 'f');
+constexpr uint32_t kBoxUrl = FourCC('u', 'r', 'l', ' ');
 constexpr uint32_t kBoxStbl = FourCC('s', 't', 'b', 'l');
 constexpr uint32_t kBoxStsd = FourCC('s', 't', 's', 'd');
 constexpr uint32_t kBoxStts = FourCC('s', 't', 't', 's');
@@ -95,14 +109,33 @@ constexpr uint32_t kBoxTrun = FourCC('t', 'r', 'u', 'n');
 constexpr uint32_t kBoxUuid = FourCC('u', 'u', 'i', 'd');
 constexpr uint32_t kBoxAvcC = FourCC('a', 'v', 'c', 'C');
 constexpr uint32_t kBoxHvcC = FourCC('h', 'v', 'c', 'C');
+constexpr uint32_t kBoxAv01 = FourCC('a', 'v', '0', '1');
+constexpr uint32_t kBoxVp09 = FourCC('v', 'p', '0', '9');
 constexpr uint32_t kBoxAvc1 = FourCC('a', 'v', 'c', '1');
 constexpr uint32_t kBoxAvc2 = FourCC('a', 'v', 'c', '2');
 constexpr uint32_t kBoxAvc3 = FourCC('a', 'v', 'c', '3');
 constexpr uint32_t kBoxAvc4 = FourCC('a', 'v', 'c', '4');
 constexpr uint32_t kBoxHvc1 = FourCC('h', 'v', 'c', '1');
 constexpr uint32_t kBoxHev1 = FourCC('h', 'e', 'v', '1');
+constexpr uint32_t kBoxMp4a = FourCC('m', 'p', '4', 'a');
+constexpr uint32_t kBoxOpus = FourCC('O', 'p', 'u', 's');
+constexpr uint32_t kBoxFlac = FourCC('f', 'L', 'a', 'C');
+constexpr uint32_t kBoxAc3 = FourCC('a', 'c', '-', '3');
+constexpr uint32_t kBoxEc3 = FourCC('e', 'c', '-', '3');
+constexpr uint32_t kBrandIsom = FourCC('i', 's', 'o', 'm');
+constexpr uint32_t kBrandIso2 = FourCC('i', 's', 'o', '2');
+constexpr uint32_t kBrandMp41 = FourCC('m', 'p', '4', '1');
 constexpr uint32_t kHandlerVide = FourCC('v', 'i', 'd', 'e');
 constexpr uint32_t kHandlerSoun = FourCC('s', 'o', 'u', 'n');
+
+inline uint16_t ReadU16BE(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) |
+                               static_cast<uint16_t>(p[1]));
+}
+
+inline int16_t ReadI16BE(const uint8_t* p) noexcept {
+  return static_cast<int16_t>(ReadU16BE(p));
+}
 
 inline uint32_t ReadU32BE(const uint8_t* p) noexcept {
   return (static_cast<uint32_t>(p[0]) << 24) |
@@ -122,6 +155,18 @@ inline uint64_t ReadU64BE(const uint8_t* p) noexcept {
 
 inline int64_t ReadI64BE(const uint8_t* p) noexcept {
   return static_cast<int64_t>(ReadU64BE(p));
+}
+
+inline void WriteU32BEAt(uint8_t* p, uint32_t v) noexcept {
+  p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+  p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+inline void WriteU64BEAt(uint8_t* p, uint64_t v) noexcept {
+  WriteU32BEAt(p, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFull));
+  WriteU32BEAt(p + 4, static_cast<uint32_t>(v & 0xFFFFFFFFull));
 }
 
 inline bool CheckedAdd(uint64_t a, uint64_t b, uint64_t& out) noexcept {
@@ -184,6 +229,33 @@ inline int64_t ScaleTicksToUs(int64_t ticks, uint32_t timescale) noexcept {
     return -static_cast<int64_t>(us);
   }
   return static_cast<int64_t>(us);
+}
+
+// Overflow-free portable tick rescaler (src_timescale -> dst_timescale) for arm64-v8a & armeabi-v7a.
+inline uint64_t ScaleTicksBetween(uint64_t ticks, uint32_t src_ts, uint32_t dst_ts) noexcept {
+  if (ticks == 0u || src_ts == 0u || dst_ts == 0u) {
+    return 0u;
+  }
+  if (src_ts == dst_ts) {
+    return ticks;
+  }
+  const uint64_t q = ticks / src_ts;
+  const uint64_t r = ticks % src_ts;
+  const uint64_t dst = static_cast<uint64_t>(dst_ts);
+  const uint64_t src = static_cast<uint64_t>(src_ts);
+  if (q > std::numeric_limits<uint64_t>::max() / dst) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  const uint64_t whole = q * dst;
+  uint64_t frac = 0u;
+  if (r <= std::numeric_limits<uint64_t>::max() / dst) {
+    frac = (r * dst) / src;
+  } else {
+    frac = static_cast<uint64_t>((static_cast<long double>(r) * static_cast<long double>(dst)) /
+                                 static_cast<long double>(src));
+  }
+  uint64_t sum = 0u;
+  return CheckedAdd(whole, frac, sum) ? sum : std::numeric_limits<uint64_t>::max();
 }
 
 struct ExtractorDeleter {
@@ -749,11 +821,20 @@ bool ReadBoxHeaderMem(const uint8_t* buf, size_t buf_len, size_t offset, size_t 
   return true;
 }
 
+struct ElstSegment {
+  uint64_t segment_duration = 0u;  // In source movie_timescale ticks (0 = unspecified/full track)
+  int64_t media_time = 0;          // In track media timescale (-1 = empty edit)
+  int16_t media_rate_int = 1;
+  int16_t media_rate_frac = 0;
+};
+
 struct SampleEntry {
   uint64_t file_offset = 0;
   uint32_t size = 0;
   int64_t pts_us = 0;
   uint32_t flags = 0;
+  uint32_t duration_ticks = 0;  // Exact sample delta in track timescale
+  int32_t cto_ticks = 0;        // Exact signed composition time offset (ctts v1)
 };
 
 struct TrackSampleIndex {
@@ -762,6 +843,23 @@ struct TrackSampleIndex {
   bool is_fragmented = false;
   uint32_t max_sample_size = 0;
   uint32_t timescale = 0;
+  uint32_t movie_timescale = 0;
+  uint32_t handler_type = 0;
+  uint32_t stsd_entry_type = 0;
+  uint32_t tkhd_width = 0;       // 16.16 fixed-point display width
+  uint32_t tkhd_height = 0;      // 16.16 fixed-point display height
+  uint16_t tkhd_alternate_group = 0;
+  uint16_t tkhd_volume = 0;
+  bool has_tkhd_matrix = false;
+  uint8_t tkhd_matrix[36]{};
+  uint16_t mdhd_language = kDefaultMdhdLanguageUnd;
+  std::vector<uint8_t> raw_stsd;  // Complete verbatim stsd box bytes (including 8-byte header)
+  std::vector<ElstSegment> elst_segments;
+  uint64_t total_duration_ticks = 0;
+  bool has_non_zero_cto = false;
+  bool has_non_sync_sample = false;
+  uint32_t sync_sample_count = 0;
+  bool stsd_valid = false;
 };
 
 inline void ReserveSamplesGeometric(std::vector<SampleEntry>& vec, size_t add_count) {
@@ -804,10 +902,22 @@ struct MoovTrackInfo {
   bool found = false;
   bool is_avc_or_hevc = false;
   bool has_stz2 = false;
+  bool stsd_valid = false;
   uint8_t nal_length_size = 0;
   uint32_t track_id = 0;
   uint32_t timescale = 0;
   uint32_t movie_timescale = 0;
+  uint32_t handler_type = 0;
+  uint32_t stsd_entry_type = 0;
+  uint32_t tkhd_width = 0;
+  uint32_t tkhd_height = 0;
+  uint16_t tkhd_alternate_group = 0;
+  uint16_t tkhd_volume = 0;
+  bool has_tkhd_matrix = false;
+  uint8_t tkhd_matrix[36]{};
+  uint16_t mdhd_language = kDefaultMdhdLanguageUnd;
+  std::vector<uint8_t> raw_stsd;
+  std::vector<ElstSegment> elst_segments;
   int64_t elst_media_time_ticks = 0;
   uint64_t elst_empty_delay_movie_ticks = 0;
   bool has_elst = false;
@@ -863,8 +973,12 @@ bool ParseMvexTrex(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
   return true;
 }
 
-bool ParseStsdNalLength(const uint8_t* p, size_t len, bool& out_is_avc_or_hevc,
-                        uint8_t& out_nal_len_size) noexcept {
+bool ParseStsdMetadata(const uint8_t* p, size_t len, bool& out_is_avc_or_hevc,
+                       uint8_t& out_nal_len_size, uint32_t& out_entry_type,
+                       uint32_t& out_fallback_w_16_16, uint32_t& out_fallback_h_16_16,
+                       bool& out_stsd_valid) noexcept {
+  out_stsd_valid = false;
+  out_entry_type = 0u;
   if (len < 8u) {
     return false;
   }
@@ -876,9 +990,22 @@ bool ParseStsdNalLength(const uint8_t* p, size_t len, bool& out_is_avc_or_hevc,
   if (!ReadBoxHeaderMem(p, len, 8u, len, entry)) {
     return false;
   }
+  out_entry_type = entry.type;
+  out_stsd_valid = true;
+
   const bool is_avc = (entry.type == kBoxAvc1 || entry.type == kBoxAvc2 ||
                        entry.type == kBoxAvc3 || entry.type == kBoxAvc4);
   const bool is_hevc = (entry.type == kBoxHvc1 || entry.type == kBoxHev1);
+  const bool is_visual = is_avc || is_hevc || entry.type == kBoxAv01 || entry.type == kBoxVp09;
+  if (is_visual && entry.payload_size >= 28u) {
+    const uint8_t* ep = p + static_cast<size_t>(entry.payload_offset);
+    const uint16_t vw = ReadU16BE(ep + 24);
+    const uint16_t vh = ReadU16BE(ep + 26);
+    if (vw > 0u && vh > 0u) {
+      out_fallback_w_16_16 = static_cast<uint32_t>(vw) << 16;
+      out_fallback_h_16_16 = static_cast<uint32_t>(vh) << 16;
+    }
+  }
   if (!is_avc && !is_hevc) {
     return true;
   }
@@ -922,11 +1049,29 @@ bool ParseStbl(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
     const size_t plen = static_cast<size_t>(hdr.payload_size);
 
     switch (hdr.type) {
-      case kBoxStsd:
-        if (!ParseStsdNalLength(p, plen, info.is_avc_or_hevc, info.nal_length_size)) {
+      case kBoxStsd: {
+        uint32_t fb_w = 0u;
+        uint32_t fb_h = 0u;
+        if (!ParseStsdMetadata(p, plen, info.is_avc_or_hevc, info.nal_length_size,
+                               info.stsd_entry_type, fb_w, fb_h, info.stsd_valid)) {
           return false;
         }
+        if (info.tkhd_width == 0u || info.tkhd_height == 0u) {
+          info.tkhd_width = fb_w;
+          info.tkhd_height = fb_h;
+        }
+        // Capture complete raw stsd box bytes verbatim (lossless av1C/avcC/hvcC/colr/esds/dOps).
+        if (info.stsd_valid && hdr.total_size >= 16u && hdr.total_size <= kMaxStsdBoxBytes &&
+            hdr.offset + hdr.total_size <= buf_len) {
+          const uint8_t* box_start = buf + static_cast<size_t>(hdr.offset);
+          const size_t box_len = static_cast<size_t>(hdr.total_size);
+          info.raw_stsd.assign(box_start, box_start + box_len);
+        } else {
+          info.raw_stsd.clear();
+          info.stsd_valid = false;
+        }
         break;
+      }
       case kBoxStts: {
         if (plen < 8u) return false;
         const uint32_t count = ReadU32BE(p + 4);
@@ -1047,7 +1192,7 @@ bool ParseStbl(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
   return true;
 }
 
-bool ParseElst(const uint8_t* p, size_t plen, MoovTrackInfo& info) noexcept {
+bool ParseElst(const uint8_t* p, size_t plen, MoovTrackInfo& info) {
   if (plen < 8u) {
     return false;
   }
@@ -1062,20 +1207,32 @@ bool ParseElst(const uint8_t* p, size_t plen, MoovTrackInfo& info) noexcept {
     return false;
   }
 
-  for (uint32_t i = 0; i < count; ++i) {
+  info.elst_segments.clear();
+  bool captured_media_time = false;
+  const uint32_t safe_count = std::min<uint32_t>(count, static_cast<uint32_t>(kMaxElstEntries));
+  info.elst_segments.reserve(safe_count);
+  for (uint32_t i = 0; i < safe_count; ++i) {
     const uint8_t* e = p + 8u + static_cast<size_t>(i) * entry_bytes;
     const uint64_t seg_dur = (version == 1u) ? ReadU64BE(e) : static_cast<uint64_t>(ReadU32BE(e));
     const int64_t media_time =
         (version == 1u) ? ReadI64BE(e + 8) : static_cast<int64_t>(ReadI32BE(e + 4));
+    const size_t rate_off = (version == 1u) ? 16u : 8u;
+    ElstSegment seg{};
+    seg.segment_duration = seg_dur;
+    seg.media_time = media_time;
+    seg.media_rate_int = ReadI16BE(e + rate_off);
+    seg.media_rate_frac = ReadI16BE(e + rate_off + 2u);
+    info.elst_segments.push_back(seg);
+
     if (media_time == -1) {
       if (i == 0u) {
         info.elst_empty_delay_movie_ticks = seg_dur;
       }
-      continue;
+    } else if (!captured_media_time) {
+      info.has_elst = true;
+      info.elst_media_time_ticks = media_time;
+      captured_media_time = true;
     }
-    info.has_elst = true;
-    info.elst_media_time_ticks = media_time;
-    return true;
   }
   return true;
 }
@@ -1103,8 +1260,28 @@ bool ParseTrak(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
         const uint8_t version = p[0];
         if (version == 0u) {
           candidate.track_id = ReadU32BE(p + 12);
+          if (plen >= 84u) {
+            candidate.tkhd_alternate_group = ReadU16BE(p + 34);
+            candidate.tkhd_volume = ReadU16BE(p + 36);
+            std::memcpy(candidate.tkhd_matrix, p + 40, 36u);
+            candidate.has_tkhd_matrix = true;
+            const uint32_t tw = ReadU32BE(p + 76);
+            const uint32_t th = ReadU32BE(p + 80);
+            if (tw > 0u) candidate.tkhd_width = tw;
+            if (th > 0u) candidate.tkhd_height = th;
+          }
         } else if (version == 1u && plen >= 24u) {
           candidate.track_id = ReadU32BE(p + 20);
+          if (plen >= 96u) {
+            candidate.tkhd_alternate_group = ReadU16BE(p + 46);
+            candidate.tkhd_volume = ReadU16BE(p + 48);
+            std::memcpy(candidate.tkhd_matrix, p + 52, 36u);
+            candidate.has_tkhd_matrix = true;
+            const uint32_t tw = ReadU32BE(p + 88);
+            const uint32_t th = ReadU32BE(p + 92);
+            if (tw > 0u) candidate.tkhd_width = tw;
+            if (th > 0u) candidate.tkhd_height = th;
+          }
         }
       }
     } else if (hdr.type == kBoxEdts) {
@@ -1134,8 +1311,14 @@ bool ParseTrak(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
         if (mh.type == kBoxMdhd) {
           if (mplen >= 16u && mp[0] == 0u) {
             candidate.timescale = ReadU32BE(mp + 12);
+            if (mplen >= 22u) {
+              candidate.mdhd_language = ReadU16BE(mp + 20);
+            }
           } else if (mplen >= 24u && mp[0] == 1u) {
             candidate.timescale = ReadU32BE(mp + 20);
+            if (mplen >= 34u) {
+              candidate.mdhd_language = ReadU16BE(mp + 32);
+            }
           }
         } else if (mh.type == kBoxHdlr) {
           if (mplen >= 12u) {
@@ -1168,6 +1351,7 @@ bool ParseTrak(const uint8_t* buf, size_t buf_len, size_t start, size_t end,
     return true;  // Not the track we want; keep searching.
   }
 
+  candidate.handler_type = handler_type;
   if (!ParseStbl(buf, buf_len, stbl_start, stbl_end, candidate)) {
     return false;
   }
@@ -1248,6 +1432,26 @@ bool ValidateAvccSampleBounds(SequentialSampleReader& reader, const SampleEntry&
   return pos == sample.size;
 }
 
+void CopyTrackMetadataToIndex(const MoovTrackInfo& info, TrackSampleIndex& out_index) {
+  out_index.nal_length_size = info.nal_length_size;
+  out_index.timescale = info.timescale;
+  out_index.movie_timescale = info.movie_timescale;
+  out_index.handler_type = info.handler_type;
+  out_index.stsd_entry_type = info.stsd_entry_type;
+  out_index.tkhd_width = info.tkhd_width;
+  out_index.tkhd_height = info.tkhd_height;
+  out_index.tkhd_alternate_group = info.tkhd_alternate_group;
+  out_index.tkhd_volume = info.tkhd_volume;
+  out_index.has_tkhd_matrix = info.has_tkhd_matrix;
+  if (info.has_tkhd_matrix) {
+    std::memcpy(out_index.tkhd_matrix, info.tkhd_matrix, 36u);
+  }
+  out_index.mdhd_language = info.mdhd_language;
+  out_index.raw_stsd = info.raw_stsd;
+  out_index.elst_segments = info.elst_segments;
+  out_index.stsd_valid = info.stsd_valid;
+}
+
 bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want_video,
                         TrackSampleIndex& out_index) {
   if (info.sample_count == 0u || info.sample_count > kMaxSamplesPerTrack ||
@@ -1261,10 +1465,13 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
 
   out_index.samples.clear();
   out_index.samples.reserve(total_samples);
-  out_index.nal_length_size = info.nal_length_size;
+  CopyTrackMetadataToIndex(info, out_index);
   out_index.is_fragmented = false;
-  out_index.timescale = info.timescale;
   out_index.max_sample_size = 0u;
+  out_index.total_duration_ticks = 0u;
+  out_index.has_non_zero_cto = false;
+  out_index.has_non_sync_sample = false;
+  out_index.sync_sample_count = 0u;
 
   size_t stts_idx = 0u;
   uint32_t stts_rem = info.stts.empty() ? 0u : info.stts[0].sample_count;
@@ -1340,6 +1547,15 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
         }
       }
 
+      if (cur_cto != 0) {
+        out_index.has_non_zero_cto = true;
+      }
+      if (is_key) {
+        ++out_index.sync_sample_count;
+      } else {
+        out_index.has_non_sync_sample = true;
+      }
+
       const int64_t pts_ticks =
           static_cast<int64_t>(dts_ticks) + static_cast<int64_t>(cur_cto) - elst_media_time;
       const int64_t pts_us = ScaleTicksToUs(pts_ticks, info.timescale) + empty_delay_us;
@@ -1349,11 +1565,18 @@ bool ExpandStandardStbl(const MoovTrackInfo& info, uint64_t file_size, bool want
       entry.size = sample_size;
       entry.pts_us = pts_us;
       entry.flags = is_key ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0u;
+      entry.duration_ticks = cur_delta;
+      entry.cto_ticks = cur_cto;
       out_index.samples.push_back(entry);
 
       if (sample_size > out_index.max_sample_size) {
         out_index.max_sample_size = sample_size;
       }
+      uint64_t next_dur = 0u;
+      if (!CheckedAdd(out_index.total_duration_ticks, cur_delta, next_dur)) {
+        return false;
+      }
+      out_index.total_duration_ticks = next_dur;
       cursor_off = sample_end;
       dts_ticks += cur_delta;
       ++sample_idx;
@@ -1560,16 +1783,32 @@ bool ParseMoofBox(const uint8_t* buf, size_t buf_len, uint64_t moof_offset, uint
                     elst_media_time;
                 const int64_t pts_us = ScaleTicksToUs(pts_ticks, info.timescale) + empty_delay_us;
 
+                if (cto != 0) {
+                  out_index.has_non_zero_cto = true;
+                }
+                if (is_key) {
+                  ++out_index.sync_sample_count;
+                } else {
+                  out_index.has_non_sync_sample = true;
+                }
+
                 SampleEntry entry{};
                 entry.file_offset = cursor_off;
                 entry.size = sz;
                 entry.pts_us = pts_us;
                 entry.flags = is_key ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0u;
+                entry.duration_ticks = dur;
+                entry.cto_ticks = cto;
                 out_index.samples.push_back(entry);
 
                 if (sz > out_index.max_sample_size) {
                   out_index.max_sample_size = sz;
                 }
+                uint64_t next_dur = 0u;
+                if (!CheckedAdd(out_index.total_duration_ticks, dur, next_dur)) {
+                  return false;
+                }
+                out_index.total_duration_ticks = next_dur;
                 cursor_off = sample_end;
                 running_decode_time += dur;
               }
@@ -1675,8 +1914,7 @@ bool BuildIsoBmffSampleIndex(SequentialSampleReader& reader, bool want_video,
         return true;
       }
 
-      out_index.nal_length_size = track_info.nal_length_size;
-      out_index.timescale = track_info.timescale;
+      CopyTrackMetadataToIndex(track_info, out_index);
       out_index.is_fragmented = true;
     } else if (hdr.type == kBoxMoof) {
       if (!found_moov || !track_info.found) {
@@ -1983,6 +2221,917 @@ int32_t MuxChunkedZeroIpc(SequentialSampleReader& video_reader, const TrackSampl
 }
 
 // ============================================================================
+// Pure C++20 Direct Fast-Start MP4 ISOBMFF Remuxer (Zero AMediaMuxer/MPEG4Writer)
+// ============================================================================
+
+enum class DirectMuxStatus {
+  kOk,
+  kFallback,
+  kFatalIoError,
+};
+
+struct DirectMuxStats {
+  uint64_t video_samples = 0u;
+  uint64_t audio_samples = 0u;
+  uint64_t chunks = 0u;
+  size_t moov_bytes = 0u;
+  uint64_t mdat_bytes = 0u;
+  bool used_mmap = false;
+  int32_t error_code = 0;
+};
+
+int32_t WriteExactFd(int fd, const uint8_t* src, size_t len) noexcept {
+  size_t done = 0u;
+  while (done < len) {
+    const ssize_t n = ::write(fd, src + done, len - done);
+    if (n > 0) {
+      done += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return (errno != 0) ? -errno : -EIO;
+    }
+  }
+  return 0;
+}
+
+// Contiguous 8 MiB page-aligned sequential writer (runtime sysconf(_SC_PAGESIZE)).
+// Flushes large blocks directly via write(), eliminating per-sample syscalls and locks.
+class BufferedFileWriter {
+ public:
+  BufferedFileWriter(int fd, size_t page_size) noexcept : fd_(fd), buffer_(page_size) {}
+
+  bool Init() noexcept {
+    const size_t target = AlignUp(std::max(kOutputBufferBytes, buffer_.page_size()),
+                                  buffer_.page_size());
+    return buffer_.EnsureCapacity(target, target);
+  }
+
+  int32_t WriteAll(const uint8_t* src, size_t len) noexcept {
+    if (len == 0u) {
+      return 0;
+    }
+    if (src == nullptr) {
+      return -EINVAL;
+    }
+    const size_t cap = buffer_.capacity();
+    if (cap == 0u || buffer_.data() == nullptr) {
+      return -ENOMEM;
+    }
+
+    size_t remaining = len;
+    const uint8_t* ptr = src;
+
+    if (used_ > 0u) {
+      const size_t space = cap - used_;
+      if (remaining < space) {
+        std::memcpy(buffer_.data() + used_, ptr, remaining);
+        used_ += remaining;
+        total_written_ += remaining;
+        return 0;
+      }
+      std::memcpy(buffer_.data() + used_, ptr, space);
+      used_ += space;
+      ptr += space;
+      remaining -= space;
+      total_written_ += space;
+      const int32_t rc = Flush();
+      if (rc != 0) {
+        return rc;
+      }
+    }
+
+    if (remaining >= cap) {
+      const int32_t rc = WriteExactFd(fd_, ptr, remaining);
+      if (rc != 0) {
+        return rc;
+      }
+      total_written_ += remaining;
+      return 0;
+    }
+
+    if (remaining > 0u) {
+      std::memcpy(buffer_.data(), ptr, remaining);
+      used_ = remaining;
+      total_written_ += remaining;
+    }
+    return 0;
+  }
+
+  int32_t Flush() noexcept {
+    if (used_ == 0u) {
+      return 0;
+    }
+    const int32_t rc = WriteExactFd(fd_, buffer_.data(), used_);
+    if (rc != 0) {
+      return rc;
+    }
+    used_ = 0u;
+    return 0;
+  }
+
+  uint64_t total_written() const noexcept { return total_written_; }
+
+ private:
+  int fd_ = -1;
+  PageAlignedBuffer buffer_;
+  size_t used_ = 0u;
+  uint64_t total_written_ = 0u;
+};
+
+class IsoBoxWriter {
+ public:
+  explicit IsoBoxWriter(size_t reserve_bytes = 0u) {
+    if (reserve_bytes > 0u) {
+      buf_.reserve(std::min(reserve_bytes, kMaxMetadataBoxBytes));
+    }
+  }
+
+  void WriteU8(uint8_t v) { buf_.push_back(v); }
+
+  void WriteU16(uint16_t v) {
+    buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf_.push_back(static_cast<uint8_t>(v & 0xFFu));
+  }
+
+  void WriteI16(int16_t v) { WriteU16(static_cast<uint16_t>(v)); }
+
+  void WriteU24(uint32_t v) {
+    buf_.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf_.push_back(static_cast<uint8_t>(v & 0xFFu));
+  }
+
+  void WriteU32(uint32_t v) {
+    const size_t pos = buf_.size();
+    buf_.resize(pos + 4u);
+    WriteU32BEAt(buf_.data() + pos, v);
+  }
+
+  void WriteI32(int32_t v) { WriteU32(static_cast<uint32_t>(v)); }
+
+  void WriteU64(uint64_t v) {
+    const size_t pos = buf_.size();
+    buf_.resize(pos + 8u);
+    WriteU64BEAt(buf_.data() + pos, v);
+  }
+
+  void WriteI64(int64_t v) { WriteU64(static_cast<uint64_t>(v)); }
+
+  void WriteZeros(size_t count) { buf_.insert(buf_.end(), count, 0u); }
+
+  void WriteBytes(const uint8_t* data, size_t len) {
+    if (len > 0u) {
+      if (buf_.size() > kMaxMetadataBoxBytes || len > kMaxMetadataBoxBytes - buf_.size()) {
+        overflow_ = true;
+        return;
+      }
+      buf_.insert(buf_.end(), data, data + len);
+    }
+  }
+
+  void WriteIdentityMatrix() {
+    WriteU32(0x00010000u);
+    WriteU32(0u);
+    WriteU32(0u);
+    WriteU32(0u);
+    WriteU32(0x00010000u);
+    WriteU32(0u);
+    WriteU32(0u);
+    WriteU32(0u);
+    WriteU32(0x40000000u);
+  }
+
+  size_t BeginBox(uint32_t fourcc) {
+    const size_t start = buf_.size();
+    WriteU32(0u);
+    WriteU32(fourcc);
+    return start;
+  }
+
+  size_t BeginFullBox(uint32_t fourcc, uint8_t version, uint32_t flags) {
+    const size_t start = BeginBox(fourcc);
+    WriteU8(version);
+    WriteU24(flags);
+    return start;
+  }
+
+  void EndBox(size_t start) noexcept {
+    if (start > buf_.size()) {
+      overflow_ = true;
+      return;
+    }
+    const size_t box_size = buf_.size() - start;
+    if (box_size > std::numeric_limits<uint32_t>::max() || buf_.size() > kMaxMetadataBoxBytes) {
+      overflow_ = true;
+      return;
+    }
+    WriteU32BEAt(buf_.data() + start, static_cast<uint32_t>(box_size));
+  }
+
+  void PatchU64(size_t pos, uint64_t v) noexcept {
+    if (pos + 8u <= buf_.size()) {
+      WriteU64BEAt(buf_.data() + pos, v);
+    } else {
+      overflow_ = true;
+    }
+  }
+
+  size_t size() const noexcept { return buf_.size(); }
+  bool overflow() const noexcept { return overflow_; }
+  const uint8_t* data() const noexcept { return buf_.data(); }
+  uint8_t* data() noexcept { return buf_.data(); }
+
+ private:
+  std::vector<uint8_t> buf_;
+  bool overflow_ = false;
+};
+
+struct ChunkRef {
+  uint8_t track_idx = 0u;  // 0 = video, 1 = audio
+  uint32_t first_sample = 0u;
+  uint32_t sample_count = 0u;
+  uint64_t byte_size = 0u;
+  uint64_t mdat_rel_offset = 0u;
+};
+
+struct DirectChunkPlan {
+  std::vector<ChunkRef> chunks;
+  std::vector<uint32_t> video_samples_per_chunk;
+  std::vector<uint64_t> video_chunk_rel_offsets;
+  std::vector<uint32_t> audio_samples_per_chunk;
+  std::vector<uint64_t> audio_chunk_rel_offsets;
+  uint64_t total_mdat_payload_bytes = 0u;
+};
+
+bool IsSupportedDirectVideoEntry(uint32_t fourcc) noexcept {
+  return fourcc == kBoxAv01 || fourcc == kBoxAvc1 || fourcc == kBoxAvc2 ||
+         fourcc == kBoxAvc3 || fourcc == kBoxAvc4 || fourcc == kBoxHvc1 ||
+         fourcc == kBoxHev1 || fourcc == kBoxVp09;
+}
+
+bool IsSupportedDirectAudioEntry(uint32_t fourcc) noexcept {
+  return fourcc == kBoxMp4a || fourcc == kBoxOpus || fourcc == kBoxFlac ||
+         fourcc == kBoxEc3 || fourcc == kBoxAc3;
+}
+
+bool ValidateTrackForDirectFastStart(const TrackSampleIndex& idx, bool is_video) noexcept {
+  if (!idx.stsd_valid || idx.raw_stsd.size() < 16u || idx.timescale == 0u ||
+      idx.samples.empty() || idx.total_duration_ticks == 0u) {
+    return false;
+  }
+  if (ReadU32BE(idx.raw_stsd.data()) != static_cast<uint32_t>(idx.raw_stsd.size()) ||
+      ReadU32BE(idx.raw_stsd.data() + 4u) != kBoxStsd) {
+    return false;
+  }
+  if (ReadU32BE(idx.raw_stsd.data() + 12u) == 0u) {
+    return false;
+  }
+  if (is_video) {
+    if (idx.handler_type != kHandlerVide || !IsSupportedDirectVideoEntry(idx.stsd_entry_type)) {
+      return false;
+    }
+    if (idx.tkhd_width == 0u || idx.tkhd_height == 0u) {
+      return false;
+    }
+    if (idx.has_non_sync_sample && idx.sync_sample_count == 0u) {
+      return false;
+    }
+  } else {
+    if (idx.handler_type != kHandlerSoun || !IsSupportedDirectAudioEntry(idx.stsd_entry_type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BuildDirectChunkPlan(const TrackSampleIndex& video_idx, const TrackSampleIndex& audio_idx,
+                          DirectChunkPlan& out_plan) {
+  out_plan = DirectChunkPlan{};
+  const size_t v_total = video_idx.samples.size();
+  const size_t a_total = audio_idx.samples.size();
+  if (v_total == 0u || a_total == 0u) {
+    return false;
+  }
+
+  size_t vi = 0u;
+  size_t ai = 0u;
+  uint64_t mdat_cursor = 0u;
+
+  auto push_chunk = [&](uint8_t track_idx, const TrackSampleIndex& tidx, size_t first_idx,
+                        size_t end_idx) -> bool {
+    const uint32_t count = static_cast<uint32_t>(end_idx - first_idx);
+    uint64_t chunk_bytes = 0u;
+    for (size_t i = first_idx; i < end_idx; ++i) {
+      if (tidx.samples[i].size == 0u) {
+        return false;
+      }
+      if (!CheckedAdd(chunk_bytes, tidx.samples[i].size, chunk_bytes)) {
+        return false;
+      }
+    }
+    uint64_t next_cursor = 0u;
+    if (!CheckedAdd(mdat_cursor, chunk_bytes, next_cursor)) {
+      return false;
+    }
+    ChunkRef ref{};
+    ref.track_idx = track_idx;
+    ref.first_sample = static_cast<uint32_t>(first_idx);
+    ref.sample_count = count;
+    ref.byte_size = chunk_bytes;
+    ref.mdat_rel_offset = mdat_cursor;
+    out_plan.chunks.push_back(ref);
+    if (track_idx == 0u) {
+      out_plan.video_samples_per_chunk.push_back(count);
+      out_plan.video_chunk_rel_offsets.push_back(mdat_cursor);
+    } else {
+      out_plan.audio_samples_per_chunk.push_back(count);
+      out_plan.audio_chunk_rel_offsets.push_back(mdat_cursor);
+    }
+    mdat_cursor = next_cursor;
+    return true;
+  };
+
+  while (vi < v_total || ai < a_total) {
+    int64_t anchor_pts = 0;
+    if (vi < v_total && ai < a_total) {
+      anchor_pts = std::min(video_idx.samples[vi].pts_us, audio_idx.samples[ai].pts_us);
+    } else if (vi < v_total) {
+      anchor_pts = video_idx.samples[vi].pts_us;
+    } else {
+      anchor_pts = audio_idx.samples[ai].pts_us;
+    }
+    const int64_t bucket_end_us = AddPtsClamped(anchor_pts, kInterleaveChunkUs);
+
+    const size_t vi_start = vi;
+    while (vi < v_total) {
+      if (video_idx.samples[vi].pts_us >= bucket_end_us && (vi > vi_start || ai < a_total)) {
+        break;
+      }
+      ++vi;
+    }
+    if (vi > vi_start) {
+      if (!push_chunk(0u, video_idx, vi_start, vi)) {
+        return false;
+      }
+    }
+
+    const size_t ai_start = ai;
+    while (ai < a_total) {
+      if (audio_idx.samples[ai].pts_us >= bucket_end_us && (ai > ai_start || vi < v_total)) {
+        break;
+      }
+      ++ai;
+    }
+    if (ai > ai_start) {
+      if (!push_chunk(1u, audio_idx, ai_start, ai)) {
+        return false;
+      }
+    }
+
+    // Strict forward-progress guarantee even on extreme INT64_MAX PTS outliers.
+    if (vi == vi_start && ai == ai_start) {
+      if (vi < v_total) {
+        if (!push_chunk(0u, video_idx, vi, vi + 1u)) {
+          return false;
+        }
+        ++vi;
+      } else if (ai < a_total) {
+        if (!push_chunk(1u, audio_idx, ai, ai + 1u)) {
+          return false;
+        }
+        ++ai;
+      }
+    }
+  }
+
+  out_plan.total_mdat_payload_bytes = mdat_cursor;
+  return out_plan.total_mdat_payload_bytes > 0u &&
+         !out_plan.video_chunk_rel_offsets.empty() &&
+         !out_plan.audio_chunk_rel_offsets.empty() &&
+         vi == v_total &&
+         ai == a_total;
+}
+
+uint64_t ComputeTrackMovieDuration(const TrackSampleIndex& idx, uint32_t out_movie_ts,
+                                   std::vector<ElstSegment>& out_elst) {
+  const uint64_t media_movie_dur =
+      ScaleTicksBetween(idx.total_duration_ticks, idx.timescale, out_movie_ts);
+  out_elst.clear();
+  if (idx.elst_segments.empty()) {
+    return media_movie_dur;
+  }
+
+  const uint32_t src_movie_ts = (idx.movie_timescale > 0u) ? idx.movie_timescale : out_movie_ts;
+  uint64_t sum_dur = 0u;
+  out_elst.reserve(idx.elst_segments.size());
+  for (const ElstSegment& seg : idx.elst_segments) {
+    ElstSegment mapped = seg;
+    if (seg.segment_duration == 0u && seg.media_time >= 0) {
+      const uint64_t media_skip = static_cast<uint64_t>(seg.media_time);
+      const uint64_t playable_ticks =
+          (media_skip < idx.total_duration_ticks) ? (idx.total_duration_ticks - media_skip) : 0u;
+      mapped.segment_duration =
+          (playable_ticks > 0u) ? ScaleTicksBetween(playable_ticks, idx.timescale, out_movie_ts)
+                                : media_movie_dur;
+    } else {
+      mapped.segment_duration = ScaleTicksBetween(seg.segment_duration, src_movie_ts, out_movie_ts);
+      if (mapped.segment_duration == 0u && seg.segment_duration > 0u) {
+        mapped.segment_duration = 1u;
+      }
+    }
+    uint64_t next_sum = 0u;
+    if (CheckedAdd(sum_dur, mapped.segment_duration, next_sum)) {
+      sum_dur = next_sum;
+    } else {
+      sum_dur = std::numeric_limits<uint64_t>::max();
+    }
+    out_elst.push_back(mapped);
+  }
+  return (sum_dur > 0u) ? sum_dur : media_movie_dur;
+}
+
+uint32_t PrimaryCompatBrandForVideo(uint32_t entry_type) noexcept {
+  if (entry_type == kBoxAv01) {
+    return kBoxAv01;
+  }
+  if (entry_type == kBoxAvc1 || entry_type == kBoxAvc2 || entry_type == kBoxAvc3 ||
+      entry_type == kBoxAvc4) {
+    return kBoxAvc1;
+  }
+  if (entry_type == kBoxHvc1 || entry_type == kBoxHev1) {
+    return kBoxHvc1;
+  }
+  if (entry_type == kBoxVp09) {
+    return kBoxVp09;
+  }
+  return 0u;
+}
+
+void BuildFtypBox(uint32_t video_entry_type, IsoBoxWriter& writer) {
+  const size_t start = writer.BeginBox(kBoxFtyp);
+  writer.WriteU32(kBrandIsom);   // major_brand
+  writer.WriteU32(0x00000200u);  // minor_version (512)
+  writer.WriteU32(kBrandIsom);
+  writer.WriteU32(kBrandIso2);
+  const uint32_t codec_brand = PrimaryCompatBrandForVideo(video_entry_type);
+  if (codec_brand != 0u) {
+    writer.WriteU32(codec_brand);
+  }
+  writer.WriteU32(kBrandMp41);
+  writer.EndBox(start);
+}
+
+void WriteDirectTrakBox(IsoBoxWriter& w, uint32_t track_id, bool is_video,
+                        const TrackSampleIndex& idx, uint64_t tkhd_movie_dur,
+                        const std::vector<ElstSegment>& scaled_elst,
+                        const std::vector<uint32_t>& samples_per_chunk,
+                        size_t& out_co64_entries_pos) {
+  const size_t trak_start = w.BeginBox(kBoxTrak);
+
+  // tkhd (version 1, 104 bytes — 64-bit safe duration, preserves source matrix & dimensions).
+  {
+    const size_t tkhd_start = w.BeginFullBox(kBoxTkhd, 1u, 0x000003u);
+    w.WriteU64(0u);  // creation_time
+    w.WriteU64(0u);  // modification_time
+    w.WriteU32(track_id);
+    w.WriteU32(0u);  // reserved
+    w.WriteU64(tkhd_movie_dur);
+    w.WriteU64(0u);  // reserved (2 x u32)
+    w.WriteU16(0u);  // layer
+    w.WriteU16(is_video ? idx.tkhd_alternate_group
+                        : (idx.tkhd_alternate_group != 0u ? idx.tkhd_alternate_group : 1u));
+    w.WriteU16(is_video ? 0x0000u : (idx.tkhd_volume != 0u ? idx.tkhd_volume : 0x0100u));
+    w.WriteU16(0u);  // reserved
+    if (is_video && idx.has_tkhd_matrix) {
+      w.WriteBytes(idx.tkhd_matrix, 36u);
+    } else {
+      w.WriteIdentityMatrix();
+    }
+    w.WriteU32(is_video ? idx.tkhd_width : 0u);
+    w.WriteU32(is_video ? idx.tkhd_height : 0u);
+    w.EndBox(tkhd_start);
+  }
+
+  // edts/elst (version 1 — preserves AAC/Opus pre-skip and B-frame edit offsets verbatim).
+  if (!scaled_elst.empty()) {
+    const size_t edts_start = w.BeginBox(kBoxEdts);
+    const size_t elst_start = w.BeginFullBox(kBoxElst, 1u, 0u);
+    w.WriteU32(static_cast<uint32_t>(scaled_elst.size()));
+    for (const ElstSegment& seg : scaled_elst) {
+      w.WriteU64(seg.segment_duration);
+      w.WriteI64(seg.media_time);
+      w.WriteI16(seg.media_rate_int);
+      w.WriteI16(seg.media_rate_frac);
+    }
+    w.EndBox(elst_start);
+    w.EndBox(edts_start);
+  }
+
+  // mdia
+  const size_t mdia_start = w.BeginBox(kBoxMdia);
+
+  // mdhd (version 1, 44 bytes — preserves exact source track timescale & ISO-639-2/T language).
+  {
+    const size_t mdhd_start = w.BeginFullBox(kBoxMdhd, 1u, 0u);
+    w.WriteU64(0u);  // creation_time
+    w.WriteU64(0u);  // modification_time
+    w.WriteU32(idx.timescale);
+    w.WriteU64(idx.total_duration_ticks);
+    w.WriteU16(idx.mdhd_language != 0u ? idx.mdhd_language : kDefaultMdhdLanguageUnd);
+    w.WriteU16(0u);  // pre_defined
+    w.EndBox(mdhd_start);
+  }
+
+  // hdlr
+  {
+    const size_t hdlr_start = w.BeginFullBox(kBoxHdlr, 0u, 0u);
+    w.WriteU32(0u);  // pre_defined
+    w.WriteU32(is_video ? kHandlerVide : kHandlerSoun);
+    w.WriteZeros(12u);  // reserved
+    const char* name = is_video ? "VideoHandler" : "SoundHandler";
+    w.WriteBytes(reinterpret_cast<const uint8_t*>(name), std::strlen(name) + 1u);
+    w.EndBox(hdlr_start);
+  }
+
+  // minf
+  const size_t minf_start = w.BeginBox(kBoxMinf);
+  if (is_video) {
+    const size_t vmhd_start = w.BeginFullBox(kBoxVmhd, 0u, 1u);
+    w.WriteU16(0u);  // graphicsmode
+    w.WriteZeros(6u);  // opcolor
+    w.EndBox(vmhd_start);
+  } else {
+    const size_t smhd_start = w.BeginFullBox(kBoxSmhd, 0u, 0u);
+    w.WriteU16(0u);  // balance
+    w.WriteU16(0u);  // reserved
+    w.EndBox(smhd_start);
+  }
+
+  // dinf -> dref -> url (flags = 1 self-contained)
+  {
+    const size_t dinf_start = w.BeginBox(kBoxDinf);
+    const size_t dref_start = w.BeginFullBox(kBoxDref, 0u, 0u);
+    w.WriteU32(1u);
+    const size_t url_start = w.BeginFullBox(kBoxUrl, 0u, 1u);
+    w.EndBox(url_start);
+    w.EndBox(dref_start);
+    w.EndBox(dinf_start);
+  }
+
+  // stbl
+  const size_t stbl_start = w.BeginBox(kBoxStbl);
+
+  // stsd (100% verbatim source box bytes: preserves av1C/avcC/hvcC/colr/pasp/esds/dOps/HDR).
+  w.WriteBytes(idx.raw_stsd.data(), idx.raw_stsd.size());
+
+  // stts (compact run-length decoding times).
+  {
+    std::vector<SttsEntry> runs;
+    runs.reserve(std::min<size_t>(idx.samples.size(), 256u));
+    for (const SampleEntry& s : idx.samples) {
+      if (!runs.empty() && runs.back().sample_delta == s.duration_ticks) {
+        ++runs.back().sample_count;
+      } else {
+        runs.push_back(SttsEntry{1u, s.duration_ticks});
+      }
+    }
+    const size_t stts_start = w.BeginFullBox(kBoxStts, 0u, 0u);
+    w.WriteU32(static_cast<uint32_t>(runs.size()));
+    for (const SttsEntry& e : runs) {
+      w.WriteU32(e.sample_count);
+      w.WriteU32(e.sample_delta);
+    }
+    w.EndBox(stts_start);
+  }
+
+  // ctts (version 1 signed composition time offsets when non-zero CTS / B-frames exist).
+  if (idx.has_non_zero_cto) {
+    std::vector<CttsEntry> runs;
+    runs.reserve(std::min<size_t>(idx.samples.size(), 1024u));
+    for (const SampleEntry& s : idx.samples) {
+      if (!runs.empty() && runs.back().sample_offset == s.cto_ticks) {
+        ++runs.back().sample_count;
+      } else {
+        runs.push_back(CttsEntry{1u, s.cto_ticks});
+      }
+    }
+    const size_t ctts_start = w.BeginFullBox(kBoxCtts, 1u, 0u);
+    w.WriteU32(static_cast<uint32_t>(runs.size()));
+    for (const CttsEntry& e : runs) {
+      w.WriteU32(e.sample_count);
+      w.WriteI32(e.sample_offset);
+    }
+    w.EndBox(ctts_start);
+  }
+
+  // stss (video sync samples / keyframes; omitted only if every sample is a sync sample).
+  if (is_video && idx.has_non_sync_sample) {
+    const size_t stss_start = w.BeginFullBox(kBoxStss, 0u, 0u);
+    w.WriteU32(idx.sync_sample_count);
+    for (size_t i = 0u; i < idx.samples.size(); ++i) {
+      if ((idx.samples[i].flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME) != 0u) {
+        w.WriteU32(static_cast<uint32_t>(i + 1u));
+      }
+    }
+    w.EndBox(stss_start);
+  }
+
+  // stsc (compact run-length sample-to-chunk map).
+  {
+    std::vector<StscEntry> runs;
+    runs.reserve(std::min<size_t>(samples_per_chunk.size(), 128u));
+    for (size_t ci = 0u; ci < samples_per_chunk.size(); ++ci) {
+      const uint32_t spc = samples_per_chunk[ci];
+      if (runs.empty() || runs.back().samples_per_chunk != spc) {
+        runs.push_back(StscEntry{static_cast<uint32_t>(ci + 1u), spc});
+      }
+    }
+    const size_t stsc_start = w.BeginFullBox(kBoxStsc, 0u, 0u);
+    w.WriteU32(static_cast<uint32_t>(runs.size()));
+    for (const StscEntry& e : runs) {
+      w.WriteU32(e.first_chunk);
+      w.WriteU32(e.samples_per_chunk);
+      w.WriteU32(1u);  // sample_description_index
+    }
+    w.EndBox(stsc_start);
+  }
+
+  // stsz (compact constant-size form when all samples share identical byte length).
+  {
+    const uint32_t first_sz = idx.samples[0].size;
+    bool all_equal = true;
+    for (const SampleEntry& s : idx.samples) {
+      if (s.size != first_sz) {
+        all_equal = false;
+        break;
+      }
+    }
+    const size_t stsz_start = w.BeginFullBox(kBoxStsz, 0u, 0u);
+    if (all_equal) {
+      w.WriteU32(first_sz);
+      w.WriteU32(static_cast<uint32_t>(idx.samples.size()));
+    } else {
+      w.WriteU32(0u);
+      w.WriteU32(static_cast<uint32_t>(idx.samples.size()));
+      for (const SampleEntry& s : idx.samples) {
+        w.WriteU32(s.size);
+      }
+    }
+    w.EndBox(stsz_start);
+  }
+
+  // co64 (always 64-bit chunk offsets — fixed size for exact two-pass patching & >4 GB safety).
+  {
+    const size_t co64_start = w.BeginFullBox(kBoxCo64, 0u, 0u);
+    w.WriteU32(static_cast<uint32_t>(samples_per_chunk.size()));
+    out_co64_entries_pos = w.size();
+    w.WriteZeros(samples_per_chunk.size() * 8u);
+    w.EndBox(co64_start);
+  }
+
+  w.EndBox(stbl_start);
+  w.EndBox(minf_start);
+  w.EndBox(mdia_start);
+  w.EndBox(trak_start);
+}
+
+DirectMuxStatus StreamChunkContiguous(SequentialSampleReader& reader, const TrackSampleIndex& idx,
+                                      const ChunkRef& chunk, BufferedFileWriter& writer,
+                                      uint64_t& out_copied_bytes, int32_t& out_err) noexcept {
+  out_copied_bytes = 0u;
+  out_err = 0;
+  const size_t end_sample = static_cast<size_t>(chunk.first_sample) + chunk.sample_count;
+  size_t i = static_cast<size_t>(chunk.first_sample);
+
+  while (i < end_sample) {
+    const uint64_t run_offset = idx.samples[i].file_offset;
+    uint64_t run_len = idx.samples[i].size;
+    ++i;
+
+    // Coalesce strictly adjacent samples in the source file (typically 1 read per 1.5s chunk!).
+    while (i < end_sample) {
+      const SampleEntry& next = idx.samples[i];
+      if (next.file_offset != run_offset + run_len) {
+        break;
+      }
+      if (run_len > kMaxCoalesceReadBytes || next.size > kMaxCoalesceReadBytes - run_len) {
+        break;
+      }
+      run_len += next.size;
+      ++i;
+    }
+
+    if (run_len > kMaxSampleBufferBytes) {
+      out_err = -EINVAL;
+      return DirectMuxStatus::kFatalIoError;
+    }
+    bool ok = false;
+    const uint8_t* ptr = reader.ReadRange(run_offset, static_cast<size_t>(run_len), ok);
+    if (!ok || ptr == nullptr) {
+      out_err = -EIO;
+      return DirectMuxStatus::kFatalIoError;
+    }
+    const int32_t wrc = writer.WriteAll(ptr, static_cast<size_t>(run_len));
+    if (wrc != 0) {
+      out_err = wrc;
+      return DirectMuxStatus::kFatalIoError;
+    }
+    out_copied_bytes += run_len;
+  }
+  return DirectMuxStatus::kOk;
+}
+
+DirectMuxStatus MuxDirectFastStartMp4(SequentialSampleReader& video_reader,
+                                      const TrackSampleIndex& video_idx,
+                                      SequentialSampleReader& audio_reader,
+                                      const TrackSampleIndex& audio_idx, int out_fd,
+                                      size_t page_size, DirectMuxStats& out_stats) {
+  out_stats = DirectMuxStats{};
+  if (!ValidateTrackForDirectFastStart(video_idx, true) ||
+      !ValidateTrackForDirectFastStart(audio_idx, false)) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  DirectChunkPlan plan{};
+  if (!BuildDirectChunkPlan(video_idx, audio_idx, plan)) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  const uint32_t out_movie_ts =
+      (video_idx.movie_timescale > 0u) ? video_idx.movie_timescale : 1000u;
+  std::vector<ElstSegment> video_elst;
+  std::vector<ElstSegment> audio_elst;
+  const uint64_t v_tkhd_dur = ComputeTrackMovieDuration(video_idx, out_movie_ts, video_elst);
+  const uint64_t a_tkhd_dur = ComputeTrackMovieDuration(audio_idx, out_movie_ts, audio_elst);
+  const uint64_t movie_dur = std::max(v_tkhd_dur, a_tkhd_dur);
+
+  // Build ftyp + complete moov in RAM (exact final size known because co64 is fixed 8 bytes/chunk).
+  IsoBoxWriter ftyp_writer(64u);
+  BuildFtypBox(video_idx.stsd_entry_type, ftyp_writer);
+  if (ftyp_writer.overflow()) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  const size_t approx_moov_bytes =
+      4096u + video_idx.raw_stsd.size() + audio_idx.raw_stsd.size() +
+      (video_idx.samples.size() + audio_idx.samples.size()) * 6u;
+  IsoBoxWriter moov_writer(approx_moov_bytes);
+  size_t video_co64_pos = 0u;
+  size_t audio_co64_pos = 0u;
+
+  {
+    const size_t moov_start = moov_writer.BeginBox(kBoxMoov);
+    // mvhd (version 1, 120 bytes)
+    {
+      const size_t mvhd_start = moov_writer.BeginFullBox(kBoxMvhd, 1u, 0u);
+      moov_writer.WriteU64(0u);  // creation_time
+      moov_writer.WriteU64(0u);  // modification_time
+      moov_writer.WriteU32(out_movie_ts);
+      moov_writer.WriteU64(movie_dur);
+      moov_writer.WriteU32(0x00010000u);  // rate 1.0
+      moov_writer.WriteU16(0x0100u);      // volume 1.0
+      moov_writer.WriteZeros(10u);        // reserved
+      moov_writer.WriteIdentityMatrix();
+      moov_writer.WriteZeros(24u);  // pre_defined
+      moov_writer.WriteU32(3u);     // next_track_ID (video=1, audio=2)
+      moov_writer.EndBox(mvhd_start);
+    }
+
+    WriteDirectTrakBox(moov_writer, 1u, true, video_idx, v_tkhd_dur, video_elst,
+                       plan.video_samples_per_chunk, video_co64_pos);
+    WriteDirectTrakBox(moov_writer, 2u, false, audio_idx, a_tkhd_dur, audio_elst,
+                       plan.audio_samples_per_chunk, audio_co64_pos);
+    moov_writer.EndBox(moov_start);
+  }
+
+  if (moov_writer.overflow()) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  // Exact mdat header: 32-bit size (< 4 GiB) or 64-bit largesize (>= 4 GiB).
+  uint64_t mdat_box_size_32_check = 0u;
+  if (!CheckedAdd(plan.total_mdat_payload_bytes, 8u, mdat_box_size_32_check)) {
+    return DirectMuxStatus::kFallback;
+  }
+  const bool use_largesize_mdat = mdat_box_size_32_check > 0xFFFFFFFFull;
+  const uint64_t mdat_header_size = use_largesize_mdat ? 16u : 8u;
+  uint64_t mdat_total_box_size = 0u;
+  uint64_t mdat_payload_file_offset = 0u;
+  uint64_t final_file_size = 0u;
+  if (!CheckedAdd(plan.total_mdat_payload_bytes, mdat_header_size, mdat_total_box_size) ||
+      !CheckedAdd(static_cast<uint64_t>(ftyp_writer.size()),
+                  static_cast<uint64_t>(moov_writer.size()), mdat_payload_file_offset) ||
+      !CheckedAdd(mdat_payload_file_offset, mdat_header_size, mdat_payload_file_offset) ||
+      !CheckedAdd(mdat_payload_file_offset, plan.total_mdat_payload_bytes, final_file_size)) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  // Patch final 64-bit co64 chunk offsets directly in RAM and bounds-verify every single offset.
+  for (size_t i = 0u; i < plan.video_chunk_rel_offsets.size(); ++i) {
+    uint64_t abs_off = 0u;
+    if (!CheckedAdd(mdat_payload_file_offset, plan.video_chunk_rel_offsets[i], abs_off) ||
+        abs_off < mdat_payload_file_offset || abs_off >= final_file_size) {
+      return DirectMuxStatus::kFallback;
+    }
+    moov_writer.PatchU64(video_co64_pos + i * 8u, abs_off);
+  }
+  for (size_t i = 0u; i < plan.audio_chunk_rel_offsets.size(); ++i) {
+    uint64_t abs_off = 0u;
+    if (!CheckedAdd(mdat_payload_file_offset, plan.audio_chunk_rel_offsets[i], abs_off) ||
+        abs_off < mdat_payload_file_offset || abs_off >= final_file_size) {
+      return DirectMuxStatus::kFallback;
+    }
+    moov_writer.PatchU64(audio_co64_pos + i * 8u, abs_off);
+  }
+  if (moov_writer.overflow()) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  // Best-effort instant extent pre-allocation (prevents fragmentation; never aborts if unsupported).
+  if (final_file_size <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    int falloc_rc = 0;
+    do {
+      falloc_rc = ::fallocate64(out_fd, 0, 0, static_cast<off64_t>(final_file_size));
+    } while (falloc_rc != 0 && errno == EINTR);
+    (void)falloc_rc;
+  }
+
+  // Assemble ftyp + fast-start moov + mdat header and stream via 8 MiB contiguous write buffer.
+  BufferedFileWriter writer(out_fd, page_size);
+  if (!writer.Init()) {
+    out_stats.error_code = -ENOMEM;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  uint8_t mdat_hdr[16]{};
+  if (use_largesize_mdat) {
+    WriteU32BEAt(mdat_hdr, 1u);
+    WriteU32BEAt(mdat_hdr + 4u, kBoxMdat);
+    WriteU64BEAt(mdat_hdr + 8u, mdat_total_box_size);
+  } else {
+    WriteU32BEAt(mdat_hdr, static_cast<uint32_t>(mdat_total_box_size));
+    WriteU32BEAt(mdat_hdr + 4u, kBoxMdat);
+  }
+
+  int32_t wrc = writer.WriteAll(ftyp_writer.data(), ftyp_writer.size());
+  if (wrc == 0) {
+    wrc = writer.WriteAll(moov_writer.data(), moov_writer.size());
+  }
+  if (wrc == 0) {
+    wrc = writer.WriteAll(mdat_hdr, static_cast<size_t>(mdat_header_size));
+  }
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // Stream every ~1.5s interleaved chunk sequentially (zero per-sample syscalls or allocations).
+  uint64_t written_mdat_payload = 0u;
+  for (const ChunkRef& chunk : plan.chunks) {
+    uint64_t copied = 0u;
+    int32_t chunk_err = 0;
+    const DirectMuxStatus st =
+        (chunk.track_idx == 0u)
+            ? StreamChunkContiguous(video_reader, video_idx, chunk, writer, copied, chunk_err)
+            : StreamChunkContiguous(audio_reader, audio_idx, chunk, writer, copied, chunk_err);
+    if (st != DirectMuxStatus::kOk || copied != chunk.byte_size) {
+      out_stats.error_code = (chunk_err != 0) ? chunk_err : -EIO;
+      return DirectMuxStatus::kFatalIoError;
+    }
+    written_mdat_payload += copied;
+  }
+
+  wrc = writer.Flush();
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // Strict end-of-write verification: mdat payload and total file length must match atom header 100%.
+  if (written_mdat_payload != plan.total_mdat_payload_bytes ||
+      writer.total_written() != final_file_size) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, kTag,
+        "Direct fast-start verification mismatch (mdat=%llu/%llu, file=%llu/%llu)",
+        static_cast<unsigned long long>(written_mdat_payload),
+        static_cast<unsigned long long>(plan.total_mdat_payload_bytes),
+        static_cast<unsigned long long>(writer.total_written()),
+        static_cast<unsigned long long>(final_file_size));
+    out_stats.error_code = -EIO;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  out_stats.video_samples = video_idx.samples.size();
+  out_stats.audio_samples = audio_idx.samples.size();
+  out_stats.chunks = plan.chunks.size();
+  out_stats.moov_bytes = moov_writer.size();
+  out_stats.mdat_bytes = written_mdat_payload;
+  out_stats.used_mmap = video_reader.using_mmap() && audio_reader.using_mmap();
+  return DirectMuxStatus::kOk;
+}
+
+// ============================================================================
 // Chunked PTS-Interleaved AMediaExtractor Fallback (WebM / non-standard containers)
 // ============================================================================
 
@@ -2219,40 +3368,123 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
     ::unlink(output_path.c_str());
   };
 
-  // AMediaExtractor is used strictly for track-format discovery on MP4 (exact csd-0/av1C/avcC/esds
-  // and color-space metadata), then released immediately before the zero-IPC sample loop.
-  UniqueExtractor video_extractor(AMediaExtractor_new());
-  UniqueExtractor audio_extractor(AMediaExtractor_new());
-  if (!video_extractor || !audio_extractor) {
-    cleanup_partial_output();
-    return kErrCreateExtractor;
-  }
-
-  if (AMediaExtractor_setDataSourceFd(video_extractor.get(), video_fd.get(), 0,
-                                      static_cast<off64_t>(video_size)) != AMEDIA_OK) {
-    cleanup_partial_output();
-    return kErrVideoDataSource;
-  }
-
-  if (AMediaExtractor_setDataSourceFd(audio_extractor.get(), audio_fd.get(), 0,
-                                      static_cast<off64_t>(audio_size)) != AMEDIA_OK) {
-    cleanup_partial_output();
-    return kErrAudioDataSource;
-  }
-
-  SelectedTrack video_track{};
-  if (!SelectFirstTrack(video_extractor.get(), "video/", video_track)) {
-    cleanup_partial_output();
-    return kErrNoVideoTrack;
-  }
-
-  SelectedTrack audio_track{};
-  if (!SelectFirstTrack(audio_extractor.get(), "audio/", audio_track)) {
-    cleanup_partial_output();
-    return kErrNoAudioTrack;
-  }
+  const size_t page_size = QueryRuntimePageSize();
 
   try {
+    SequentialSampleReader video_reader(video_fd.get(), static_cast<uint64_t>(video_size),
+                                        page_size);
+    SequentialSampleReader audio_reader(audio_fd.get(), static_cast<uint64_t>(audio_size),
+                                        page_size);
+    TrackSampleIndex video_idx{};
+    TrackSampleIndex audio_idx{};
+    bool preindexed_mp4_ok = false;
+    bool v_fragmented = false;
+    bool a_fragmented = false;
+    long long index_ms = 0;
+
+    // Fast Path 1: pure C++20 direct fast-start MP4 ISOBMFF remuxer (isobmff-direct-faststart).
+    // Completely bypasses AMediaExtractor and AMediaMuxer/MPEG4Writer for standard & fMP4 inputs.
+    if (!is_webm) {
+      const auto idx_start = std::chrono::steady_clock::now();
+      const bool readers_ready = video_reader.Init() && audio_reader.Init();
+      const bool v_ok =
+          readers_ready && BuildIsoBmffSampleIndex(video_reader, true, false, video_idx);
+      const bool a_ok =
+          readers_ready && BuildIsoBmffSampleIndex(audio_reader, false, false, audio_idx);
+      index_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - idx_start)
+                     .count();
+
+      if (v_ok && a_ok && !video_idx.samples.empty() && !audio_idx.samples.empty()) {
+        preindexed_mp4_ok = true;
+        v_fragmented = video_idx.is_fragmented;
+        a_fragmented = audio_idx.is_fragmented;
+
+        DirectMuxStats direct_stats{};
+        const DirectMuxStatus direct_status = MuxDirectFastStartMp4(
+            video_reader, video_idx, audio_reader, audio_idx, out_fd.get(), page_size,
+            direct_stats);
+        if (direct_status == DirectMuxStatus::kOk) {
+          video_fd.Reset();
+          audio_fd.Reset();
+          const int sync_rc = RetryFsync(out_fd.get());
+          if (sync_rc != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "fsync failed on '%s' (err=%d)",
+                                output_path.c_str(), sync_rc);
+            cleanup_partial_output();
+            return sync_rc;
+          }
+          out_fd.Reset();
+
+          const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - start_tp)
+                                      .count();
+          __android_log_print(
+              ANDROID_LOG_INFO, kTag,
+              "Native C++20 mux complete (path=isobmff-direct-faststart, io=%s, format=mp4, vSamples=%llu, aSamples=%llu, idxMs=%lld, moovBytes=%zu, chunks=%llu, page=%zu, elapsed=%lldms)",
+              direct_stats.used_mmap ? "mmap8m" : "ring4m",
+              static_cast<unsigned long long>(direct_stats.video_samples),
+              static_cast<unsigned long long>(direct_stats.audio_samples), index_ms,
+              direct_stats.moov_bytes, static_cast<unsigned long long>(direct_stats.chunks),
+              page_size, static_cast<long long>(elapsed_ms));
+          return 0;
+        }
+        if (direct_status == DirectMuxStatus::kFatalIoError) {
+          __android_log_print(ANDROID_LOG_ERROR, kTag,
+                              "Direct fast-start MP4 mux failed with I/O error (err=%d)",
+                              direct_stats.error_code);
+          cleanup_partial_output();
+          return (direct_stats.error_code != 0) ? direct_stats.error_code : -EIO;
+        }
+
+        // Reset output cleanly before falling back to AMediaMuxer.
+        (void)::ftruncate64(out_fd.get(), 0);
+        (void)::lseek64(out_fd.get(), 0, SEEK_SET);
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "Direct fast-start MP4 precondition rejected (vEntry=0x%08x, aEntry=0x%08x, vStsd=%zu, aStsd=%zu); falling back to AMediaMuxer",
+            video_idx.stsd_entry_type, audio_idx.stsd_entry_type, video_idx.raw_stsd.size(),
+            audio_idx.raw_stsd.size());
+      } else {
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "ISO-BMFF sample index unavailable (vOk=%d/%zu, aOk=%d/%zu); falling back to chunked AMediaExtractor",
+            v_ok ? 1 : 0, video_idx.samples.size(), a_ok ? 1 : 0, audio_idx.samples.size());
+      }
+    }
+
+    // Fallback Path: AMediaExtractor + AMediaMuxer (used for .webm and non-standard MP4 inputs).
+    UniqueExtractor video_extractor(AMediaExtractor_new());
+    UniqueExtractor audio_extractor(AMediaExtractor_new());
+    if (!video_extractor || !audio_extractor) {
+      cleanup_partial_output();
+      return kErrCreateExtractor;
+    }
+
+    if (AMediaExtractor_setDataSourceFd(video_extractor.get(), video_fd.get(), 0,
+                                        static_cast<off64_t>(video_size)) != AMEDIA_OK) {
+      cleanup_partial_output();
+      return kErrVideoDataSource;
+    }
+
+    if (AMediaExtractor_setDataSourceFd(audio_extractor.get(), audio_fd.get(), 0,
+                                        static_cast<off64_t>(audio_size)) != AMEDIA_OK) {
+      cleanup_partial_output();
+      return kErrAudioDataSource;
+    }
+
+    SelectedTrack video_track{};
+    if (!SelectFirstTrack(video_extractor.get(), "video/", video_track)) {
+      cleanup_partial_output();
+      return kErrNoVideoTrack;
+    }
+
+    SelectedTrack audio_track{};
+    if (!SelectFirstTrack(audio_extractor.get(), "audio/", audio_track)) {
+      cleanup_partial_output();
+      return kErrNoAudioTrack;
+    }
+
     const OutputFormat output_format =
         is_webm ? AMEDIAMUXER_OUTPUT_FORMAT_WEBM : AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4;
     ScopedMuxer muxer(AMediaMuxer_new(out_fd.get(), output_format));
@@ -2269,7 +3501,6 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
       return kErrAddTrack;
     }
 
-    const size_t page_size = QueryRuntimePageSize();
     uint64_t video_samples = 0u;
     uint64_t audio_samples = 0u;
     uint64_t interleave_runs = 0u;
@@ -2277,43 +3508,15 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
     size_t reported_buf_bytes = 0u;
     bool used_zero_ipc = false;
     bool used_mmap_io = false;
-    bool v_fragmented = false;
-    bool a_fragmented = false;
-    long long index_ms = 0;
     int32_t rc = 0;
 
-    SequentialSampleReader video_reader(video_fd.get(), static_cast<uint64_t>(video_size),
-                                        page_size);
-    SequentialSampleReader audio_reader(audio_fd.get(), static_cast<uint64_t>(audio_size),
-                                        page_size);
-    TrackSampleIndex video_idx{};
-    TrackSampleIndex audio_idx{};
-
-    if (!is_webm) {
-      const auto idx_start = std::chrono::steady_clock::now();
-      const bool readers_ready = video_reader.Init() && audio_reader.Init();
-      const bool v_ok =
-          readers_ready &&
-          BuildIsoBmffSampleIndex(video_reader, true, video_track.is_avc_or_hevc, video_idx);
-      const bool a_ok =
-          readers_ready && BuildIsoBmffSampleIndex(audio_reader, false, false, audio_idx);
-      index_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - idx_start)
-                     .count();
-
-      if (v_ok && a_ok && !video_idx.samples.empty() && !audio_idx.samples.empty()) {
-        // Immediately release both AMediaExtractors before the zero-IPC sample loop.
-        video_extractor.reset();
-        audio_extractor.reset();
-        used_zero_ipc = true;
-        v_fragmented = video_idx.is_fragmented;
-        a_fragmented = audio_idx.is_fragmented;
-      } else {
-        __android_log_print(
-            ANDROID_LOG_WARN, kTag,
-            "ISO-BMFF sample index unavailable (vOk=%d/%zu, aOk=%d/%zu); falling back to chunked AMediaExtractor",
-            v_ok ? 1 : 0, video_idx.samples.size(), a_ok ? 1 : 0, audio_idx.samples.size());
-      }
+    if (preindexed_mp4_ok &&
+        (!video_track.is_avc_or_hevc ||
+         (video_idx.nal_length_size >= 1u && video_idx.nal_length_size <= 4u))) {
+      // Release both AMediaExtractors immediately before the zero-IPC fallback loop.
+      video_extractor.reset();
+      audio_extractor.reset();
+      used_zero_ipc = true;
     }
 
     if (muxer.Start() != AMEDIA_OK) {

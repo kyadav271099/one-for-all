@@ -52,6 +52,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -233,6 +234,9 @@ class BrowserTabManager {
     Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
   private val mediaTeardownTabs = ConcurrentHashMap.newKeySet<String>()
   private val lastCookieFlushMs = AtomicLong(0L)
+  private val lastInterceptedPot = AtomicReference("")
+  private val cachedActiveYoutubeVideoId = AtomicReference("")
+  private val cachedVisitorData = AtomicReference("")
   private var pendingPauseTimersRunnable: Runnable? = null
   private var pendingBackgroundPauseRunnable: Runnable? = null
 
@@ -296,20 +300,31 @@ class BrowserTabManager {
             }
 
             val isOptionsPreflight = request.method.equals("OPTIONS", ignoreCase = true)
-            if (!isOptionsPreflight && reqUrl.contains("googlevideo.com/videoplayback", ignoreCase = true)) {
-              val ytVid =
-                extractYouTubeVideoId(sourceUrl)
-                  ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
-              if (!ytVid.isNullOrBlank()) {
-                observeLiveYoutubePlaybackRequest(
+            if (!isOptionsPreflight) {
+              val reqUri = request.url
+              val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
+              val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
+              if (
+                (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
+                  reqPath.contains("/videoplayback")
+              ) {
+                sniffYoutubeVideoPlaybackFromIntercept(
                   tabId = _state.value.activeTabId.orEmpty(),
-                  ytVid = ytVid,
                   pageUrl = sourceUrl,
                   reqUrl = reqUrl,
                   request = request,
                 )
+                return null
               }
-              return null
+              if (
+                (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
+                  reqPath.contains("/youtubei/v1/player")
+              ) {
+                sniffYoutubePlayerHeadersFromIntercept(
+                  pageUrl = sourceUrl,
+                  request = request,
+                )
+              }
             }
 
             if (isBlockedYouTubeAdTelemetryUrl(reqUrl) && isAdblockEnabledForPage(sourceUrl)) {
@@ -537,7 +552,9 @@ class BrowserTabManager {
     if (tabId == _state.value.activeTabId) {
       activeTabUrl = url
       activeTabUserAgent = resolvedUa
-      activeTabYoutubeVideoId = ytVid.orEmpty()
+      val vidStr = ytVid.orEmpty()
+      activeTabYoutubeVideoId = vidStr
+      cachedActiveYoutubeVideoId.set(vidStr)
     }
     updateTab(tabId) {
       it.copy(
@@ -568,6 +585,7 @@ class BrowserTabManager {
     lastPageUrlByTab[activeId] = ""
     activeTabUrl = ""
     activeTabYoutubeVideoId = ""
+    cachedActiveYoutubeVideoId.set("")
     updateTab(activeId) {
       it.copy(
         title = "New Tab",
@@ -765,6 +783,9 @@ class BrowserTabManager {
       synchronized(docStartHookLock) { docStartHookWebViews.clear() }
       activeTabUrl = ""
       activeTabYoutubeVideoId = ""
+      cachedActiveYoutubeVideoId.set("")
+      cachedVisitorData.set("")
+      lastInterceptedPot.set("")
       activeTabUserAgent = ""
       _state.value = BrowserTabsUiState()
       _currentYouTubeUrl.value = null
@@ -1059,7 +1080,9 @@ class BrowserTabManager {
           if (tabId == _state.value.activeTabId) {
             activeTabUrl = targetUrl
             activeTabUserAgent = resolvedUa
-            activeTabYoutubeVideoId = ytVid.orEmpty()
+            val vidStr = ytVid.orEmpty()
+            activeTabYoutubeVideoId = vidStr
+            cachedActiveYoutubeVideoId.set(vidStr)
           }
           updateTab(tabId) {
             it.copy(
@@ -1086,7 +1109,9 @@ class BrowserTabManager {
           val ytVid = extractYouTubeVideoId(safeUrl)
           if (tabId == _state.value.activeTabId) {
             activeTabUrl = safeUrl
-            activeTabYoutubeVideoId = ytVid.orEmpty()
+            val vidStr = ytVid.orEmpty()
+            activeTabYoutubeVideoId = vidStr
+            cachedActiveYoutubeVideoId.set(vidStr)
           }
           updateTab(tabId) {
             it.copy(
@@ -1124,7 +1149,9 @@ class BrowserTabManager {
             val ytVid = extractYouTubeVideoId(safeUrl)
             if (tabId == _state.value.activeTabId) {
               activeTabUrl = safeUrl
-              activeTabYoutubeVideoId = ytVid.orEmpty()
+              val vidStr = ytVid.orEmpty()
+              activeTabYoutubeVideoId = vidStr
+              cachedActiveYoutubeVideoId.set(vidStr)
             }
             updateTab(tabId) {
               it.copy(
@@ -1175,7 +1202,9 @@ class BrowserTabManager {
           val ytVid = extractYouTubeVideoId(effectiveUrl)
           if (tabId == _state.value.activeTabId) {
             activeTabUrl = effectiveUrl
-            activeTabYoutubeVideoId = ytVid.orEmpty()
+            val vidStr = ytVid.orEmpty()
+            activeTabYoutubeVideoId = vidStr
+            cachedActiveYoutubeVideoId.set(vidStr)
           }
           updateTab(tabId) {
             it.copy(
@@ -1208,41 +1237,33 @@ class BrowserTabManager {
           // Capture live YouTube GVS streams, visitorData & PO token (`pot=`) passively -> Rust
           // Always return null for googlevideo.com/videoplayback so playback is never interrupted.
           // Strict Chrome_IOThread invariant: ZERO WebView method calls in this method.
-          if (reqUrl.contains("googlevideo.com/videoplayback", ignoreCase = true)) {
+          val reqUri = request.url
+          val reqHost = reqUri?.host?.lowercase(Locale.US).orEmpty()
+          val reqPath = reqUri?.path?.lowercase(Locale.US).orEmpty()
+          if (
+            (reqHost.endsWith(".googlevideo.com") || reqHost == "googlevideo.com") &&
+              reqPath.contains("/videoplayback")
+          ) {
             if (!isOptionsPreflight) {
-              val ytVid =
-                activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
-                  ?: extractYouTubeVideoId(pageUrl)
-                  ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
-              if (!ytVid.isNullOrBlank()) {
-                observeLiveYoutubePlaybackRequest(
-                  tabId = tabId,
-                  ytVid = ytVid,
-                  pageUrl = pageUrl,
-                  reqUrl = reqUrl,
-                  request = request,
-                )
-              }
+              sniffYoutubeVideoPlaybackFromIntercept(
+                tabId = tabId,
+                pageUrl = pageUrl,
+                reqUrl = reqUrl,
+                request = request,
+              )
             }
             return null
           }
 
-          if (!isOptionsPreflight && reqUrl.contains("youtube.com/youtubei/v1/player", ignoreCase = true)) {
-            val visitorHdr =
-              findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id").orEmpty()
-            if (visitorHdr.isNotBlank()) {
-              latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
-              val ytVid =
-                activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
-                  ?: extractYouTubeVideoId(pageUrl)
-              if (!ytVid.isNullOrBlank()) {
-                dispatchYoutubeSessionUpdate(
-                  videoId = ytVid,
-                  visitorData = visitorHdr,
-                  poToken = "",
-                )
-              }
-            }
+          if (
+            !isOptionsPreflight &&
+              (reqHost == "youtube.com" || reqHost.endsWith(".youtube.com")) &&
+              reqPath.contains("/youtubei/v1/player")
+          ) {
+            sniffYoutubePlayerHeadersFromIntercept(
+              pageUrl = pageUrl,
+              request = request,
+            )
           }
 
           // Explicit YouTube ad telemetry guard (respects per-site whitelist)
@@ -1911,6 +1932,89 @@ class BrowserTabManager {
     return domain.isEmpty() || domain !in currentSettings.adblockDisabledDomains
   }
 
+  /**
+   * Pure `Chrome_IOThread`-safe sniffer for YouTube `googlevideo.com/videoplayback` subresources.
+   * Performs ZERO `WebView` method calls and deduplicates `pot=` via [lastInterceptedPot].
+   */
+  private fun sniffYoutubeVideoPlaybackFromIntercept(
+    tabId: String,
+    pageUrl: String,
+    reqUrl: String,
+    request: WebResourceRequest,
+  ) {
+    val parsedUri = request.url
+    val pot = runCatching { parsedUri?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
+    val ytVid =
+      cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
+        ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
+        ?: extractYouTubeVideoId(pageUrl)
+        ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
+        ?: return
+
+    if (pot.length >= MIN_PO_TOKEN_LENGTH) {
+      latestYoutubePoToken = pot
+      val prevPot = lastInterceptedPot.get()
+      if (pot != prevPot && lastInterceptedPot.compareAndSet(prevPot, pot)) {
+        val visitor =
+          findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")
+            ?.trim()
+            .orEmpty()
+            .ifBlank { cachedVisitorData.get() }
+            .ifBlank { latestYtVisitorData[ytVid].orEmpty() }
+            .ifBlank { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
+        if (visitor.isNotBlank()) {
+          cachedVisitorData.set(visitor)
+          latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitor
+          latestYtVisitorData[ytVid] = visitor
+        }
+        Log.i(TAG, "Intercepted YouTube pot= in shouldInterceptRequest (vid=$ytVid, len=${pot.length}, pot=true)")
+        dispatchYoutubeSessionUpdate(
+          videoId = ytVid,
+          visitorData = visitor,
+          poToken = pot,
+        )
+      }
+    }
+
+    observeLiveYoutubePlaybackRequest(
+      tabId = tabId,
+      ytVid = ytVid,
+      pageUrl = pageUrl,
+      reqUrl = reqUrl,
+      request = request,
+    )
+  }
+
+  /**
+   * Pure `Chrome_IOThread`-safe sniffer for YouTube `/youtubei/v1/player` headers.
+   * Caches `X-Goog-Visitor-Id` in [cachedVisitorData] without clobbering any captured `poToken`.
+   */
+  private fun sniffYoutubePlayerHeadersFromIntercept(
+    pageUrl: String,
+    request: WebResourceRequest,
+  ) {
+    val visitorHdr =
+      findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")?.trim().orEmpty()
+    if (visitorHdr.isBlank()) return
+    cachedVisitorData.set(visitorHdr)
+    latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
+    val ytVid =
+      cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
+        ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
+        ?: extractYouTubeVideoId(pageUrl)
+        ?: return
+    latestYtVisitorData[ytVid] = visitorHdr
+    val queryPot =
+      runCatching { request.url?.getQueryParameter("pot") }.getOrNull().orEmpty().trim()
+        .takeIf { it.length >= MIN_PO_TOKEN_LENGTH }
+        .orEmpty()
+    dispatchYoutubeSessionUpdate(
+      videoId = ytVid,
+      visitorData = visitorHdr,
+      poToken = queryPot,
+    )
+  }
+
   private fun observeLiveYoutubePlaybackRequest(
     tabId: String,
     ytVid: String,
@@ -1923,17 +2027,20 @@ class BrowserTabManager {
     val itag = runCatching { parsedUri?.getQueryParameter("itag") }.getOrNull().orEmpty().trim()
     val expire = runCatching { parsedUri?.getQueryParameter("expire") }.getOrNull().orEmpty()
     val visitorHdr =
-      findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id").orEmpty()
-    val hasPot = pot.isNotEmpty()
+      findRequestHeaderIgnoreCase(request.requestHeaders, "X-Goog-Visitor-Id")?.trim().orEmpty()
+    val hasPot = pot.length >= MIN_PO_TOKEN_LENGTH
     val isUsefulItag = itag.isNotEmpty() && !reqUrl.contains("ump=1", ignoreCase = true)
     if (hasPot) {
       latestYoutubePoToken = pot
+    }
+    if (visitorHdr.isNotBlank()) {
+      cachedVisitorData.set(visitorHdr)
     }
     if (hasPot || visitorHdr.isNotBlank()) {
       dispatchYoutubeSessionUpdate(
         videoId = ytVid,
         visitorData = visitorHdr,
-        poToken = pot,
+        poToken = if (hasPot) pot else "",
       )
     }
     // Filter empty-itag, empty-pot SABR/UMP requests quietly (still return null in caller).
@@ -1969,17 +2076,21 @@ class BrowserTabManager {
     val cleanPot = poToken.trim()
     if (cleanPot.isNotEmpty()) {
       latestYoutubePoToken = cleanPot
+      lastJsPoTokenByVid[cleanVid] = cleanPot
     }
     if (cleanVisitor.isNotEmpty()) {
+      cachedVisitorData.set(cleanVisitor)
       latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
       latestYtVisitorData[cleanVid] = cleanVisitor
     }
     val effectiveVisitor =
       cleanVisitor
         .ifEmpty { latestYtVisitorData[cleanVid].orEmpty() }
+        .ifEmpty { cachedVisitorData.get() }
         .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
-    if (effectiveVisitor.isEmpty() && cleanPot.isEmpty()) return
-    val dedupeKey = "$effectiveVisitor|$cleanPot"
+    val effectivePot = cleanPot.ifEmpty { lastJsPoTokenByVid[cleanVid].orEmpty() }
+    if (effectiveVisitor.isEmpty() && effectivePot.isEmpty()) return
+    val dedupeKey = "$effectiveVisitor|$effectivePot"
     if (lastDispatchedYtSession.put(cleanVid, dedupeKey) == dedupeKey) return
     ioScope.launch {
       runCatching {
@@ -1987,7 +2098,7 @@ class BrowserTabManager {
         NativeRustBridge.safeUpdateYoutubeSession(
           videoId = cleanVid,
           visitorData = effectiveVisitor,
-          poToken = cleanPot,
+          poToken = effectivePot,
           cookies = cookies,
         )
       }.onFailure { err ->
@@ -2021,7 +2132,9 @@ class BrowserTabManager {
     val url = active?.takeIf { !it.isHomePage }?.url.orEmpty()
     val vid = extractYouTubeVideoId(url)
     activeTabUrl = url
-    activeTabYoutubeVideoId = vid.orEmpty()
+    val vidStr = vid.orEmpty()
+    activeTabYoutubeVideoId = vidStr
+    cachedActiveYoutubeVideoId.set(vidStr)
     active?.id?.let { activeId ->
       lastUserAgentByTab[activeId]?.takeIf { it.isNotBlank() }?.let { ua ->
         activeTabUserAgent = ua
@@ -2662,6 +2775,27 @@ class BrowserTabManager {
               };
             }
           } catch (_rjWrap) {}
+          try {
+            if (typeof PerformanceObserver === 'function') {
+              var potObserver = new PerformanceObserver(function(list){
+                try {
+                  if (!extractWatchVid(location && location.href ? location.href : '')) return;
+                  var entries = list && typeof list.getEntries === 'function' ? list.getEntries() : [];
+                  for (var i = 0; i < entries.length; i++) {
+                    var name = entries[i] && entries[i].name;
+                    if (
+                      typeof name === 'string' &&
+                      name.indexOf('googlevideo.com/videoplayback') !== -1 &&
+                      name.indexOf('pot=') !== -1
+                    ) {
+                      emitLiveStream(name);
+                    }
+                  }
+                } catch (_poCb) {}
+              });
+              potObserver.observe({ type: 'resource', buffered: true });
+            }
+          } catch (_poErr) {}
           window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           window.addEventListener('popstate', scheduleYtInspect, true);
@@ -2672,6 +2806,7 @@ class BrowserTabManager {
 
     @Volatile var latestYoutubePoToken: String = ""
 
+    private const val MIN_PO_TOKEN_LENGTH = 16
     private const val GLOBAL_VISITOR_KEY = "__global__"
     private const val DEFAULT_ALLOWED_CORS_HEADERS =
       "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser"

@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use parking_lot::RwLock;
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
@@ -280,6 +283,14 @@ fn has_fresh_po_token_locked(store: &SessionTokenStore, clean_vid: &str, now: u6
         && now.saturating_sub(store.latest.po_token_updated_at_epoch) < FRESH_GLOBAL_POT_MAX_AGE_SECS
 }
 
+/// Returns `true` immediately when a fresh non-empty `po_token` is cached
+/// for `video_id` (or globally within `FRESH_GLOBAL_POT_MAX_AGE_SECS`).
+pub fn has_fresh_po_token(video_id: &str) -> bool {
+    let now = now_epoch_secs();
+    let store = session_store().read();
+    has_fresh_po_token_locked(&store, video_id.trim(), now)
+}
+
 /// Waits up to `max_wait` for a fresh non-empty `po_token` for `video_id`
 /// (or a fresh `< 5 min` global WebView `po_token`).
 /// Returns `true` immediately when already present, or `false` on timeout.
@@ -510,12 +521,20 @@ pub fn update_youtube_session(
         return;
     }
 
-    let should_notify = p_tok.is_some() || v_tok.is_some();
+    let clean_vid = video_id.trim();
+    let mut po_token_changed = false;
+    let mut visitor_changed = false;
     let mut store = session_store().write();
     if let Some(ref v) = v_tok {
+        if store.latest.visitor_data.as_deref() != Some(v.as_str()) {
+            visitor_changed = true;
+        }
         store.latest.visitor_data = Some(v.clone());
     }
     if let Some(ref p) = p_tok {
+        if store.latest.po_token.as_deref() != Some(p.as_str()) {
+            po_token_changed = true;
+        }
         store.latest.po_token = Some(p.clone());
         store.latest.po_token_updated_at_epoch = now;
     }
@@ -524,14 +543,19 @@ pub fn update_youtube_session(
     }
     store.latest.updated_at_epoch = now;
 
-    let clean_vid = video_id.trim();
     if is_valid_youtube_id(clean_vid) {
         evict_oldest_session_if_full(&mut store, clean_vid);
         let entry = store.by_video.entry(clean_vid.to_string()).or_default();
         if let Some(v) = v_tok {
+            if entry.visitor_data.as_deref() != Some(v.as_str()) {
+                visitor_changed = true;
+            }
             entry.visitor_data = Some(v);
         }
         if let Some(p) = p_tok {
+            if entry.po_token.as_deref() != Some(p.as_str()) {
+                po_token_changed = true;
+            }
             entry.po_token = Some(p);
             entry.po_token_updated_at_epoch = now;
         }
@@ -541,17 +565,47 @@ pub fn update_youtube_session(
         entry.updated_at_epoch = now;
     }
     let has_visitor = store.latest.visitor_data.is_some();
-    let has_pot = store.latest.po_token.is_some();
+    let has_pot = has_fresh_po_token_locked(&store, clean_vid, now);
     let has_cookies = store.latest.cookies.is_some();
     drop(store);
 
-    if should_notify {
+    if po_token_changed || visitor_changed {
         session_token_notify().notify_waiters();
     }
     info!(
-        "Updated YouTube session tokens (vid='{}', visitor={}, pot={}, cookies={})",
-        clean_vid, has_visitor, has_pot, has_cookies
+        "Updated YouTube session tokens (vid='{}', visitor={}, pot={}, pot_new={}, cookies={})",
+        clean_vid, has_visitor, has_pot, po_token_changed, has_cookies
     );
+}
+
+/// Extracts a named cookie value from a semicolon-delimited `Cookie` header.
+fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        if let Some((name, value)) = trimmed.split_once('=') {
+            if name.trim() == target_name {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Computes YouTube's `Authorization: SAPISIDHASH <ts>_<sha1>` header from `SAPISID`
+/// (falling back to `__Secure-3PAPISID` / `__Secure-1PAPISID`).
+/// Returns `None` when no SAPISID cookie is present so `MWEB` runs cleanly cookieless.
+fn compute_sapisidhash_header(cookie_header: &str, origin: &str) -> Option<String> {
+    let sapisid = extract_cookie_value(cookie_header, "SAPISID")
+        .or_else(|| extract_cookie_value(cookie_header, "__Secure-3PAPISID"))
+        .or_else(|| extract_cookie_value(cookie_header, "__Secure-1PAPISID"))?;
+    let ts = now_epoch_secs();
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{ts} {sapisid} {origin}").as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Some(format!("SAPISIDHASH {ts}_{digest}"))
 }
 
 /// Captures EITHER a synthetic `pot://token/<raw_po_token>` signal OR a live verified
@@ -993,29 +1047,35 @@ struct InnerTubeClientProfile {
     send_cookies: bool,
     send_pot: bool,
     send_sts: bool,
-    embed_third_party: bool,
+    origin: &'static str,
+    referer: &'static str,
+    referer_watch_page: bool,
+    use_sapisidhash: bool,
 }
 
-/// Proven direct-URL Oculus Quest 3 profile (1.60.19 / Android 12L / SDK 32 — avoids 1.71.26 cipher regression).
+/// Cookieless Oculus Quest 3 profile (1.61.48 / Android 12L / SDK 32) paired with WebView `visitorData`.
 const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "ANDROID_VR",
     client_name_id: "28",
-    client_version: "1.60.19",
+    client_version: "1.61.48",
     android_sdk_version: Some(32),
     device_make: "Oculus",
     device_model: "Quest 3",
     os_name: "Android",
     os_version: "12L",
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
     strategy_id: -13,
     append_pot_to_url: false,
     send_cookies: false,
     send_pot: false,
     send_sts: false,
-    embed_third_party: false,
+    origin: "",
+    referer: "",
+    referer_watch_page: false,
+    use_sapisidhash: false,
 };
 
-/// TV client: highest 4K/1080p compatibility without `poToken` (pairs with cached `sts` + batched `libqjs.so`).
+/// Strictly cookieless TVHTML5 client with Cobalt UA, TV referer, and cached `sts` + batched `libqjs.so`.
 const TVHTML5_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "TVHTML5",
     client_name_id: "7",
@@ -1031,32 +1091,17 @@ const TVHTML5_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     send_cookies: false,
     send_pot: false,
     send_sts: true,
-    embed_third_party: false,
+    origin: "https://www.youtube.com",
+    referer: "https://www.youtube.com/tv",
+    referer_watch_page: false,
+    use_sapisidhash: false,
 };
 
-/// Embedded TV peer for music/age-checked videos where primary TVHTML5 returns ciphered or gated streams.
-const TVHTML5_SIMPLY_EMBEDDED_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-    client_name_id: "85",
-    client_version: "2.0",
-    android_sdk_version: None,
-    device_make: "",
-    device_model: "",
-    os_name: "",
-    os_version: "",
-    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-    strategy_id: -16,
-    append_pot_to_url: false,
-    send_cookies: false,
-    send_pot: false,
-    send_sts: true,
-    embed_third_party: true,
-};
-
+/// Primary high-success client when `pot=true`: sends `SAPISIDHASH` if SAPISID cookie exists, else cookieless.
 const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "MWEB",
     client_name_id: "2",
-    client_version: "2.20260301.01.00",
+    client_version: "2.20260301.00.00",
     android_sdk_version: None,
     device_make: "Apple",
     device_model: "iPhone",
@@ -1068,7 +1113,10 @@ const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     send_cookies: true,
     send_pot: true,
     send_sts: true,
-    embed_third_party: false,
+    origin: "https://m.youtube.com",
+    referer: "https://m.youtube.com/",
+    referer_watch_page: true,
+    use_sapisidhash: true,
 };
 
 const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
@@ -1086,23 +1134,24 @@ const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     send_cookies: true,
     send_pot: true,
     send_sts: false,
-    embed_third_party: false,
+    origin: "",
+    referer: "",
+    referer_watch_page: false,
+    use_sapisidhash: false,
 };
 
 /// Client profiles raced concurrently when a fresh WebView `poToken` is present.
-const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 5] = [
+const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 4] = [
     &MWEB_PROFILE,
     &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
-    &TVHTML5_SIMPLY_EMBEDDED_PROFILE,
     &IOS_PROFILE,
 ];
 
 /// Client profiles raced concurrently when `poToken` is absent.
-const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 4] = [
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
     &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
-    &TVHTML5_SIMPLY_EMBEDDED_PROFILE,
     &IOS_PROFILE,
 ];
 
@@ -1737,17 +1786,9 @@ fn build_request_body(
         }
     }
 
-    let mut context_obj = json!({
+    let context_obj = json!({
         "client": client_obj
     });
-    if profile.embed_third_party {
-        if let Some(ctx_map) = context_obj.as_object_mut() {
-            ctx_map.insert(
-                "thirdParty".to_string(),
-                json!({ "embedUrl": "https://www.youtube.com/" }),
-            );
-        }
-    }
 
     let mut body = json!({
         "videoId": video_id,
@@ -1939,9 +1980,22 @@ async fn verify_1mib_preflight(
         .header(USER_AGENT, profile.user_agent)
         .header(ACCEPT, "*/*")
         .header(ACCEPT_ENCODING, "identity");
+    if !profile.origin.is_empty() {
+        req = req.header(ORIGIN, profile.origin);
+    }
+    if !profile.referer.is_empty() {
+        req = req.header(REFERER, profile.referer);
+    }
     if profile.send_cookies {
         if let Some(ref cookie) = session.cookies {
-            req = req.header(COOKIE, cookie.as_str());
+            let attach_cookie = if profile.use_sapisidhash {
+                compute_sapisidhash_header(cookie.as_str(), profile.origin).is_some()
+            } else {
+                true
+            };
+            if attach_cookie {
+                req = req.header(COOKIE, cookie.as_str());
+            }
         }
     }
 
@@ -2468,19 +2522,32 @@ async fn resolve_single_client_profile(
         .header(USER_AGENT, profile.user_agent)
         .header("X-YouTube-Client-Name", profile.client_name_id)
         .header("X-YouTube-Client-Version", profile.client_version);
-    if profile.embed_third_party {
-        req = req
-            .header(ORIGIN, "https://www.youtube.com")
-            .header(REFERER, "https://www.youtube.com/");
-    } else if profile.send_cookies {
-        req = req.header(ORIGIN, "https://www.youtube.com");
+    if !profile.origin.is_empty() {
+        req = req.header(ORIGIN, profile.origin);
+    }
+    if profile.referer_watch_page {
+        let watch_referer = format!("https://m.youtube.com/watch?v={clean_vid}");
+        req = req.header(REFERER, watch_referer.as_str());
+    } else if !profile.referer.is_empty() {
+        req = req.header(REFERER, profile.referer);
     }
     if let Some(ref visitor) = session.visitor_data {
         req = req.header("X-Goog-Visitor-Id", visitor.as_str());
     }
     if profile.send_cookies {
         if let Some(ref cookie) = session.cookies {
-            req = req.header(COOKIE, cookie.as_str());
+            if profile.use_sapisidhash {
+                if let Some(auth_header) =
+                    compute_sapisidhash_header(cookie.as_str(), profile.origin)
+                {
+                    req = req
+                        .header(COOKIE, cookie.as_str())
+                        .header(AUTHORIZATION, auth_header.as_str())
+                        .header("X-Origin", profile.origin);
+                }
+            } else {
+                req = req.header(COOKIE, cookie.as_str());
+            }
         }
     }
 
@@ -2605,8 +2672,8 @@ async fn resolve_single_client_profile(
 
 /// Resolves direct or QuickJS-solved YouTube stream URLs in pure Rust by **racing** InnerTube
 /// `/youtubei/v1/player?prettyPrint=false` client profiles concurrently via `tokio::task::JoinSet`:
-/// - With `poToken`: `MWEB`, `ANDROID_VR` (1.60.19 SDK 32), `TVHTML5`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `IOS`
-/// - Without `poToken`: `ANDROID_VR` (1.60.19 SDK 32), `TVHTML5`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, `IOS`
+/// - With `poToken`: `MWEB` (`2.20260301.00.00`), `ANDROID_VR` (`1.61.48` SDK 32), `TVHTML5` (cookieless), `IOS`
+/// - Without `poToken`: `ANDROID_VR` (`1.61.48` SDK 32), `TVHTML5` (cookieless), `IOS`
 ///
 /// Auto-refreshes a 30-minute cached `X-Goog-Visitor-Id` and a 24-hour cached player JS (`sts`).
 /// Batched `libqjs.so` solves all `signatureCipher` + `n=` challenges in ONE invocation when needed.
