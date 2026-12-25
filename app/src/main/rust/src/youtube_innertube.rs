@@ -2436,7 +2436,8 @@ async fn finalize_candidates_with_qjs(
         });
     }
 
-    Ok((raw_formats, raw_formats.len()))
+    let format_count = raw_formats.len();
+    Ok((raw_formats, format_count))
 }
 
 async fn resolve_single_client_profile(
