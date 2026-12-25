@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Looper
+import android.os.MessageQueue
 import android.os.Process
 import android.util.Log
 import android.webkit.WebSettings
@@ -14,8 +16,10 @@ import androidx.webkit.WebViewStartUpResult
 import androidx.webkit.WebViewStartupException
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.ui.browser.OneForAllWebView
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +49,8 @@ class OneForAllApp : Application() {
   private val rustInitStarted = AtomicBoolean(false)
   private val ytDlpWarmupStarted = AtomicBoolean(false)
   private val webViewPrewarmStarted = AtomicBoolean(false)
+  private val idleWebViewScheduled = AtomicBoolean(false)
+  private val prewarmedWebView = AtomicReference<OneForAllWebView?>(null)
   private val networkCallbackRegistered = AtomicBoolean(false)
   private val nativeReadyDeferred = CompletableDeferred<Boolean>()
 
@@ -117,11 +123,12 @@ class OneForAllApp : Application() {
 
   /**
    * One-shot post-first-frame idle prewarm of Chromium's `WebViewFactory` via
-   * `androidx.webkit` [WebViewCompat.startUpWebView] on a background executor so tapping the
-   * Browser tab never stalls Choreographer by 30+ frames.
+   * `androidx.webkit` [WebViewCompat.startUpWebView] on a background executor, followed by
+   * constructing one lightweight idle offscreen [OneForAllWebView] during a main-looper idle
+   * window so tapping the Browser tab attaches instantly with 0 skipped frames.
    *
-   * Never invoked from [onCreate], and never constructs a `WebView` or `BrowserTabManager`
-   * instance until the user explicitly opens the Browser.
+   * Never invoked from [onCreate], and never constructs a `BrowserTabManager` or loads a page
+   * until the user explicitly opens the Browser.
    */
   fun prewarmWebViewAsync() {
     if (!webViewPrewarmStarted.compareAndSet(false, true)) return
@@ -140,10 +147,12 @@ class OneForAllApp : Application() {
               TAG,
               "WebView async prewarm ready (uiBlockingMs=${result.totalTimeInUiThreadMillis ?: 0})",
             )
+            scheduleIdleWebViewCreation()
           }
 
           override fun onError(error: WebViewStartupException) {
             Log.w(TAG, "WebView async prewarm error: ${error.message}")
+            scheduleIdleWebViewCreation()
           }
         },
       )
@@ -156,9 +165,43 @@ class OneForAllApp : Application() {
         }.onFailure { uaErr ->
           Log.w(TAG, "Fallback WebView warmup skipped: ${uaErr.message}")
         }
+        scheduleIdleWebViewCreation()
       }
     }
   }
+
+  /**
+   * Constructs a single idle offscreen [OneForAllWebView] strictly on main-looper idle time so
+   * Choreographer never stalls during cold start OR on the first tap of the Browser icon.
+   */
+  private fun scheduleIdleWebViewCreation() {
+    if (!idleWebViewScheduled.compareAndSet(false, true)) return
+    val mainLooper = Looper.getMainLooper()
+    android.os.Handler(mainLooper).post {
+      mainLooper.queue.addIdleHandler(
+        object : MessageQueue.IdleHandler {
+          override fun queueIdle(): Boolean {
+            if (prewarmedWebView.get() == null) {
+              runCatching {
+                val wv = OneForAllWebView(applicationContext)
+                if (!prewarmedWebView.compareAndSet(null, wv)) {
+                  wv.destroy()
+                }
+              }.onFailure { err ->
+                Log.w(TAG, "Idle OneForAllWebView prewarm skipped: ${err.message}")
+              }
+            }
+            return false
+          }
+        }
+      )
+    }
+  }
+
+  /**
+   * Atomically claims and returns the idle prewarmed [OneForAllWebView], if ready.
+   */
+  fun consumePrewarmedWebView(): OneForAllWebView? = prewarmedWebView.getAndSet(null)
 
   private fun registerQuicNetworkMigrationCallback() {
     if (!networkCallbackRegistered.compareAndSet(false, true)) return
@@ -216,6 +259,9 @@ class OneForAllApp : Application() {
     }
     networkCallback = null
     connectivityManager = null
+    prewarmedWebView.getAndSet(null)?.let { wv ->
+      runCatching { wv.destroy() }
+    }
     if (NativeRustBridge.isLoaded) {
       appScope.launch { NativeRustBridge.safeShutdown() }
     }

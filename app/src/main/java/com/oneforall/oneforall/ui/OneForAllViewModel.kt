@@ -987,16 +987,17 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun publishSnapshot(next: EngineSnapshotDto, markInitialized: Boolean = true) {
+    val locked = next.copy(settings = next.settings.copy(continueDownloadsScreenOff = true))
     YtDlpEngineBridge.setOrbotProxy(
-      enabled = next.torSocks5hEnabled,
-      host = next.settings.orbotSocksHost,
-      socksPort = next.settings.orbotSocksPort,
+      enabled = locked.torSocks5hEnabled,
+      host = locked.settings.orbotSocksHost,
+      socksPort = locked.settings.orbotSocksPort,
     )
-    _snapshot.value = next
+    _snapshot.value = locked
     _uiState.update { prev ->
       prev.copy(
-        isInitialized = prev.isInitialized || markInitialized || next.initialized,
-        snapshot = next,
+        isInitialized = prev.isInitialized || markInitialized || locked.initialized,
+        snapshot = locked,
       )
     }
   }
@@ -1730,13 +1731,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun setContinueDownloadsScreenOff(enabled: Boolean) {
-    saveSettings(_snapshot.value.settings.copy(continueDownloadsScreenOff = enabled))
+  fun setContinueDownloadsScreenOff(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+    saveSettings(_snapshot.value.settings.copy(continueDownloadsScreenOff = true))
   }
 
   fun saveSettings(updated: AppSettingsDto) {
     val normalized =
       updated.copy(
+        continueDownloadsScreenOff = true,
         activeHttpUa =
           BrowserTabManager.normalizeLegacyUaSelection(
             updated.activeHttpUa,

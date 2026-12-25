@@ -142,10 +142,7 @@ class DownloadForegroundService : Service() {
         idleTicksCounter.set(0)
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
-          val settings = NativeRustBridge.safeGetSettings()
-          if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
-            acquireLocksIfNeeded("resume all")
-          }
+          acquireLocksIfNeeded("resume all")
           val snap = NativeRustBridge.safeGetSnapshot()
           snap.tasks
             .filter { it.isPaused && !it.internalHidden }
@@ -158,10 +155,7 @@ class DownloadForegroundService : Service() {
         idleTicksCounter.set(0)
         serviceScope.launch {
           (application as? OneForAllApp)?.awaitNativeCoreReady()
-          val settings = NativeRustBridge.safeGetSettings()
-          if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
-            acquireLocksIfNeeded("download active")
-          }
+          acquireLocksIfNeeded("download active")
         }
       }
     }
@@ -201,18 +195,10 @@ class DownloadForegroundService : Service() {
     registerScreenOffReceiverIfNeeded()
     serviceScope.launch {
       (application as? OneForAllApp)?.awaitNativeCoreReady()
-      val settings = NativeRustBridge.safeGetSettings()
-      if (settings.continueDownloadsScreenOff || isScreenInteractive()) {
-        acquireLocksIfNeeded("sync requested")
-      }
+      acquireLocksIfNeeded("sync requested")
     }
     startProgressMonitor()
   }
-
-  private fun isScreenInteractive(): Boolean =
-    runCatching {
-      applicationContext.getSystemService(PowerManager::class.java)?.isInteractive ?: true
-    }.getOrDefault(true)
 
   private fun countActiveDownloads(snapshot: EngineSnapshotDto): Int {
     val visibleActive = snapshot.tasks.count { !it.internalHidden && (it.isActive || it.isMuxing) }
@@ -265,7 +251,6 @@ class DownloadForegroundService : Service() {
         var lastNotifiedVersion = Long.MIN_VALUE
         var lastActiveCount = 1
         var lastHasPaused = false
-        var lastContinueScreenOff = NativeRustBridge.safeGetSettings().continueDownloadsScreenOff
 
         while (isActive) {
           val version = NativeRustBridge.safeGetStateVersion()
@@ -285,19 +270,13 @@ class DownloadForegroundService : Service() {
                 if (newlyLaunchedMux > 0) newlyLaunchedMux else 0,
               )
             val hasPaused = snapshot.tasks.any { it.isPaused }
-            val continueScreenOff = snapshot.settings.continueDownloadsScreenOff
             lastActiveCount = activeCount
             lastHasPaused = hasPaused
-            lastContinueScreenOff = continueScreenOff
 
             if (activeCount > 0) {
               idleTicksCounter.set(0)
-              if (continueScreenOff || isScreenInteractive() || AndroidMediaMuxerBridge.hasActiveMuxJobs()) {
-                acquireLocksIfNeeded("active=$activeCount, muxing=${AndroidMediaMuxerBridge.activeMuxCount()}")
-                refreshWakeLockIfNeeded()
-              } else {
-                releaseLocks("screen off and setting disabled")
-              }
+              acquireLocksIfNeeded("active=$activeCount, muxing=${AndroidMediaMuxerBridge.activeMuxCount()}")
+              refreshWakeLockIfNeeded()
               updateNotification(snapshot)
             } else {
               // Release WakeLock + WifiLock immediately once active downloads + active muxing == 0
@@ -312,11 +291,7 @@ class DownloadForegroundService : Service() {
             }
           } else if (lastActiveCount > 0) {
             idleTicksCounter.set(0)
-            if (lastContinueScreenOff || isScreenInteractive()) {
-              refreshWakeLockIfNeeded()
-            } else {
-              releaseLocks("screen off and setting disabled")
-            }
+            refreshWakeLockIfNeeded()
           } else if (lastHasPaused) {
             idleTicksCounter.set(0)
           } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
@@ -483,7 +458,6 @@ class DownloadForegroundService : Service() {
     serviceScope.launch {
       val ready = (application as? OneForAllApp)?.awaitNativeCoreReady() ?: false
       if (!ready) return@launch
-      val settings = NativeRustBridge.safeGetSettings()
       val snapshot = NativeRustBridge.safeGetSnapshot()
       val activeCount = countActiveDownloads(snapshot)
       if (activeCount <= 0) {
@@ -491,24 +465,13 @@ class DownloadForegroundService : Service() {
         return@launch
       }
 
-      if (settings.continueDownloadsScreenOff) {
-        acquireLocksIfNeeded("screen_off")
-        refreshWakeLockIfNeeded(forceRenew = true)
-        updateNotification(snapshot)
-        Log.i(
-          TAG,
-          "DownloadFgService: Screen OFF — maintaining active background downloads (count=$activeCount)",
-        )
-      } else {
-        pauseActiveTasks(snapshot)
-        releaseLocks("screen_off paused by setting")
-        val updated = NativeRustBridge.safeGetSnapshot()
-        updateNotification(updated)
-        Log.i(
-          TAG,
-          "DownloadFgService: Screen OFF — paused active downloads (count=$activeCount, setting=false)",
-        )
-      }
+      acquireLocksIfNeeded("screen_off")
+      refreshWakeLockIfNeeded(forceRenew = true)
+      updateNotification(snapshot)
+      Log.i(
+        TAG,
+        "DownloadFgService: Screen OFF — maintaining active background downloads (count=$activeCount)",
+      )
     }
   }
 

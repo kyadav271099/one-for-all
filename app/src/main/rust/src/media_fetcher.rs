@@ -1910,8 +1910,8 @@ impl MediaFetcher {
             return cached;
         }
 
-        // Step A: brief pot/session wait (300ms unpinned, 0ms pinned).
-        // ANDROID_VR succeeds in ~250–400ms without a poToken, so we never stall for 1200ms.
+        // Step A: brief pot/session wait (150ms unpinned, 0ms pinned).
+        // Parallel InnerTube race (ANDROID_VR / WEB_EMBEDDED_PLAYER / IOS) launches right after.
         let mut got_pot = false;
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) {
@@ -1919,7 +1919,7 @@ impl MediaFetcher {
                 let pot_wait = if is_pinned {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(300)
+                    Duration::from_millis(150)
                 };
                 got_pot = youtube_innertube::wait_for_pot_or_session(vid, pot_wait).await;
                 if !is_pinned
@@ -1976,7 +1976,7 @@ impl MediaFetcher {
             }
         }
 
-        // Step C: fallback to yt-dlp ladder reusing the SAME single-flight guard (600ms debounce if unpinned)
+        // Step C: fallback to yt-dlp ladder reusing the SAME single-flight guard (350ms debounce if unpinned)
         let is_pinned_now = self.is_video_pinned(vid_opt.as_deref(), &canonical_url);
         self.execute_ytdlp_ladder_locked(
             yt_url,
@@ -2216,7 +2216,7 @@ impl MediaFetcher {
                 )
         };
 
-        // Mandatory 600ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
+        // Mandatory 350ms debounce for ALL speculative (`pinned=false`) yt-dlp requests:
         // gives late WebView poToken/InnerTube and `youtube-instant` time to succeed first and
         // aborts silently on rapid tab switches/video skipping without spawning CPython/QuickJS.
         // Any download pin or urgent wake breaks out of this wait immediately (0ms remaining).
@@ -2225,14 +2225,14 @@ impl MediaFetcher {
             && !self.yt_urgent_keys.contains_key(&flight_key_for_wake)
         {
             let wakeup = self.wakeup_notify_for(&flight_key_for_wake);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
             loop {
                 let notified = wakeup.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if !is_still_relevant() {
                     info!(
-                        "Aborting debounced yt-dlp fetch before spawn for '{vid_log}' (superseded during 600ms window)"
+                        "Aborting debounced yt-dlp fetch before spawn for '{vid_log}' (superseded during 350ms window)"
                     );
                     let cancelled = "__YTDLP_CANCELLED__".to_string();
                     self.yt_urgent_keys.remove(&flight_key_for_wake);
@@ -2259,7 +2259,7 @@ impl MediaFetcher {
                         .is_some()
                 {
                     info!(
-                        "Cancelling speculative yt-dlp fetch for '{vid_log}': InnerTube/cache resolved during 600ms window"
+                        "Cancelling speculative yt-dlp fetch for '{vid_log}': InnerTube/cache resolved during 350ms window"
                     );
                     break;
                 }
@@ -2277,13 +2277,13 @@ impl MediaFetcher {
         self.yt_urgent_keys.remove(&flight_key_for_wake);
 
         // Re-check caches after debounce: if a late poToken InnerTube or `youtube-instant` arrived
-        // during the 600ms window, return immediately without ever spawning yt-dlp.
+        // during the 350ms window, return immediately without ever spawning yt-dlp.
         if let Some(cached_it) = video_id
             .as_deref()
             .and_then(|v| self.lookup_cached_innertube(v))
         {
             info!(
-                "YouTube InnerTube cache hit after 600ms debounce for '{vid_log}'; skipped yt-dlp spawn"
+                "YouTube InnerTube cache hit after 350ms debounce for '{vid_log}'; skipped yt-dlp spawn"
             );
             guard.finish(Ok(cached_it.clone()));
             return cached_it;
@@ -2293,7 +2293,7 @@ impl MediaFetcher {
             .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, require_signed_ytdlp))
         {
             info!(
-                "YouTube cache hit after 600ms debounce for '{}' (extractor={}, vid={:?}); skipped yt-dlp spawn",
+                "YouTube cache hit after 350ms debounce for '{}' (extractor={}, vid={:?}); skipped yt-dlp spawn",
                 canonical_url, cached.extractor, cached.video_id
             );
             guard.finish(Ok(cached.clone()));

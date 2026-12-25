@@ -1,24 +1,41 @@
 package com.oneforall.oneforall.ui.browser
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Download
@@ -27,28 +44,26 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -56,12 +71,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.ui.Formatters
 import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val CONTROL_AND_WHITESPACE_REGEX = Regex("""[\u0000-\u001F\u007F\s]+""")
 
@@ -154,23 +172,105 @@ private fun findBestMatchingFormat(
 }
 
 /**
- * Material 3 Expressive bottom sheet displaying resolved Video/Audio qualities and direct file
- * downloads. Decomposed into small `@Immutable`-backed composables to keep ART JIT compilation
- * overhead minimal and maintain 120 FPS responsiveness.
+ * Pure in-window Material 3 Expressive bottom sheet displaying resolved Video/Audio qualities and
+ * direct file downloads. Eliminates `android.app.Dialog` / `ViewRootImpl` creation overhead for
+ * instant 120 FPS opening with zero shader misses.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaFetcherBottomSheet(
   state: MediaFetcherSheetState,
   actions: MediaFetcherSheetActions,
 ) {
-  val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
-  ModalBottomSheet(
-    onDismissRequest = actions.onDismiss,
-    sheetState = sheetState,
-    modifier = Modifier.testTag("media_fetcher_bottom_sheet"),
+  val coroutineScope = rememberCoroutineScope()
+  var sheetVisible by remember { mutableStateOf(false) }
+  var isDismissing by remember { mutableStateOf(false) }
+
+  LaunchedEffect(Unit) { sheetVisible = true }
+
+  val dismissWithAnimation: () -> Unit = {
+    if (!isDismissing) {
+      isDismissing = true
+      sheetVisible = false
+      coroutineScope.launch {
+        delay(170L)
+        actions.onDismiss()
+      }
+    }
+  }
+
+  BackHandler(enabled = sheetVisible && !isDismissing) {
+    dismissWithAnimation()
+  }
+
+  Box(
+    modifier =
+      Modifier.fillMaxSize()
+        .zIndex(3f)
+        .testTag("media_fetcher_bottom_sheet"),
+    contentAlignment = Alignment.BottomCenter,
   ) {
-    MediaFetcherSheetContent(state = state, actions = actions)
+    AnimatedVisibility(
+      visible = sheetVisible,
+      enter = fadeIn(animationSpec = tween(160, easing = FastOutSlowInEasing)),
+      exit = fadeOut(animationSpec = tween(150, easing = FastOutSlowInEasing)),
+    ) {
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.44f))
+            .clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+              onClick = dismissWithAnimation,
+            ),
+      )
+    }
+
+    AnimatedVisibility(
+      visible = sheetVisible,
+      enter =
+        slideInVertically(
+          animationSpec = tween(180, easing = FastOutSlowInEasing),
+          initialOffsetY = { it / 2 },
+        ) + fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
+      exit =
+        slideOutVertically(
+          animationSpec = tween(160, easing = FastOutSlowInEasing),
+          targetOffsetY = { it },
+        ) + fadeOut(animationSpec = tween(130, easing = FastOutSlowInEasing)),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier =
+          Modifier.fillMaxWidth()
+            .widthIn(max = 640.dp)
+            .statusBarsPadding()
+            .imePadding()
+            .navigationBarsPadding()
+            .clickable(
+              interactionSource = remember { MutableInteractionSource() },
+              indication = null,
+              onClick = {},
+            ),
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Box(
+            modifier =
+              Modifier.align(Alignment.CenterHorizontally)
+                .padding(top = 10.dp, bottom = 6.dp)
+                .width(36.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+          )
+          MediaFetcherSheetContent(state = state, actions = actions)
+        }
+      }
+    }
   }
 }
 

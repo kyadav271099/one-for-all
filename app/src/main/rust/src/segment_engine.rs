@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use url::Url;
 
 use crate::hls_downloader::{
-    is_hls_mime, is_hls_url, run_hls_download, HlsProgressSink,
+    is_hls_mime, is_hls_url, run_hls_download_with_context, HlsProgressSink,
 };
 use crate::integrity_engine::{
     is_strong_etag, parse_metalink4_xml, parse_probe_integrity_headers,
@@ -955,7 +955,8 @@ impl SegmentEngine {
                     restored_format_id.as_deref(),
                     Some("139" | "140" | "141" | "249" | "250" | "251" | "256" | "258" | "599" | "600")
                 );
-            let restored_is_hls_or_dash = is_sabr_or_youtube_hls_url(&task.url, task.protocol);
+            let restored_is_hls_or_dash = is_youtube_or_googlevideo_host(&task.url)
+                && is_sabr_or_youtube_hls_url(&task.url, task.protocol);
             let restored_needs_resolve = is_ytdlp_resolve_uri(&task.url);
             engine.tasks.insert(
                 task.id.clone(),
@@ -1312,11 +1313,17 @@ impl SegmentEngine {
             speed_history_bps: Vec::new(),
         };
 
-        let resolved_is_hls_or_dash = ytdlp_ctx
-            .as_ref()
-            .map(|c| c.is_hls_or_dash)
-            .unwrap_or(false)
-            || is_sabr_or_youtube_hls_url(&task.url, task.protocol);
+        let is_yt_target = is_youtube_or_googlevideo_host(&task.url)
+            || is_ytdlp_resolve_uri(&task.url)
+            || resolved_yt_webpage
+                .as_deref()
+                .is_some_and(is_youtube_or_googlevideo_host);
+        let resolved_is_hls_or_dash = is_yt_target
+            && (ytdlp_ctx
+                .as_ref()
+                .map(|c| c.is_hls_or_dash)
+                .unwrap_or(false)
+                || is_sabr_or_youtube_hls_url(&task.url, task.protocol));
 
         // Persist parent row synchronously BEFORE launching background workers/telemetry ticks
         self.storage.upsert_task(&task)?;
@@ -3071,20 +3078,30 @@ impl SegmentEngine {
             );
         }
 
-        // Check stream protocol first: if this is a YouTube HLS, DASH manifest,
-        // `manifest.googlevideo.com`, or SABR track, skip direct HTTP byte-range GET and invoke
-        // embedded `yt-dlp` immediately so QuickJS challenge solving and fragment merging run cleanly.
-        let has_yt_context = state.yt_webpage_url.read().is_some()
-            || state.source_video_id.read().is_some()
+        // Check stream protocol first: strictly require a genuine YouTube/GoogleVideo/ytimg host
+        // before handing an HLS/DASH/manifest stream off to embedded `yt-dlp`. Non-YouTube `.m3u8`
+        // streams (e.g., `vidara.to` / `97bf1.com`) MUST always run in the native Rust HLS engine.
+        let yt_webpage_snap = state.yt_webpage_url.read().clone();
+        let yt_vid_snap = state.source_video_id.read().clone();
+        let has_yt_context = is_youtube_or_googlevideo_host(&initial_task.url)
+            || yt_webpage_snap
+                .as_deref()
+                .is_some_and(is_youtube_or_googlevideo_host)
+            || yt_vid_snap.is_some()
             || initial_task.protocol == DownloadProtocol::YouTube;
-        let is_yt_hls_or_dash = state.yt_is_hls_or_dash.load(Ordering::Acquire)
-            || is_sabr_or_youtube_hls_url(&initial_task.url, initial_task.protocol)
-            || self
-                .media_fetcher
-                .lookup_ytdlp_stream_context(&initial_task.url)
-                .map(|c| c.is_hls_or_dash)
-                .unwrap_or(false);
-        if has_yt_context && is_yt_hls_or_dash {
+        let ctx_is_hls_or_dash = self
+            .media_fetcher
+            .lookup_ytdlp_stream_context(&initial_task.url)
+            .map(|c| c.is_hls_or_dash)
+            .unwrap_or(false);
+        let is_yt_hls_or_dash = is_strict_youtube_manifest_task(
+            &initial_task.url,
+            initial_task.protocol,
+            yt_webpage_snap.as_deref(),
+            yt_vid_snap.as_deref(),
+            state.yt_is_hls_or_dash.load(Ordering::Acquire) || ctx_is_hls_or_dash,
+        );
+        if is_yt_hls_or_dash {
             info!(
                 "Task {} detected YouTube HLS/DASH/manifest stream; handing off directly to yt-dlp fallback",
                 initial_task.id
@@ -3098,7 +3115,7 @@ impl SegmentEngine {
                 .await;
         }
 
-        // Dispatch non-YouTube HLS playlists directly to the native Rust parallel HLS downloader
+        // Dispatch ALL non-YouTube HLS playlists directly to the native Rust parallel HLS engine
         if initial_task.protocol == DownloadProtocol::Hls
             || initial_task.url.to_ascii_lowercase().contains(".m3u8")
             || is_hls_url(&initial_task.url)
@@ -4237,13 +4254,21 @@ impl SegmentEngine {
                 .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
         };
 
-        let hls_res = run_hls_download(
+        let hls_headers = synthesize_hls_task_headers(
+            &initial_task.url,
+            state.yt_webpage_url.read().as_deref(),
+            &initial_task.custom_headers,
+        );
+        let hint_height = extract_height_hint_from_name(&initial_task.name);
+
+        let hls_res = run_hls_download_with_context(
             Arc::clone(&self.network),
             settings,
             &initial_task.url,
-            initial_task.custom_headers.clone(),
+            hls_headers,
             Arc::clone(&file_handle),
             hls_conns,
+            hint_height,
             cancel_rx.clone(),
             sink,
         )
@@ -4259,7 +4284,25 @@ impl SegmentEngine {
             return Ok(());
         }
 
-        let summary = hls_res.map_err(|err| EngineError::InvalidState(err.to_string()))?;
+        let summary = match hls_res {
+            Ok(s) => s,
+            Err(err) => {
+                if is_youtube_or_googlevideo_host(&initial_task.url) {
+                    return Err(EngineError::InvalidState(err.to_string()));
+                }
+                warn!(
+                    "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback on direct .m3u8 URL",
+                    initial_task.id
+                );
+                return self
+                    .run_ytdlp_native_track_fallback(
+                        &state,
+                        initial_task.active_disk_path(),
+                        &cancel_rx,
+                    )
+                    .await;
+            }
+        };
 
         // Rename `.ts` -> `.mp4` automatically if stream was fMP4 (init segment + `.m4s`)
         let mut final_path = state.task.read().final_path.clone();
@@ -4379,29 +4422,39 @@ impl SegmentEngine {
             return Ok(());
         }
 
-        let (task_id, task_url, initial_total) = {
+        let (task_id, task_url, task_protocol, initial_total) = {
             let t = state.task.read();
-            (t.id.clone(), t.url.clone(), t.total_bytes)
+            (t.id.clone(), t.url.clone(), t.protocol, t.total_bytes)
         };
         let is_audio = state.is_audio_track.load(Ordering::Acquire)
             || is_youtube_audio_stream_url(&task_url);
-        let webpage_url = state
-            .yt_webpage_url
-            .read()
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                state
-                    .source_video_id
-                    .read()
-                    .as_deref()
-                    .map(|vid| format!("https://www.youtube.com/watch?v={vid}"))
-            })
-            .ok_or_else(|| {
-                EngineError::InvalidState(
-                    "YouTube yt-dlp fallback unavailable: missing video webpage URL".into(),
-                )
-            })?;
+        let is_non_yt_hls = !is_youtube_or_googlevideo_host(&task_url)
+            && (task_protocol == DownloadProtocol::Hls
+                || task_url.to_ascii_lowercase().contains(".m3u8")
+                || is_hls_url(&task_url));
+        let webpage_url = if is_non_yt_hls {
+            // Never pass an unsupported host page URL (e.g., `vidara.to/v/...`) to yt-dlp when
+            // we already have the direct `.m3u8` manifest URL.
+            task_url.clone()
+        } else {
+            state
+                .yt_webpage_url
+                .read()
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    state
+                        .source_video_id
+                        .read()
+                        .as_deref()
+                        .map(|vid| format!("https://www.youtube.com/watch?v={vid}"))
+                })
+                .ok_or_else(|| {
+                    EngineError::InvalidState(
+                        "YouTube yt-dlp fallback unavailable: missing video webpage URL".into(),
+                    )
+                })?
+        };
         let format_id = state
             .yt_format_id
             .read()
@@ -8013,6 +8066,114 @@ fn normalize_hls_filename(raw: &str) -> String {
     }
 }
 
+/// Strictly matches genuine YouTube/GoogleVideo hosts (exact domain or subdomain).
+pub fn is_youtube_or_googlevideo_host(url_str: &str) -> bool {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "youtube.com" | "youtu.be" | "googlevideo.com" | "ytimg.com"
+    ) || h.ends_with(".youtube.com")
+        || h.ends_with(".youtu.be")
+        || h.ends_with(".googlevideo.com")
+        || h.ends_with(".ytimg.com")
+}
+
+fn is_strict_youtube_manifest_task(
+    url: &str,
+    protocol: DownloadProtocol,
+    yt_webpage_url: Option<&str>,
+    _source_video_id: Option<&str>,
+    yt_is_hls_or_dash: bool,
+) -> bool {
+    let url_is_yt = is_youtube_or_googlevideo_host(url);
+    let url_is_ytdlp = is_ytdlp_resolve_uri(url);
+    let webpage_is_yt = yt_webpage_url.is_some_and(is_youtube_or_googlevideo_host);
+    if !url_is_yt && !url_is_ytdlp && !(protocol == DownloadProtocol::YouTube && webpage_is_yt) {
+        return false;
+    }
+    yt_is_hls_or_dash || is_sabr_or_youtube_hls_url(url, protocol)
+}
+
+fn origin_from_url_str(url_str: &str) -> Option<String> {
+    let parsed = Url::parse(url_str.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn synthesize_hls_task_headers(
+    playlist_url: &str,
+    yt_webpage_url: Option<&str>,
+    base_headers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut out = base_headers.clone();
+    let has_referer = out
+        .iter()
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("referer") && !v.trim().is_empty());
+    let has_origin = out
+        .iter()
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("origin") && !v.trim().is_empty());
+
+    let fallback_referer = yt_webpage_url
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_string)
+        .or_else(|| origin_from_url_str(playlist_url).map(|o| format!("{o}/")));
+
+    if !has_referer {
+        if let Some(ref rf) = fallback_referer {
+            out.insert("Referer".to_string(), rf.clone());
+        }
+    }
+    if !has_origin {
+        let ref_val = out
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str())
+            .or(fallback_referer.as_deref());
+        if let Some(origin) = ref_val
+            .and_then(origin_from_url_str)
+            .or_else(|| origin_from_url_str(playlist_url))
+        {
+            out.insert("Origin".to_string(), origin);
+        }
+    }
+    out
+}
+
+fn extract_height_hint_from_name(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    for h in [2160u32, 1440, 1080, 720, 540, 480, 360, 240, 144] {
+        let token = format!("{h}p");
+        if let Some(idx) = lower.find(&token) {
+            let before_ok = idx == 0 || !lower.as_bytes()[idx - 1].is_ascii_digit();
+            let after_idx = idx + token.len();
+            let after_ok =
+                after_idx == lower.len() || !lower.as_bytes()[after_idx].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
 struct SegmentHlsSink {
     state: Arc<TaskState>,
     storage: Arc<StorageDb>,
@@ -8030,9 +8191,14 @@ impl HlsProgressSink for SegmentHlsSink {
             built.push(Arc::new(WorkerSlot::new(idx, start, end)));
         }
         *self.state.slots.write() = built.clone();
+        self.state
+            .target_concurrency
+            .store(usize::from(count), Ordering::Relaxed);
 
         let mut task = self.state.task.write();
         task.max_connections = count;
+        task.target_connections = u16::from(count);
+        task.active_connections = u16::from(count);
         task.supports_range = false;
         if estimated_bytes > 0 {
             task.total_bytes = estimated_bytes;

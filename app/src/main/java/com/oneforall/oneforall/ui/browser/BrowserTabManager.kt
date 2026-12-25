@@ -31,6 +31,7 @@ import androidx.webkit.ServiceWorkerClientCompat
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
@@ -226,6 +227,7 @@ class BrowserTabManager {
   private val serviceWorkerInstalled = AtomicBoolean(false)
   private val lastCookieFlushMs = AtomicLong(0L)
   private var pendingPauseTimersRunnable: Runnable? = null
+  private var pendingBackgroundPauseRunnable: Runnable? = null
 
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
   @Volatile private var hostCallbacks: BrowserHostCallbacks? = null
@@ -649,21 +651,28 @@ class BrowserTabManager {
   }
 
   /**
-   * Lightweight, non-blocking background pause called from Activity `onPause`/`onStop` and
-   * `BrowserScreen` `ON_PAUSE`.
+   * Lightweight, non-blocking background pause called from Activity `onStop` and
+   * `BrowserScreen` `ON_STOP`. Defers JS media pause + `onPause()` past the synchronous
+   * `visibilityChanged` frame and never flips `View.INVISIBLE` (Compose handles visibility via
+   * `alpha(0f)` + `zIndex` + touch gate) so Chromium Viz never stalls app backgrounding.
    */
   fun pauseForBackground() {
     if (!_state.value.initialized) return
     cancelPendingTimerPause()
-    if (isPausedState) return
+    if (isPausedState && pendingBackgroundPauseRunnable != null) return
     isPausedState = true
-    webViews.values.forEach { wv ->
-      runCatching {
-        wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
-        wv.visibility = View.INVISIBLE
-        wv.onPause()
+    val runnable = Runnable {
+      pendingBackgroundPauseRunnable = null
+      if (!isPausedState) return@Runnable
+      webViews.values.forEach { wv ->
+        runCatching {
+          wv.evaluateJavascript(PAUSE_MEDIA_JS, null)
+          wv.onPause()
+        }
       }
     }
+    pendingBackgroundPauseRunnable = runnable
+    mainHandler.post(runnable)
   }
 
   /**
@@ -676,8 +685,11 @@ class BrowserTabManager {
     cancelPendingTimerPause()
     if (!isPausedState) {
       isPausedState = true
-      webViews.values.forEach { wv ->
-        runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+      mainHandler.post {
+        if (!isPausedState) return@post
+        webViews.values.forEach { wv ->
+          runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+        }
       }
     }
   }
@@ -761,6 +773,8 @@ class BrowserTabManager {
   private fun cancelPendingTimerPause() {
     pendingPauseTimersRunnable?.let { mainHandler.removeCallbacks(it) }
     pendingPauseTimersRunnable = null
+    pendingBackgroundPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingBackgroundPauseRunnable = null
   }
 
   /**
@@ -836,7 +850,9 @@ class BrowserTabManager {
 
   @SuppressLint("SetJavaScriptEnabled")
   private fun createConfiguredWebView(context: Context, tabId: String): OneForAllWebView {
-    val webView = OneForAllWebView(context)
+    val webView =
+      (context.applicationContext as? OneForAllApp)?.consumePrewarmedWebView()
+        ?: OneForAllWebView(context)
     val s = webView.settings
     s.javaScriptEnabled = true
     s.domStorageEnabled = true
@@ -2272,8 +2288,60 @@ class BrowserTabManager {
           } catch (_e) {}
           return false;
         }
+        if (!window.__ofaPotCapturedByVid) {
+          window.__ofaPotCapturedByVid = Object.create(null);
+        }
+        if (!window.__ofaPerfPotTimers) {
+          window.__ofaPerfPotTimers = [];
+        }
+        function clearPerfPotTimers(){
+          try {
+            var timers = window.__ofaPerfPotTimers || [];
+            for (var i = 0; i < timers.length; i++) {
+              clearTimeout(timers[i]);
+            }
+            window.__ofaPerfPotTimers = [];
+          } catch (_ct) {}
+        }
+        function scanPerformanceResourcesForPot(){
+          try {
+            var pageVid = extractWatchVid(location && location.href ? location.href : '');
+            if (!pageVid || window.__ofaPotCapturedByVid[pageVid]) return true;
+            if (!window.performance || typeof window.performance.getEntriesByType !== 'function') return false;
+            var entries = window.performance.getEntriesByType('resource');
+            if (!entries || !entries.length) return false;
+            for (var i = entries.length - 1; i >= 0; i--) {
+              var name = entries[i] && entries[i].name;
+              if (
+                typeof name === 'string' &&
+                name.indexOf('googlevideo.com/videoplayback') !== -1 &&
+                name.indexOf('pot=') !== -1
+              ) {
+                emitLiveStream(name);
+                if (window.__ofaPotCapturedByVid[pageVid]) return true;
+              }
+            }
+          } catch (_pr) {}
+          return false;
+        }
+        function schedulePerfPotScan(){
+          clearPerfPotTimers();
+          var pageVid = extractWatchVid(location && location.href ? location.href : '');
+          if (!pageVid || window.__ofaPotCapturedByVid[pageVid]) return;
+          if (scanPerformanceResourcesForPot()) return;
+          var delays = [1000, 2000, 3000, 4000];
+          for (var i = 0; i < delays.length; i++) {
+            window.__ofaPerfPotTimers.push(setTimeout(function(){
+              scanPerformanceResourcesForPot();
+            }, delays[i]));
+          }
+        }
         function scheduleYtInspect(){
-          if (!extractWatchVid(location && location.href ? location.href : '')) return;
+          if (!extractWatchVid(location && location.href ? location.href : '')) {
+            clearPerfPotTimers();
+            return;
+          }
+          schedulePerfPotScan();
           if (inspectGlobals()) return;
           setTimeout(inspectGlobals, 120);
           setTimeout(inspectGlobals, 350);
@@ -2319,6 +2387,7 @@ class BrowserTabManager {
             if (!pageVid) return;
             var targetVid = (optVid && typeof optVid === 'string' && optVid.length >= 6) ? optVid : pageVid;
             if (targetVid !== pageVid) return;
+            window.__ofaPotCapturedByVid[pageVid] = true;
             var key = pageVid + '|' + cleanPot;
             if (!window.__ofaSentPoTokens[key]) {
               window.__ofaSentPoTokens[key] = true;

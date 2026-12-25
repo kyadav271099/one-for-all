@@ -3,6 +3,7 @@ package com.oneforall.oneforall.ui.downloads
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -387,7 +388,7 @@ fun DownloadsScreen(
     // Non-intrusive battery optimization reminder shown ONLY while a download is actively
     // running AND Android still restricts background activity for the app.
     AnimatedVisibility(
-      visible = hasActiveDownload && continueDownloadsScreenOff && !isBatteryExempt && !batteryOptBannerDismissed,
+      visible = hasActiveDownload && !isBatteryExempt && !batteryOptBannerDismissed,
     ) {
       Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1372,8 +1373,8 @@ fun AddDownloadBottomSheet(
   ) {
     AnimatedVisibility(
       visible = sheetVisible,
-      enter = fadeIn(animationSpec = tween(160)),
-      exit = fadeOut(animationSpec = tween(150)),
+      enter = fadeIn(animationSpec = tween(160, easing = FastOutSlowInEasing)),
+      exit = fadeOut(animationSpec = tween(150, easing = FastOutSlowInEasing)),
     ) {
       Box(
         modifier =
@@ -1391,23 +1392,21 @@ fun AddDownloadBottomSheet(
       visible = sheetVisible,
       enter =
         slideInVertically(
-          animationSpec =
-            spring(
-              dampingRatio = 0.88f,
-              stiffness = Spring.StiffnessMediumLow,
-            ),
+          animationSpec = tween(180, easing = FastOutSlowInEasing),
           initialOffsetY = { it / 2 },
-        ) + fadeIn(animationSpec = tween(140)),
+        ) + fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
       exit =
         slideOutVertically(
-          animationSpec = tween(160),
+          animationSpec = tween(160, easing = FastOutSlowInEasing),
           targetOffsetY = { it },
-        ) + fadeOut(animationSpec = tween(130)),
+        ) + fadeOut(animationSpec = tween(130, easing = FastOutSlowInEasing)),
     ) {
       Surface(
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 2.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier =
           Modifier.fillMaxWidth()
             .widthIn(max = 640.dp)

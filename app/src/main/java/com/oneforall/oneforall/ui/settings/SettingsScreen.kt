@@ -36,7 +36,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -109,11 +108,8 @@ fun SettingsHubScreen(
         ),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      item(key = "screen_off_downloads_card") {
-        ScreenOffDownloadsCard(
-          settings = snapshot.settings,
-          onSaveSettings = onSaveSettings,
-        )
+      item(key = "battery_opt_status_card") {
+        BatteryOptimizationStatusCard()
       }
 
       SettingsCategory.entries.forEach { category ->
@@ -153,13 +149,12 @@ fun SettingsHubScreen(
 }
 
 /**
- * Material 3 card controlling Rust's `continue_downloads_screen_off` toggle plus live
- * Android `PowerManager.isIgnoringBatteryOptimizations` status badge and one-tap exemption launch.
+ * Compact status card displaying live Android `PowerManager.isIgnoringBatteryOptimizations`
+ * state and a one-tap exemption button when background activity is restricted.
+ * Background screen-off downloads are permanently enabled at the engine/service level.
  */
 @Composable
-fun ScreenOffDownloadsCard(
-  settings: AppSettingsDto,
-  onSaveSettings: (AppSettingsDto) -> Unit,
+fun BatteryOptimizationStatusCard(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -183,56 +178,12 @@ fun ScreenOffDownloadsCard(
   Card(
     shape = MaterialTheme.shapes.medium,
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    modifier = modifier.fillMaxWidth().testTag("setting_screen_off_card"),
+    modifier = modifier.fillMaxWidth().testTag("setting_battery_opt_card"),
   ) {
     Column(
       modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.secondaryContainer,
-          modifier = Modifier.size(44.dp),
-        ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector = Icons.Filled.BatteryChargingFull,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.size(22.dp),
-            )
-          }
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = stringResource(R.string.setting_screen_off_title),
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
-          Spacer(modifier = Modifier.height(2.dp))
-          Text(
-            text = stringResource(R.string.setting_screen_off_desc),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Switch(
-          checked = settings.continueDownloadsScreenOff,
-          onCheckedChange = { enabled ->
-            onSaveSettings(settings.copy(continueDownloadsScreenOff = enabled))
-          },
-          modifier = Modifier.testTag("setting_screen_off_switch"),
-        )
-      }
-
       // Live Android battery optimization status badge
       Surface(
         shape = MaterialTheme.shapes.small,

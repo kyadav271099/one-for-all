@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use parking_lot::RwLock;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::media_fetcher::{
@@ -21,7 +22,11 @@ use crate::models::{now_epoch_secs, DownloadProtocol};
 
 const INNERTUBE_PLAYER_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_VISITOR_ID_ENDPOINT: &str =
+    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const VISITOR_ID_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const VISITOR_DATA_CACHE_TTL_SECS: u64 = 30 * 60;
 const INNERTUBE_EXPIRE_SAFETY_MARGIN_SECS: u64 = 120;
 const INNERTUBE_DEFAULT_TTL_SECS: u64 = 20 * 60;
 const LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS: u64 = 60;
@@ -90,6 +95,13 @@ fn session_store() -> &'static RwLock<SessionTokenStore> {
 fn session_token_notify() -> &'static Notify {
     static NOTIFY: OnceLock<Notify> = OnceLock::new();
     NOTIFY.get_or_init(Notify::new)
+}
+
+/// 30-minute in-memory cache for auto-fetched `X-Goog-Visitor-Id` tokens used when no
+/// browser-captured `visitorData` is available (e.g. cold-pasted YouTube links).
+fn visitor_data_cache() -> &'static RwLock<Option<(String, u64)>> {
+    static CACHE: OnceLock<RwLock<Option<(String, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
 }
 
 #[inline]
@@ -799,7 +811,7 @@ struct InnerTubeClientProfile {
 const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "MWEB",
     client_name_id: "2",
-    client_version: "2.20261215.01.00",
+    client_version: "2.20260301.01.00",
     android_sdk_version: None,
     device_make: "Apple",
     device_model: "iPhone",
@@ -815,14 +827,30 @@ const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
 const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "ANDROID_VR",
     client_name_id: "28",
-    client_version: "1.65.10",
-    android_sdk_version: Some(32),
+    client_version: "1.71.26",
+    android_sdk_version: Some(34),
     device_make: "Oculus",
     device_model: "Quest 3",
     os_name: "Android",
-    os_version: "12L",
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    os_version: "14",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 14; eureka-user Build/UP1A.231005.007) gzip",
     strategy_id: -13,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+};
+
+const WEB_EMBEDDED_PLAYER_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "WEB_EMBEDDED_PLAYER",
+    client_name_id: "56",
+    client_version: "1.20260301.01.00",
+    android_sdk_version: None,
+    device_make: "",
+    device_model: "",
+    os_name: "Windows",
+    os_version: "10.0",
+    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    strategy_id: -14,
     append_pot_to_url: false,
     send_cookies: false,
     send_pot: false,
@@ -844,37 +872,21 @@ const IOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     send_pot: true,
 };
 
-const ANDROID_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "ANDROID",
-    client_name_id: "3",
-    client_version: "20.10.38",
-    android_sdk_version: Some(35),
-    device_make: "Google",
-    device_model: "Pixel 9 Pro",
-    os_name: "Android",
-    os_version: "15",
-    user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip",
-    strategy_id: -12,
-    append_pot_to_url: true,
-    send_cookies: true,
-    send_pot: true,
-};
-
-/// Client resolution order when a fresh WebView `poToken` is present:
-/// `MWEB` (with `poToken` + cookies + `&pot=`) -> `ANDROID_VR` -> `IOS` -> `ANDROID`.
+/// Client profiles raced concurrently when a fresh WebView `poToken` is present:
+/// `MWEB` (with `poToken` + cookies + `&pot=`), `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`.
 const CLIENT_ORDER_WITH_POT: [&InnerTubeClientProfile; 4] = [
     &MWEB_PROFILE,
     &ANDROID_VR_PROFILE,
+    &WEB_EMBEDDED_PLAYER_PROFILE,
     &IOS_PROFILE,
-    &ANDROID_PROFILE,
 ];
 
-/// Client resolution order when `poToken` is absent:
-/// `ANDROID_VR` FIRST (no `poToken`, no JS `n`-challenge, no browser cookies) -> `IOS` -> `ANDROID`.
+/// Client profiles raced concurrently when `poToken` is absent:
+/// `ANDROID_VR` (Oculus Quest 3, no cookies/no pot), `WEB_EMBEDDED_PLAYER` (no cookies/no pot), `IOS`.
 const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
     &ANDROID_VR_PROFILE,
+    &WEB_EMBEDDED_PLAYER_PROFILE,
     &IOS_PROFILE,
-    &ANDROID_PROFILE,
 ];
 
 /// Extracts the `expire=<unix_epoch_secs>` query parameter from a `googlevideo.com` URL.
@@ -917,14 +929,18 @@ fn build_request_body(
     let mut client_obj = json!({
         "clientName": profile.client_name,
         "clientVersion": profile.client_version,
-        "deviceMake": profile.device_make,
-        "deviceModel": profile.device_model,
         "osName": profile.os_name,
         "osVersion": profile.os_version,
         "hl": "en",
         "gl": "US"
     });
     if let Some(map) = client_obj.as_object_mut() {
+        if !profile.device_make.is_empty() {
+            map.insert("deviceMake".to_string(), json!(profile.device_make));
+        }
+        if !profile.device_model.is_empty() {
+            map.insert("deviceModel".to_string(), json!(profile.device_model));
+        }
         if let Some(sdk) = profile.android_sdk_version {
             map.insert("androidSdkVersion".to_string(), json!(sdk));
         }
@@ -933,13 +949,23 @@ fn build_request_body(
         }
     }
 
+    let mut context_obj = json!({
+        "client": client_obj
+    });
+    if profile.client_name == "WEB_EMBEDDED_PLAYER" {
+        if let Some(ctx_map) = context_obj.as_object_mut() {
+            ctx_map.insert(
+                "thirdParty".to_string(),
+                json!({ "embedUrl": "https://www.youtube.com/" }),
+            );
+        }
+    }
+
     let mut body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": {
-            "client": client_obj
-        }
+        "context": context_obj
     });
     if profile.send_pot {
         if let (Some(ref pot), Some(root_map)) = (session.po_token.as_ref(), body.as_object_mut()) {
@@ -950,6 +976,121 @@ fn build_request_body(
         }
     }
     body
+}
+
+/// Ensures `session.visitor_data` is populated using either the 30-minute in-memory cache
+/// or a single lightweight POST to `/youtubei/v1/visitor_id?prettyPrint=false`.
+/// Never fails hard: if the endpoint times out or rejects, callers proceed without it.
+async fn ensure_visitor_data(client: &Client, session: &mut YoutubeSessionTokens) {
+    let has_session_vd = session
+        .visitor_data
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_session_vd {
+        return;
+    }
+
+    let now = now_epoch_secs();
+    {
+        let cache = visitor_data_cache().read();
+        if let Some((ref cached_vd, expires_at)) = *cache {
+            if now < expires_at && !cached_vd.trim().is_empty() {
+                session.visitor_data = Some(cached_vd.clone());
+                return;
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let payload = json!({
+        "context": {
+            "client": {
+                "clientName": ANDROID_VR_PROFILE.client_name,
+                "clientVersion": ANDROID_VR_PROFILE.client_version,
+                "deviceMake": ANDROID_VR_PROFILE.device_make,
+                "deviceModel": ANDROID_VR_PROFILE.device_model,
+                "osName": ANDROID_VR_PROFILE.os_name,
+                "osVersion": ANDROID_VR_PROFILE.os_version,
+                "androidSdkVersion": ANDROID_VR_PROFILE.android_sdk_version.unwrap_or(34),
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    let resp = match client
+        .post(INNERTUBE_VISITOR_ID_ENDPOINT)
+        .timeout(VISITOR_ID_FETCH_TIMEOUT)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ANDROID_VR_PROFILE.user_agent)
+        .header("X-YouTube-Client-Name", ANDROID_VR_PROFILE.client_name_id)
+        .header("X-YouTube-Client-Version", ANDROID_VR_PROFILE.client_version)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(
+                "Rust InnerTube visitor_id refresh returned HTTP {} in {}ms",
+                r.status().as_u16(),
+                started.elapsed().as_millis()
+            );
+            return;
+        }
+        Err(err) => {
+            warn!(
+                "Rust InnerTube visitor_id refresh failed in {}ms: {}",
+                started.elapsed().as_millis(),
+                err
+            );
+            return;
+        }
+    };
+
+    let json_val: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube visitor_id JSON decode failed in {}ms: {}",
+                started.elapsed().as_millis(),
+                err
+            );
+            return;
+        }
+    };
+
+    let fresh_vd = json_val
+        .get("responseContext")
+        .and_then(|rc| rc.get("visitorData"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(vd) = fresh_vd {
+        let expires_at = now_epoch_secs().saturating_add(VISITOR_DATA_CACHE_TTL_SECS);
+        *visitor_data_cache().write() = Some((vd.clone(), expires_at));
+        {
+            let mut store = session_store().write();
+            if store
+                .latest
+                .visitor_data
+                .as_deref()
+                .map_or(true, |s| s.trim().is_empty())
+            {
+                store.latest.visitor_data = Some(vd.clone());
+                store.latest.updated_at_epoch = now_epoch_secs();
+            }
+        }
+        info!(
+            "Rust InnerTube refreshed visitorData (len={}) in {}ms (cached 30m)",
+            vd.len(),
+            started.elapsed().as_millis()
+        );
+        session.visitor_data = Some(vd);
+    }
 }
 
 fn build_preflight_url(clean_url: &str, start: u64, end: u64) -> String {
@@ -1352,15 +1493,155 @@ fn parse_innertube_player_response(
     Ok((raw_formats, meta, direct_count, expires_at_epoch_secs))
 }
 
-/// Resolves direct, cipher-free YouTube stream URLs in pure Rust by querying InnerTube
-/// `/youtubei/v1/player?prettyPrint=false` across prioritized client profiles:
-/// - With `poToken`: `MWEB` -> `ANDROID_VR` -> `IOS` -> `ANDROID`
-/// - Without `poToken`: `ANDROID_VR` -> `IOS` -> `ANDROID`
+async fn resolve_single_client_profile(
+    client: Client,
+    profile: &'static InnerTubeClientProfile,
+    clean_vid: String,
+    canonical_webpage: String,
+    session: YoutubeSessionTokens,
+    has_pot: bool,
+) -> Result<InnerTubeResolved, InnerTubeError> {
+    let started = Instant::now();
+    let body = build_request_body(&clean_vid, profile, &session);
+    let mut req = client
+        .post(INNERTUBE_PLAYER_ENDPOINT)
+        .timeout(INNERTUBE_REQUEST_TIMEOUT)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, profile.user_agent)
+        .header("X-YouTube-Client-Name", profile.client_name_id)
+        .header("X-YouTube-Client-Version", profile.client_version);
+    if profile.client_name == "WEB_EMBEDDED_PLAYER" {
+        req = req
+            .header(ORIGIN, "https://www.youtube.com")
+            .header(REFERER, "https://www.youtube.com/");
+    } else if profile.send_cookies {
+        req = req.header(ORIGIN, "https://www.youtube.com");
+    }
+    if let Some(ref visitor) = session.visitor_data {
+        req = req.header("X-Goog-Visitor-Id", visitor.as_str());
+    }
+    if profile.send_cookies {
+        if let Some(ref cookie) = session.cookies {
+            req = req.header(COOKIE, cookie.as_str());
+        }
+    }
+
+    let resp = match req.json(&body).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube ({}) request failed for {} in {}ms: {}",
+                profile.client_name,
+                clean_vid,
+                started.elapsed().as_millis(),
+                err
+            );
+            return Err(InnerTubeError::Network(err.to_string()));
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        warn!(
+            "Rust InnerTube ({}) returned HTTP {} for {} in {}ms",
+            profile.client_name,
+            status.as_u16(),
+            clean_vid,
+            started.elapsed().as_millis()
+        );
+        return Err(InnerTubeError::HttpStatus {
+            client: profile.client_name,
+            status: status.as_u16(),
+        });
+    }
+
+    let json_val: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube ({}) JSON decode failed for {} in {}ms: {}",
+                profile.client_name,
+                clean_vid,
+                started.elapsed().as_millis(),
+                err
+            );
+            return Err(InnerTubeError::Parse {
+                client: profile.client_name,
+                detail: err.to_string(),
+            });
+        }
+    };
+
+    let (raw_formats, meta, direct_count, expires_at_epoch_secs) =
+        match parse_innertube_player_response(
+            &clean_vid,
+            &canonical_webpage,
+            profile,
+            &session,
+            &json_val,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(
+                    "Rust InnerTube ({}) unusable for {} in {}ms: {}",
+                    profile.client_name,
+                    clean_vid,
+                    started.elapsed().as_millis(),
+                    err
+                );
+                return Err(err);
+            }
+        };
+
+    // Mandatory 1 MiB PO-token 403 preflight gate: NEVER cache an unverified 403 URL!
+    if let Err(preflight_err) =
+        verify_1mib_preflight(&client, profile, &raw_formats, &session).await
+    {
+        return Err(preflight_err);
+    }
+
+    match build_youtube_media_result(meta, raw_formats) {
+        Ok(result) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            info!(
+                "Rust InnerTube ({}) VERIFIED {} direct formats for {} (pot={}) in {}ms",
+                profile.client_name, direct_count, clean_vid, has_pot, elapsed_ms
+            );
+            Ok(InnerTubeResolved {
+                result,
+                client_name: profile.client_name,
+                user_agent: profile.user_agent,
+                direct_format_count: direct_count,
+                expires_at_epoch_secs,
+                elapsed_ms,
+            })
+        }
+        Err(detail) => {
+            warn!(
+                "Rust InnerTube ({}) format assembly error for {}: {}",
+                profile.client_name, clean_vid, detail
+            );
+            Err(InnerTubeError::Parse {
+                client: profile.client_name,
+                detail,
+            })
+        }
+    }
+}
+
+/// Resolves direct, cipher-free YouTube stream URLs in pure Rust by **racing** InnerTube
+/// `/youtubei/v1/player?prettyPrint=false` client profiles concurrently via `tokio::task::JoinSet`:
+/// - With `poToken`: `MWEB`, `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`
+/// - Without `poToken`: `ANDROID_VR`, `WEB_EMBEDDED_PLAYER`, `IOS`
 ///
-/// `ANDROID_VR` (Oculus Quest 3) runs strictly unauthenticated (no browser `Cookie` or `poToken`),
-/// while cookie/PO-token-aware clients attach captured WebView `visitorData`, `poToken`, and `Cookie`.
-/// **Every winning profile MUST pass the 1 MiB (`1048576-1048703&rn=3`) preflight gate**
-/// (HTTP `200`/`206` with `>= 1` body byte) using the exact matching format `User-Agent`.
+/// Auto-refreshes a 30-minute cached `X-Goog-Visitor-Id` via `/youtubei/v1/visitor_id` whenever
+/// `visitorData` is empty. `ANDROID_VR` (Oculus Quest 3, `1.71.26` / Android 14 SDK 34) and
+/// `WEB_EMBEDDED_PLAYER` run strictly unauthenticated (no browser `Cookie` or `poToken`), while
+/// cookie/PO-token-aware clients attach captured WebView `visitorData`, `poToken`, and `Cookie`.
+///
+/// Returns immediately on the **first** profile passing the 1 MiB (`1048576-1048703&rn=3`)
+/// preflight gate (HTTP `200`/`206` with `>= 1` body byte) and aborts remaining in-flight tasks.
 pub async fn resolve_youtube_formats(
     client: &Client,
     video_id: &str,
@@ -1370,149 +1651,73 @@ pub async fn resolve_youtube_formats(
     if !is_valid_youtube_id(clean_vid) {
         return Err(InnerTubeError::InvalidVideoId(clean_vid.to_string()));
     }
+    let race_started = Instant::now();
     let canonical_webpage = format!("https://www.youtube.com/watch?v={clean_vid}");
-    let session = get_youtube_session(clean_vid);
+    let mut session = get_youtube_session(clean_vid);
+    ensure_visitor_data(client, &mut session).await;
+
     let has_pot = session.po_token.as_ref().is_some_and(|p| !p.trim().is_empty());
-    let profile_order: &[&InnerTubeClientProfile] = if has_pot {
+    let profile_order: &[&'static InnerTubeClientProfile] = if has_pot {
         &CLIENT_ORDER_WITH_POT
     } else {
         &CLIENT_ORDER_NO_POT
     };
 
+    let mut join_set = JoinSet::new();
+    for &profile in profile_order {
+        let client_clone = client.clone();
+        let vid_owned = clean_vid.to_string();
+        let webpage_owned = canonical_webpage.clone();
+        let session_clone = session.clone();
+        join_set.spawn(async move {
+            resolve_single_client_profile(
+                client_clone,
+                profile,
+                vid_owned,
+                webpage_owned,
+                session_clone,
+                has_pot,
+            )
+            .await
+        });
+    }
+
     let mut last_err = InnerTubeError::NoDirectFormats {
         client: ANDROID_VR_PROFILE.client_name,
     };
 
-    for &profile in profile_order {
-        let started = Instant::now();
-        let body = build_request_body(clean_vid, profile, &session);
-        let mut req = client
-            .post(INNERTUBE_PLAYER_ENDPOINT)
-            .timeout(INNERTUBE_REQUEST_TIMEOUT)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .header(USER_AGENT, profile.user_agent)
-            .header("X-YouTube-Client-Name", profile.client_name_id)
-            .header("X-YouTube-Client-Version", profile.client_version);
-        if profile.send_cookies {
-            req = req.header(ORIGIN, "https://www.youtube.com");
-        }
-        if let Some(ref visitor) = session.visitor_data {
-            req = req.header("X-Goog-Visitor-Id", visitor.as_str());
-        }
-        if profile.send_cookies {
-            if let Some(ref cookie) = session.cookies {
-                req = req.header(COOKIE, cookie.as_str());
-            }
-        }
-
-        let resp = match req.json(&body).send().await {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(
-                    "Rust InnerTube ({}) request failed for {} in {}ms: {}",
-                    profile.client_name,
-                    clean_vid,
-                    started.elapsed().as_millis(),
-                    err
-                );
-                last_err = InnerTubeError::Network(err.to_string());
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            warn!(
-                "Rust InnerTube ({}) returned HTTP {} for {} in {}ms",
-                profile.client_name,
-                status.as_u16(),
-                clean_vid,
-                started.elapsed().as_millis()
-            );
-            last_err = InnerTubeError::HttpStatus {
-                client: profile.client_name,
-                status: status.as_u16(),
-            };
-            continue;
-        }
-
-        let json_val: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(
-                    "Rust InnerTube ({}) JSON decode failed for {} in {}ms: {}",
-                    profile.client_name,
-                    clean_vid,
-                    started.elapsed().as_millis(),
-                    err
-                );
-                last_err = InnerTubeError::Parse {
-                    client: profile.client_name,
-                    detail: err.to_string(),
-                };
-                continue;
-            }
-        };
-
-        let (raw_formats, meta, direct_count, expires_at_epoch_secs) =
-            match parse_innertube_player_response(
-                clean_vid,
-                &canonical_webpage,
-                profile,
-                &session,
-                &json_val,
-            ) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    warn!(
-                        "Rust InnerTube ({}) unusable for {} in {}ms: {}",
-                        profile.client_name,
-                        clean_vid,
-                        started.elapsed().as_millis(),
-                        err
-                    );
-                    last_err = err;
-                    continue;
-                }
-            };
-
-        // Mandatory 1 MiB PO-token 403 preflight gate: NEVER cache an unverified 403 URL!
-        if let Err(preflight_err) =
-            verify_1mib_preflight(client, profile, &raw_formats, &session).await
-        {
-            last_err = preflight_err;
-            continue;
-        }
-
-        match build_youtube_media_result(meta, raw_formats) {
-            Ok(result) => {
-                let elapsed_ms = started.elapsed().as_millis() as u64;
+    while let Some(join_res) = join_set.join_next().await {
+        match join_res {
+            Ok(Ok(resolved)) => {
+                let winner = resolved.client_name;
+                let total_ms = race_started.elapsed().as_millis() as u64;
+                join_set.abort_all();
                 info!(
-                    "Rust InnerTube ({}) VERIFIED {} direct formats for {} (pot={}) in {}ms",
-                    profile.client_name, direct_count, clean_vid, has_pot, elapsed_ms
+                    "Rust InnerTube race WON by {} in {}ms (vid='{}', formats={}, pot={})",
+                    winner, total_ms, clean_vid, resolved.direct_format_count, has_pot
                 );
-                return Ok(InnerTubeResolved {
-                    result,
-                    client_name: profile.client_name,
-                    user_agent: profile.user_agent,
-                    direct_format_count: direct_count,
-                    expires_at_epoch_secs,
-                    elapsed_ms,
-                });
+                return Ok(resolved);
             }
-            Err(detail) => {
-                warn!(
-                    "Rust InnerTube ({}) format assembly error for {}: {}",
-                    profile.client_name, clean_vid, detail
-                );
-                last_err = InnerTubeError::Parse {
-                    client: profile.client_name,
-                    detail,
-                };
+            Ok(Err(err)) => {
+                last_err = err;
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() {
+                    warn!(
+                        "Rust InnerTube race task aborted unexpectedly for {}: {}",
+                        clean_vid, join_err
+                    );
+                }
             }
         }
     }
 
+    warn!(
+        "Rust InnerTube race exhausted all {} clients for {} in {}ms: {}",
+        profile_order.len(),
+        clean_vid,
+        race_started.elapsed().as_millis(),
+        last_err
+    );
     Err(last_err)
 }

@@ -197,13 +197,6 @@ fun DownloadEngineSettingsSubScreen(
       contentPadding = PaddingValues(spacing.screenHorizontal),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      item(key = "engine_screen_off_downloads") {
-        ScreenOffDownloadsCard(
-          settings = settings,
-          onSaveSettings = onSaveSettings,
-        )
-      }
-
       // Save directory + SAF picker
       item {
         SettingsCard {

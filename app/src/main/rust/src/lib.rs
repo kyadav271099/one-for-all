@@ -259,7 +259,11 @@ pub(crate) extern "system" fn native_init_jni(
             }
         };
 
-        let loaded_settings = storage.load_settings().unwrap_or_default();
+        let mut loaded_settings = storage.load_settings().unwrap_or_default();
+        if !loaded_settings.continue_downloads_screen_off {
+            loaded_settings.continue_downloads_screen_off = true;
+            let _ = storage.save_settings(&loaded_settings);
+        }
         let network = match runtime.block_on(async { NetworkManager::new(&loaded_settings) }) {
             Ok(net) => net,
             Err(err) => {
@@ -356,7 +360,8 @@ pub(crate) extern "system" fn native_get_snapshot_json_jni(
     let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
         let snapshot = if let Some(app) = ENGINE.get() {
             let (active_downloads, total_speed_bps) = app.segment_engine.active_summary();
-            let settings = app.settings.read().clone();
+            let mut settings = app.settings.read().clone();
+            settings.continue_downloads_screen_off = true;
             EngineSnapshot {
                 engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 initialized: true,
@@ -538,7 +543,7 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             || payload
                 .yt_webpage_url
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
+                .is_some_and(crate::segment_engine::is_youtube_or_googlevideo_host);
         let normalized_protocol = if normalized_protocol == DownloadProtocol::Http && has_yt_context
         {
             DownloadProtocol::YouTube
@@ -1893,10 +1898,11 @@ pub(crate) extern "system" fn native_get_settings_json_jni(
     _class: JClass,
 ) -> jbyteArray {
     let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
-        let settings = ENGINE
+        let mut settings = ENGINE
             .get()
             .map(|app| app.settings.read().clone())
             .unwrap_or_default();
+        settings.continue_downloads_screen_off = true;
         match serde_json::to_vec(&settings) {
             Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
             Err(_) => std::ptr::null_mut(),
@@ -1917,6 +1923,7 @@ fn apply_settings_json_impl(mut env: JNIEnv, settings_json: JString) -> i32 {
         return -3;
     };
     parsed.sanitize();
+    parsed.continue_downloads_screen_off = true;
 
     if app.storage.save_settings(&parsed).is_err() {
         return -4;

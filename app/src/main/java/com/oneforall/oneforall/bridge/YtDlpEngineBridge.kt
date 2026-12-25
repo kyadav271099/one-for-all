@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -39,9 +40,10 @@ import kotlinx.coroutines.withContext
  *   re-downloading/re-solving (~22s) on every fetch. Cache is cleared ONLY on player URL or
  *   signature extraction errors.
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: Uses `android_vr,mweb,tv` with `po_token=mweb.gvs+<pot>` when a live WebView PO
- *     token is present, or `android_vr,tv,web` when absent (no QuickJS delay), plus
- *     `--no-check-formats`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS
+ *   - Strategy 0: Uses `mweb,tv_simply,web` with `po_token=mweb.gvs+<pot>,web.gvs+<pot>` when a
+ *     live WebView PO token is present, or `youtube:skip=hls,dash,translated_subs` (letting `yt-dlp`
+ *     pick its own healthy clients) when absent, plus `--no-check-formats`, `--no-call-home`,
+ *     `--socket-timeout 10`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS
  *     (`--js-runtimes quickjs:<libqjs.so>`).
  *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`) + persistent `--cache-dir`
  *     + QuickJS.
@@ -55,10 +57,10 @@ object YtDlpEngineBridge {
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
   private const val YTDLP_CACHE_DIR_NAME = "ytdlp_cache"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
+  private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
-  private const val FAST_VR_EXTRACTOR_ARGS =
-    "youtube:player_client=android_vr,tv,web;skip=translated_subs"
+  private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS = "youtube:skip=hls,dash,translated_subs"
+  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -228,8 +230,23 @@ object YtDlpEngineBridge {
   private fun scheduleBackgroundUpdate(ctx: Context) {
     if (!updateScheduled.compareAndSet(false, true)) return
     bgScope.launch {
+      delay(BACKGROUND_UPDATE_DELAY_MS)
       runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
       runCatching {
+        val rustActiveDownloads =
+          if (NativeRustBridge.isLoaded) {
+            runCatching { NativeRustBridge.safeGetSnapshot().activeDownloads }.getOrDefault(0)
+          } else {
+            0
+          }
+        if (
+          activeDownloadProcs.isNotEmpty() ||
+            activeFetchState.get() != null ||
+            rustActiveDownloads > 0
+        ) {
+          Log.i(TAG, "Skipping background yt-dlp update while download/fetch is active")
+          return@launch
+        }
         val stampFile = File(ctx.noBackupFilesDir, UPDATE_STAMP_FILE)
         val nowMs = System.currentTimeMillis()
         val lastMs =
@@ -484,9 +501,10 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=android_vr,mweb,tv;po_token=mweb.gvs+<pot>;skip=translated_subs`
-   *   when a live WebView PO token is available, else `youtube:player_client=android_vr,tv,web;skip=translated_subs`,
-   *   plus `--no-check-formats`, persistent `--cache-dir <cacheDir>/ytdlp_cache`, and QuickJS `libqjs.so`.
+   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv_simply,web;po_token=mweb.gvs+<pot>,web.gvs+<pot>;skip=hls,dash,translated_subs`
+   *   when a live WebView PO token is available, else `youtube:skip=hls,dash,translated_subs`,
+   *   plus `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`, persistent `--cache-dir`,
+   *   and QuickJS `libqjs.so`.
    * - `strategy == 1` (Bare `yt-dlp` Default + Cached QuickJS):
    *   NO `--extractor-args` override + persistent `--cache-dir` + QuickJS + `--cookies` ONLY when
    *   real authenticated YouTube session cookies exist.
@@ -602,9 +620,9 @@ object YtDlpEngineBridge {
         } else if (strategy == 0) {
           val livePot = BrowserTabManager.latestYoutubePoToken.trim()
           if (livePot.isNotBlank()) {
-            "youtube:player_client=android_vr,mweb,tv;po_token=mweb.gvs+$livePot;skip=translated_subs"
+            "youtube:player_client=mweb,tv_simply,web;po_token=mweb.gvs+$livePot,web.gvs+$livePot;skip=hls,dash,translated_subs"
           } else {
-            FAST_VR_EXTRACTOR_ARGS
+            DEFAULT_CLIENTS_EXTRACTOR_ARGS
           }
         } else {
           null
@@ -674,7 +692,8 @@ object YtDlpEngineBridge {
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
           addOption("--no-write-thumbnail")
-          addOption("--socket-timeout", "12")
+          addOption("--no-call-home")
+          addOption("--socket-timeout", "10")
           if (useNoCacheDir) {
             addOption("--no-cache-dir")
           } else {
@@ -756,6 +775,7 @@ object YtDlpEngineBridge {
     formatId: String,
     outputPartPath: String,
     isAudio: Boolean,
+    headers: Map<String, String> = emptyMap(),
   ): Boolean {
     val cleanTaskId = taskId.trim()
     val cleanUrl = webpageUrl.trim()
@@ -783,6 +803,7 @@ object YtDlpEngineBridge {
     val outFile = File(cleanOutput)
     val qjsFile = resolveQuickJsBinary(ctx)
     val cacheDir = resolveYtDlpCacheDir(ctx)
+    val sanitizedHeaders = sanitizeForwardHeaders(headers)
 
     val isYouTubeTarget = isYouTubeUrl(cleanUrl)
     // Attempt 1: exact requested single-track format ID using working default YouTube clients
@@ -800,9 +821,18 @@ object YtDlpEngineBridge {
         cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx),
         extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null,
         isAudio = isAudio,
+        headers = sanitizedHeaders,
       )
     if (attempt1.succeeded) {
       return true
+    }
+
+    if (attempt1.errorText.contains("unsupported url", ignoreCase = true)) {
+      Log.w(
+        TAG,
+        "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): ${attempt1.errorText}",
+      )
+      return false
     }
 
     if (isCacheInvalidationError(attempt1.errorText)) {
@@ -841,6 +871,7 @@ object YtDlpEngineBridge {
       cookiesFile = retryCookies,
       extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null,
       isAudio = isAudio,
+      headers = sanitizedHeaders,
     ).succeeded
   }
 
@@ -856,6 +887,7 @@ object YtDlpEngineBridge {
     cookiesFile: File?,
     extractorArgs: String?,
     isAudio: Boolean,
+    headers: Map<String, String>,
   ): TrackAttemptResult {
     return try {
       runCatching {
@@ -888,9 +920,14 @@ object YtDlpEngineBridge {
             addOption("--no-mtime")
             addOption("--no-warnings")
             addOption("--no-check-certificates")
+            addOption("--no-call-home")
+            addOption("--socket-timeout", "10")
             addOption("--cache-dir", cacheDir.absolutePath)
             addOption("--newline")
             addOption("--concurrent-fragments", "8")
+            headers.forEach { (name, value) ->
+              addOption("--add-header", "$name:$value")
+            }
             if (qjsFile != null) {
               addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
             }
@@ -1030,6 +1067,32 @@ object YtDlpEngineBridge {
     if (BrowserTabManager.extractYouTubeVideoId(raw) != null) return true
     val lower = raw.lowercase(Locale.US)
     return lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("youtube-nocookie.com")
+  }
+
+  private fun sanitizeForwardHeaders(rawHeaders: Map<String, String>): Map<String, String> {
+    if (rawHeaders.isEmpty()) return emptyMap()
+    val out = LinkedHashMap<String, String>(3)
+    rawHeaders.forEach { (rawKey, rawVal) ->
+      val keyLower = rawKey.trim().lowercase(Locale.US)
+      if (keyLower !in ALLOWED_FORWARD_HEADERS) return@forEach
+      val cleanVal = rawVal.trim()
+      if (
+        cleanVal.isEmpty() ||
+          cleanVal.length > 2048 ||
+          cleanVal.any { it == '\r' || it == '\n' || it.isISOControl() }
+      ) {
+        return@forEach
+      }
+      val canonicalName =
+        when (keyLower) {
+          "referer" -> "Referer"
+          "user-agent" -> "User-Agent"
+          "origin" -> "Origin"
+          else -> return@forEach
+        }
+      out[canonicalName] = cleanVal
+    }
+    return out
   }
 
   private fun isSafeHttpUrl(raw: String): Boolean {

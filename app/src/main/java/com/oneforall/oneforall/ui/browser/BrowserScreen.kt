@@ -248,126 +248,128 @@ fun BrowserScreen(
 
   val activeWebView = tabManager.getActiveWebView()
 
-  Column(modifier = modifier.fillMaxSize()) {
-    BrowserTopBarHost(
-      activeTab = activeTab,
-      tabCount = tabsState.tabs.size,
-      settings = snapshot.settings,
-      torEnabled = snapshot.torSocks5hEnabled,
-      viewModel = viewModel,
-      tabManager = tabManager,
-      onExitBrowser = exitBrowser,
-      onOpenTabSwitcher = { showTabSwitcher = true },
-    )
+  Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      BrowserTopBarHost(
+        activeTab = activeTab,
+        tabCount = tabsState.tabs.size,
+        settings = snapshot.settings,
+        torEnabled = snapshot.torSocks5hEnabled,
+        viewModel = viewModel,
+        tabManager = tabManager,
+        onExitBrowser = exitBrowser,
+        onOpenTabSwitcher = { showTabSwitcher = true },
+      )
 
-    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-      BrowserWebViewStage(
-        activeWebView = activeWebView,
-        isScreenVisible = isVisible,
-        isHomePage = isHomePage,
-        isRefreshing = isPullRefreshing,
+      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        BrowserWebViewStage(
+          activeWebView = activeWebView,
+          isScreenVisible = isVisible,
+          isHomePage = isHomePage,
+          isRefreshing = isPullRefreshing,
+          favorites = snapshot.settings.favorites,
+          orbotEnabled = snapshot.torSocks5hEnabled,
+          adblockEnabled = snapshot.settings.adblockGlobalEnabled,
+          adblockRulesCount = snapshot.adblockRulesLoaded,
+          onRefresh = {
+            if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
+              isPullRefreshing = true
+              tabManager.reloadActive()
+            } else {
+              isPullRefreshing = false
+            }
+          },
+          onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
+          onAddFavorite = viewModel::addFavorite,
+          onEditFavorite = viewModel::updateFavorite,
+          onRemoveFavorite = viewModel::removeFavorite,
+        )
+
+        // Brave-style top floating "Download started" banner (collects ONLY its own StateFlow).
+        BraveDownloadStartedBannerHost(
+          viewModel = viewModel,
+          onViewDownloads = navigateToDownloads,
+          modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        BrowserDownloadPillHost(
+          viewModel = viewModel,
+          visible = activeTab != null && !activeTab.isHomePage,
+          currentTabId = currentTabId,
+          currentUrl = currentUrl,
+          currentYtVideoId = currentYtVideoId,
+          isYouTubeVideoPage = isYouTubeVideoPage,
+          genericMediaResult = genericMediaResult,
+          isFetchingGenericMedia = isFetchingGenericMedia,
+          onOpenSheet = {
+            pendingWebViewDownload = null
+            showMediaSheet = true
+            if (activeYouTubeVideoId != null) {
+              val yt = viewModel.browserYouTubeState.value
+              val hasCurrentResult = yt.videoId == activeYouTubeVideoId && yt.mediaResult != null
+              if (!hasCurrentResult && !yt.isDetecting) {
+                viewModel.onBrowserYouTubeUrlChanged(
+                  youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+                  videoId = activeYouTubeVideoId,
+                  forceRefresh = true,
+                )
+              }
+            } else if (genericMediaResult == null && !isFetchingGenericMedia) {
+              val badge = viewModel.browserFabBadgeState.value
+              if (badge.directProbeResult?.ok != true) {
+                requestGenericMediaFetch(true)
+              }
+            }
+          },
+          modifier = Modifier.align(Alignment.BottomEnd),
+        )
+      }
+
+      BrowserBottomBarHost(
+        activeTab = activeTab,
         favorites = snapshot.settings.favorites,
-        orbotEnabled = snapshot.torSocks5hEnabled,
-        adblockEnabled = snapshot.settings.adblockGlobalEnabled,
-        adblockRulesCount = snapshot.adblockRulesLoaded,
-        onRefresh = {
-          if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
-            isPullRefreshing = true
-            tabManager.reloadActive()
-          } else {
-            isPullRefreshing = false
-          }
-        },
-        onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
-        onAddFavorite = viewModel::addFavorite,
-        onEditFavorite = viewModel::updateFavorite,
-        onRemoveFavorite = viewModel::removeFavorite,
-      )
-
-      // Brave-style top floating "Download started" banner (collects ONLY its own StateFlow).
-      BraveDownloadStartedBannerHost(
+        torEnabled = snapshot.torSocks5hEnabled,
         viewModel = viewModel,
-        onViewDownloads = navigateToDownloads,
-        modifier = Modifier.align(Alignment.TopCenter),
-      )
-
-      BrowserDownloadPillHost(
-        viewModel = viewModel,
-        visible = activeTab != null && !activeTab.isHomePage,
-        currentTabId = currentTabId,
-        currentUrl = currentUrl,
-        currentYtVideoId = currentYtVideoId,
-        isYouTubeVideoPage = isYouTubeVideoPage,
-        genericMediaResult = genericMediaResult,
-        isFetchingGenericMedia = isFetchingGenericMedia,
-        onOpenSheet = {
-          pendingWebViewDownload = null
-          showMediaSheet = true
-          if (activeYouTubeVideoId != null) {
-            val yt = viewModel.browserYouTubeState.value
-            val hasCurrentResult = yt.videoId == activeYouTubeVideoId && yt.mediaResult != null
-            if (!hasCurrentResult && !yt.isDetecting) {
-              viewModel.onBrowserYouTubeUrlChanged(
-                youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
-                videoId = activeYouTubeVideoId,
-                forceRefresh = true,
-              )
-            }
-          } else if (genericMediaResult == null && !isFetchingGenericMedia) {
-            val badge = viewModel.browserFabBadgeState.value
-            if (badge.directProbeResult?.ok != true) {
-              requestGenericMediaFetch(true)
-            }
-          }
-        },
-        modifier = Modifier.align(Alignment.BottomEnd),
+        tabManager = tabManager,
       )
     }
 
-    BrowserBottomBarHost(
-      activeTab = activeTab,
-      favorites = snapshot.settings.favorites,
-      torEnabled = snapshot.torSocks5hEnabled,
-      viewModel = viewModel,
-      tabManager = tabManager,
-    )
-  }
+    if (isVisible && showTabSwitcher) {
+      BrowserTabSwitcherSheet(
+        tabs = tabsState.tabs,
+        activeTabId = tabsState.activeTabId,
+        onDismiss = { showTabSwitcher = false },
+        onSelectTab = { id -> tabManager.selectTab(id) },
+        onCloseTab = { id -> tabManager.closeTab(context, id) },
+        onNewTab = { tabManager.createNewTab(context = context, initialUrl = null, select = true) },
+      )
+    }
 
-  if (isVisible && showTabSwitcher) {
-    BrowserTabSwitcherSheet(
-      tabs = tabsState.tabs,
-      activeTabId = tabsState.activeTabId,
-      onDismiss = { showTabSwitcher = false },
-      onSelectTab = { id -> tabManager.selectTab(id) },
-      onCloseTab = { id -> tabManager.closeTab(context, id) },
-      onNewTab = { tabManager.createNewTab(context = context, initialUrl = null, select = true) },
-    )
-  }
-
-  if (isVisible && showMediaSheet) {
-    BrowserMediaSheetHost(
-      viewModel = viewModel,
-      tabManager = tabManager,
-      currentTabId = currentTabId,
-      currentUrl = currentUrl,
-      currentYtVideoId = currentYtVideoId,
-      activeYouTubeVideoId = activeYouTubeVideoId,
-      isYouTubeVideoPage = isYouTubeVideoPage,
-      sniffedRevision = activeTab?.sniffedRevision ?: 0,
-      genericMediaResult = genericMediaResult,
-      isFetchingGenericMedia = isFetchingGenericMedia,
-      pendingWebViewDownload = pendingWebViewDownload,
-      defaultConnections = snapshot.settings.defaultConnections,
-      onDismiss = {
-        showMediaSheet = false
-        pendingWebViewDownload = null
-      },
-      onRefreshGeneric = {
-        pendingWebViewDownload = null
-        requestGenericMediaFetch(true)
-      },
-      onRequestNotificationPermission = onRequestNotificationPermission,
-    )
+    if (isVisible && showMediaSheet) {
+      BrowserMediaSheetHost(
+        viewModel = viewModel,
+        tabManager = tabManager,
+        currentTabId = currentTabId,
+        currentUrl = currentUrl,
+        currentYtVideoId = currentYtVideoId,
+        activeYouTubeVideoId = activeYouTubeVideoId,
+        isYouTubeVideoPage = isYouTubeVideoPage,
+        sniffedRevision = activeTab?.sniffedRevision ?: 0,
+        genericMediaResult = genericMediaResult,
+        isFetchingGenericMedia = isFetchingGenericMedia,
+        pendingWebViewDownload = pendingWebViewDownload,
+        defaultConnections = snapshot.settings.defaultConnections,
+        onDismiss = {
+          showMediaSheet = false
+          pendingWebViewDownload = null
+        },
+        onRefreshGeneric = {
+          pendingWebViewDownload = null
+          requestGenericMediaFetch(true)
+        },
+        onRequestNotificationPermission = onRequestNotificationPermission,
+      )
+    }
   }
 }
 

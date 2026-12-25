@@ -139,8 +139,16 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onStop() {
-    // Strictly non-blocking: lightweight media pause + debounced Dispatchers.IO cookie flush.
-    attachedViewModel?.onActivityBackgrounded()
+    // Strictly non-blocking: defer lightweight media pause + async cookie flush past the
+    // visibilityChanged frame so App Backgrounding never skips Choreographer frames.
+    val vm = attachedViewModel
+    if (vm != null && !isDestroyed) {
+      window.decorView.post {
+        if (!isDestroyed) {
+          vm.onActivityBackgrounded()
+        }
+      }
+    }
     super.onStop()
   }
 
