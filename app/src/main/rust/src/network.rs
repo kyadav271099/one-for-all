@@ -3,10 +3,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs,
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use log::{info, warn};
-use parking_lot::RwLock;
+use log::{debug, info, warn};
+use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
 use reqwest::{Client, Proxy};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,9 @@ const ORBOT_DEFAULT_HTTP_PORT: u16 = 8118;
 const ORBOT_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const ORBOT_NOT_RUNNING_ERROR: &str =
     "Orbot Tor proxy is not running on 127.0.0.1:9050 or 127.0.0.1:8118 — open Orbot and tap Connect";
+/// Coalesces redundant back-to-back same-`NetworkType` rebinds (e.g. cold-start `onAvailable` +
+/// `onCapabilitiesChanged` fired milliseconds apart) while Orbot proxy config is unchanged.
+const NETWORK_REBIND_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 static TOR_HTTP1_CACHE: OnceLock<RwLock<Option<(String, Client)>>> = OnceLock::new();
 
@@ -524,6 +527,14 @@ struct OrbotConfigState {
     probe_client: Client,
 }
 
+struct RebindCommitState {
+    latest_gen: u64,
+    last_network_type: NetworkType,
+    last_rebind_instant: Option<Instant>,
+    last_orbot_enabled: bool,
+    last_orbot_proxy_url: String,
+}
+
 /// Centralized async networking hub managing:
 /// - Dedicated multi-socket HTTP/1.1 accelerator clients (1..=32 independent TCP sockets)
 /// - Warm pooled clearnet & Tor HTTP/1.1 probe clients (instant paste-link probing)
@@ -539,6 +550,7 @@ pub struct NetworkManager {
     quic_enabled: AtomicBool,
     quic_endpoint: RwLock<Option<quinn::Endpoint>>,
     network_generation: AtomicU64,
+    rebind_lock: Mutex<RebindCommitState>,
     network_type: RwLock<NetworkType>,
     migration_tx: watch::Sender<u64>,
     network_recovery_notify: Arc<Notify>,
@@ -563,6 +575,7 @@ impl NetworkManager {
             None
         };
 
+        let initial_proxy_url = default_proxy_url.clone();
         Ok(Arc::new(Self {
             direct_client: RwLock::new(direct_client),
             multisocket_direct_client: RwLock::new(multisocket_direct_client),
@@ -580,6 +593,13 @@ impl NetworkManager {
             quic_enabled: AtomicBool::new(settings.quic_enabled),
             quic_endpoint: RwLock::new(quic_endpoint),
             network_generation: AtomicU64::new(1),
+            rebind_lock: Mutex::new(RebindCommitState {
+                latest_gen: 1,
+                last_network_type: NetworkType::Unknown,
+                last_rebind_instant: None,
+                last_orbot_enabled: settings.orbot_enabled,
+                last_orbot_proxy_url: initial_proxy_url,
+            }),
             network_type: RwLock::new(NetworkType::Unknown),
             migration_tx,
             network_recovery_notify: Arc::new(Notify::new()),
@@ -748,17 +768,56 @@ impl NetworkManager {
 
     /// Rebinds QUIC and refreshes idle HTTP client pools across Wi-Fi <-> Cellular handoffs
     /// while strictly preserving the active Orbot Tor proxy state (never resets to direct).
+    /// Serialized via `rebind_lock` with a monotonic generation guard so older generations can
+    /// never overwrite newer ones, and duplicate same-`NetworkType` rebinds within `500ms`
+    /// (with unchanged Orbot config) are coalesced into one clean rebuild.
     pub fn rebind_network(&self, network_type: NetworkType) -> u64 {
-        *self.network_type.write() = network_type;
-        let gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let candidate_gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let orbot_enabled = self.orbot_enabled.load(Ordering::Acquire);
+        let active_proxy = self.orbot_state.read().active_proxy_url.clone();
 
-        self.rebind_quic_safely(network_type, gen);
+        let mut rebind_guard = self.rebind_lock.lock();
+        let latest_committed = rebind_guard.latest_gen;
+        if candidate_gen < latest_committed {
+            debug!(
+                "Skipping stale network rebind gen={} < latest={}",
+                candidate_gen, latest_committed
+            );
+            return latest_committed;
+        }
+
+        let latest_assigned = self.network_generation.load(Ordering::Acquire);
+        if candidate_gen < latest_assigned {
+            debug!(
+                "Skipping stale network rebind gen={} < latest={}",
+                candidate_gen, latest_assigned
+            );
+            return latest_assigned;
+        }
+
+        let now = Instant::now();
+        let orbot_unchanged = rebind_guard.last_orbot_enabled == orbot_enabled
+            && rebind_guard.last_orbot_proxy_url == active_proxy;
+        let within_coalesce_window = rebind_guard
+            .last_rebind_instant
+            .is_some_and(|prev| now.duration_since(prev) < NETWORK_REBIND_COALESCE_WINDOW);
+        if rebind_guard.last_network_type == network_type
+            && orbot_unchanged
+            && within_coalesce_window
+        {
+            debug!(
+                "Coalescing redundant network rebind (type={network_type:?}, gen={candidate_gen}, latest={latest_committed})"
+            );
+            return latest_committed;
+        }
+
+        *self.network_type.write() = network_type;
+        self.rebind_quic_safely(network_type, candidate_gen);
         self.rebuild_direct_pools();
 
         // Preserve active Orbot proxy routing across network transitions instead of falling back
         // to unproxied direct clients.
-        if self.orbot_enabled.load(Ordering::Acquire) {
-            let active_proxy = self.orbot_state.read().active_proxy_url.clone();
+        if orbot_enabled {
             invalidate_tor_http1_client_cache();
             if let Err(err) = self.rebuild_orbot_pools_for_proxy(&active_proxy, None, None, None) {
                 warn!(
@@ -767,14 +826,21 @@ impl NetworkManager {
                 );
             } else {
                 info!(
-                    "Preserved Orbot proxy routing across network rebind ({active_proxy}, gen={gen})"
+                    "Preserved Orbot proxy routing across network rebind ({active_proxy}, gen={candidate_gen})"
                 );
             }
         }
 
-        let _ = self.migration_tx.send(gen);
+        rebind_guard.latest_gen = candidate_gen;
+        rebind_guard.last_network_type = network_type;
+        rebind_guard.last_rebind_instant = Some(now);
+        rebind_guard.last_orbot_enabled = orbot_enabled;
+        rebind_guard.last_orbot_proxy_url = active_proxy;
+        drop(rebind_guard);
+
+        let _ = self.migration_tx.send(candidate_gen);
         self.network_recovery_notify.notify_waiters();
-        gen
+        candidate_gen
     }
 
     /// Invoked from Android's `ConnectivityManager.NetworkCallback` on Wi-Fi <-> Cellular

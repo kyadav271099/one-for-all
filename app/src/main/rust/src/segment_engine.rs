@@ -102,22 +102,18 @@ const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB threshold for
 const YT_AUDIO_MEDIUM_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold -> min(6, requested) conns
 const YT_AUDIO_LARGE_MIN_BYTES: u64 = 15 * 1024 * 1024; // 15 MiB threshold -> min(12, requested) conns
 const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-/// Minimum ranged file size (256 KiB) required to launch parallel multi-connection downloads.
-const MIN_PARALLEL_RANGE_BYTES: u64 = 262_144;
-/// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB honors full 16/16.
-const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
-/// Adaptive `.onion` connection caps so Tor circuits / hidden services are not overloaded.
-const TOR_ONION_MAX_CONNECTIONS: u8 = 6;
-const TOR_ONION_SMALL_MAX_CONNECTIONS: u8 = 4;
-const TOR_ONION_SMALL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+/// Minimum initial byte span per worker (256 KiB) so any ranged file >= 4 MiB gets full 16/16.
+const MIN_INITIAL_SEGMENT_BYTES: u64 = 256 * 1024;
 /// Maximum per-worker transient Tor circuit retries before handing off the slice or failing.
 const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 10;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
 const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 24;
-/// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on bursts of 429/503/timeouts.
+/// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on reactive 429/503 bursts.
 const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1200);
-/// Per-worker launch stagger on Tor `.onion` for secondary sockets (`1..N`) only (0ms on Connection #0).
-const TOR_ONION_SECONDARY_PACE_MS: u64 = 200;
+/// Number of `.onion` workers launched immediately at `0ms` for fast TTFB.
+const TOR_ONION_IMMEDIATE_WORKERS: u8 = 4;
+/// Per-worker launch stagger (`50ms`) on Tor `.onion` for workers `4..N` (`<= 600ms` total ramp for 16 workers).
+const TOR_ONION_RAMP_STAGGER_MS: u64 = 50;
 /// Rate-limit pause/window on `.onion` HTTP 429/503 responses.
 const ONION_RATE_LIMIT_PAUSE_SECS: u64 = 5;
 const ONION_RATE_LIMIT_WINDOW_SECS: u64 = 10;
@@ -152,33 +148,20 @@ fn truncate_url_for_log(url: &str) -> String {
     format!("{prefix}...")
 }
 
-#[inline]
-fn resolve_onion_connection_cap(requested: u8, total_bytes: u64) -> u8 {
-    let cap = if total_bytes > 0 && total_bytes < TOR_ONION_SMALL_THRESHOLD_BYTES {
-        TOR_ONION_SMALL_MAX_CONNECTIONS
-    } else {
-        TOR_ONION_MAX_CONNECTIONS
-    };
-    requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS).min(cap).max(1)
-}
-
 /// Computes the effective parallel connection count for HTTP/HTTPS/`.onion` downloads.
-/// Clearnet preserves the full user-selected `requested` count (`1..=32`); `.onion` caps to
-/// `<= 6` (`<= 4` when `< 16 MiB`) so Tor circuits and hidden services stay healthy.
+/// Honors the exact user-requested connection count (`1..=32`) for BOTH clearnet and `.onion`
+/// downloads, bounded only by `total_bytes / 256 KiB`. Returns `1` only when
+/// `!supports_range || total_bytes == 0`.
 pub fn resolve_effective_connections(
     requested: u8,
     total_bytes: u64,
     supports_range: bool,
-    is_onion: bool,
+    _is_onion: bool,
 ) -> u8 {
-    if !supports_range || total_bytes < MIN_PARALLEL_RANGE_BYTES {
+    if !supports_range || total_bytes == 0 {
         return 1;
     }
-    let configured = if is_onion {
-        resolve_onion_connection_cap(requested, total_bytes)
-    } else {
-        requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
-    };
+    let configured = requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
     let max_by_size = (total_bytes / MIN_INITIAL_SEGMENT_BYTES).max(1);
     configured
         .min(max_by_size.min(u64::from(MAX_CONNECTIONS)) as u8)
@@ -1254,8 +1237,6 @@ impl SegmentEngine {
             }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
             max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
-        } else if is_onion {
-            max_conns = resolve_onion_connection_cap(max_conns, preknown_total_bytes);
         }
 
         let mut merged_custom_headers = ytdlp_ctx
@@ -6383,11 +6364,15 @@ impl SegmentEngine {
         // Allocated once per worker and reused across slices/retries for zero-allocation hot I/O.
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
-        // Connection #0 starts immediately at t = 0ms with ZERO pacing/barrier.
-        // On Tor `.onion`, stagger secondary workers (1..N) by 200ms each so Orbot and
-        // single-node hidden services are never hit by simultaneous SOCKS5/SYN bursts.
-        if is_onion_task && slot.connection_index > 0 && initial_response.is_none() {
-            let pace_ms = u64::from(slot.connection_index).saturating_mul(TOR_ONION_SECONDARY_PACE_MS);
+        // Launch `.onion` workers `0..4` immediately at t = 0ms for fast TTFB, and stagger
+        // workers `4..N` by 50ms each (`<= 600ms` total ramp for 16 workers) so Orbot accepts
+        // all 16 streams cleanly without burst socket drops. Clearnet uses 0ms stagger.
+        if is_onion_task
+            && slot.connection_index >= TOR_ONION_IMMEDIATE_WORKERS
+            && initial_response.is_none()
+        {
+            let ramp_idx = u64::from(slot.connection_index - TOR_ONION_IMMEDIATE_WORKERS + 1);
+            let pace_ms = ramp_idx.saturating_mul(TOR_ONION_RAMP_STAGGER_MS);
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     slot.set_status(SegmentStatus::Idle);
@@ -6621,12 +6606,14 @@ impl SegmentEngine {
                         match send_outcome {
                             Err(_) => {
                                 let reason = format!("header timeout {}s", header_timeout.as_secs());
-                                if self.maybe_step_down_concurrency(
-                                    &state,
-                                    &slot,
-                                    supports_range,
-                                    &reason,
-                                ) {
+                                if !is_onion_req
+                                    && self.maybe_step_down_concurrency(
+                                        &state,
+                                        &slot,
+                                        supports_range,
+                                        &reason,
+                                    )
+                                {
                                     return Ok(());
                                 }
                                 Err(EngineError::InvalidState(format!(
@@ -6902,7 +6889,8 @@ impl SegmentEngine {
                                         "Orbot Tor proxy unreachable on {host}:{port} ({err_chain})"
                                     )));
                                 }
-                                if attempt >= 1
+                                if !is_onion_req
+                                    && attempt >= 1
                                     && is_rapid_reset_or_refusal(&msg_lower)
                                     && self.maybe_step_down_concurrency(
                                         &state,
@@ -7010,6 +6998,7 @@ impl SegmentEngine {
                                 }
                                 let err_text = format_engine_error(&err);
                                 if !is_gvs
+                                    && !is_onion_active
                                     && slot.connection_index > 0
                                     && (err_text.contains("Stalled read timeout")
                                         || is_rapid_reset_or_refusal(&err_text.to_ascii_lowercase()))
