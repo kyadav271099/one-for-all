@@ -33,24 +33,28 @@ import kotlinx.coroutines.withContext
  *
  * Architectural invariants:
  * - ZERO JSON parsing, ZERO format ranking/sorting, ZERO metadata caching, and ZERO speed math
- *   live in Kotlin — raw `--dump-single-json` stdout and raw progress byte counts are forwarded
- *   directly into the native Rust core.
+ *   live in Kotlin — raw JSON stdout and raw progress byte counts are forwarded directly into the
+ *   native Rust core.
  * - Uses a persistent on-disk `--cache-dir <noBackupFilesDir>/ytdlp_cache` so `yt-dlp` + `yt-dlp-ejs`
  *   reuse YouTube's `base.js` and solved JS challenge functions across runs instead of
  *   re-downloading/re-solving (~22s) on every fetch. Cache is NOT cleared on startup; it is cleared
  *   ONLY on player URL or signature extraction errors (or Strategy 2 recovery).
  * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
  *   - Strategy 0: Uses `mweb,tv` with `po_token=mweb.gvs+<pot>` when a live WebView PO token is
- *     present, or `youtube:skip=translated_subs,hls;player_skip=configs` (letting `yt-dlp` pick
- *     its own healthy clients while eliminating translated-subtitle/HLS JSON bloat & config round-trips)
- *     when absent, plus `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`,
- *     `--no-write-thumbnail`, `--no-write-comments`, `--no-check-formats`, `--no-call-home`,
- *     `--socket-timeout 10`, `--retries 1`, persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`,
- *     and QuickJS (`--js-runtimes quickjs:<libqjs.so>`).
- *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`) + persistent `--cache-dir`
- *     + QuickJS.
+ *     present, or `youtube:skip=hls,dash,translated_subs;player_skip=configs,initial_data`
+ *     (skipping the secondary DASH XML MPD manifest, HLS, translated subtitles, configs, and the
+ *     `/youtubei/v1/next` initial_data round-trip while retaining 100% of InnerTube
+ *     `streamingData.adaptiveFormats`) when absent, plus slim JSON projection via
+ *     `--skip-download --print "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"`
+ *     (with automatic one-shot fallback to `--dump-single-json` if `--print` produces empty/non-JSON
+ *     output), `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`, `--no-write-thumbnail`,
+ *     `--no-write-comments`, `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`,
+ *     `--retries 1`, persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`, and QuickJS
+ *     (`--js-runtimes quickjs:<libqjs.so>`).
+ *   - Strategy 1: Bare `yt-dlp` default clients (NO `--extractor-args`, unrestricted
+ *     `--dump-single-json`) + persistent `--cache-dir` + QuickJS.
  *   - Strategy 2: Clears `ytdlp_cache`, attaches WebView cookies if present, and runs bare default
- *     `yt-dlp` clients (NO `--extractor-args`) + QuickJS.
+ *     `yt-dlp` clients (NO `--extractor-args`, unrestricted `--dump-single-json`) + QuickJS.
  * - Uses ONLY `:library:0.18.1` (zero `FFmpeg` AAR calls; never passes `+` merge selectors).
  */
 object YtDlpEngineBridge {
@@ -61,8 +65,14 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
+  private const val STRATEGY0_EXTRACTOR_SKIP_SUFFIX =
+    "skip=hls,dash,translated_subs;player_skip=configs,initial_data"
   private const val DEFAULT_CLIENTS_EXTRACTOR_ARGS =
+    "youtube:$STRATEGY0_EXTRACTOR_SKIP_SUFFIX"
+  private const val TRACK_FALLBACK_EXTRACTOR_ARGS =
     "youtube:skip=translated_subs,hls;player_skip=configs"
+  private const val SLIM_JSON_PRINT_TEMPLATE =
+    "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"
   private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
 
   private val LOGIN_COOKIE_NAMES =
@@ -85,7 +95,7 @@ object YtDlpEngineBridge {
   private data class ActiveFetchState(
     val seq: Long,
     val videoId: String?,
-    val processId: String,
+    @Volatile var processId: String,
     val isDownloadPinned: Boolean,
     val exitedLatch: CountDownLatch = CountDownLatch(1),
   )
@@ -520,11 +530,14 @@ object YtDlpEngineBridge {
   /**
    * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
    * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv;po_token=mweb.gvs+<pot>;skip=translated_subs,hls;player_skip=configs`
-   *   when a live WebView PO token is available, else `youtube:skip=translated_subs,hls;player_skip=configs`,
-   *   plus `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`, `--no-write-thumbnail`,
-   *   `--no-write-comments`, `--no-check-formats`, `--no-call-home`, `--socket-timeout 10`,
-   *   `--retries 1`, persistent `--cache-dir`, and QuickJS `libqjs.so`.
+   * - `strategy == 0` (Fast Path): `youtube:player_client=mweb,tv;po_token=mweb.gvs+<pot>;skip=hls,dash,translated_subs;player_skip=configs,initial_data`
+   *   when a live WebView PO token is available, else
+   *   `youtube:skip=hls,dash,translated_subs;player_skip=configs,initial_data`, plus slim JSON
+   *   projection via `--skip-download --print "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"`
+   *   (with safe one-shot fallback to `--dump-single-json`), `--no-playlist`, `--no-write-subs`,
+   *   `--no-write-auto-subs`, `--no-write-thumbnail`, `--no-write-comments`, `--no-check-formats`,
+   *   `--no-call-home`, `--socket-timeout 10`, `--retries 1`, persistent `--cache-dir`, and QuickJS
+   *   `libqjs.so`.
    * - `strategy == 1` (Bare `yt-dlp` Default + Cached QuickJS):
    *   NO `--extractor-args` override + persistent `--cache-dir` + QuickJS + `--cookies` ONLY when
    *   real authenticated YouTube session cookies exist.
@@ -641,10 +654,10 @@ object YtDlpEngineBridge {
         } else if (strategy == 0) {
           val livePot = BrowserTabManager.latestYoutubePoToken.trim()
           if (livePot.isNotBlank()) {
-            "youtube:player_client=mweb,tv;po_token=mweb.gvs+$livePot;skip=translated_subs,hls;player_skip=configs" to
-              "mweb,tv(pot)"
+            "youtube:player_client=mweb,tv;po_token=mweb.gvs+$livePot;$STRATEGY0_EXTRACTOR_SKIP_SUFFIX" to
+              "mweb,tv(pot,$STRATEGY0_EXTRACTOR_SKIP_SUFFIX)"
           } else {
-            DEFAULT_CLIENTS_EXTRACTOR_ARGS to "default(skip=translated_subs,hls;player_skip=configs)"
+            DEFAULT_CLIENTS_EXTRACTOR_ARGS to "default($STRATEGY0_EXTRACTOR_SKIP_SUFFIX)"
           }
         } else if (strategy == 1) {
           null to "default"
@@ -657,6 +670,7 @@ object YtDlpEngineBridge {
 
       executeDumpSingleJson(
         cleanUrl = effectiveUrl,
+        fetchState = currentState,
         processId = uniqueProcId,
         mySeq = mySeq,
         strategy = strategy,
@@ -675,11 +689,32 @@ object YtDlpEngineBridge {
           activeFetchVideoId.compareAndSet(incomingVideoId, null)
         }
       }
+      cancelledProcessIds.remove(currentState.processId)
       cancelledProcessIds.remove(uniqueProcId)
     }
   }
 
-  private fun executeDumpSingleJson(
+  private fun extractJsonObjectLine(rawStdout: String): String? {
+    if (rawStdout.isBlank()) return null
+    rawStdout
+      .lineSequence()
+      .map { it.trim() }
+      .firstOrNull { it.startsWith("{") && it.endsWith("}") }
+      ?.let { return it }
+    val trimmed = rawStdout.trim()
+    return trimmed.takeIf { it.startsWith("{") && it.endsWith("}") }
+  }
+
+  private fun isPrintTemplateSyntaxError(errorText: String): Boolean {
+    val lower = errorText.lowercase(Locale.US)
+    return lower.contains("--print") ||
+      lower.contains("unrecognized") ||
+      lower.contains("no such option") ||
+      lower.contains("output template") ||
+      lower.contains("invalid syntax")
+  }
+
+  private fun executeMetadataInvocation(
     cleanUrl: String,
     processId: String,
     mySeq: Long,
@@ -690,31 +725,26 @@ object YtDlpEngineBridge {
     qjsFile: File?,
     cookiesFile: File?,
     extractorArgs: String?,
-  ): String {
+    activeProxy: String?,
+    useSlimPrint: Boolean,
+    modeLabel: String,
+  ): Pair<String, Boolean> {
     val startMs = SystemClock.elapsedRealtime()
     return runCatching {
-      val configuredProxy = orbotProxyUrl.get()
-      val activeProxy =
-        if (!configuredProxy.isNullOrBlank()) {
-          if (NativeRustBridge.safeIsOrbotReachable()) {
-            configuredProxy
-          } else {
-            orbotProxyUrl.compareAndSet(configuredProxy, null)
-            Log.i(TAG, "Skipping yt-dlp --proxy because Orbot is not reachable")
-            null
-          }
-        } else {
-          null
-        }
       val request =
         YoutubeDLRequest(cleanUrl).apply {
-          addOption("--dump-single-json")
+          if (useSlimPrint) {
+            addOption("--skip-download")
+            addOption("--print", SLIM_JSON_PRINT_TEMPLATE)
+          } else {
+            addOption("--dump-single-json")
+            addOption("--skip-download")
+          }
           addOption("--no-playlist")
           addOption("--ignore-config")
           addOption("--no-check-formats")
           addOption("--no-warnings")
           addOption("--no-check-certificates")
-          addOption("--skip-download")
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
           addOption("--no-write-thumbnail")
@@ -741,23 +771,24 @@ object YtDlpEngineBridge {
           }
         }
       if (mySeq != activeFetchSeq.get()) {
-        return "__YTDLP_CANCELLED__"
+        return "__YTDLP_CANCELLED__" to false
       }
       val response = YoutubeDL.getInstance().execute(request, processId)
-      val out = response.out.orEmpty().trim()
+      val rawOut = response.out.orEmpty()
       val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
       val superseded = mySeq != activeFetchSeq.get()
       if (superseded) {
         cancelledProcessIds.remove(processId)
-        Log.i(TAG, "yt-dlp strategy=$strategy superseded in ${elapsedMs}ms for $cleanUrl")
-        return "__YTDLP_CANCELLED__"
+        Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) superseded in ${elapsedMs}ms for $cleanUrl")
+        return "__YTDLP_CANCELLED__" to false
       }
-      if (out.isNotEmpty()) {
+      val jsonLine = extractJsonObjectLine(rawOut)
+      if (!jsonLine.isNullOrEmpty()) {
         Log.i(
           TAG,
-          "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (client=$clientLabel, bytes=${out.length}) for $cleanUrl",
+          "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (mode=$modeLabel, client=$clientLabel, bytes=${jsonLine.length}) for $cleanUrl",
         )
-        out
+        jsonLine to false
       } else {
         val rawErr = response.err.orEmpty()
         val lowerErr = rawErr.lowercase(Locale.US)
@@ -767,11 +798,26 @@ object YtDlpEngineBridge {
             lowerErr.contains("cancelled") ||
             lowerErr.contains("interrupted")
         ) {
-          Log.i(TAG, "yt-dlp strategy=$strategy cancelled in ${elapsedMs}ms for $cleanUrl")
-          "__YTDLP_CANCELLED__"
+          Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
+          "__YTDLP_CANCELLED__" to false
         } else {
           val errDetail = sanitizeShortError(rawErr)
-          "__ERR__:${errDetail.ifEmpty { "yt-dlp returned empty JSON output" }}"
+          val shouldRetryWithDumpJson =
+            useSlimPrint &&
+              (rawOut.isBlank() || !rawOut.trim().startsWith("{")) &&
+              (errDetail.isEmpty() || isPrintTemplateSyntaxError(rawErr))
+          val fallbackReason =
+            when {
+              errDetail.isNotEmpty() -> errDetail
+              rawOut.isBlank() -> "yt-dlp returned empty JSON output"
+              else -> "yt-dlp returned non-JSON stdout"
+            }
+          Log.w(
+            TAG,
+            "yt-dlp strategy=$strategy ($modeLabel) produced no JSON in ${elapsedMs}ms " +
+              "(retryDumpJson=$shouldRetryWithDumpJson, stdoutLen=${rawOut.length}) for $cleanUrl: $fallbackReason",
+          )
+          "__ERR__:$fallbackReason" to shouldRetryWithDumpJson
         }
       }
     }.getOrElse { err ->
@@ -779,14 +825,94 @@ object YtDlpEngineBridge {
       val superseded = mySeq != activeFetchSeq.get()
       if (superseded || isCancellationThrowable(processId, err)) {
         cancelledProcessIds.remove(processId)
-        Log.i(TAG, "yt-dlp strategy=$strategy cancelled in ${elapsedMs}ms for $cleanUrl")
-        "__YTDLP_CANCELLED__"
+        Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
+        "__YTDLP_CANCELLED__" to false
       } else {
         val shortErr = sanitizeShortError(err.message.orEmpty())
-        Log.w(TAG, "yt-dlp strategy=$strategy failed in ${elapsedMs}ms for $cleanUrl: $shortErr")
-        "__ERR__:${shortErr.ifEmpty { "yt-dlp metadata extraction failed" }}"
+        val shouldRetryWithDumpJson = useSlimPrint && isPrintTemplateSyntaxError(err.message.orEmpty())
+        Log.w(
+          TAG,
+          "yt-dlp strategy=$strategy ($modeLabel) failed in ${elapsedMs}ms " +
+            "(retryDumpJson=$shouldRetryWithDumpJson) for $cleanUrl: $shortErr",
+        )
+        "__ERR__:${shortErr.ifEmpty { "yt-dlp metadata extraction failed" }}" to shouldRetryWithDumpJson
       }
     }
+  }
+
+  private fun executeDumpSingleJson(
+    cleanUrl: String,
+    fetchState: ActiveFetchState,
+    processId: String,
+    mySeq: Long,
+    strategy: Int,
+    clientLabel: String,
+    cacheDir: File,
+    useNoCacheDir: Boolean,
+    qjsFile: File?,
+    cookiesFile: File?,
+    extractorArgs: String?,
+  ): String {
+    val configuredProxy = orbotProxyUrl.get()
+    val activeProxy =
+      if (!configuredProxy.isNullOrBlank()) {
+        if (NativeRustBridge.safeIsOrbotReachable()) {
+          configuredProxy
+        } else {
+          orbotProxyUrl.compareAndSet(configuredProxy, null)
+          Log.i(TAG, "Skipping yt-dlp --proxy because Orbot is not reachable")
+          null
+        }
+      } else {
+        null
+      }
+
+    val useSlimPrint = strategy == 0
+    val (firstResult, shouldRetryWithDumpJson) =
+      executeMetadataInvocation(
+        cleanUrl = cleanUrl,
+        processId = processId,
+        mySeq = mySeq,
+        strategy = strategy,
+        clientLabel = clientLabel,
+        cacheDir = cacheDir,
+        useNoCacheDir = useNoCacheDir,
+        qjsFile = qjsFile,
+        cookiesFile = cookiesFile,
+        extractorArgs = extractorArgs,
+        activeProxy = activeProxy,
+        useSlimPrint = useSlimPrint,
+        modeLabel = if (useSlimPrint) "print_slim" else "dump_single_json",
+      )
+    if (!shouldRetryWithDumpJson || mySeq != activeFetchSeq.get()) {
+      return firstResult
+    }
+
+    val fallbackProcId = "${processId}_j"
+    synchronized(fetchSlotLock) {
+      if (mySeq != activeFetchSeq.get()) {
+        return "__YTDLP_CANCELLED__"
+      }
+      fetchState.processId = fallbackProcId
+    }
+    Log.i(TAG, "Retrying yt-dlp strategy=$strategy with --dump-single-json fallback for $cleanUrl")
+    val (retryResult, _) =
+      executeMetadataInvocation(
+        cleanUrl = cleanUrl,
+        processId = fallbackProcId,
+        mySeq = mySeq,
+        strategy = strategy,
+        clientLabel = clientLabel,
+        cacheDir = cacheDir,
+        useNoCacheDir = useNoCacheDir,
+        qjsFile = qjsFile,
+        cookiesFile = cookiesFile,
+        extractorArgs = extractorArgs,
+        activeProxy = activeProxy,
+        useSlimPrint = false,
+        modeLabel = "dump_single_json_fallback",
+      )
+    return retryResult
   }
 
   /**
@@ -852,7 +978,7 @@ object YtDlpEngineBridge {
         cacheDir = cacheDir,
         qjsFile = qjsFile,
         cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx),
-        extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null,
+        extractorArgs = if (isYouTubeTarget) TRACK_FALLBACK_EXTRACTOR_ARGS else null,
         isAudio = isAudio,
         headers = sanitizedHeaders,
       )
@@ -906,7 +1032,7 @@ object YtDlpEngineBridge {
       cacheDir = resolveYtDlpCacheDir(ctx),
       qjsFile = qjsFile,
       cookiesFile = retryCookies,
-      extractorArgs = if (isYouTubeTarget) DEFAULT_CLIENTS_EXTRACTOR_ARGS else null,
+      extractorArgs = if (isYouTubeTarget) TRACK_FALLBACK_EXTRACTOR_ARGS else null,
       isAudio = isAudio,
       headers = sanitizedHeaders,
     ).succeeded

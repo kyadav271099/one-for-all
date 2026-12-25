@@ -51,8 +51,14 @@ use crate::storage::{
     resolve_writable_download_dir, NativeFileHandle, StorageDb, StorageError,
 };
 
-/// Minimum uncompleted tail size required before a finished worker steals half a donor's range.
-const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KB
+/// Minimum uncompleted tail size required before a finished clearnet worker steals half a donor's range.
+const MIN_WORK_STEAL_BYTES: u64 = 512 * 1024; // 512 KiB (requires >= 1 MiB remaining)
+/// Minimum uncompleted tail size required before stealing on `.onion` (avoids 4–5s TTFB micro-steals).
+const MIN_WORK_STEAL_BYTES_ONION: u64 = 2 * 1024 * 1024; // 2 MiB (requires >= 4 MiB remaining)
+/// Donor stall duration before an `.onion` thief may steal a smaller (>= 4 MiB) range.
+const ONION_STEAL_STALL_SECS: u64 = 15;
+/// Remaining donor bytes required before an active `.onion` thief may steal from a non-stalled donor.
+const ONION_STEAL_LARGE_REMAINING_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
 /// Per-worker reusable write-coalescing buffer reducing pwrite64 syscalls on 4–16 KB TLS frames.
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB
 /// Lock-free atomic speed/progress tick interval (250ms); SQLite commits batch every 6 ticks (1.5s).
@@ -65,7 +71,9 @@ const SPEED_EWMA_ALPHA: f64 = 0.35;
 /// Rolling 60-sample (15s @ 250ms) aggregate speed ring buffer for live Statistics graphs.
 const SPEED_HISTORY_MAX_SAMPLES: usize = 60;
 const ETA_NONE_SENTINEL: u64 = u64::MAX;
-const MAX_SEGMENT_RETRIES: u32 = 12;
+const MAX_SEGMENT_RETRIES: u32 = 5;
+/// Progress threshold (64 KiB) that resets consecutive per-range retry attempts.
+const RETRY_PROGRESS_RESET_BYTES: u64 = 64 * 1024;
 const MAX_SIDECAR_BAO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SIDECAR_METALINK_BYTES: usize = 4 * 1024 * 1024;
 /// YouTube dual-path tuning:
@@ -98,36 +106,79 @@ const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MIN_PARALLEL_RANGE_BYTES: u64 = 262_144;
 /// Minimum initial byte span per worker (16 KiB) so any ranged file >= 256 KiB honors full 16/16.
 const MIN_INITIAL_SEGMENT_BYTES: u64 = 16 * 1024;
+/// Adaptive `.onion` connection caps so Tor circuits / hidden services are not overloaded.
+const TOR_ONION_MAX_CONNECTIONS: u8 = 6;
+const TOR_ONION_SMALL_MAX_CONNECTIONS: u8 = 4;
+const TOR_ONION_SMALL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 /// Maximum per-worker transient Tor circuit retries before handing off the slice or failing.
-const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 6;
+const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 10;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
-const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 16;
+const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 24;
 /// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on bursts of 429/503/timeouts.
 const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1200);
-/// Per-worker launch pacing on Tor `.onion` for secondary sockets (`1..N`) only (0ms on Connection #0).
-const TOR_ONION_SECONDARY_PACE_MS: u64 = 40;
-/// Fast per-request response-header timeout for workers so a tarpitted socket never stalls 45s.
-const WORKER_HEADER_TIMEOUT_CLEARNET: Duration = Duration::from_secs(8);
-const WORKER_HEADER_TIMEOUT_TOR: Duration = Duration::from_secs(14);
-/// Per-chunk read-idle timeout while streaming (`12s` clearnet, `20s` Tor `.onion`, `45s` GVS).
-const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(12);
-const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(20);
+/// Per-worker launch stagger on Tor `.onion` for secondary sockets (`1..N`) only (0ms on Connection #0).
+const TOR_ONION_SECONDARY_PACE_MS: u64 = 200;
+/// Rate-limit pause/window on `.onion` HTTP 429/503 responses.
+const ONION_RATE_LIMIT_PAUSE_SECS: u64 = 5;
+const ONION_RATE_LIMIT_WINDOW_SECS: u64 = 10;
+/// Generous connect/header and read-idle timeouts (`15s/30s` clearnet, `35s/60s` Tor `.onion`).
+const WORKER_HEADER_TIMEOUT_CLEARNET: Duration = Duration::from_secs(15);
+const WORKER_HEADER_TIMEOUT_TOR: Duration = Duration::from_secs(35);
+const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(30);
+const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(60);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
 const YT_HLS_MAX_CONNECTIONS: u8 = 4;
+/// Deterministic jittered exponential backoff curve for `.onion` transient retries (ms).
+const ONION_BACKOFF_SCHEDULE_MS: [u64; 6] = [1_000, 2_000, 4_000, 6_000, 10_000, 15_000];
+
+/// Truncates verbose URLs (such as huge base64 `?load=...` tokens) to max 120 chars for logs.
+fn truncate_url_for_log(url: &str) -> String {
+    const MAX_LOG_URL_CHARS: usize = 120;
+    let trimmed = url.trim();
+    if trimmed.chars().count() <= MAX_LOG_URL_CHARS {
+        return trimmed.to_string();
+    }
+    if let Some((base, query)) = trimmed.split_once('?') {
+        if base.chars().count() + 1 < MAX_LOG_URL_CHARS {
+            let remaining = MAX_LOG_URL_CHARS.saturating_sub(base.chars().count() + 4);
+            if remaining >= 8 {
+                let q_prefix: String = query.chars().take(remaining).collect();
+                return format!("{base}?{q_prefix}...");
+            }
+            return format!("{base}?...");
+        }
+    }
+    let prefix: String = trimmed.chars().take(MAX_LOG_URL_CHARS - 3).collect();
+    format!("{prefix}...")
+}
+
+#[inline]
+fn resolve_onion_connection_cap(requested: u8, total_bytes: u64) -> u8 {
+    let cap = if total_bytes > 0 && total_bytes < TOR_ONION_SMALL_THRESHOLD_BYTES {
+        TOR_ONION_SMALL_MAX_CONNECTIONS
+    } else {
+        TOR_ONION_MAX_CONNECTIONS
+    };
+    requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS).min(cap).max(1)
+}
 
 /// Computes the effective parallel connection count for HTTP/HTTPS/`.onion` downloads.
-/// Strictly honors the user-selected `requested` count (`1..=32`) with zero hidden caps;
-/// only narrows down for non-ranged responses or tiny files where chunks would be < 16 KiB.
+/// Clearnet preserves the full user-selected `requested` count (`1..=32`); `.onion` caps to
+/// `<= 6` (`<= 4` when `< 16 MiB`) so Tor circuits and hidden services stay healthy.
 pub fn resolve_effective_connections(
     requested: u8,
     total_bytes: u64,
     supports_range: bool,
-    _is_onion: bool,
+    is_onion: bool,
 ) -> u8 {
     if !supports_range || total_bytes < MIN_PARALLEL_RANGE_BYTES {
         return 1;
     }
-    let configured = requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+    let configured = if is_onion {
+        resolve_onion_connection_cap(requested, total_bytes)
+    } else {
+        requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
+    };
     let max_by_size = (total_bytes / MIN_INITIAL_SEGMENT_BYTES).max(1);
     configured
         .min(max_by_size.min(u64::from(MAX_CONNECTIONS)) as u8)
@@ -419,6 +470,10 @@ impl SpeedEstimator {
 
 struct WorkerSlot {
     connection_index: u8,
+    /// Synchronized `(cursor_byte, end_byte)` ownership guard preventing steal-vs-write races.
+    range_lock: Mutex<(u64, u64)>,
+    /// Last monotonic instant this worker made forward byte progress (for `.onion` stall steals).
+    last_progress_at: Mutex<Instant>,
     start_byte: AtomicU64,
     end_byte: AtomicU64,
     cursor_byte: AtomicU64,
@@ -446,6 +501,8 @@ impl WorkerSlot {
     fn new(index: u8, start_byte: u64, end_byte: u64) -> Self {
         Self {
             connection_index: index,
+            range_lock: Mutex::new((start_byte, end_byte)),
+            last_progress_at: Mutex::new(Instant::now()),
             start_byte: AtomicU64::new(start_byte),
             end_byte: AtomicU64::new(end_byte),
             cursor_byte: AtomicU64::new(start_byte),
@@ -471,6 +528,8 @@ impl WorkerSlot {
         let cursor = seg.start_byte.saturating_add(seg.downloaded_bytes);
         Self {
             connection_index: seg.connection_index,
+            range_lock: Mutex::new((cursor, seg.end_byte)),
+            last_progress_at: Mutex::new(Instant::now()),
             start_byte: AtomicU64::new(seg.start_byte),
             end_byte: AtomicU64::new(seg.end_byte),
             cursor_byte: AtomicU64::new(cursor),
@@ -498,6 +557,27 @@ impl WorkerSlot {
             crc32c_bytes: AtomicU64::new(0),
             crc32c_valid: AtomicBool::new(seg.downloaded_bytes == 0),
         }
+    }
+
+    fn set_range(&self, start: u64, end: u64, cursor: u64) {
+        let mut range = self.range_lock.lock();
+        *range = (cursor, end);
+        self.start_byte.store(start, Ordering::Release);
+        self.end_byte.store(end, Ordering::Release);
+        self.cursor_byte.store(cursor, Ordering::Release);
+        *self.last_progress_at.lock() = Instant::now();
+    }
+
+    fn drain_remaining_range(&self) -> Option<(u64, u64)> {
+        let mut range = self.range_lock.lock();
+        let (cur, end) = *range;
+        if end == u64::MAX || cur > end {
+            return None;
+        }
+        let finished = end.saturating_add(1);
+        range.0 = finished;
+        self.cursor_byte.store(finished, Ordering::Release);
+        Some((cur, end))
     }
 
     fn reset_crc32c_tracking(&self, valid: bool) {
@@ -609,6 +689,7 @@ struct TaskState {
     onion_allowed_conns: AtomicU8,
     onion_error_streak: AtomicU32,
     onion_healthy_bytes: AtomicU64,
+    onion_last_rate_limit_at: Mutex<Option<Instant>>,
     /// Dynamic runtime concurrency target initialized to the user's selected count (e.g., 16)
     /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
     target_concurrency: AtomicUsize,
@@ -719,6 +800,7 @@ impl TaskState {
             onion_allowed_conns: AtomicU8::new(initial_conns),
             onion_error_streak: AtomicU32::new(0),
             onion_healthy_bytes: AtomicU64::new(0),
+            onion_last_rate_limit_at: Mutex::new(None),
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
             first_bytes_received: AtomicBool::new(false),
@@ -1068,7 +1150,8 @@ impl SegmentEngine {
                     drop(existing_task);
                     info!(
                         "Reusing active .onion download task {} for duplicate canonical URL '{}'",
-                        reused.id, canonical_target
+                        reused.id,
+                        truncate_url_for_log(&canonical_target)
                     );
                     return Ok((reused, reused_state, true));
                 }
@@ -1135,7 +1218,7 @@ impl SegmentEngine {
 
         let (resolved_dir, used_fallback) = self.resolve_writable_dir(&preferred_dir)?;
         let final_path = if is_public_direct {
-            let unique_path = resolve_unique_output_path(&resolved_dir, &file_name);
+            let unique_path = self.resolve_unique_task_output_path(&resolved_dir, &file_name, &id);
             if let Some(unique_name) = Path::new(&unique_path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1171,6 +1254,8 @@ impl SegmentEngine {
             }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
             max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
+        } else if is_onion {
+            max_conns = resolve_onion_connection_cap(max_conns, preknown_total_bytes);
         }
 
         let mut merged_custom_headers = ytdlp_ctx
@@ -1210,15 +1295,16 @@ impl SegmentEngine {
         }
 
         info!(
-            "Enqueuing download task_id={} protocol={:?} conns={} known_bytes={} range={} fallback_dir={} final_path='{}' url='{}'",
+            "Enqueuing download task_id={} protocol={:?} conns={} onion={} known_bytes={} range={} fallback_dir={} final_path='{}' url='{}'",
             id,
             effective_protocol,
             max_conns,
+            is_onion,
             preknown_total_bytes,
             preknown_supports_range,
             used_fallback,
             final_path,
-            clean_url
+            truncate_url_for_log(&clean_url)
         );
 
         let resolved_video_id = req
@@ -1486,6 +1572,13 @@ impl SegmentEngine {
         };
 
         self.storage.upsert_task(&snap)?;
+        info!(
+            "Download task {} Paused ({}/{} bytes, onion={})",
+            snap.id,
+            snap.downloaded_bytes,
+            snap.total_bytes,
+            is_onion_url(&snap.url)
+        );
         if let Some(ref child_id) = snap.child_task_id {
             if child_id != task_id {
                 let _ = self.pause_task(child_id);
@@ -1604,6 +1697,13 @@ impl SegmentEngine {
             }
             task.error_message = None;
             task.status = DownloadStatus::Paused;
+            info!(
+                "Download task {} Paused for URL refresh ({}/{} bytes, onion={})",
+                task.id,
+                task.downloaded_bytes,
+                task.total_bytes,
+                is_onion_url(&task.url)
+            );
             task.clone()
         };
 
@@ -1692,6 +1792,21 @@ impl SegmentEngine {
         };
 
         let _ = self.storage.update_existing_task(&snap);
+        let completed_ranges = snap
+            .segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Completed)
+            .count();
+        error!(
+            "Download task {} FAILED (cancel_and_fail, {}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+            snap.id,
+            snap.downloaded_bytes,
+            snap.total_bytes,
+            is_onion_url(&snap.url),
+            completed_ranges,
+            snap.segments.len(),
+            reason
+        );
         state.notify_terminal(Err(reason.to_string()));
         crate::bump_state_version();
         Ok(())
@@ -1700,6 +1815,7 @@ impl SegmentEngine {
     /// Cancels an active task across both Rust workers and any active embedded `yt-dlp` fallback
     /// subprocess (`YoutubeDL.getInstance().destroyProcessById(taskId)`).
     pub fn cancel_task(&self, task_id: &str) -> Result<(), EngineError> {
+        info!("Download task {task_id} Cancelled by user/caller");
         let _ = crate::cancel_ytdlp_download_from_native(task_id);
         self.pause_task(task_id)
     }
@@ -2629,7 +2745,14 @@ impl SegmentEngine {
             } else {
                 let reason =
                     err_msg.unwrap_or_else(|| "Adaptive stream muxing failed".to_string());
-                warn!("Muxing failed for task {}: {}", task.id, reason);
+                error!(
+                    "Download task {} FAILED during muxing ({}/{} bytes, onion={}): {}",
+                    task.id,
+                    task.downloaded_bytes,
+                    task.total_bytes,
+                    is_onion_url(&task.url),
+                    reason
+                );
                 task.status = DownloadStatus::Failed;
                 task.error_message = Some(reason);
             }
@@ -2685,10 +2808,19 @@ impl SegmentEngine {
                 }
                 task.error_message = None;
             } else {
-                task.status = DownloadStatus::Failed;
-                task.error_message = failed_msg.or_else(|| {
-                    Some("Post-download checksum verification failed".to_string())
+                let err_reason = failed_msg.unwrap_or_else(|| {
+                    "Post-download checksum verification failed".to_string()
                 });
+                error!(
+                    "Download task {} FAILED manual post-verification ({}/{} bytes, onion={}): {}",
+                    task.id,
+                    task.downloaded_bytes,
+                    task.total_bytes,
+                    is_onion_url(&task.url),
+                    err_reason
+                );
+                task.status = DownloadStatus::Failed;
+                task.error_message = Some(err_reason);
             }
             let _ = self.storage.update_existing_task(&task);
         }
@@ -2858,6 +2990,25 @@ impl SegmentEngine {
                             let reason = final_err
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or_else(|| "Download failed".to_string());
+                            let (dl_bytes, total_bytes, is_onion, completed_ranges, total_ranges) = {
+                                let t = state.task.read();
+                                let done = t
+                                    .segments
+                                    .iter()
+                                    .filter(|s| s.status == SegmentStatus::Completed)
+                                    .count();
+                                (
+                                    t.downloaded_bytes,
+                                    t.total_bytes,
+                                    is_onion_url(&t.url),
+                                    done,
+                                    t.segments.len(),
+                                )
+                            };
+                            error!(
+                                "Download task {} FAILED ({}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+                                task_id, dl_bytes, total_bytes, is_onion, completed_ranges, total_ranges, reason
+                            );
                             *state.cancel_tx.lock() = None;
                             state.notify_terminal(Err(reason.clone()));
                             if let Some(pid) = parent_link {
@@ -2870,6 +3021,16 @@ impl SegmentEngine {
                                 );
                             }
                         }
+                        DownloadStatus::Paused => {
+                            let (dl_bytes, total_bytes, is_onion) = {
+                                let t = state.task.read();
+                                (t.downloaded_bytes, t.total_bytes, is_onion_url(&t.url))
+                            };
+                            info!(
+                                "Download task {} runner exited in Paused state ({}/{} bytes, onion={})",
+                                task_id, dl_bytes, total_bytes, is_onion
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -2880,17 +3041,50 @@ impl SegmentEngine {
                             let mut task = state.task.write();
                             task.status = DownloadStatus::Failed;
                             task.speed_bps = 0;
+                            task.active_connections = 0;
                             task.duration_secs = elapsed_total;
                             task.error_message = Some(err_msg.clone());
+                            if !is_googlevideo_url(&task.url) {
+                                let exact_cov =
+                                    sum_written_intervals(&state.written_intervals.lock());
+                                if exact_cov > 0 {
+                                    state.total_downloaded.store(exact_cov, Ordering::Release);
+                                    task.downloaded_bytes = exact_cov;
+                                } else {
+                                    task.downloaded_bytes =
+                                        state.total_downloaded.load(Ordering::Acquire);
+                                }
+                            } else {
+                                task.downloaded_bytes =
+                                    state.total_downloaded.load(Ordering::Acquire);
+                            }
                             if let Some(ref integrity) = *state.integrity_engine.read() {
                                 task.integrity = integrity.telemetry_snapshot();
                             }
                             let slots = state.slots.read();
                             if !slots.is_empty() {
+                                for s in slots.iter() {
+                                    s.pending_bytes.store(0, Ordering::Release);
+                                    s.speed_bps.store(0, Ordering::Release);
+                                }
                                 task.segments = slots.iter().map(|s| s.snapshot()).collect();
                             }
+                            let completed_ranges = task
+                                .segments
+                                .iter()
+                                .filter(|s| s.status == SegmentStatus::Completed)
+                                .count();
                             let _ = engine.storage.update_existing_task(&task);
-                            error!("Download task {} failed: {err_msg}", task.id);
+                            error!(
+                                "Download task {} FAILED ({}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+                                task.id,
+                                task.downloaded_bytes,
+                                task.total_bytes,
+                                is_onion_url(&task.url),
+                                completed_ranges,
+                                task.segments.len(),
+                                err_msg
+                            );
                             (
                                 task.id.clone(),
                                 task.parent_task_id.clone(),
@@ -2906,8 +3100,18 @@ impl SegmentEngine {
                             engine.fail_adaptive_parent_and_cleanup_child(&task_id, &cid, &err_msg);
                         }
                     } else if state.task.read().status == DownloadStatus::Failed {
+                        let is_onion_failed = is_onion_url(&state.task.read().url);
+                        error!(
+                            "Download task {} ended in terminal Failed state (onion={}): {}",
+                            pre_task_id, is_onion_failed, err_msg
+                        );
                         *state.cancel_tx.lock() = None;
                         state.notify_terminal(Err(err_msg));
+                    } else {
+                        info!(
+                            "Download task {} stopped after cancellation/pause ({})",
+                            pre_task_id, err_msg
+                        );
                     }
                 }
             }
@@ -3436,14 +3640,14 @@ impl SegmentEngine {
                     "Task {} Fast Path B live GET HTTP {} for {}",
                     initial_task.id,
                     status.as_u16(),
-                    active_url
+                    truncate_url_for_log(&active_url)
                 );
                 if !status.is_success() {
                     error!(
                         "Task {} rejected by server with HTTP {} for {}",
                         initial_task.id,
                         status.as_u16(),
-                        active_url
+                        truncate_url_for_log(&active_url)
                     );
                     let detail = match status {
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -3514,8 +3718,11 @@ impl SegmentEngine {
                 if allow_disp_rename {
                     if let Some(disp_name) = resolved_header_name.or(probe.suggested_filename) {
                         if let Some(parent) = Path::new(&updated_final_path).parent() {
-                            let unique_path =
-                                resolve_unique_output_path(&parent.to_string_lossy(), &disp_name);
+                            let unique_path = self.resolve_unique_task_output_path(
+                                &parent.to_string_lossy(),
+                                &disp_name,
+                                &initial_task.id,
+                            );
                             updated_name = Path::new(&unique_path)
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -3667,6 +3874,7 @@ impl SegmentEngine {
                 .store(target_connections, Ordering::Release);
             state.onion_error_streak.store(0, Ordering::Release);
             state.onion_healthy_bytes.store(0, Ordering::Release);
+            *state.onion_last_rate_limit_at.lock() = None;
             state
                 .onion_restart_single_stream
                 .store(false, Ordering::Release);
@@ -3683,6 +3891,10 @@ impl SegmentEngine {
                         merge_written_interval(&mut intervals, start, dl);
                     }
                 }
+                let exact_resumed = sum_written_intervals(&intervals);
+                state
+                    .total_downloaded
+                    .store(exact_resumed, Ordering::Release);
             }
             existing
         } else {
@@ -4082,11 +4294,33 @@ impl SegmentEngine {
             PostChecksumStatus::Verified | PostChecksumStatus::RepairedAndVerified => None,
         });
 
-        if let Some(reason) = failed_reason {
-            if is_hidden_onion_staging {
-                // Never publish a corrupt/incomplete `.onion` file into the public Downloads directory.
-                let _ = std::fs::remove_file(&staging_disk_path);
+        if !is_googlevideo_url(&active_url) {
+            let exact_covered = sum_written_intervals(&state.written_intervals.lock());
+            if exact_covered > 0 {
+                state.total_downloaded.store(exact_covered, Ordering::Release);
+                task.downloaded_bytes = exact_covered;
             }
+        }
+
+        if let Some(reason) = failed_reason {
+            let completed_ranges = task
+                .segments
+                .iter()
+                .filter(|s| s.status == SegmentStatus::Completed)
+                .count();
+            error!(
+                "Download task {} FAILED verification ({}/{} bytes, onion={}, completed_ranges={}/{}, staging_preserved={}): {}",
+                task.id,
+                task.downloaded_bytes,
+                task.total_bytes,
+                is_onion_task,
+                completed_ranges,
+                task.segments.len(),
+                is_hidden_onion_staging,
+                reason
+            );
+            // Preserve hidden `.ofapart` staging + per-segment `(start, cursor, end)` progress
+            // so Retry/Resume continues from exact written offsets instead of restarting at 0%.
             task.status = DownloadStatus::Failed;
             task.error_message = Some(reason);
             let _ = self.storage.update_existing_task(&task);
@@ -4111,10 +4345,26 @@ impl SegmentEngine {
                     }
                 }
                 Err(pub_err) => {
-                    task.status = DownloadStatus::Failed;
-                    task.error_message = Some(format!(
+                    let msg = format!(
                         "Verified download could not be saved to Downloads: {pub_err}"
-                    ));
+                    );
+                    let completed_ranges = task
+                        .segments
+                        .iter()
+                        .filter(|s| s.status == SegmentStatus::Completed)
+                        .count();
+                    error!(
+                        "Download task {} FAILED atomic publish ({}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+                        task.id,
+                        task.downloaded_bytes,
+                        task.total_bytes,
+                        is_onion_task,
+                        completed_ranges,
+                        task.segments.len(),
+                        msg
+                    );
+                    task.status = DownloadStatus::Failed;
+                    task.error_message = Some(msg);
                     let _ = self.storage.update_existing_task(&task);
                     crate::bump_state_version();
                     return Ok(());
@@ -6016,7 +6266,7 @@ impl SegmentEngine {
                 warn!(
                     "Tor server rejected Range: bytes=0- with HTTP {} for {}; falling back to plain GET (1/1)",
                     resp.status().as_u16(),
-                    target_url
+                    truncate_url_for_log(&target_url)
                 );
                 let mut plain_headers = headers;
                 plain_headers.remove(reqwest::header::RANGE);
@@ -6046,7 +6296,7 @@ impl SegmentEngine {
                 warn!(
                     "Server rejected Range: bytes=0- with HTTP {} for {}; falling back to plain GET (1/1)",
                     resp.status().as_u16(),
-                    target_url
+                    truncate_url_for_log(&target_url)
                 );
                 let mut plain_headers = headers;
                 plain_headers.remove(reqwest::header::RANGE);
@@ -6062,7 +6312,7 @@ impl SegmentEngine {
                 warn!(
                     "Initial HTTP/1.1 GET received HTTP {} for {}; falling back to HTTP/2+HTTP/3 client",
                     resp.status().as_u16(),
-                    target_url
+                    truncate_url_for_log(&target_url)
                 );
                 let h2_client = self.network.client_for_url(&target_url)?;
                 let fallback_resp = h2_client.get(&target_url).headers(headers).send().await?;
@@ -6072,7 +6322,7 @@ impl SegmentEngine {
                 let h1_chain = format_error_chain(&h1_err);
                 warn!(
                     "Initial HTTP/1.1 GET failed for {} ({h1_chain}); retrying over HTTP/2+HTTP/3 client",
-                    target_url
+                    truncate_url_for_log(&target_url)
                 );
                 let h2_client = self.network.client_for_url(&target_url)?;
                 let fallback_resp = h2_client
@@ -6134,8 +6384,8 @@ impl SegmentEngine {
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
 
         // Connection #0 starts immediately at t = 0ms with ZERO pacing/barrier.
-        // On Tor `.onion`, pace ONLY secondary workers (1..15) by 40ms each (~600ms total)
-        // so Orbot's local SOCKS5 listener doesn't drop simultaneous SYN bursts while reaching 16/16.
+        // On Tor `.onion`, stagger secondary workers (1..N) by 200ms each so Orbot and
+        // single-node hidden services are never hit by simultaneous SOCKS5/SYN bursts.
         if is_onion_task && slot.connection_index > 0 && initial_response.is_none() {
             let pace_ms = u64::from(slot.connection_index).saturating_mul(TOR_ONION_SECONDARY_PACE_MS);
             tokio::select! {
@@ -6148,9 +6398,7 @@ impl SegmentEngine {
             if usize::from(slot.connection_index) >= state.target_concurrency.load(Ordering::Acquire)
                 && supports_range
             {
-                let cur = slot.cursor_byte.load(Ordering::Acquire);
-                let end = slot.end_byte.load(Ordering::Acquire);
-                if end != u64::MAX && cur <= end {
+                if let Some((cur, end)) = slot.drain_remaining_range() {
                     state.repair_queue.lock().push_back(RepairOrder {
                         start_byte: cur,
                         end_byte: end,
@@ -6160,7 +6408,6 @@ impl SegmentEngine {
                         ),
                         override_mirror_url: None,
                     });
-                    slot.cursor_byte.store(end.saturating_add(1), Ordering::Release);
                 }
                 slot.speed_bps.store(0, Ordering::Release);
                 slot.set_status(SegmentStatus::Idle);
@@ -6176,8 +6423,7 @@ impl SegmentEngine {
                 return Ok(());
             }
 
-            let cur_pos = slot.cursor_byte.load(Ordering::Acquire);
-            let cur_end = slot.end_byte.load(Ordering::Acquire);
+            let (cur_pos, cur_end) = *slot.range_lock.lock();
             let is_open_ended = cur_end == u64::MAX;
 
             // Check whether current slice is already finished
@@ -6196,9 +6442,7 @@ impl SegmentEngine {
                         "Worker {} executing pinpoint repair [{}..{}] ({})",
                         slot.connection_index, order.start_byte, order.end_byte, order.reason
                     );
-                    slot.start_byte.store(order.start_byte, Ordering::Release);
-                    slot.end_byte.store(order.end_byte, Ordering::Release);
-                    slot.cursor_byte.store(order.start_byte, Ordering::Release);
+                    slot.set_range(order.start_byte, order.end_byte, order.start_byte);
                     slot.downloaded_bytes.store(0, Ordering::Release);
                     slot.pending_bytes.store(0, Ordering::Release);
                     slot.reset_crc32c_tracking(true);
@@ -6213,7 +6457,7 @@ impl SegmentEngine {
                 }
 
                 // 2. Work-stealing dynamic splitting: DISABLED on YouTube googlevideo.com to avoid
-                //    anti-bot 403 triggers from sudden socket/range splits; fully active on HTTP/HTTPS!
+                //    anti-bot 403 triggers from sudden socket/range splits; race-free & `.onion`-aware!
                 if supports_range && !is_gvs_task && self.try_steal_work(&state, &slot) {
                     *slot.override_url.write() = None;
                     continue;
@@ -6247,8 +6491,7 @@ impl SegmentEngine {
                     if let Some(resp) = initial_response.take() {
                         Ok(resp)
                     } else {
-                        let req_start = slot.cursor_byte.load(Ordering::Acquire);
-                        let req_end = slot.end_byte.load(Ordering::Acquire);
+                        let (req_start, req_end) = *slot.range_lock.lock();
                         if req_end != u64::MAX && req_start > req_end {
                             break;
                         }
@@ -6524,7 +6767,7 @@ impl SegmentEngine {
                                         "Worker {} received HTTP {} on HTTP/1.1 for {}; switching to HTTP/2+HTTP/3 client",
                                         slot.connection_index,
                                         code.as_u16(),
-                                        active_url
+                                        truncate_url_for_log(&active_url)
                                     );
                                     fallback_http2 = true;
                                     Err(EngineError::InvalidState(format!(
@@ -6591,7 +6834,45 @@ impl SegmentEngine {
                                     || code.as_u16() == 509
                                 {
                                     let status_u16 = code.as_u16();
-                                    if matches!(status_u16, 429 | 503 | 509)
+                                    if is_onion_req && matches!(status_u16, 429 | 503) {
+                                        let second_hit_in_window = {
+                                            let mut last_rl = state.onion_last_rate_limit_at.lock();
+                                            let now_rl = Instant::now();
+                                            let repeat = last_rl.is_some_and(|prev| {
+                                                now_rl.duration_since(prev)
+                                                    <= Duration::from_secs(ONION_RATE_LIMIT_WINDOW_SECS)
+                                            });
+                                            *last_rl = Some(now_rl);
+                                            repeat
+                                        };
+                                        if second_hit_in_window
+                                            && self.maybe_step_down_concurrency(
+                                                &state,
+                                                &slot,
+                                                supports_range,
+                                                &format!("Tor HTTP {status_u16}"),
+                                            )
+                                        {
+                                            return Ok(());
+                                        }
+                                        let rl_task_id = state.task.read().id.clone();
+                                        warn!(
+                                            "Tor rate-limit pause {}s on task_id={} worker={} http_status={} range={}..={}",
+                                            ONION_RATE_LIMIT_PAUSE_SECS,
+                                            rl_task_id,
+                                            slot.connection_index,
+                                            status_u16,
+                                            req_start,
+                                            req_chunk_end
+                                        );
+                                        tokio::select! {
+                                            _ = cancel_rx.changed() => {
+                                                slot.set_status(SegmentStatus::Idle);
+                                                return Ok(());
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_secs(ONION_RATE_LIMIT_PAUSE_SECS)) => {}
+                                        }
+                                    } else if matches!(status_u16, 429 | 503 | 509)
                                         && self.maybe_step_down_concurrency(
                                             &state,
                                             &slot,
@@ -6715,14 +6996,14 @@ impl SegmentEngine {
                                         return Ok(());
                                     }
                                 }
-                                let flaky_start = slot.cursor_byte.load(Ordering::Acquire);
-                                let flaky_end = slot.end_byte.load(Ordering::Acquire);
+                                let (flaky_start, flaky_end) = *slot.range_lock.lock();
                                 if flaky_end != u64::MAX && flaky_start <= flaky_end {
                                     integrity.record_flaky_range(flaky_start, flaky_end);
                                 }
-                                // Forward progress resets consecutive retry count so a long `.onion`
-                                // transfer survives multiple Tor circuit rotations cleanly.
-                                if flaky_start > cursor_before_stream {
+                                // Reset consecutive retry counter once >= 64 KiB of new progress arrived.
+                                if flaky_start.saturating_sub(cursor_before_stream)
+                                    >= RETRY_PROGRESS_RESET_BYTES
+                                {
                                     attempt = 1;
                                 } else {
                                     attempt += 1;
@@ -6745,7 +7026,7 @@ impl SegmentEngine {
                                 slot.risk_profile.record_retry();
                                 slot.risk_profile.record_socket_reset();
                                 slot.crc32c_valid.store(false, Ordering::Release);
-                                *slot.last_error.write() = Some(err_text);
+                                *slot.last_error.write() = Some(err_text.clone());
                                 slot.set_status(SegmentStatus::Retrying);
 
                                 // Rotate healthy mirror on repeated transient failure in Tier 3
@@ -6762,6 +7043,18 @@ impl SegmentEngine {
                                 } else {
                                     MAX_SEGMENT_RETRIES
                                 };
+                                let retry_task_id = state.task.read().id.clone();
+                                warn!(
+                                    "Worker retry task_id={} worker={} attempt={}/{} range={}..={} onion={} err='{}'",
+                                    retry_task_id,
+                                    slot.connection_index,
+                                    attempt,
+                                    max_retries,
+                                    flaky_start,
+                                    flaky_end,
+                                    is_onion_active,
+                                    err_text
+                                );
                                 if attempt > max_retries {
                                     if is_onion_active
                                         && supports_range
@@ -6771,14 +7064,21 @@ impl SegmentEngine {
                                     }
                                     return Err(err);
                                 }
-                                let backoff_ms = if is_onion_active && is_transient_tor_error(&err)
-                                {
-                                    // Exponential backoff + deterministic jitter: 500ms -> 1s -> 2s -> 4s -> 8s -> 16s
-                                    let base = (500u64 << attempt.saturating_sub(1).min(5)).min(16_000);
-                                    let jitter = (u64::from(slot.connection_index) * 53 + u64::from(attempt) * 97) % 401;
-                                    base + jitter
+                                let backoff_ms = if is_onion_active {
+                                    let idx = attempt
+                                        .saturating_sub(1)
+                                        .min((ONION_BACKOFF_SCHEDULE_MS.len() - 1) as u32)
+                                        as usize;
+                                    let jitter = (u64::from(slot.connection_index) * 97
+                                        + u64::from(attempt) * 131)
+                                        % 350;
+                                    ONION_BACKOFF_SCHEDULE_MS[idx] + jitter
                                 } else {
-                                    (250u64 << attempt.min(6)).min(15_000)
+                                    let base = (1_000u64 << attempt.saturating_sub(1).min(4)).min(15_000);
+                                    let jitter = (u64::from(slot.connection_index) * 53
+                                        + u64::from(attempt) * 97)
+                                        % 250;
+                                    base + jitter
                                 };
                                 tokio::select! {
                                     _ = cancel_rx.changed() => {
@@ -6805,8 +7105,7 @@ impl SegmentEngine {
                             slot.set_status(SegmentStatus::Idle);
                             return Ok(());
                         }
-                        let flaky_start = slot.cursor_byte.load(Ordering::Acquire);
-                        let flaky_end = slot.end_byte.load(Ordering::Acquire);
+                        let (flaky_start, flaky_end) = *slot.range_lock.lock();
                         if flaky_end != u64::MAX && flaky_start <= flaky_end {
                             integrity.record_flaky_range(flaky_start, flaky_end);
                         }
@@ -6822,7 +7121,8 @@ impl SegmentEngine {
                             }
                         }
                         slot.crc32c_valid.store(false, Ordering::Release);
-                        *slot.last_error.write() = Some(format_engine_error(&err));
+                        let err_text = format_engine_error(&err);
+                        *slot.last_error.write() = Some(err_text.clone());
                         slot.set_status(SegmentStatus::Retrying);
 
                         if attempt >= 2 {
@@ -6836,6 +7136,18 @@ impl SegmentEngine {
                         } else {
                             MAX_SEGMENT_RETRIES
                         };
+                        let retry_task_id = state.task.read().id.clone();
+                        warn!(
+                            "Worker retry task_id={} worker={} attempt={}/{} range={}..={} onion={} err='{}'",
+                            retry_task_id,
+                            slot.connection_index,
+                            attempt,
+                            max_retries,
+                            flaky_start,
+                            flaky_end,
+                            is_onion_active,
+                            err_text
+                        );
                         if attempt > max_retries {
                             if is_onion_active
                                 && supports_range
@@ -6845,12 +7157,21 @@ impl SegmentEngine {
                             }
                             return Err(err);
                         }
-                        let backoff_ms = if is_onion_active && is_transient_tor_error(&err) {
-                            let base = (500u64 << attempt.saturating_sub(1).min(5)).min(16_000);
-                            let jitter = (u64::from(slot.connection_index) * 53 + u64::from(attempt) * 97) % 401;
-                            base + jitter
+                        let backoff_ms = if is_onion_active {
+                            let idx = attempt
+                                .saturating_sub(1)
+                                .min((ONION_BACKOFF_SCHEDULE_MS.len() - 1) as u32)
+                                as usize;
+                            let jitter = (u64::from(slot.connection_index) * 97
+                                + u64::from(attempt) * 131)
+                                % 350;
+                            ONION_BACKOFF_SCHEDULE_MS[idx] + jitter
                         } else {
-                            (250u64 << attempt.min(6)).min(15_000)
+                            let base = (1_000u64 << attempt.saturating_sub(1).min(4)).min(15_000);
+                            let jitter = (u64::from(slot.connection_index) * 53
+                                + u64::from(attempt) * 97)
+                                % 250;
+                            base + jitter
                         };
                         tokio::select! {
                             _ = cancel_rx.changed() => {
@@ -7092,9 +7413,7 @@ impl SegmentEngine {
         }
 
         if usize::from(slot.connection_index) >= next_target && supports_range {
-            let cur = slot.cursor_byte.load(Ordering::Acquire);
-            let end = slot.end_byte.load(Ordering::Acquire);
-            if end != u64::MAX && cur <= end {
+            if let Some((cur, end)) = slot.drain_remaining_range() {
                 state.repair_queue.lock().push_back(RepairOrder {
                     start_byte: cur,
                     end_byte: end,
@@ -7104,8 +7423,6 @@ impl SegmentEngine {
                     ),
                     override_mirror_url: None,
                 });
-                slot.cursor_byte
-                    .store(end.saturating_add(1), Ordering::Release);
             }
             warn!(
                 "Worker #{} retired after concurrency step-down {cur_target} -> {next_target} ({reason}); chunk requeued",
@@ -7133,13 +7450,11 @@ impl SegmentEngine {
         if !is_transient_tor_error(err) {
             return false;
         }
-        let cur = slot.cursor_byte.load(Ordering::Acquire);
-        let end = slot.end_byte.load(Ordering::Acquire);
-        if end == u64::MAX || cur > end {
+        let Some((cur, end)) = slot.drain_remaining_range() else {
             slot.speed_bps.store(0, Ordering::Release);
             slot.set_status(SegmentStatus::Completed);
             return true;
-        }
+        };
 
         let has_healthy_sibling = {
             let slots = state.slots.read();
@@ -7154,11 +7469,16 @@ impl SegmentEngine {
             })
         };
         if !has_healthy_sibling {
+            // Restore drained range so retry/resume persistence reflects the exact unfinished bytes.
+            let start = slot.start_byte.load(Ordering::Acquire);
+            slot.set_range(start, end, cur);
             return false;
         }
 
         let prev_handoffs = state.onion_slice_handoffs.fetch_add(1, Ordering::AcqRel);
         if prev_handoffs >= TOR_ONION_MAX_SLICE_HANDOFFS {
+            let start = slot.start_byte.load(Ordering::Acquire);
+            slot.set_range(start, end, cur);
             return false;
         }
 
@@ -7171,8 +7491,6 @@ impl SegmentEngine {
             ),
             override_mirror_url: None,
         });
-        slot.cursor_byte
-            .store(end.saturating_add(1), Ordering::Release);
         slot.pending_bytes.store(0, Ordering::Release);
         slot.speed_bps.store(0, Ordering::Release);
         slot.set_status(SegmentStatus::Idle);
@@ -7184,13 +7502,58 @@ impl SegmentEngine {
         true
     }
 
-    /// Work-stealing dynamic splitter: finds the active worker with the largest remaining byte
-    /// range (> 512 KB), atomically splits its tail in half, and assigns the upper half to `thief`.
-    fn try_steal_work(&self, state: &TaskState, thief: &WorkerSlot) -> bool {
-        let slots = state.slots.read();
+    fn resolve_unique_task_output_path(
+        &self,
+        resolved_dir: &str,
+        file_name: &str,
+        exclude_task_id: &str,
+    ) -> String {
+        let initial_path = resolve_unique_output_path(resolved_dir, file_name);
+        let has_task_collision = |candidate: &str| {
+            let cand_lower = candidate.to_ascii_lowercase();
+            self.tasks.iter().any(|entry| {
+                let t = entry.value().task.read();
+                t.id != exclude_task_id
+                    && t.final_path.to_ascii_lowercase() == cand_lower
+            })
+        };
+        if !has_task_collision(&initial_path) {
+            return initial_path;
+        }
+        let (stem, ext) = match file_name.rfind('.') {
+            Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+            _ => (file_name, ""),
+        };
+        for idx in 1u32..=10_000 {
+            let numbered = format!("{stem} ({idx}){ext}");
+            let candidate = join_download_path(resolved_dir, &numbered);
+            if !Path::new(&candidate).exists() && !has_task_collision(&candidate) {
+                return candidate;
+            }
+        }
+        initial_path
+    }
 
+    /// Race-free mutex-protected dynamic work-stealing splitter:
+    /// - Clearnet: `min_steal = 512 KiB` (`remaining >= 1 MiB`)
+    /// - `.onion`: `min_steal = 2 MiB` (`remaining >= 4 MiB`), allowed ONLY if donor has stalled
+    ///   for `>= 15s` OR donor has `>= 8 MiB` remaining while thief has a proven Tor stream.
+    /// Locks donor `range_lock` independently from thief `range_lock` (zero lock nesting, zero overlap).
+    fn try_steal_work(&self, state: &TaskState, thief: &WorkerSlot) -> bool {
+        let is_onion = is_onion_url(&state.task.read().url);
+        let min_steal = if is_onion {
+            MIN_WORK_STEAL_BYTES_ONION
+        } else {
+            MIN_WORK_STEAL_BYTES
+        };
+        let min_remaining = min_steal.saturating_mul(2);
+        let thief_proven_onion = !is_onion
+            || thief.cumulative_written_bytes.load(Ordering::Acquire) >= 256 * 1024
+            || thief.speed_bps.load(Ordering::Acquire) > 0;
+
+        let candidates: Vec<Arc<WorkerSlot>> = state.slots.read().clone();
         let mut best_donor: Option<(Arc<WorkerSlot>, u64)> = None;
-        for candidate in slots.iter() {
+        for candidate in candidates {
             if candidate.connection_index == thief.connection_index {
                 continue;
             }
@@ -7201,20 +7564,27 @@ impl SegmentEngine {
             {
                 continue;
             }
-            let cur = candidate.cursor_byte.load(Ordering::Acquire);
-            let end = candidate.end_byte.load(Ordering::Acquire);
+            let (cur, end) = *candidate.range_lock.lock();
             if end == u64::MAX || end <= cur {
                 continue;
             }
             let remaining = end - cur + 1;
-            if remaining > MIN_WORK_STEAL_BYTES {
-                let is_better = best_donor
-                    .as_ref()
-                    .map(|(_, best_rem)| remaining > *best_rem)
-                    .unwrap_or(true);
-                if is_better {
-                    best_donor = Some((Arc::clone(candidate), remaining));
+            if remaining < min_remaining {
+                continue;
+            }
+            if is_onion {
+                let donor_stalled = candidate.last_progress_at.lock().elapsed()
+                    >= Duration::from_secs(ONION_STEAL_STALL_SECS);
+                let donor_large = remaining >= ONION_STEAL_LARGE_REMAINING_BYTES;
+                if !donor_stalled && !(donor_large && thief_proven_onion) {
+                    continue;
                 }
+            }
+            let is_better = best_donor
+                .as_ref()
+                .map_or(true, |(_, best_rem)| remaining > *best_rem);
+            if is_better {
+                best_donor = Some((candidate, remaining));
             }
         }
 
@@ -7222,44 +7592,40 @@ impl SegmentEngine {
             return false;
         };
 
-        // Atomic CAS shrink on donor.end_byte guarantees zero overlapping writes
-        loop {
-            let cur = donor.cursor_byte.load(Ordering::Acquire);
-            let old_end = donor.end_byte.load(Ordering::Acquire);
+        let stolen_range = {
+            let mut donor_range = donor.range_lock.lock();
+            let (cur, old_end) = *donor_range;
             if old_end == u64::MAX || old_end <= cur {
                 return false;
             }
             let remaining = old_end - cur + 1;
-            if remaining <= MIN_WORK_STEAL_BYTES {
+            if remaining < min_remaining {
                 return false;
             }
-
-            let mid = cur + (remaining / 2);
-            if mid >= old_end {
+            let mid = cur + (remaining / 2) - 1;
+            let stolen_start = mid.saturating_add(1);
+            if stolen_start > old_end || (old_end - stolen_start + 1) < min_steal {
                 return false;
             }
+            donor_range.1 = mid;
+            donor.end_byte.store(mid, Ordering::Release);
+            (stolen_start, old_end, mid)
+        };
 
-            if donor
-                .end_byte
-                .compare_exchange(old_end, mid, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let stolen_start = mid + 1;
-                thief.start_byte.store(stolen_start, Ordering::Release);
-                thief.end_byte.store(old_end, Ordering::Release);
-                thief.cursor_byte.store(stolen_start, Ordering::Release);
-                thief.downloaded_bytes.store(0, Ordering::Release);
-                thief.pending_bytes.store(0, Ordering::Release);
-                thief.reset_crc32c_tracking(true);
-                thief.set_status(SegmentStatus::Stolen);
-                crate::bump_state_version();
-                info!(
-                    "Worker {} stole range [{stolen_start}..{old_end}] from worker {} (new donor end={mid})",
-                    thief.connection_index, donor.connection_index
-                );
-                return true;
-            }
-        }
+        let (stolen_start, old_end, mid) = stolen_range;
+        thief.set_range(stolen_start, old_end, stolen_start);
+        thief.downloaded_bytes.store(0, Ordering::Release);
+        thief.pending_bytes.store(0, Ordering::Release);
+        thief.reset_crc32c_tracking(true);
+        thief.set_status(SegmentStatus::Stolen);
+        crate::bump_state_version();
+        info!(
+            "Worker {} stole range [{stolen_start}..{old_end}] ({} bytes, onion={is_onion}) from worker {} (new donor end={mid})",
+            thief.connection_index,
+            old_end - stolen_start + 1,
+            donor.connection_index
+        );
+        true
     }
 
     fn record_telemetry_tick(&self, state: &TaskState, _elapsed_ms: u64, persist_to_sqlite: bool) {
@@ -7401,34 +7767,70 @@ fn write_and_account_slice(
     data: &[u8],
     span_len: &mut u64,
     span_crc32c: &mut u32,
-) -> Result<(), EngineError> {
+) -> Result<(u64, bool), EngineError> {
     if data.is_empty() {
-        return Ok(());
+        return Ok((0, false));
     }
-    file.pwrite_all(offset, data)?;
+    let is_gvs = is_googlevideo_url(active_url);
 
-    // Record exact inclusive byte coverage & adaptive Tor ramp-up on healthy writes
-    let written_len = data.len() as u64;
-    if !is_googlevideo_url(active_url) {
-        let mut intervals = state.written_intervals.lock();
-        merge_written_interval(&mut intervals, offset, written_len);
-    }
-    if is_onion_url(active_url) {
-        state.onion_error_streak.store(0, Ordering::Relaxed);
-        state
-            .onion_healthy_bytes
+    // Hold per-segment `range_lock` across boundary clamp + `pwrite_all` + cursor advance so a
+    // concurrent `try_steal_work` can NEVER shrink `end_byte` beneath an in-flight write.
+    let (write_offset, written_len, slice_exhausted, actual_slice) = if is_gvs {
+        file.pwrite_all(offset, data)?;
+        (offset, data.len() as u64, false, data)
+    } else {
+        let mut range = slot.range_lock.lock();
+        let (cur, end) = *range;
+        if end != u64::MAX && cur > end {
+            return Ok((0, true));
+        }
+        let skip = if cur > offset {
+            (cur - offset).min(data.len() as u64) as usize
+        } else {
+            0
+        };
+        let remaining_data = &data[skip..];
+        if remaining_data.is_empty() {
+            return Ok((0, end != u64::MAX && cur > end));
+        }
+        let write_pos = if cur > offset { cur } else { offset };
+        let allowed = if end == u64::MAX {
+            remaining_data.len()
+        } else if write_pos > end {
+            return Ok((0, true));
+        } else {
+            remaining_data
+                .len()
+                .min((end - write_pos + 1) as usize)
+        };
+        if allowed == 0 {
+            return Ok((0, true));
+        }
+        let bounded = &remaining_data[..allowed];
+        file.pwrite_all(write_pos, bounded)?;
+        let written_u64 = allowed as u64;
+        let next_cursor = write_pos.saturating_add(written_u64);
+        range.0 = next_cursor;
+        slot.cursor_byte.store(next_cursor, Ordering::Release);
+        let exhausted = end != u64::MAX && next_cursor > end;
+        (write_pos, written_u64, exhausted, bounded)
+    };
+
+    // Record exact inclusive non-overlapping byte coverage & adaptive Tor ramp-up on healthy writes.
+    if !is_gvs {
+        let exact_total = {
+            let mut intervals = state.written_intervals.lock();
+            merge_written_interval(&mut intervals, write_offset, written_len);
+            sum_written_intervals(&intervals)
+        };
+        slot.downloaded_bytes
             .fetch_add(written_len, Ordering::Relaxed);
-    }
-
-    // Hardware-accelerated CRC32C on the exact written bytes in RAM (zero disk re-read)
-    *span_crc32c = crc32c_buffer_fast(data, *span_crc32c);
-    *span_len = span_len.saturating_add(written_len);
-
-    // cursor_byte uses AcqRel for atomic work-stealing; for single-stream GVS clamp strictly
-    // against estimated_total_bytes via store() so retries can never cause `written > clen`.
-    let prev_cursor = slot.cursor_byte.fetch_add(written_len, Ordering::AcqRel);
-    let new_cursor = prev_cursor.saturating_add(written_len);
-    if is_googlevideo_url(active_url) {
+        slot.cumulative_written_bytes
+            .fetch_add(written_len, Ordering::Relaxed);
+        state.total_downloaded.store(exact_total, Ordering::Release);
+    } else {
+        let prev_cursor = slot.cursor_byte.fetch_add(written_len, Ordering::AcqRel);
+        let new_cursor = prev_cursor.saturating_add(written_len);
         let est_total = state.estimated_total_bytes.load(Ordering::Relaxed);
         let clamped = if est_total > 0 {
             new_cursor.min(est_total)
@@ -7439,26 +7841,30 @@ fn write_and_account_slice(
         slot.cumulative_written_bytes
             .store(clamped, Ordering::Release);
         state.total_downloaded.store(clamped, Ordering::Release);
-    } else {
-        slot.downloaded_bytes
-            .fetch_add(written_len, Ordering::Relaxed);
-        slot.cumulative_written_bytes
-            .fetch_add(written_len, Ordering::Relaxed);
+    }
+
+    *slot.last_progress_at.lock() = Instant::now();
+    if is_onion_url(active_url) {
+        state.onion_error_streak.store(0, Ordering::Relaxed);
         state
-            .total_downloaded
+            .onion_healthy_bytes
             .fetch_add(written_len, Ordering::Relaxed);
     }
+
+    // Hardware-accelerated CRC32C on the exact written bytes in RAM (zero disk re-read)
+    *span_crc32c = crc32c_buffer_fast(actual_slice, *span_crc32c);
+    *span_len = span_len.saturating_add(written_len);
     crate::bump_state_version();
 
     // Out-of-order block verification & pinpoint repair dispatcher
-    let repair_orders = integrity.on_bytes_written(file, offset, written_len, active_url);
+    let repair_orders = integrity.on_bytes_written(file, write_offset, written_len, active_url);
     if !repair_orders.is_empty() {
         let mut q = state.repair_queue.lock();
         for order in repair_orders {
             q.push_back(order);
         }
     }
-    Ok(())
+    Ok((written_len, slice_exhausted))
 }
 
 struct CoalescedSegmentWriter<'a> {
@@ -7485,7 +7891,7 @@ impl<'a> CoalescedSegmentWriter<'a> {
     ) -> Self {
         buf.clear();
         slot.pending_bytes.store(0, Ordering::Release);
-        let start = slot.cursor_byte.load(Ordering::Acquire);
+        let start = slot.range_lock.lock().0;
         Self {
             state,
             file,
@@ -7541,12 +7947,15 @@ impl<'a> CoalescedSegmentWriter<'a> {
             &mut self.span_len,
             &mut self.span_crc32c,
         );
-        if res.is_ok() {
-            self.buf_start_offset = offset.saturating_add(self.buf.len() as u64);
-            self.buf.clear();
-            self.slot.pending_bytes.store(0, Ordering::Release);
+        match res {
+            Ok((_written_len, _exhausted)) => {
+                self.buf_start_offset = self.slot.cursor_byte.load(Ordering::Acquire);
+                self.buf.clear();
+                self.slot.pending_bytes.store(0, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
-        res
     }
 
     fn push(&mut self, mut data: &[u8]) -> Result<(), EngineError> {
@@ -7558,7 +7967,7 @@ impl<'a> CoalescedSegmentWriter<'a> {
         while !data.is_empty() {
             if self.buf.is_empty() && data.len() >= WRITE_COALESCE_BYTES {
                 let offset = self.buf_start_offset;
-                write_and_account_slice(
+                let (_written_len, _exhausted) = write_and_account_slice(
                     self.state,
                     self.file,
                     self.slot,
@@ -7569,7 +7978,7 @@ impl<'a> CoalescedSegmentWriter<'a> {
                     &mut self.span_len,
                     &mut self.span_crc32c,
                 )?;
-                self.buf_start_offset = offset.saturating_add(data.len() as u64);
+                self.buf_start_offset = self.slot.cursor_byte.load(Ordering::Acquire);
                 self.slot.pending_bytes.store(0, Ordering::Release);
                 return Ok(());
             }
@@ -7815,6 +8224,17 @@ fn merge_written_interval(intervals: &mut Vec<(u64, u64)>, start: u64, len: u64)
         intervals.remove(i);
     }
     intervals.insert(i, (new_start, new_end));
+}
+
+#[inline]
+fn sum_written_intervals(intervals: &[(u64, u64)]) -> u64 {
+    intervals.iter().fold(0u64, |acc, &(s, e)| {
+        if e >= s {
+            acc.saturating_add(e - s + 1)
+        } else {
+            acc
+        }
+    })
 }
 
 fn verify_exact_byte_coverage(intervals: &[(u64, u64)], total_bytes: u64) -> Result<(), String> {

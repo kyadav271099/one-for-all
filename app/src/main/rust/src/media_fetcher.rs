@@ -24,7 +24,7 @@ use crate::integrity_engine::is_strong_etag;
 use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
 use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME, WEBVIEW_DIRECT_EXTRACTOR_NAME};
 use crate::network::{
-    format_error_chain, get_tor_http1_client, is_onion_url, is_poisoned_browser_header_name,
+    format_error_chain, get_tor_http1_client, is_poisoned_browser_header_name,
     resolve_client_hints_for_ua, resolve_user_agent_for_url, strip_poisoned_browser_headers,
     NetworkManager,
 };
@@ -51,9 +51,9 @@ const SPECULATIVE_YTDLP_DEBOUNCE_MS: u64 = 2500;
 const POT_LATE_WAIT_UNPINNED_MS: u64 = 1600;
 /// Maximum Phase 2 wait for a late `poToken` on pinned downloads ONLY while WebView is actively loading the same video.
 const POT_LATE_WAIT_PINNED_MS: u64 = 900;
-/// Realistic probe timeouts: Tor circuits typically need 5–8s for rendezvous; clearnet answers fast.
-const UNIVERSAL_PROBE_TIMEOUT_ONION: Duration = Duration::from_secs(10);
-const UNIVERSAL_PROBE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(6);
+/// Realistic probe timeouts: cold Tor v3 rendezvous circuits need up to 25s; clearnet answers within 10s.
+const UNIVERSAL_PROBE_TIMEOUT_ONION: Duration = Duration::from_secs(25);
+const UNIVERSAL_PROBE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(10);
 /// Maximum initial payload bytes sniffed for magic-byte & manifest classification.
 const UNIVERSAL_SNIFF_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum HTML bytes scanned natively for `<meta refresh>`, `<video>`, `<audio>`, `<source>`, og:video, JSON-LD, and links.
@@ -251,6 +251,76 @@ impl Drop for InflightYtGuard<'_> {
     }
 }
 
+type UniversalProbeInflightRx = watch::Receiver<Option<UrlProbeResult>>;
+type UniversalProbeInflightTx = watch::Sender<Option<UrlProbeResult>>;
+
+/// RAII single-flight cleanup guard ensuring `inflight_universal_probes` never leaks a stale entry
+/// and duplicate callers waiting on the same cold Tor `.onion` or clearnet URL are always woken.
+struct InflightUniversalProbeGuard<'a> {
+    map: &'a DashMap<String, UniversalProbeInflightRx>,
+    key: String,
+    tx: Option<UniversalProbeInflightTx>,
+}
+
+impl<'a> InflightUniversalProbeGuard<'a> {
+    fn finish(mut self, outcome: UrlProbeResult) {
+        self.map.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for InflightUniversalProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.map.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeRequestMode {
+    RangeGet { end_inclusive: u64 },
+    PlainGet,
+    Head,
+}
+
+#[inline]
+fn is_onion_probe_host(url_str: &str) -> bool {
+    Url::parse(url_str.trim())
+        .ok()
+        .is_some_and(|u| {
+            u.host_str().is_some_and(|h| {
+                let norm = h.trim_end_matches('.').to_ascii_lowercase();
+                norm.ends_with(".onion") && norm.len() > ".onion".len()
+            })
+        })
+}
+
+/// Truncates verbose URLs (such as 1,000-character base64 `?load=...` tokens) to `<= 120` chars.
+pub fn truncate_url_for_log(url: &str) -> String {
+    const MAX_LOG_URL_CHARS: usize = 120;
+    let trimmed = url.trim();
+    if trimmed.chars().count() <= MAX_LOG_URL_CHARS {
+        return trimmed.to_string();
+    }
+    if let Some((base, query)) = trimmed.split_once('?') {
+        let base_len = base.chars().count();
+        if base_len + 4 <= MAX_LOG_URL_CHARS {
+            let remaining = MAX_LOG_URL_CHARS.saturating_sub(base_len + 4);
+            if remaining >= 8 {
+                let q_prefix: String = query.chars().take(remaining).collect();
+                return format!("{base}?{q_prefix}...");
+            }
+            return format!("{base}?...");
+        }
+    }
+    let prefix: String = trimmed.chars().take(MAX_LOG_URL_CHARS - 3).collect();
+    format!("{prefix}...")
+}
+
 /// RAII guard tracking the active embedded `yt-dlp` subprocess ID for a video so fast
 /// PO-token InnerTube resolution can cancel a slow background `yt-dlp` invocation cleanly.
 struct InflightYtDlpProcGuard<'a> {
@@ -437,6 +507,9 @@ pub struct MediaFetcher {
     stream_context_cache: DashMap<String, YtDlpStreamContext>,
     /// 10-minute TTL direct HTTP/HTTPS/`.onion` probe cache keyed by original & resolved URL.
     direct_probe_cache: DashMap<String, ProbedDownloadInfo>,
+    /// Single-flight coalescing table for universal HTTP/HTTPS/`.onion` probes keyed by normalized
+    /// URL so concurrent UI/WebView triggers share one Tor circuit instead of opening competing ones.
+    inflight_universal_probes: DashMap<String, UniversalProbeInflightRx>,
     /// Current foreground browser YouTube video ID (protected by `active_fetch_gen` against stale escalation).
     active_yt_vid: RwLock<Option<String>>,
     /// Ref-counted map of YouTube video keys pinned by active DownloadTasks / coalesced waiters.
@@ -462,6 +535,7 @@ impl MediaFetcher {
             yt_urgent_keys: DashMap::new(),
             stream_context_cache: DashMap::new(),
             direct_probe_cache: DashMap::new(),
+            inflight_universal_probes: DashMap::new(),
             active_yt_vid: RwLock::new(None),
             pinned_download_vids: Mutex::new(HashMap::new()),
             active_fetch_gen: AtomicU64::new(1),
@@ -928,6 +1002,43 @@ impl MediaFetcher {
         });
     }
 
+    fn store_innertube_resolved(
+        &self,
+        clean_vid: &str,
+        canonical_url: &str,
+        alt_url: &str,
+        resolved: youtube_innertube::InnerTubeResolved,
+    ) -> MediaFetchResult {
+        let flight_key = format!("yt:{clean_vid}");
+        let now_secs = now_epoch_secs();
+        if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
+            self.innertube_cache
+                .retain(|_, v| now_secs < v.expires_at_epoch_secs);
+            if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                self.innertube_cache.clear();
+            }
+        }
+        let final_res = resolved.result;
+        self.innertube_cache.insert(
+            flight_key,
+            CachedInnerTube {
+                result: final_res.clone(),
+                expires_at_epoch_secs: resolved.expires_at_epoch_secs,
+                client_name: resolved.client_name.to_string(),
+            },
+        );
+        // Populate general metadata cache + reverse URL context index so enqueue hits 0ms
+        // and `ytdlp://resolve/...` placeholders are immediately replaced with verified URLs.
+        self.cache_ytdlp_result(canonical_url, &final_res);
+        if !alt_url.is_empty()
+            && normalize_cache_key(alt_url) != normalize_cache_key(canonical_url)
+        {
+            self.cache_ytdlp_result(alt_url, &final_res);
+        }
+        self.notify_video_wakeup(Some(clean_vid), canonical_url, false);
+        final_res
+    }
+
     /// Single-flight coalesced pure-Rust InnerTube resolver (zero Python, ~250–450ms).
     /// Reuses the app's persistent clearnet HTTP/2 + TLS `reqwest::Client`.
     pub async fn resolve_via_innertube_coalesced(
@@ -994,29 +1105,8 @@ impl MediaFetcher {
         let client = self.network.clearnet_client();
         match youtube_innertube::resolve_youtube_formats(&client, clean_vid, webpage_url).await {
             Ok(resolved) => {
-                let now_secs = now_epoch_secs();
-                if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
-                    self.innertube_cache
-                        .retain(|_, v| now_secs < v.expires_at_epoch_secs);
-                    if self.innertube_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
-                        self.innertube_cache.clear();
-                    }
-                }
-                let final_res = resolved.result;
-                self.innertube_cache.insert(
-                    flight_key,
-                    CachedInnerTube {
-                        result: final_res.clone(),
-                        expires_at_epoch_secs: resolved.expires_at_epoch_secs,
-                        client_name: resolved.client_name.to_string(),
-                    },
-                );
-                // Populate general metadata cache + reverse URL context index so enqueue hits 0ms.
-                self.cache_ytdlp_result(&canonical_url, &final_res);
-                if normalize_cache_key(webpage_url) != normalize_cache_key(&canonical_url) {
-                    self.cache_ytdlp_result(webpage_url, &final_res);
-                }
-                self.notify_video_wakeup(Some(clean_vid), &canonical_url, false);
+                let final_res =
+                    self.store_innertube_resolved(clean_vid, &canonical_url, webpage_url, resolved);
                 guard.finish(Ok(final_res.clone()));
                 Ok(final_res)
             }
@@ -1428,10 +1518,10 @@ impl MediaFetcher {
 
         self.index_ytdlp_stream_contexts(&canonical_url, &preview, now);
 
-        // Streams lacked direct unciphered URLs -> immediately race direct WebView `libqjs.so`
-        // decipher (`strategy=-12`, ~120ms) + InnerTube clients instead of waiting 24–28s on yt-dlp.
+        // Streams lacked direct unciphered URLs -> immediately run Phase 0 WebView-Direct
+        // `libqjs.so` decipher (`strategy=-12`, ~120ms) before InnerTube race instead of waiting 25–36s on yt-dlp.
         if let Some(ref vid) = preview.video_id {
-            if got_rich_wv_hints {
+            if got_rich_wv_hints || youtube_innertube::has_webview_player_payload(vid) {
                 let vk = format!("yt:{vid}");
                 self.innertube_blocked_vids.remove(&vk);
             }
@@ -1976,8 +2066,36 @@ impl MediaFetcher {
             return cached;
         }
 
-        // Phase 1: brief pot/session wait (150ms unpinned, 0ms pinned) + immediate parallel InnerTube race.
+        // Phase 0: WebView-Direct (`strategy=-12`) — immediately decipher WebView's stored
+        // `adaptiveFormats` + `playerJsUrl` via batched `libqjs.so` without waiting for `poToken`.
         let fetch_started = tokio::time::Instant::now();
+        if let Some(ref vid) = vid_opt {
+            if is_valid_youtube_id(vid) && youtube_innertube::has_webview_player_payload(vid) {
+                let wv_client = self.network.clearnet_client();
+                match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
+                    Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
+                        let final_res = self.store_innertube_resolved(
+                            vid,
+                            &canonical_url,
+                            yt_url,
+                            resolved,
+                        );
+                        self.yt_urgent_keys.remove(&flight_key);
+                        guard.finish(Ok(final_res.clone()));
+                        return final_res;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            "Rust WebView-Direct Phase 0 skipped for {} (prewarm={}): {}",
+                            vid, is_prewarm, err
+                        );
+                    }
+                }
+            }
+        }
+
+        // Phase 1: brief pot/session wait (150ms unpinned, 0ms pinned) + immediate parallel InnerTube race.
         let mut got_pot = false;
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid) {
@@ -2149,10 +2267,33 @@ impl MediaFetcher {
                     let vk = format!("yt:{vid}");
                     self.innertube_blocked_vids.remove(&vk);
                     info!(
-                        "Late poToken arrived for '{}' after {}ms; clearing cooldown and re-racing Rust InnerTube",
+                        "Late poToken arrived for '{}' after {}ms; retrying WebView-Direct + authenticated Rust InnerTube",
                         vid,
                         fetch_started.elapsed().as_millis()
                     );
+                    if youtube_innertube::has_webview_player_payload(vid) {
+                        let wv_client = self.network.clearnet_client();
+                        match youtube_innertube::try_resolve_webview_direct(&wv_client, vid).await {
+                            Ok(resolved) if youtube_total_format_count(&resolved.result) > 0 => {
+                                let final_res = self.store_innertube_resolved(
+                                    vid,
+                                    &canonical_url,
+                                    yt_url,
+                                    resolved,
+                                );
+                                self.yt_urgent_keys.remove(&flight_key);
+                                guard.finish(Ok(final_res.clone()));
+                                return final_res;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(
+                                    "Rust WebView-Direct Phase 2 (pot=true) failed for {}: {}",
+                                    vid, err
+                                );
+                            }
+                        }
+                    }
                     match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
                         Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
                             if normalize_cache_key(yt_url) != normalize_cache_key(&canonical_url) {
@@ -3405,10 +3546,12 @@ impl MediaFetcher {
         }
 
         // Universal zero-failure HTTP/HTTPS/`.onion` probe:
+        // - Coalesces concurrent triggers for the same normalized URL onto one in-flight probe.
         // - Forwards Cookie/Referer/User-Agent/Origin/Authorization on ALL probes and returned formats.
-        // - Timeouts: 10s for `.onion` (never 4s), 6s for clearnet; timeouts ALWAYS yield a working
-        //   direct-download candidate (`Auto-detect on download`) so Fast Path B succeeds.
-        // - 3-pass cascade: Range: bytes=0-65535 -> plain GET (400/405/416/501) -> Referer/Origin/UA retry (401/403).
+        // - Timeouts: 25s for `.onion` (cold Tor v3 rendezvous), 10s for clearnet; timeouts ALWAYS
+        //   yield a working direct-download candidate (`Auto-detect on download`) so Fast Path B succeeds.
+        // - `.onion`: single-roundtrip GET `Range: bytes=0-0` (falling back to HEAD only if rejected).
+        // - Clearnet: 3-pass cascade `Range: bytes=0-65535` -> plain GET -> Referer/Origin/UA retry.
         // - Magic-byte sniffing (64 KiB) + Content-Disposition + HLS/DASH + HTML extractor (512 KiB).
         let custom_headers: HashMap<String, String> = headers_json
             .and_then(|raw| {
@@ -3421,6 +3564,78 @@ impl MediaFetcher {
             })
             .unwrap_or_default();
         let custom_headers = strip_poisoned_browser_headers(&custom_headers);
+
+        let flight_key = normalize_cache_key(trimmed);
+        enum ProbeFlightRole {
+            Leader(UniversalProbeInflightTx),
+            Follower(UniversalProbeInflightRx),
+        }
+        let role = match self.inflight_universal_probes.entry(flight_key.clone()) {
+            DashEntry::Occupied(entry) => ProbeFlightRole::Follower(entry.get().clone()),
+            DashEntry::Vacant(entry) => {
+                let (tx, rx) = watch::channel(None);
+                entry.insert(rx);
+                ProbeFlightRole::Leader(tx)
+            }
+        };
+
+        let tx = match role {
+            ProbeFlightRole::Follower(mut rx) => {
+                info!(
+                    "Coalescing duplicate universal probe for '{}'",
+                    truncate_url_for_log(trimmed)
+                );
+                loop {
+                    if let Some(shared) = rx.borrow().clone() {
+                        return shared;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                if let Some(cached) = self.lookup_probed_metadata(trimmed) {
+                    let ext = if !cached.extension.trim().is_empty() {
+                        normalize_extension(&cached.extension)
+                    } else {
+                        resolve_display_extension_with_size(
+                            Some(&cached.filename),
+                            &cached.resolved_url,
+                            Some(&cached.mime_type),
+                            cached.total_bytes,
+                        )
+                    };
+                    let effective_mime = upgrade_generic_mime(&cached.mime_type, &ext);
+                    let base_name = strip_extension_suffix(&cached.filename, &ext);
+                    return UrlProbeResult {
+                        ok: true,
+                        is_media_page: false,
+                        title: base_name.clone(),
+                        filename: cached.filename,
+                        base_name,
+                        extension: ext,
+                        mime_type: effective_mime,
+                        total_bytes: cached.total_bytes,
+                        supports_range: cached.supports_range,
+                        resolved_url: cached.resolved_url,
+                        formats: Vec::new(),
+                        error: None,
+                    };
+                }
+                return build_auto_detect_outcome(
+                    trimmed,
+                    &custom_headers,
+                    "Auto-detect on download",
+                )
+                .into_url_probe_result();
+            }
+            ProbeFlightRole::Leader(tx) => tx,
+        };
+
+        let guard = InflightUniversalProbeGuard {
+            map: &self.inflight_universal_probes,
+            key: flight_key,
+            tx: Some(tx),
+        };
 
         let outcome = self
             .universal_probe_http_resource(trimmed, &custom_headers, settings, true)
@@ -3445,11 +3660,13 @@ impl MediaFetcher {
                 outcome.extension,
                 outcome.supports_range,
                 outcome.filename,
-                outcome.resolved_url
+                truncate_url_for_log(&outcome.resolved_url)
             );
         }
 
-        outcome.into_url_probe_result()
+        let probe_result = outcome.into_url_probe_result();
+        guard.finish(probe_result.clone());
+        probe_result
     }
 
     async fn universal_probe_http_resource(
@@ -3464,8 +3681,10 @@ impl MediaFetcher {
 
         for hop in 0..=1 {
             let followed_meta_refresh = hop > 0;
-            let is_onion = is_onion_url(&current_url);
-            let probe_timeout = if is_onion || self.network.is_orbot_enabled() {
+            let is_onion = is_onion_probe_host(&current_url);
+            let probe_timeout = if is_onion {
+                UNIVERSAL_PROBE_TIMEOUT_ONION
+            } else if self.network.is_orbot_enabled() {
                 UNIVERSAL_PROBE_TIMEOUT_ONION
             } else {
                 UNIVERSAL_PROBE_TIMEOUT_CLEARNET
@@ -3480,7 +3699,8 @@ impl MediaFetcher {
                     }
                     Err(msg) => {
                         warn!(
-                            "Tor .onion probe could not initialize client ({msg}); returning direct-download fallback candidate"
+                            "Tor .onion probe could not initialize client ({msg}) for '{}'; returning direct-download fallback candidate",
+                            truncate_url_for_log(&current_url)
                         );
                         return build_auto_detect_outcome(
                             &current_url,
@@ -3495,7 +3715,8 @@ impl MediaFetcher {
                     Err(e) => {
                         let chain = format_error_chain(&e);
                         warn!(
-                            "Probe client init failed for {current_url} ({chain}); returning direct-download fallback candidate"
+                            "Probe client init failed for '{}' ({chain}); returning direct-download fallback candidate",
+                            truncate_url_for_log(&current_url)
                         );
                         return build_auto_detect_outcome(
                             &current_url,
@@ -3510,37 +3731,95 @@ impl MediaFetcher {
                 .keys()
                 .any(|k| k.trim().eq_ignore_ascii_case("referer"));
 
-            // Pass 1: GET Range: bytes=0-65535
+            // Pass 1:
+            // - `.onion`: single-roundtrip GET `Range: bytes=0-0` (1 byte body; learns Content-Range,
+            //   Content-Disposition, Content-Type, Accept-Ranges without stalling on 64 KiB over Tor).
+            // - Clearnet: GET `Range: bytes=0-65535` for full header + magic-byte sniffing.
+            let initial_mode = if is_onion {
+                ProbeRequestMode::RangeGet { end_inclusive: 0 }
+            } else {
+                ProbeRequestMode::RangeGet {
+                    end_inclusive: 65_535,
+                }
+            };
+            let mut active_mode = initial_mode;
             let (mut send_res, mut effective_hdrs) = execute_probe_pass(
                 &probe_client,
                 &current_url,
                 &forwarded_headers,
                 &resolved_ua,
                 probe_timeout,
-                true,
+                initial_mode,
                 false,
             )
             .await;
 
-            // Pass 2: On 400/405/416/501 retry plain GET without Range header
+            // Pass 2:
+            // - On `.onion` if `Range: bytes=0-0` is rejected (400/405/416/501), fall back to `HEAD`
+            //   (and plain GET only if `HEAD` itself returns 405/501).
+            // - On clearnet if `Range: bytes=0-65535` is rejected, retry plain GET without Range.
             if let Ok(Ok(ref resp)) = send_res {
                 let code = resp.status().as_u16();
                 if matches!(code, 400 | 405 | 416 | 501) {
-                    info!(
-                        "Universal probe Pass 1 hit HTTP {code} for {current_url}; retrying Pass 2 plain GET without Range"
-                    );
-                    let (r2, h2) = execute_probe_pass(
-                        &probe_client,
-                        &current_url,
-                        &forwarded_headers,
-                        &resolved_ua,
-                        probe_timeout,
-                        false,
-                        false,
-                    )
-                    .await;
-                    send_res = r2;
-                    effective_hdrs = h2;
+                    if is_onion {
+                        info!(
+                            "Universal probe Pass 1 (bytes=0-0) hit HTTP {code} for '{}'; falling back to HEAD",
+                            truncate_url_for_log(&current_url)
+                        );
+                        active_mode = ProbeRequestMode::Head;
+                        let (r_head, h_head) = execute_probe_pass(
+                            &probe_client,
+                            &current_url,
+                            &forwarded_headers,
+                            &resolved_ua,
+                            probe_timeout,
+                            ProbeRequestMode::Head,
+                            false,
+                        )
+                        .await;
+                        send_res = r_head;
+                        effective_hdrs = h_head;
+                        if let Ok(Ok(ref head_resp)) = send_res {
+                            let h_code = head_resp.status().as_u16();
+                            if matches!(h_code, 405 | 501) {
+                                info!(
+                                    "Universal probe HEAD hit HTTP {h_code} for '{}'; falling back to plain GET",
+                                    truncate_url_for_log(&current_url)
+                                );
+                                active_mode = ProbeRequestMode::PlainGet;
+                                let (r2, h2) = execute_probe_pass(
+                                    &probe_client,
+                                    &current_url,
+                                    &forwarded_headers,
+                                    &resolved_ua,
+                                    probe_timeout,
+                                    ProbeRequestMode::PlainGet,
+                                    false,
+                                )
+                                .await;
+                                send_res = r2;
+                                effective_hdrs = h2;
+                            }
+                        }
+                    } else {
+                        info!(
+                            "Universal probe Pass 1 hit HTTP {code} for '{}'; retrying Pass 2 plain GET without Range",
+                            truncate_url_for_log(&current_url)
+                        );
+                        active_mode = ProbeRequestMode::PlainGet;
+                        let (r2, h2) = execute_probe_pass(
+                            &probe_client,
+                            &current_url,
+                            &forwarded_headers,
+                            &resolved_ua,
+                            probe_timeout,
+                            ProbeRequestMode::PlainGet,
+                            false,
+                        )
+                        .await;
+                        send_res = r2;
+                        effective_hdrs = h2;
+                    }
                 }
             }
 
@@ -3550,15 +3829,17 @@ impl MediaFetcher {
                     let code = resp.status().as_u16();
                     if matches!(code, 401 | 403) {
                         info!(
-                            "Universal probe hit HTTP {code} without Referer for {current_url}; retrying Pass 3 with Referer/Origin/Chrome Mobile UA"
+                            "Universal probe hit HTTP {code} without Referer for '{}'; retrying Pass 3 with Referer/Origin/Chrome Mobile UA",
+                            truncate_url_for_log(&current_url)
                         );
+                        active_mode = initial_mode;
                         let (r3, h3) = execute_probe_pass(
                             &probe_client,
                             &current_url,
                             &forwarded_headers,
                             &resolved_ua,
                             probe_timeout,
-                            true,
+                            initial_mode,
                             true,
                         )
                         .await;
@@ -3577,7 +3858,8 @@ impl MediaFetcher {
                         .map(|p| format!(" via {p}"))
                         .unwrap_or_default();
                     warn!(
-                        "Universal probe request failed for {current_url}{proxy_note} ({err_chain}); returning direct-download candidate"
+                        "Universal probe request failed for '{}'{proxy_note} ({err_chain}); returning direct-download candidate",
+                        truncate_url_for_log(&current_url)
                     );
                     return build_auto_detect_outcome(
                         &current_url,
@@ -3591,8 +3873,9 @@ impl MediaFetcher {
                         .map(|p| format!(" via {p}"))
                         .unwrap_or_default();
                     info!(
-                        "Universal probe timed out after {}s for {current_url}{proxy_note}; returning immediate direct-download candidate",
-                        probe_timeout.as_secs()
+                        "Universal probe timed out after {}s for '{}'{proxy_note}; returning immediate direct-download candidate",
+                        probe_timeout.as_secs(),
+                        truncate_url_for_log(&current_url)
                     );
                     return build_auto_detect_outcome(
                         &current_url,
@@ -3606,8 +3889,9 @@ impl MediaFetcher {
             let final_url = resp.url().to_string();
             if !(status.is_success() || status == StatusCode::PARTIAL_CONTENT) {
                 warn!(
-                    "Universal probe received HTTP {} for {final_url}; returning direct-download fallback candidate",
-                    status.as_u16()
+                    "Universal probe received HTTP {} for '{}'; returning direct-download fallback candidate",
+                    status.as_u16(),
+                    truncate_url_for_log(&final_url)
                 );
                 drop(resp);
                 return build_auto_detect_outcome(
@@ -3686,34 +3970,53 @@ impl MediaFetcher {
             };
 
             // Read initial sniff window (up to 64 KiB) BEFORE trusting Content-Type.
-            let mut sniff_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+            // Skip body reads for HEAD fallbacks and exit immediately on 1-byte `.onion` 206 probes
+            // so we finish in 1 Tor roundtrip without risking read-idle stalls.
+            let is_head_response = active_mode == ProbeRequestMode::Head;
+            let is_single_byte_range = matches!(
+                active_mode,
+                ProbeRequestMode::RangeGet { end_inclusive: 0 }
+            ) && status == StatusCode::PARTIAL_CONTENT;
+            let mut sniff_buf: Vec<u8> = Vec::with_capacity(if is_head_response || is_single_byte_range {
+                16
+            } else {
+                16 * 1024
+            });
             let body_read_timeout = if is_onion {
                 Duration::from_secs(6)
             } else {
                 Duration::from_secs(4)
             };
-            while sniff_buf.len() < UNIVERSAL_SNIFF_BODY_MAX_BYTES {
-                match tokio::time::timeout(body_read_timeout, resp.chunk()).await {
-                    Ok(Ok(Some(chunk))) => {
-                        let take =
-                            (UNIVERSAL_SNIFF_BODY_MAX_BYTES - sniff_buf.len()).min(chunk.len());
-                        sniff_buf.extend_from_slice(&chunk[..take]);
-                        // Fast exit once binary magic or manifest signature is clear
-                        if sniff_buf.len() >= 1024 {
-                            let head_trim = trim_leading_ascii_ws(&sniff_buf);
-                            let is_html_ish = head_trim.starts_with(b"<")
-                                || mime_type == "text/html"
-                                || mime_type == "application/xhtml+xml";
-                            let is_manifest = is_hls_url(&final_url)
-                                || is_dash_url(&final_url)
-                                || head_trim.starts_with(b"#EXTM3U")
-                                || contains_ascii_ci(&sniff_buf, b"<mpd");
-                            if !is_html_ish && !is_manifest && !sniff_magic_extension_universal(&sniff_buf).is_empty() {
+            if !is_head_response {
+                while sniff_buf.len() < UNIVERSAL_SNIFF_BODY_MAX_BYTES {
+                    match tokio::time::timeout(body_read_timeout, resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            let take =
+                                (UNIVERSAL_SNIFF_BODY_MAX_BYTES - sniff_buf.len()).min(chunk.len());
+                            sniff_buf.extend_from_slice(&chunk[..take]);
+                            if is_single_byte_range {
                                 break;
                             }
+                            // Fast exit once binary magic or manifest signature is clear
+                            if sniff_buf.len() >= 1024 {
+                                let head_trim = trim_leading_ascii_ws(&sniff_buf);
+                                let is_html_ish = head_trim.starts_with(b"<")
+                                    || mime_type == "text/html"
+                                    || mime_type == "application/xhtml+xml";
+                                let is_manifest = is_hls_url(&final_url)
+                                    || is_dash_url(&final_url)
+                                    || head_trim.starts_with(b"#EXTM3U")
+                                    || contains_ascii_ci(&sniff_buf, b"<mpd");
+                                if !is_html_ish
+                                    && !is_manifest
+                                    && !sniff_magic_extension_universal(&sniff_buf).is_empty()
+                                {
+                                    break;
+                                }
+                            }
                         }
+                        _ => break,
                     }
-                    _ => break,
                 }
             }
 
@@ -3853,20 +4156,26 @@ impl MediaFetcher {
             }
 
             // 4. HTML page: read up to 512 KiB, follow 1-hop meta-refresh, extract media & file links.
-            read_up_to_limit(
-                &mut resp,
-                &mut sniff_buf,
-                UNIVERSAL_HTML_SCAN_MAX_BYTES,
-                body_read_timeout,
-            )
-            .await;
+            if !is_head_response && !is_single_byte_range {
+                read_up_to_limit(
+                    &mut resp,
+                    &mut sniff_buf,
+                    UNIVERSAL_HTML_SCAN_MAX_BYTES,
+                    body_read_timeout,
+                )
+                .await;
+            }
             drop(resp);
             let html = String::from_utf8_lossy(&sniff_buf);
 
             if !followed_meta_refresh {
                 if let Some(refresh_url) = extract_meta_refresh_url(&html, &final_url) {
                     if refresh_url != final_url {
-                        info!("Universal probe following 1-hop meta refresh: {final_url} -> {refresh_url}");
+                        info!(
+                            "Universal probe following 1-hop meta refresh: '{}' -> '{}'",
+                            truncate_url_for_log(&final_url),
+                            truncate_url_for_log(&refresh_url)
+                        );
                         current_url = refresh_url;
                         continue;
                     }
@@ -3997,23 +4306,27 @@ impl MediaFetcher {
 }
 
 /// Executes a single HTTP/HTTPS/`.onion` probe pass with forwarded auth/context headers,
-/// optional `Range: bytes=0-65535`, and optional anti-hotlink `Origin`/`Referer`/UA overrides.
+/// `Range: bytes=0-0` (`.onion`) / `Range: bytes=0-65535` (clearnet) / `HEAD` / plain `GET`,
+/// and optional anti-hotlink `Origin`/`Referer`/UA overrides.
 async fn execute_probe_pass(
     probe_client: &reqwest::Client,
     target: &str,
     forwarded_headers: &HashMap<String, String>,
     resolved_ua: &str,
     probe_timeout: Duration,
-    use_range: bool,
+    mode: ProbeRequestMode,
     add_origin_referer: bool,
 ) -> (
     Result<Result<reqwest::Response, reqwest::Error>, tokio::time::error::Elapsed>,
     HashMap<String, String>,
 ) {
-    let mut builder = probe_client.get(target);
-    if use_range {
-        builder = builder.header("Range", "bytes=0-65535");
-    }
+    let mut builder = match mode {
+        ProbeRequestMode::Head => probe_client.head(target),
+        ProbeRequestMode::PlainGet => probe_client.get(target),
+        ProbeRequestMode::RangeGet { end_inclusive } => probe_client
+            .get(target)
+            .header("Range", format!("bytes=0-{end_inclusive}")),
+    };
     let mut eff_headers = forwarded_headers.clone();
     if add_origin_referer {
         if let Ok(parsed) = Url::parse(target) {

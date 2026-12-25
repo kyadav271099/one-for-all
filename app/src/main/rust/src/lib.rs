@@ -29,8 +29,8 @@ use crate::adblock_engine::AdblockManager;
 use crate::integrity_engine::{is_strong_etag, IntegrityHints};
 use crate::media_fetcher::{
     extract_youtube_video_id, is_googlevideo_url, is_youtube_audio_stream_url,
-    is_ytdlp_resolve_uri, parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers, MediaFetcher,
-    SniffedMediaInput, UrlProbeResult,
+    is_ytdlp_resolve_uri, parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers,
+    truncate_url_for_log, MediaFetcher, SniffedMediaInput, UrlProbeResult,
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
@@ -475,10 +475,25 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             );
         }
 
+        let early_cached_probe = if !is_ytdlp_resolve_uri(url_trimmed) {
+            app.media_fetcher.lookup_probed_metadata(url_trimmed)
+        } else {
+            None
+        };
+        let effective_incoming_mime = payload
+            .mime_type
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| {
+                early_cached_probe
+                    .as_ref()
+                    .map(|p| p.mime_type.clone())
+                    .filter(|m| !m.trim().is_empty())
+            });
         let normalized_protocol = normalize_download_protocol(
             payload.protocol,
             url_trimmed,
-            payload.mime_type.as_deref(),
+            effective_incoming_mime.as_deref(),
         );
 
         let mut merged_headers = payload.required_headers;
@@ -559,13 +574,20 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             .unwrap_or_else(|| settings_snap.default_download_dir.clone());
 
         info!(
-            "nativeEnqueueDownload received (requested_protocol={:?}, resolved_protocol={:?}, headers={}, has_audio={}, mime={:?}, url='{}')",
+            "nativeEnqueueDownload received (requested_protocol={:?}, resolved_protocol={:?}, headers={}, has_audio={}, mime={:?}, known_bytes={:?}, supports_range={:?}, url='{}')",
             payload.protocol,
             normalized_protocol,
             primary_headers.len(),
             payload.audio_url.is_some() || payload.paired_audio_url.is_some(),
-            payload.mime_type.as_deref(),
-            url_trimmed
+            effective_incoming_mime.as_deref(),
+            payload
+                .known_total_bytes
+                .filter(|&b| b > 0)
+                .or_else(|| early_cached_probe.as_ref().map(|p| p.total_bytes).filter(|&b| b > 0)),
+            payload
+                .known_supports_range
+                .or_else(|| early_cached_probe.as_ref().map(|p| p.supports_range)),
+            truncate_url_for_log(url_trimmed)
         );
 
         // 1. eD2k protocol URI handling
@@ -653,7 +675,10 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                     Ok(created) => {
                         info!(
                             "nativeEnqueueDownload started eD2k mirror task_id={} protocol={:?} final_path='{}' url='{}'",
-                            created.id, created.protocol, created.final_path, created.url
+                            created.id,
+                            created.protocol,
+                            created.final_path,
+                            truncate_url_for_log(&created.url)
                         );
                         encode_enqueue_response(&env, EnqueueResponse::success(created.id))
                     }
@@ -668,7 +693,7 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 task_id,
                 DownloadProtocol::Ed2k,
                 ed2k_final_path,
-                url_trimmed
+                truncate_url_for_log(url_trimmed)
             );
             return encode_enqueue_response(&env, EnqueueResponse::success(task_id));
         }
@@ -714,7 +739,10 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             };
             info!(
                 "nativeEnqueueDownload dispatched task_id={} protocol={:?} final_path='{}' url='{}'",
-                task_id_ret, bt_protocol, resolved_dir, url_trimmed
+                task_id_ret,
+                bt_protocol,
+                resolved_dir,
+                truncate_url_for_log(url_trimmed)
             );
 
             app.runtime.spawn(async move {
@@ -1443,8 +1471,7 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
         // 4. Standard segmented HTTP/HTTPS/QUIC/Orbot OR Native Rust Parallel HLS download
         // Consult 5-minute TTL probed_metadata_cache so paste-link downloads NEVER probe twice!
         let single_is_audio = is_youtube_audio_stream_url(url_trimmed)
-            || payload
-                .mime_type
+            || effective_incoming_mime
                 .as_deref()
                 .map(|m| m.trim().to_ascii_lowercase().starts_with("audio/"))
                 .unwrap_or(false)
@@ -1456,23 +1483,14 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             });
         let mut single_needs_resolve = is_ytdlp_resolve_uri(url_trimmed);
         let mut resolved_single_fid = payload.yt_video_format_id.or(payload.yt_audio_format_id);
-        let cached_probe = app.media_fetcher.lookup_probed_metadata(url_trimmed);
+        let cached_probe = early_cached_probe;
         let mut effective_single_url = cached_probe
             .as_ref()
             .map(|p| p.resolved_url.trim())
             .filter(|u| !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")))
             .unwrap_or(url_trimmed)
             .to_string();
-        let effective_mime = payload
-            .mime_type
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| {
-                cached_probe
-                    .as_ref()
-                    .map(|p| p.mime_type.clone())
-                    .filter(|m| !m.trim().is_empty())
-            });
+        let effective_mime = effective_incoming_mime;
         let mut known_total_bytes = payload
             .known_total_bytes
             .filter(|&b| b > 0)
@@ -1648,7 +1666,11 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             Ok(task) => {
                 info!(
                     "nativeEnqueueDownload started task_id={} protocol={:?} conns={} final_path='{}' url='{}'",
-                    task.id, task.protocol, task.max_connections, task.final_path, task.url
+                    task.id,
+                    task.protocol,
+                    task.max_connections,
+                    task.final_path,
+                    truncate_url_for_log(&task.url)
                 );
                 encode_enqueue_response(&env, EnqueueResponse::success(task.id))
             }
