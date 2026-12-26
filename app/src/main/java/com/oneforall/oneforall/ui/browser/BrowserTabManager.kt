@@ -104,6 +104,13 @@ data class YouTubePlayerCapture(
   val ingestedPreview: MediaFetchResultDto? = null,
 )
 
+data class YoutubeSessionSnapshot(
+  val videoId: String,
+  val visitorData: String,
+  val poToken: String,
+  val cookies: String,
+)
+
 data class SniffedBrowserAsset(
   val url: String,
   val referer: String,
@@ -245,6 +252,7 @@ class BrowserTabManager {
   private val mediaTeardownTabs = ConcurrentHashMap.newKeySet<String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private val lastInterceptedPot = AtomicReference("")
+  private val lastEmittedPotKey = AtomicReference("")
   private val lastLoggedPoTokenByVid = ConcurrentHashMap<String, String>()
   private val pendingPoTokenSourceByVid = ConcurrentHashMap<String, String>()
   private val pendingGlobalPoToken = AtomicReference("")
@@ -431,6 +439,38 @@ class BrowserTabManager {
   fun getCookiesForUrl(url: String): String {
     if (url.isBlank()) return ""
     return runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+  }
+
+  /**
+   * Returns a thread-safe snapshot of the latest YouTube session credentials without touching any
+   * [WebView] instance off the UI thread. Always reads live cookies (including anonymous cookies
+   * such as `VISITOR_INFO1_LIVE`, `YSC`, `CONSENT`, `PREF`, and `__Secure-ROLLOUT_TOKEN`) directly
+   * from [CookieManager].
+   */
+  fun getYoutubeSessionSnapshot(videoId: String? = null): YoutubeSessionSnapshot {
+    val cleanVid =
+      videoId?.trim()?.takeIf { it.length in 6..20 }
+        ?: cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
+        ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
+        ?: _currentYouTubeVideoId.value.orEmpty()
+    val visitor =
+      (if (cleanVid.isNotEmpty()) latestYtVisitorData[cleanVid].orEmpty() else "")
+        .ifEmpty { cachedVisitorData.get() }
+        .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
+    val poToken =
+      (if (cleanVid.isNotEmpty()) lastJsPoTokenByVid[cleanVid].orEmpty() else "")
+        .ifEmpty { lastInterceptedPot.get() }
+        .ifEmpty { latestYoutubePoToken }
+    val cookies =
+      runCatching {
+        CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
+      }.getOrDefault("")
+    return YoutubeSessionSnapshot(
+      videoId = cleanVid,
+      visitorData = visitor,
+      poToken = poToken,
+      cookies = cookies,
+    )
   }
 
   fun getActiveTabContext(): Pair<String, String> = Pair(activeTabUrl, activeTabUserAgent)
@@ -849,6 +889,7 @@ class BrowserTabManager {
       cachedActiveYoutubeVideoId.set("")
       cachedVisitorData.set("")
       lastInterceptedPot.set("")
+      lastEmittedPotKey.set("")
       activeTabUserAgent = ""
       _state.value = BrowserTabsUiState()
       _currentYouTubeUrl.value = null
@@ -1940,14 +1981,21 @@ class BrowserTabManager {
 
       if (cleanPot.isNotEmpty()) {
         val pendingSrc = pendingPoTokenSourceByVid.remove(cleanVid).orEmpty()
+        val potKey = "$cleanVid|$cleanPot"
+        if (potKey == lastEmittedPotKey.get()) {
+          pendingGlobalPoTokenSource.compareAndSet(pendingSrc, "")
+          return
+        }
         val effectiveSource =
           pendingSrc.ifEmpty { pendingGlobalPoTokenSource.getAndSet("") }.ifEmpty { "js_session" }
-        recordCapturedPoToken(
-          videoId = cleanVid,
-          poToken = cleanPot,
-          visitorData = cleanVisitor,
-          source = effectiveSource,
-        )
+        val emitted =
+          recordCapturedPoToken(
+            videoId = cleanVid,
+            poToken = cleanPot,
+            visitorData = cleanVisitor,
+            source = effectiveSource,
+          )
+        if (!emitted) return
         val reqUa =
           activeTabUserAgent
             .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
@@ -1988,12 +2036,14 @@ class BrowserTabManager {
       }
       if (isWatchOrShortsVideoUrl(activeTabUrl) && urlVid != null && cleanVid != urlVid) return
 
-      recordCapturedPoToken(
-        videoId = cleanVid,
-        poToken = cleanPot,
-        visitorData = "",
-        source = "js_hook",
-      )
+      val emitted =
+        recordCapturedPoToken(
+          videoId = cleanVid,
+          poToken = cleanPot,
+          visitorData = "",
+          source = "js_hook",
+        )
+      if (!emitted) return
       val reqUa =
         activeTabUserAgent
           .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
@@ -2363,29 +2413,38 @@ class BrowserTabManager {
     }
   }
 
+  private fun claimNewPoTokenKey(cleanVid: String, cleanPot: String): Boolean {
+    val potKey = "$cleanVid|$cleanPot"
+    while (true) {
+      val prev = lastEmittedPotKey.get()
+      if (prev == potKey) return false
+      if (lastEmittedPotKey.compareAndSet(prev, potKey)) return true
+    }
+  }
+
   private fun recordCapturedPoToken(
     videoId: String,
     poToken: String,
     visitorData: String,
     source: String,
-  ) {
+  ): Boolean {
     val cleanVid = videoId.trim()
     val cleanPot = poToken.trim()
-    if (cleanVid.isEmpty() || cleanPot.length < MIN_PO_TOKEN_LENGTH) return
+    if (cleanVid.isEmpty() || cleanPot.length < MIN_PO_TOKEN_LENGTH) return false
+    if (!claimNewPoTokenKey(cleanVid, cleanPot)) return false
     latestYoutubePoToken = cleanPot
     lastInterceptedPot.set(cleanPot)
     lastJsPoTokenByVid[cleanVid] = cleanPot
     pendingGlobalPoToken.compareAndSet(cleanPot, "")
-    val prevLogged = lastLoggedPoTokenByVid.put(cleanVid, cleanPot)
-    if (prevLogged != cleanPot) {
-      Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
-    }
+    lastLoggedPoTokenByVid[cleanVid] = cleanPot
+    Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
     dispatchYoutubeSessionUpdate(
       videoId = cleanVid,
       visitorData = visitorData,
       poToken = cleanPot,
       source = source,
     )
+    return true
   }
 
   private fun dispatchYoutubeSessionUpdate(
@@ -2401,8 +2460,8 @@ class BrowserTabManager {
     if (cleanPot.isNotEmpty()) {
       latestYoutubePoToken = cleanPot
       lastJsPoTokenByVid[cleanVid] = cleanPot
-      val prevLogged = lastLoggedPoTokenByVid.put(cleanVid, cleanPot)
-      if (prevLogged != cleanPot) {
+      if (claimNewPoTokenKey(cleanVid, cleanPot)) {
+        lastLoggedPoTokenByVid[cleanVid] = cleanPot
         Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
       }
     }

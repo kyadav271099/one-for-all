@@ -26,7 +26,8 @@ use crate::integrity_engine::{
     ParsedMetalink4, ProbeIntegrityHeaders, RepairOrder,
 };
 use crate::media_fetcher::{
-    extract_gvs_itag, extract_youtube_video_id, is_googlevideo_url, is_hls_or_dash_protocol,
+    expected_height_for_youtube_itag, extract_gvs_itag, extract_youtube_video_id,
+    is_googlevideo_url, is_hls_or_dash_protocol, is_progressive_video_itag,
     is_sabr_or_youtube_hls_url, is_youtube_audio_stream_url, is_ytdlp_resolve_uri,
     parse_ytdlp_resolve_uri, sanitize_youtube_stream_headers, set_gvs_range_query,
     set_gvs_range_rn_query, strip_gvs_transient_params, MediaFetcher,
@@ -3257,9 +3258,28 @@ impl SegmentEngine {
                 return Ok(());
             }
 
+            let original_fid_opt = fid_opt.clone();
+            let known_bytes = initial_task
+                .total_bytes
+                .max(state.estimated_total_bytes.load(Ordering::Acquire));
+
             let resolved = match resolve_res {
                 Ok(fmt) => fmt,
                 Err(err) => {
+                    if err.contains("No resolved") && original_fid_opt.is_some() {
+                        warn!(
+                            "Task {} metadata lacked requested format {:?} (audio={}); handing off to yt-dlp track fallback with original format_id",
+                            initial_task.id, original_fid_opt, is_audio
+                        );
+                        state.needs_ytdlp_resolve.store(false, Ordering::Release);
+                        return self
+                            .run_ytdlp_native_track_fallback(
+                                &state,
+                                initial_task.active_disk_path(),
+                                &cancel_rx,
+                            )
+                            .await;
+                    }
                     return Err(EngineError::InvalidState(format!(
                         "YouTube stream resolution failed: {err}"
                     )));
@@ -3283,6 +3303,32 @@ impl SegmentEngine {
             } else {
                 resolved_url_raw
             };
+            let resolved_itag = extract_gvs_itag(&final_resolved_url).or(resolved.itag);
+            if let Err(reason) = validate_resolved_youtube_quality(
+                original_fid_opt.as_deref(),
+                is_audio,
+                known_bytes,
+                &final_resolved_url,
+                resolved_itag,
+                resolved.height,
+                resolved.audio_url.is_some() || resolved.paired_audio_url.is_some(),
+            ) {
+                warn!(
+                    "Task {} REJECTED downgraded resolved stream ({}); preserving original format_id={:?} and handing off to yt-dlp track fallback",
+                    initial_task.id, reason, original_fid_opt
+                );
+                if let Some(ref orig_fid) = original_fid_opt {
+                    *state.yt_format_id.write() = Some(orig_fid.clone());
+                }
+                state.needs_ytdlp_resolve.store(false, Ordering::Release);
+                return self
+                    .run_ytdlp_native_track_fallback(
+                        &state,
+                        initial_task.active_disk_path(),
+                        &cancel_rx,
+                    )
+                    .await;
+            }
             let final_headers = merge_resolved_stream_headers(
                 &final_resolved_url,
                 &initial_task.custom_headers,
@@ -3310,7 +3356,7 @@ impl SegmentEngine {
                     .or_else(|| extract_gvs_itag(&final_resolved_url).map(|i| i.to_string()))
             };
             if updated_fid.is_none() {
-                updated_fid = fid_opt;
+                updated_fid = original_fid_opt;
             }
             if let Some(ref fid) = updated_fid {
                 *state.yt_format_id.write() = Some(fid.clone());
@@ -5258,6 +5304,29 @@ impl SegmentEngine {
         } else {
             resolved_url_raw
         };
+        let known_bytes = state
+            .task
+            .read()
+            .total_bytes
+            .max(state.estimated_total_bytes.load(Ordering::Acquire));
+        let next_itag = extract_gvs_itag(&next_url).or(resolved.itag);
+        if let Err(reason) = validate_resolved_youtube_quality(
+            fid_opt.as_deref(),
+            is_audio,
+            known_bytes,
+            &next_url,
+            next_itag,
+            resolved.height,
+            resolved.audio_url.is_some() || resolved.paired_audio_url.is_some(),
+        ) {
+            warn!(
+                "Task {} REJECTED downgraded in-place GVS refresh ({}); preserving original format_id={:?} and escalating to yt-dlp track fallback",
+                state.task.read().id,
+                reason,
+                fid_opt
+            );
+            return GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback;
+        }
 
         let refreshed_from_innertube = self
             .media_fetcher
@@ -9432,6 +9501,62 @@ enum OriginSpotCheckResult {
     Match,
     Mismatch { origin_len: usize, local_len: usize },
     Unavailable(String),
+}
+
+/// Rejects silent quality downgrades (such as resolving an audio child or 4K/2K/1080p adaptive
+/// video request to progressive 360p `format 18`).
+fn validate_resolved_youtube_quality(
+    original_fid: Option<&str>,
+    is_audio: bool,
+    known_bytes: u64,
+    resolved_url: &str,
+    resolved_itag: Option<u32>,
+    resolved_height: Option<u32>,
+    has_audio_track_url: bool,
+) -> Result<(), String> {
+    if is_audio {
+        if let Some(itag) = resolved_itag {
+            if is_progressive_video_itag(itag) {
+                return Err(format!(
+                    "audio task resolved to progressive video itag={itag}"
+                ));
+            }
+        }
+        if !has_audio_track_url
+            && !is_youtube_audio_stream_url(resolved_url)
+            && resolved_height.unwrap_or(0) > 0
+        {
+            return Err(format!(
+                "audio task resolved to video stream height={}",
+                resolved_height.unwrap_or(0)
+            ));
+        }
+        return Ok(());
+    }
+
+    let req_height = original_fid.and_then(expected_height_for_youtube_itag);
+    let is_hd_request = req_height.is_some_and(|h| h >= 720) || known_bytes > 25_000_000;
+    if is_hd_request {
+        if resolved_itag == Some(18) {
+            return Err(format!(
+                "HD/large video task (orig_fid={original_fid:?}, known_bytes={known_bytes}) resolved to 360p itag=18"
+            ));
+        }
+        let h = resolved_height.unwrap_or(0);
+        if let Some(rh) = req_height {
+            let min_h = ((rh as f32) * 0.9) as u32;
+            if h > 0 && h < min_h {
+                return Err(format!(
+                    "video task height downgrade ({h}p < required {min_h}p for orig_fid={original_fid:?})"
+                ));
+            }
+        } else if h > 0 && h < 640 {
+            return Err(format!(
+                "large video task (known_bytes={known_bytes}) downgraded to {h}p"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Captures a task's effective routing mode once at enqueue/restore time:

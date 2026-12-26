@@ -38,6 +38,11 @@ use crate::storage::{
 /// 30-minute TTL for parsed YouTube metadata (validating stream `expire=` > `now + 120s`
 /// so revisiting a video or tapping Download resolves in 0ms).
 const YTDLP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// 5-minute TTL for full verified adaptive YouTube format lists reused across concurrent/queued tasks.
+const FULL_FORMAT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Per-strategy wait timeout for pinned active download `yt-dlp` resolves (real extraction takes 20–28s;
+/// queued pinned tasks wait behind active resolves without timing out at 15s).
+const PINNED_YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(75);
 const YOUTUBE_CACHE_EXPIRE_MARGIN_SECS: u64 = 120;
 /// 10-minute TTL for direct HTTP/HTTPS/`.onion` probe metadata (eliminates double-fetching on Download).
 const DIRECT_PROBE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -496,6 +501,8 @@ pub struct MediaFetcher {
     /// Short cooldown map for videos whose InnerTube stream returned HTTP 403/410 so recovery
     /// routes directly to pinned `yt-dlp` (Strategy 0) without repeating the failing InnerTube URL.
     innertube_blocked_vids: DashMap<String, Instant>,
+    /// Last `poToken` for which a Phase 1 InnerTube race was triggered per `yt:<video_id>`.
+    last_pot_race_key: DashMap<String, String>,
     /// Active embedded `yt-dlp` subprocess IDs keyed by `yt:<video_id>` for clean cancellation
     /// when a newly captured WebView `poToken` allows fast InnerTube to win the race.
     inflight_ytdlp_procs: DashMap<String, String>,
@@ -532,6 +539,7 @@ impl MediaFetcher {
             innertube_cache: DashMap::new(),
             inflight_innertube: DashMap::new(),
             innertube_blocked_vids: DashMap::new(),
+            last_pot_race_key: DashMap::new(),
             inflight_ytdlp_procs: DashMap::new(),
             yt_wakeup_notifies: DashMap::new(),
             yt_urgent_keys: DashMap::new(),
@@ -847,14 +855,28 @@ impl MediaFetcher {
         }
         let vk = format!("yt:{clean_vid}");
         let canonical = format!("https://www.youtube.com/watch?v={clean_vid}");
+        let current_pot = youtube_innertube::get_latest_po_token(Some(clean_vid)).unwrap_or_default();
+        let already_raced_pot = !current_pot.is_empty()
+            && self
+                .last_pot_race_key
+                .get(&vk)
+                .is_some_and(|p| p.as_str() == current_pot.as_str());
+        let race_inflight = self.inflight_innertube.contains_key(&vk);
         let was_blocked = self.innertube_blocked_vids.remove(&vk).is_some();
         let has_cached_it = self.lookup_cached_innertube(clean_vid).is_some();
         let ytdlp_inflight = self.inflight_ytdlp_procs.contains_key(&vk)
             || self.inflight_yt_fetches.contains_key(&vk);
         self.notify_video_wakeup(Some(clean_vid), &canonical, false);
-        let should_retrigger = !has_cached_it && (was_blocked || ytdlp_inflight);
+        let should_retrigger =
+            !has_cached_it && !already_raced_pot && !race_inflight && (was_blocked || ytdlp_inflight);
         if should_retrigger {
             if let Some(handle) = rt_handle {
+                if !current_pot.is_empty() {
+                    if self.last_pot_race_key.len() >= MAX_YTDLP_CACHE_ENTRIES {
+                        self.last_pot_race_key.clear();
+                    }
+                    self.last_pot_race_key.insert(vk, current_pot);
+                }
                 let fetcher = Arc::clone(self);
                 let vid_owned = clean_vid.to_string();
                 info!(
@@ -1150,7 +1172,13 @@ impl MediaFetcher {
                 || ext == WEBVIEW_DIRECT_EXTRACTOR_NAME
         };
         if let Some(entry) = self.probed_metadata_cache.get(&normalized) {
-            if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL
+            let ttl = if is_full_youtube_format_result(&entry.result) {
+                FULL_FORMAT_CACHE_TTL
+            } else {
+                YTDLP_CACHE_TTL
+            };
+            if entry.cached_at.elapsed() <= ttl
+                && is_full_youtube_format_result(&entry.result)
                 && (!require_signed_ytdlp || is_signed_extractor(&entry.result.extractor))
                 && has_fresh_youtube_stream_expiry(&entry.result, now_secs)
             {
@@ -1164,7 +1192,13 @@ impl MediaFetcher {
         if let Some(vid) = vid_opt {
             let vid_key = format!("yt:{vid}");
             if let Some(entry) = self.probed_metadata_cache.get(&vid_key) {
-                if entry.cached_at.elapsed() <= YTDLP_CACHE_TTL
+                let ttl = if is_full_youtube_format_result(&entry.result) {
+                    FULL_FORMAT_CACHE_TTL
+                } else {
+                    YTDLP_CACHE_TTL
+                };
+                if entry.cached_at.elapsed() <= ttl
+                    && is_full_youtube_format_result(&entry.result)
                     && (!require_signed_ytdlp || is_signed_extractor(&entry.result.extractor))
                     && has_fresh_youtube_stream_expiry(&entry.result, now_secs)
                 {
@@ -1226,16 +1260,27 @@ impl MediaFetcher {
         Ok(result)
     }
 
+    fn can_replace_cached_probe(&self, key: &str, incoming_count: usize) -> bool {
+        let Some(prev) = self.probed_metadata_cache.get(key) else {
+            return true;
+        };
+        let prev_full = is_full_youtube_format_result(&prev.result);
+        let prev_expired = prev.cached_at.elapsed() > FULL_FORMAT_CACHE_TTL;
+        if prev_expired || !prev_full {
+            return true;
+        }
+        incoming_count >= youtube_total_format_count(&prev.result)
+    }
+
     fn cache_ytdlp_result(&self, source_url: &str, result: &MediaFetchResult) {
         let total_formats = youtube_total_format_count(result);
         if total_formats == 0 {
             return;
         }
         let now = Instant::now();
-        // Only insert into `probed_metadata_cache` when full formats (at least 1 adaptive video
-        // stream or >= 2 distinct formats) were extracted so a partial 360p-only fallback never
-        // blocks a retry from recovering full HD/4K qualities.
-        if !result.adaptive_video_streams.is_empty() || total_formats >= 2 {
+        // NEVER cache a 1-format 360p fallback as complete adaptive metadata, and never overwrite
+        // a valid full-format entry with a poorer result.
+        if is_full_youtube_format_result(result) {
             if self.probed_metadata_cache.len() >= MAX_YTDLP_CACHE_ENTRIES {
                 self.probed_metadata_cache
                     .retain(|_, v| now.duration_since(v.cached_at) <= YTDLP_CACHE_TTL);
@@ -1250,18 +1295,26 @@ impl MediaFetcher {
             };
 
             let src_key = normalize_cache_key(source_url);
-            if !src_key.is_empty() {
+            if !src_key.is_empty() && self.can_replace_cached_probe(&src_key, total_formats) {
                 self.probed_metadata_cache.insert(src_key, cached.clone());
             }
             let res_src_key = normalize_cache_key(&result.source_url);
-            if !res_src_key.is_empty() {
+            if !res_src_key.is_empty() && self.can_replace_cached_probe(&res_src_key, total_formats)
+            {
                 self.probed_metadata_cache
                     .insert(res_src_key, cached.clone());
             }
             if let Some(ref vid) = result.video_id {
                 let vid_key = format!("yt:{vid}");
-                self.probed_metadata_cache.insert(vid_key, cached);
+                if self.can_replace_cached_probe(&vid_key, total_formats) {
+                    self.probed_metadata_cache.insert(vid_key, cached);
+                }
             }
+        } else {
+            info!(
+                "Skipping metadata cache insert for non-full YouTube result (vid={:?}, formats={})",
+                result.video_id, total_formats
+            );
         }
 
         self.index_ytdlp_stream_contexts(source_url, result, now);
@@ -2535,13 +2588,24 @@ impl MediaFetcher {
         } else {
             None
         };
-        match tokio::task::spawn_blocking(move || {
+        let fut = tokio::task::spawn_blocking(move || {
             crate::fetch_ytdlp_info_json_from_native(&url_for_jni, &proc_id, strategy)
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+        });
+        if pinned {
+            match tokio::time::timeout(PINNED_YTDLP_RESOLVE_TIMEOUT, fut).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+                Err(_) => Err(format!(
+                    "Timed out after {}s waiting for pinned yt-dlp strategy {}",
+                    PINNED_YTDLP_RESOLVE_TIMEOUT.as_secs(),
+                    strategy
+                )),
+            }
+        } else {
+            match fut.await {
+                Ok(res) => res,
+                Err(join_err) => Err(format!("yt-dlp worker task aborted: {join_err}")),
+            }
         }
     }
 
@@ -2850,9 +2914,7 @@ impl MediaFetcher {
             Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
             {
                 Ok(parsed) => {
-                    if !parsed.adaptive_video_streams.is_empty()
-                        && !parsed.adaptive_audio_streams.is_empty()
-                    {
+                    if is_full_youtube_format_result(&parsed) {
                         let mut final_res = parsed;
                         self.cache_ytdlp_result(&canonical_url, &final_res);
                         if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
@@ -2867,10 +2929,13 @@ impl MediaFetcher {
                         guard.finish(Ok(final_res.clone()));
                         return final_res;
                     }
-                    last_error = Some(
-                        "Strategy 0 returned incomplete formats (missing adaptive video or audio)"
-                            .to_string(),
+                    let count = youtube_total_format_count(&parsed);
+                    warn!(
+                        "Strategy 0 returned incomplete formats (count={count}, vid='{vid_log}'); refusing to cache and escalating"
                     );
+                    last_error = Some(format!(
+                        "Strategy 0 returned incomplete formats (count={count})"
+                    ));
                     best_result = Some(parsed);
                 }
                 Err(parse_err) => {
@@ -2900,7 +2965,7 @@ impl MediaFetcher {
         if !is_still_relevant() {
             info!("Skipping yt-dlp strategy 1 for '{vid_log}': superseded by newer video");
             if let Some(mut partial) = best_result.take() {
-                if youtube_total_format_count(&partial) > 0 {
+                if is_full_youtube_format_result(&partial) {
                     if partial.source_url.is_empty() {
                         partial.source_url = canonical_url.clone();
                     }
@@ -2964,13 +3029,11 @@ impl MediaFetcher {
             }
         }
 
-        // --- Strategy 2: Clean-Cache + WebView Cookies Recovery (ONLY if 0 and 1 yielded 0 playable formats
-        //     AND the request is still active or pinned) ---
-        if best_result
+        // --- Strategy 2: Clean Cookieless Recovery (run whenever strategies 0 and 1 failed to
+        //     yield a FULL adaptive format list — never settle for a 1-format 360p fallback!) ---
+        if !best_result
             .as_ref()
-            .map(youtube_total_format_count)
-            .unwrap_or(0)
-            == 0
+            .is_some_and(is_full_youtube_format_result)
         {
             if !is_still_relevant() {
                 info!("Skipping yt-dlp strategy 2 for '{vid_log}': superseded by newer video");
@@ -3023,9 +3086,15 @@ impl MediaFetcher {
         if let Some(mut final_res) = best_result {
             let total_formats = youtube_total_format_count(&final_res);
             if total_formats > 0 {
-                self.cache_ytdlp_result(&canonical_url, &final_res);
-                if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
-                    self.cache_ytdlp_result(page_url, &final_res);
+                if is_full_youtube_format_result(&final_res) {
+                    self.cache_ytdlp_result(&canonical_url, &final_res);
+                    if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
+                        self.cache_ytdlp_result(page_url, &final_res);
+                    }
+                } else {
+                    warn!(
+                        "Returning partial non-cached YouTube result (count={total_formats}) for '{canonical_url}' after exhausting strategies 0/1/2"
+                    );
                 }
                 if self.active_fetch_gen.load(Ordering::Acquire) != expected_gen {
                     info!("yt-dlp fetch for '{canonical_url}' finished after tab switch; cached for instant reuse");
@@ -5843,6 +5912,8 @@ fn select_resolved_format(
     let target_itag = target_fid.and_then(|s| s.split('-').next()?.parse::<u32>().ok());
 
     if is_audio {
+        // STRICT AUDIO GUARD: never return a video+audio progressive format (e.g., format 18 360p)
+        // for an adaptive audio child task.
         if let Some(fid) = target_fid {
             if let Some(exact) = fetched.adaptive_audio_streams.iter().find(|f| {
                 f.audio_format_id.as_deref() == Some(fid)
@@ -5858,11 +5929,16 @@ fn select_resolved_format(
                 }) {
                     let want_webm = hint_fmt.container_ext.eq_ignore_ascii_case("webm")
                         || hint_fmt.extension.eq_ignore_ascii_case(".webm");
-                    if let Some(by_ext) = fetched.adaptive_audio_streams.iter().find(|f| {
-                        let is_webm = f.container_ext.eq_ignore_ascii_case("webm")
-                            || f.extension.eq_ignore_ascii_case(".webm");
-                        is_webm == want_webm
-                    }) {
+                    if let Some(by_ext) = fetched
+                        .adaptive_audio_streams
+                        .iter()
+                        .filter(|f| {
+                            let is_webm = f.container_ext.eq_ignore_ascii_case("webm")
+                                || f.extension.eq_ignore_ascii_case(".webm");
+                            is_webm == want_webm
+                        })
+                        .max_by_key(|f| f.bitrate_bps)
+                    {
                         return Some(by_ext.clone());
                     }
                 }
@@ -5870,8 +5946,8 @@ fn select_resolved_format(
         }
         return fetched
             .adaptive_audio_streams
-            .first()
-            .or_else(|| fetched.progressive_streams.first())
+            .iter()
+            .max_by_key(|f| f.bitrate_bps)
             .cloned();
     }
 
@@ -5880,6 +5956,26 @@ fn select_resolved_format(
         .iter()
         .chain(fetched.progressive_streams.iter())
         .collect();
+
+    let requested_height = target_fid.and_then(|fid| {
+        preview_hint
+            .and_then(|hint| {
+                hint.adaptive_video_streams
+                    .iter()
+                    .chain(hint.progressive_streams.iter())
+                    .find(|f| {
+                        f.video_format_id.as_deref() == Some(fid)
+                            || (target_itag.is_some() && f.itag == target_itag)
+                    })
+                    .and_then(|f| f.height)
+            })
+            .or_else(|| expected_height_for_youtube_itag(fid))
+    });
+    let min_allowed_height = requested_height
+        .filter(|&h| h >= 720)
+        .map(|h| ((h as f32) * 0.9) as u32);
+    let forbid_format_18 = min_allowed_height.is_some()
+        || target_itag.is_some_and(is_adaptive_hd_video_itag);
 
     if let Some(fid) = target_fid {
         if let Some(exact) = video_candidates
@@ -5961,10 +6057,35 @@ fn select_resolved_format(
                 }
             }
         }
+
+        // 4) Strict minimum-height fallback (height >= requested_height * 0.9) — NEVER downgrade
+        //    a requested HD/2K/4K adaptive format to 360p format 18!
+        if let Some(min_h) = min_allowed_height {
+            return video_candidates
+                .into_iter()
+                .filter(|f| {
+                    f.height.unwrap_or(0) >= min_h
+                        && (!forbid_format_18 || f.itag != Some(18))
+                })
+                .max_by_key(|f| {
+                    let fam = VideoCodecFamily::from_raw(
+                        f.codec.as_deref().unwrap_or(""),
+                        &f.container_ext,
+                    );
+                    (
+                        u8::from(!f.is_hls),
+                        f.height.unwrap_or(0),
+                        fam.rank(),
+                        f.bitrate_bps,
+                    )
+                })
+                .cloned();
+        }
     }
 
     video_candidates
         .into_iter()
+        .filter(|f| !forbid_format_18 || (f.itag != Some(18) && f.height.unwrap_or(0) >= 640))
         .max_by_key(|f| {
             let fam = VideoCodecFamily::from_raw(
                 f.codec.as_deref().unwrap_or(""),
@@ -6198,6 +6319,35 @@ fn youtube_total_format_count(res: &MediaFetchResult) -> usize {
     res.adaptive_video_streams.len()
         + res.progressive_streams.len()
         + res.adaptive_audio_streams.len()
+}
+
+fn is_full_youtube_format_result(res: &MediaFetchResult) -> bool {
+    (!res.adaptive_video_streams.is_empty() && !res.adaptive_audio_streams.is_empty())
+        || youtube_total_format_count(res) >= 4
+}
+
+pub(crate) fn is_progressive_video_itag(itag: u32) -> bool {
+    matches!(itag, 17 | 18 | 22 | 37 | 43 | 59 | 78)
+}
+
+pub(crate) fn is_adaptive_hd_video_itag(itag: u32) -> bool {
+    expected_height_for_youtube_itag_num(itag).is_some_and(|h| h >= 720)
+}
+
+pub(crate) fn expected_height_for_youtube_itag_num(itag: u32) -> Option<u32> {
+    match itag {
+        402 | 571 | 272 => Some(4320),
+        401 | 313 | 315 | 337 | 266 => Some(2160),
+        400 | 271 | 308 | 336 | 264 => Some(1440),
+        399 | 248 | 303 | 137 | 299 | 335 | 270 | 232 => Some(1080),
+        398 | 247 | 302 | 136 | 298 | 334 | 231 => Some(720),
+        _ => None,
+    }
+}
+
+pub(crate) fn expected_height_for_youtube_itag(fid: &str) -> Option<u32> {
+    let itag = fid.trim().split('-').next()?.parse::<u32>().ok()?;
+    expected_height_for_youtube_itag_num(itag)
 }
 
 fn has_rich_youtube_formats(res: &MediaFetchResult) -> bool {

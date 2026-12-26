@@ -209,7 +209,30 @@ object AndroidMediaMuxerBridge {
           )
         }
       var containerSpec = initialSpec
+      var effectiveContainer = ".${containerSpec.extension}"
       var finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+
+      // Fast (< 5ms) pre-check before invoking C++20 muxer on `.webm` targets: WebmWriter rejects
+      // anything outside VP8/VP9/Opus/Vorbis with -1007, so route AVC/HEVC/AV1/AAC directly to
+      // `.mp4` so C++20 `isobmff-direct-faststart` succeeds on the first try.
+      if (requestedOutputFile.name.endsWith(".webm", ignoreCase = true)) {
+        val vMime = probeTrackMime(videoFile, "video/")
+        val aMime = probeTrackMime(audioFile, "audio/")
+        if (isWebmIncompatibleCodec(vMime, aMime)) {
+          effectiveContainer = ".mp4"
+          containerSpec =
+            MuxContainerSpec(
+              outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+              extension = "mp4",
+              mimeType = "video/mp4",
+            )
+          finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+          Log.i(
+            TAG,
+            "Adjusted container .webm -> .mp4 for codecs (v=$vMime, a=$aMime) to use C++20 faststart muxer",
+          )
+        }
+      }
 
       val safeTaskId =
         taskId.trim().replace(unsafeFileCharsRegex, "_").take(80).ifBlank {
@@ -235,7 +258,7 @@ object AndroidMediaMuxerBridge {
           directMuxOut = candidateDirectTmp
           Log.i(
             TAG,
-            "Muxing adaptive tracks via C++20 libmediandk direct-zero-copy (container=.${containerSpec.extension}) -> ${candidateDirectTmp.absolutePath}",
+            "Muxing adaptive tracks via C++20 libmediandk direct-zero-copy (container=$effectiveContainer) -> ${candidateDirectTmp.absolutePath}",
           )
           nativeRc =
             NativeCppBridge.safeMuxAdaptiveFiles(
@@ -290,7 +313,7 @@ object AndroidMediaMuxerBridge {
         if (cppLoaded) {
           Log.i(
             TAG,
-            "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=.${containerSpec.extension}) -> ${stagedTmp.name}",
+            "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=$effectiveContainer) -> ${stagedTmp.name}",
           )
           nativeRc =
             NativeCppBridge.safeMuxAdaptiveFiles(
@@ -576,6 +599,51 @@ object AndroidMediaMuxerBridge {
       runCatching { resolver.delete(uri, null, null) }
       throw err
     }
+  }
+
+  /**
+   * Fast (< 5ms) [MediaExtractor] MIME probe for selecting a compatible container before invoking
+   * the C++20 muxer. Always releases the extractor and closes the PFD deterministically.
+   */
+  private fun probeTrackMime(file: File, mimePrefix: String): String {
+    var extractor: MediaExtractor? = null
+    return try {
+      val ext = MediaExtractor()
+      extractor = ext
+      ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        ext.setDataSource(pfd.fileDescriptor)
+      }
+      for (i in 0 until ext.trackCount) {
+        val mime = ext.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
+        if (mime.startsWith(mimePrefix)) {
+          return mime
+        }
+      }
+      ""
+    } catch (err: Throwable) {
+      Log.w(TAG, "Fast codec MIME probe failed for ${file.name} ($mimePrefix): ${err.message}")
+      ""
+    } finally {
+      runCatching { extractor?.release() }
+    }
+  }
+
+  /**
+   * Returns true when detected track MIME types are unsupported by Android's `WebmWriter`
+   * (which strictly accepts only VP8/VP9 video and Opus/Vorbis audio).
+   */
+  private fun isWebmIncompatibleCodec(vMime: String, aMime: String): Boolean {
+    val incompatibleVideo =
+      vMime.isNotEmpty() &&
+        (vMime == "video/avc" ||
+          vMime == "video/hevc" ||
+          vMime == "video/av01" ||
+          (vMime != "video/x-vnd.on2.vp8" && vMime != "video/x-vnd.on2.vp9"))
+    val incompatibleAudio =
+      aMime.isNotEmpty() &&
+        (aMime == "audio/mp4a-latm" ||
+          (aMime != "audio/opus" && aMime != "audio/vorbis"))
+    return incompatibleVideo || incompatibleAudio
   }
 
   private fun selectFirstTrack(

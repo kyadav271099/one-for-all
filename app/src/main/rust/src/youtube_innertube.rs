@@ -54,6 +54,7 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IOS_HLS_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const IOS_HLS_MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const IOS_HLS_CLIENT_NAME: &str = "IOS_HLS";
+const WEB_SAFARI_HLS_CLIENT_NAME: &str = "WEB_SAFARI_HLS";
 const QJS_EXEC_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MAX_QJS_CACHE_ENTRIES: usize = 512;
 const MAX_SESSION_VIDEOS: usize = 64;
@@ -217,6 +218,8 @@ pub struct YoutubeSessionTokens {
 struct SessionTokenStore {
     by_video: HashMap<String, YoutubeSessionTokens>,
     latest: YoutubeSessionTokens,
+    /// Last emitted `(video_id, po_token)` pair to suppress duplicate `pot_signal` callbacks.
+    last_pot_signal: Option<(String, String)>,
 }
 
 fn session_store() -> &'static RwLock<SessionTokenStore> {
@@ -803,11 +806,27 @@ pub fn update_youtube_session(
         store.latest.visitor_data = Some(v.clone());
     }
     if let Some(ref p) = p_tok {
-        if store.latest.po_token.as_deref() != Some(p.as_str()) {
+        let same_as_last_vid_pot = is_valid_youtube_id(clean_vid)
+            && store
+                .last_pot_signal
+                .as_ref()
+                .is_some_and(|(lv, lp)| lv == clean_vid && lp == p);
+        let prev_vid_pot = if is_valid_youtube_id(clean_vid) {
+            store
+                .by_video
+                .get(clean_vid)
+                .and_then(|e| e.po_token.as_deref())
+        } else {
+            store.latest.po_token.as_deref()
+        };
+        if !same_as_last_vid_pot && prev_vid_pot != Some(p.as_str()) {
             po_token_changed = true;
         }
         store.latest.po_token = Some(p.clone());
         store.latest.po_token_updated_at_epoch = now;
+        if is_valid_youtube_id(clean_vid) {
+            store.last_pot_signal = Some((clean_vid.to_string(), p.clone()));
+        }
     }
     if let Some(ref c) = c_tok {
         store.latest.cookies = Some(c.clone());
@@ -824,9 +843,6 @@ pub fn update_youtube_session(
             entry.visitor_data = Some(v);
         }
         if let Some(p) = p_tok {
-            if entry.po_token.as_deref() != Some(p.as_str()) {
-                po_token_changed = true;
-            }
             entry.po_token = Some(p);
             entry.po_token_updated_at_epoch = now;
         }
@@ -901,10 +917,17 @@ pub fn ingest_live_youtube_stream(
             .by_video
             .get(clean_vid)
             .and_then(|e| e.po_token.clone());
-        let captured_new_pot = prev_pot.as_deref() != Some(raw_pot.as_str());
+        let same_as_last_signal = store
+            .last_pot_signal
+            .as_ref()
+            .is_some_and(|(lv, lp)| lv == clean_vid && lp == &raw_pot);
+        let captured_new_pot = !same_as_last_signal && prev_pot.as_deref() != Some(raw_pot.as_str());
         store.latest.po_token = Some(raw_pot.clone());
         store.latest.po_token_updated_at_epoch = now;
         store.latest.updated_at_epoch = now;
+        if captured_new_pot {
+            store.last_pot_signal = Some((clean_vid.to_string(), raw_pot.clone()));
+        }
 
         let entry = store.by_video.entry(clean_vid.to_string()).or_default();
         entry.po_token = Some(raw_pot);
@@ -912,8 +935,8 @@ pub fn ingest_live_youtube_stream(
         entry.updated_at_epoch = now;
         drop(store);
 
-        session_token_notify().notify_waiters();
         if captured_new_pot {
+            session_token_notify().notify_waiters();
             info!(
                 "Captured live WebView poToken (vid='{}', pot_len={}, source='pot_signal')",
                 clean_vid, pot_len
@@ -1455,20 +1478,45 @@ const WEBVIEW_DIRECT_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     use_sapisidhash: false,
 };
 
+/// Lightweight desktop Safari `WEB` profile specifically used to unlock `streamingData.hlsManifestUrl`
+/// when `IOS` omits an HLS playlist.
+const WEB_SAFARI_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "WEB_SAFARI",
+    client_name_id: "1",
+    client_version: "2.20260301.00.00",
+    android_sdk_version: None,
+    device_make: "Apple",
+    device_model: "Macintosh",
+    os_name: "Macintosh",
+    os_version: "10_15_7",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+    strategy_id: -15,
+    append_pot_to_url: true,
+    send_cookies: false,
+    send_pot: true,
+    send_sts: true,
+    origin: "https://www.youtube.com",
+    referer: "https://www.youtube.com/",
+    referer_watch_page: true,
+    use_sapisidhash: false,
+};
+
 /// Client profiles raced concurrently when a fresh WebView `poToken` or `SAPISID` auth cookie is present.
-const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 5] = [
+const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 6] = [
     &MWEB_PROFILE,
     &WEB_PROFILE,
     &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
     &IOS_PROFILE,
+    &WEB_SAFARI_PROFILE,
 ];
 
 /// Client profiles raced concurrently when both `poToken` and `SAPISID` auth cookies are absent.
-const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 4] = [
     &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
     &IOS_PROFILE,
+    &WEB_SAFARI_PROFILE,
 ];
 
 fn has_sapisid_cookie(session: &YoutubeSessionTokens) -> bool {
@@ -2117,8 +2165,13 @@ fn build_request_body(
     session: &YoutubeSessionTokens,
     sts: Option<u32>,
 ) -> Value {
+    let api_client_name = if profile.client_name == "WEB_SAFARI" {
+        "WEB"
+    } else {
+        profile.client_name
+    };
     let mut client_obj = json!({
-        "clientName": profile.client_name,
+        "clientName": api_client_name,
         "clientVersion": profile.client_version,
         "hl": "en",
         "gl": "US"
@@ -3315,8 +3368,14 @@ async fn try_resolve_ios_hls_manifest(
     match build_youtube_media_result(hls_meta, raw_formats) {
         Ok(result) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
+            let hls_client_label = if profile.client_name == "WEB_SAFARI" {
+                WEB_SAFARI_HLS_CLIENT_NAME
+            } else {
+                IOS_HLS_CLIENT_NAME
+            };
             info!(
-                "Rust InnerTube (IOS_HLS) VERIFIED {} HLS video variants for {} (mid-seg HTTP {}, audio_renditions={}) in {}ms",
+                "Rust InnerTube ({}) VERIFIED {} HLS video variants for {} (mid-seg HTTP {}, audio_renditions={}) in {}ms",
+                hls_client_label,
                 video_count,
                 video_id,
                 probe_status,
@@ -3325,7 +3384,7 @@ async fn try_resolve_ios_hls_manifest(
             );
             Some(InnerTubeResolved {
                 result,
-                client_name: IOS_HLS_CLIENT_NAME,
+                client_name: hls_client_label,
                 user_agent: profile.user_agent,
                 direct_format_count: format_count,
                 expires_at_epoch_secs,
@@ -3577,7 +3636,17 @@ async fn resolve_single_client_profile(
         }
     };
 
-    let (parsed_res, _diag) = parse_innertube_candidates_with_diag(
+    let hls_manifest_url = json_val
+        .get("streamingData")
+        .and_then(|sd| sd.get("hlsManifestUrl"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_hls = hls_manifest_url.is_some();
+    let is_hls_capable_profile =
+        profile.client_name == "IOS" || profile.client_name == "WEB_SAFARI";
+
+    let (parsed_res, diag) = parse_innertube_candidates_with_diag(
         &clean_vid,
         &canonical_webpage,
         profile,
@@ -3588,12 +3657,8 @@ async fn resolve_single_client_profile(
     let (candidates, meta) = match parsed_res {
         Ok(parsed) => parsed,
         Err(err) => {
-            if profile.client_name == "IOS" {
-                if let Some(hls_url) = json_val
-                    .get("streamingData")
-                    .and_then(|sd| sd.get("hlsManifestUrl"))
-                    .and_then(|v| v.as_str())
-                {
+            if is_hls_capable_profile {
+                if let Some(hls_url) = hls_manifest_url {
                     let video_details = json_val.get("videoDetails");
                     let fallback_meta = ParsedYouTubeMeta {
                         extractor: INNERTUBE_EXTRACTOR_NAME.to_string(),
@@ -3644,10 +3709,16 @@ async fn resolve_single_client_profile(
                 }
             }
             warn!(
-                "Rust InnerTube ({}) unusable for {} in {}ms: {}",
+                "Rust InnerTube ({}) unusable for {} in {}ms (adaptive={}, direct={}, cipher={}, sabr_only={}, has_hls={}, drm={}): {}",
                 profile.client_name,
                 clean_vid,
                 started.elapsed().as_millis(),
+                diag.adaptive,
+                diag.direct_url,
+                diag.cipher_url,
+                diag.sabr_only,
+                has_hls,
+                diag.drm_skipped,
                 err
             );
             return Err(err);
@@ -3668,11 +3739,34 @@ async fn resolve_single_client_profile(
     {
         Ok(res) => res,
         Err(err) => {
+            if is_hls_capable_profile {
+                if let Some(hls_url) = hls_manifest_url {
+                    if let Some(hls_resolved) = try_resolve_ios_hls_manifest(
+                        &client,
+                        profile,
+                        &clean_vid,
+                        hls_url,
+                        &meta,
+                        started,
+                    )
+                    .await
+                    {
+                        return Ok(hls_resolved);
+                    }
+                }
+            }
             warn!(
-                "Rust InnerTube ({}) cipher/n solve produced no usable formats for {} in {}ms: {}",
+                "Rust InnerTube ({}) cipher/n solve produced no usable formats for {} in {}ms (adaptive={}, direct={}, cipher={}, sabr_only={}, has_hls={}, qjs_ok={}, qjs_err={:?}): {}",
                 profile.client_name,
                 clean_vid,
                 started.elapsed().as_millis(),
+                diag.adaptive,
+                diag.direct_url,
+                diag.cipher_url,
+                diag.sabr_only,
+                has_hls,
+                qjs_stats.qjs_solved,
+                qjs_stats.qjs_err,
                 err
             );
             return Err(err);
@@ -3683,14 +3777,21 @@ async fn resolve_single_client_profile(
     if let Err(preflight_err) =
         verify_dual_preflight(&client, profile, &raw_formats, &session).await
     {
-        // Zero-extra-roundtrip IOS HLS fallback: reuse `streamingData.hlsManifestUrl` from the
-        // exact same IOS response when DASH video 403s at mid-file without a PO token.
-        if profile.client_name == "IOS" {
-            if let Some(hls_url) = json_val
-                .get("streamingData")
-                .and_then(|sd| sd.get("hlsManifestUrl"))
-                .and_then(|v| v.as_str())
-            {
+        // Zero-extra-roundtrip IOS/WEB_SAFARI HLS fallback: reuse `streamingData.hlsManifestUrl`
+        // from the exact same response when DASH video 403s at mid-file without a PO token.
+        if is_hls_capable_profile {
+            if profile.client_name == "IOS" {
+                info!(
+                    "Rust InnerTube (IOS) DASH preflight failed for {} (ios_has_hls={})",
+                    clean_vid, has_hls
+                );
+            } else {
+                info!(
+                    "Rust InnerTube ({}) DASH preflight failed for {} (has_hls={})",
+                    profile.client_name, clean_vid, has_hls
+                );
+            }
+            if let Some(hls_url) = hls_manifest_url {
                 if let Some(hls_resolved) = try_resolve_ios_hls_manifest(
                     &client,
                     profile,
