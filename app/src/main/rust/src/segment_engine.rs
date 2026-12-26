@@ -1557,10 +1557,14 @@ impl SegmentEngine {
         state.trigger_cancel_and_abort();
         let _ = crate::cancel_ytdlp_download_from_native(task_id);
 
-        let snap = {
+        let (snap, did_transition) = {
             let mut task = state.task.write();
-            if task.status == DownloadStatus::Downloading || task.status == DownloadStatus::Verifying
-            {
+            if matches!(task.status, DownloadStatus::Failed | DownloadStatus::Completed) {
+                return Ok(());
+            }
+            let transitioned = task.status == DownloadStatus::Downloading
+                || task.status == DownloadStatus::Verifying;
+            if transitioned {
                 task.status = DownloadStatus::Paused;
             }
             state.aggregate_speed_bps.store(0, Ordering::Release);
@@ -1583,8 +1587,12 @@ impl SegmentEngine {
                 }
                 task.segments = slots.iter().map(|s| s.snapshot()).collect();
             }
-            task.clone()
+            (task.clone(), transitioned)
         };
+
+        if !did_transition {
+            return Ok(());
+        }
 
         self.storage.upsert_task(&snap)?;
         info!(
@@ -1737,11 +1745,11 @@ impl SegmentEngine {
     }
 
     pub fn delete_task(&self, task_id: &str, remove_file: bool) -> Result<(), EngineError> {
-        let _ = self.pause_task(task_id);
         let mut child_to_delete: Option<String> = None;
         if let Some((_, state)) = self.tasks.remove(task_id) {
             self.refresh_task_order_cache();
             state.trigger_cancel_and_abort();
+            let _ = crate::cancel_ytdlp_download_from_native(task_id);
             state.notify_terminal(Err("Download deleted".to_string()));
             let t = state.task.read();
             child_to_delete = t.child_task_id.clone();
@@ -1757,6 +1765,8 @@ impl SegmentEngine {
                     let _ = std::fs::remove_file(&mux.audio_path);
                 }
             }
+        } else {
+            let _ = crate::cancel_ytdlp_download_from_native(task_id);
         }
         self.storage.delete_task(task_id)?;
         if let Some(child_id) = child_to_delete {
@@ -1923,12 +1933,17 @@ impl SegmentEngine {
             None
         };
 
-        // 1. Immediately signal cancel + abort BOTH Tokio tasks BEFORE touching disk/SQLite
+        // 1. Immediately signal cancel + abort BOTH Tokio tasks AND embedded yt-dlp subprocesses
+        //    BEFORE touching disk/SQLite so a failed child never leaves its parent running for 20s+.
         if let Some(ref parent_state) = parent_state_opt {
             parent_state.trigger_cancel_and_abort();
         }
+        let _ = crate::cancel_ytdlp_download_from_native(parent_id);
         if let Some(ref child_state) = child_state_opt {
             child_state.trigger_cancel_and_abort();
+        }
+        if child_id != parent_id && !child_id.is_empty() {
+            let _ = crate::cancel_ytdlp_download_from_native(child_id);
         }
 
         let mut staging_paths: Vec<String> = Vec::with_capacity(4);
@@ -1956,8 +1971,9 @@ impl SegmentEngine {
 
         // 3. Atomically mark visible parent Failed in memory + SQLite with exact error reason
         if let Some(ref parent_state) = parent_state_opt {
-            let snap = {
+            let (snap, newly_failed) = {
                 let mut task = parent_state.task.write();
+                let was_failed = task.status == DownloadStatus::Failed;
                 task.status = DownloadStatus::Failed;
                 if task.error_message.is_none() {
                     task.error_message = Some(reason.to_string());
@@ -1993,18 +2009,41 @@ impl SegmentEngine {
                         staging_paths.push(mux.audio_path.clone());
                     }
                 }
-                task.clone()
+                (task.clone(), !was_failed)
             };
             let _ = self.storage.update_existing_task(&snap);
+            if newly_failed {
+                let completed_ranges = snap
+                    .segments
+                    .iter()
+                    .filter(|s| s.status == SegmentStatus::Completed)
+                    .count();
+                let log_reason = snap
+                    .error_message
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(reason);
+                error!(
+                    "Download task {} FAILED ({}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+                    snap.id,
+                    snap.downloaded_bytes,
+                    snap.total_bytes,
+                    is_onion_url(&snap.url),
+                    completed_ranges,
+                    snap.segments.len(),
+                    log_reason
+                );
+            }
             // Re-trigger cancel/abort in case a concurrent spawn raced during lock release
             parent_state.trigger_cancel_and_abort();
+            let _ = crate::cancel_ytdlp_download_from_native(parent_id);
             parent_state.notify_terminal(Err(reason.to_string()));
         }
         if let Some(ref child_state) = child_state_opt {
             child_state.notify_terminal(Err(reason.to_string()));
         }
 
-        // 4. Delete hidden child task row and remove ALL staging `.part` files
+        // 4. Delete hidden child task row and remove ALL staging `.part` files (never logs Paused)
         if child_id != parent_id && !child_id.is_empty() {
             let _ = self.delete_task(child_id, true);
         }
@@ -3043,8 +3082,13 @@ impl SegmentEngine {
                             *state.cancel_tx.lock() = None;
                             state.notify_terminal(Err(reason.clone()));
                             if let Some(pid) = parent_link {
+                                let parent_reason = if reason.starts_with("Audio track failed:") {
+                                    reason.clone()
+                                } else {
+                                    format!("Audio track failed: {reason}")
+                                };
                                 engine.fail_adaptive_parent_and_cleanup_child(
-                                    &pid, &task_id, &reason,
+                                    &pid, &task_id, &parent_reason,
                                 );
                             } else if let Some(cid) = child_link {
                                 engine.fail_adaptive_parent_and_cleanup_child(
@@ -3126,7 +3170,12 @@ impl SegmentEngine {
                         state.notify_terminal(Err(err_msg.clone()));
                         // Synchronously abort & clean up adaptive sibling immediately (zero poll lag!)
                         if let Some(pid) = parent_link {
-                            engine.fail_adaptive_parent_and_cleanup_child(&pid, &task_id, &err_msg);
+                            let parent_reason = if err_msg.starts_with("Audio track failed:") {
+                                err_msg.clone()
+                            } else {
+                                format!("Audio track failed: {err_msg}")
+                            };
+                            engine.fail_adaptive_parent_and_cleanup_child(&pid, &task_id, &parent_reason);
                         } else if let Some(cid) = child_link {
                             engine.fail_adaptive_parent_and_cleanup_child(&task_id, &cid, &err_msg);
                         }

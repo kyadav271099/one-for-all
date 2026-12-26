@@ -4961,32 +4961,47 @@ pub fn parse_ytdlp_info_json_with_strategy(
         if let Some(hdr_obj) = entry.get("http_headers").and_then(|v| v.as_object()) {
             collect_sanitized_http_headers(&mut http_headers, hdr_obj);
         }
-        if has_video && !checked_video_ua {
-            checked_video_ua = true;
+        if let Some(gvs_client) = extract_gvs_client_name(&url) {
             let ua_val = http_headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("");
-            if let Some(gvs_client) = extract_gvs_client_name(&url) {
-                let ua_lower = ua_val.to_ascii_lowercase();
-                let mismatched = if ua_val.is_empty() {
-                    true
-                } else {
-                    match gvs_client.as_str() {
-                        "IOS" => !ua_lower.contains("iphone") && !ua_lower.contains("ios") && !ua_lower.contains("cfnetwork"),
-                        "ANDROID" | "ANDROID_VR" => !ua_lower.contains("android") && !ua_lower.contains("youtube"),
-                        _ => false,
-                    }
-                };
-                if mismatched {
+            let ua_lower = ua_val.to_ascii_lowercase();
+            let mismatched_android = gvs_client == "ANDROID"
+                && (ua_val.is_empty()
+                    || ua_lower.contains("mozilla/5.0")
+                    || (!ua_lower.contains("android") && !ua_lower.contains("youtube")));
+            let mismatched_ios = gvs_client == "IOS"
+                && (ua_val.is_empty()
+                    || (!ua_lower.contains("iphone")
+                        && !ua_lower.contains("ios")
+                        && !ua_lower.contains("cfnetwork")));
+            let mismatched_vr = gvs_client == "ANDROID_VR"
+                && (ua_val.is_empty()
+                    || (!ua_lower.contains("android") && !ua_lower.contains("youtube")));
+            if mismatched_android {
+                let was_present = !ua_val.is_empty();
+                http_headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
+                http_headers.insert(
+                    "User-Agent".to_string(),
+                    ANDROID_INNERTUBE_USER_AGENT.to_string(),
+                );
+                if has_video && !checked_video_ua {
+                    checked_video_ua = true;
                     warn!(
-                        "yt-dlp video format '{}' (c={}) has missing/mismatched User-Agent (present={})",
-                        format_id,
-                        gvs_client,
-                        !ua_val.is_empty()
+                        "yt-dlp format '{}' (c=ANDROID) had missing/mismatched User-Agent (present={}); normalized to Android Innertube UA",
+                        format_id, was_present
                     );
                 }
+            } else if (mismatched_ios || mismatched_vr) && has_video && !checked_video_ua {
+                checked_video_ua = true;
+                warn!(
+                    "yt-dlp video format '{}' (c={}) has missing/mismatched User-Agent (present={})",
+                    format_id,
+                    gvs_client,
+                    !ua_val.is_empty()
+                );
             }
         }
 
@@ -5425,8 +5440,10 @@ pub(crate) fn build_youtube_media_result(
         .collect();
 
     let cmp_audio = |a: &&RawYtDlpFormat, b: &&RawYtDlpFormat| {
-        (!a.is_hls)
-            .cmp(&(!b.is_hls))
+        (!is_android_gvs_url(&a.url))
+            .cmp(&(!is_android_gvs_url(&b.url)))
+            .then_with(|| gvs_client_preference_rank(a).cmp(&gvs_client_preference_rank(b)))
+            .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
             .then_with(|| {
                 a.abr_kbps
                     .max(a.tbr_kbps)
@@ -5514,11 +5531,47 @@ pub(crate) fn build_youtube_media_result(
         let (chosen, paired_audio) = if let (Some(adapt), Some(audio)) =
             (direct_adaptive, preferred_audio)
         {
-            (adapt, Some(audio))
+            if is_android_gvs_url(&adapt.url) {
+                if let Some(hls) = hls_candidate {
+                    if hls.has_audio {
+                        (hls, None)
+                    } else {
+                        (hls, preferred_audio)
+                    }
+                } else {
+                    (adapt, Some(audio))
+                }
+            } else {
+                (adapt, Some(audio))
+            }
         } else if let Some(prog) = direct_progressive {
-            (prog, None)
+            if is_android_gvs_url(&prog.url) {
+                if let Some(hls) = hls_candidate {
+                    if hls.has_audio {
+                        (hls, None)
+                    } else {
+                        (hls, preferred_audio)
+                    }
+                } else {
+                    (prog, None)
+                }
+            } else {
+                (prog, None)
+            }
         } else if let Some(adapt) = direct_adaptive {
-            (adapt, best_any_audio)
+            if is_android_gvs_url(&adapt.url) {
+                if let Some(hls) = hls_candidate {
+                    if hls.has_audio {
+                        (hls, None)
+                    } else {
+                        (hls, preferred_audio)
+                    }
+                } else {
+                    (adapt, best_any_audio)
+                }
+            } else {
+                (adapt, best_any_audio)
+            }
         } else if let Some(hls) = hls_candidate {
             if hls.has_audio {
                 (hls, None)
@@ -5535,7 +5588,8 @@ pub(crate) fn build_youtube_media_result(
             VideoCodecFamily::H264 | VideoCodecFamily::Av1 => "mp4",
         };
         let fps_u32 = chosen.fps.map(|f| f.round() as u32);
-        let quality_label = build_youtube_quality_label(tier_p, is_high_fps, codec_family);
+        let quality_label =
+            build_youtube_quality_label(tier_p, is_high_fps, codec_family, chosen.is_hls);
         let paired_audio_bytes = paired_audio.map(|a| a.total_bytes).unwrap_or(0);
         let combined_bytes = chosen.total_bytes.saturating_add(paired_audio_bytes);
         let needs_mux = !chosen.has_audio && paired_audio.is_some();
@@ -6187,9 +6241,30 @@ pub(crate) fn resolve_youtube_standard_tier(width: Option<u32>, height: Option<u
     Some(tier)
 }
 
+const ANDROID_INNERTUBE_USER_AGENT: &str =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+
+fn is_android_gvs_url(url: &str) -> bool {
+    matches!(extract_gvs_client_name(url).as_deref(), Some("ANDROID"))
+}
+
+fn gvs_client_preference_rank(fmt: &RawYtDlpFormat) -> u8 {
+    if fmt.is_hls {
+        return 3;
+    }
+    match extract_gvs_client_name(&fmt.url).as_deref() {
+        Some("TVHTML5") | Some("WEB_SAFARI") | Some("MWEB") | Some("WEB") | Some("ANDROID_VR") => 3,
+        Some("ANDROID") => 0,
+        Some(_) => 2,
+        None => 1,
+    }
+}
+
 fn compare_video_bucket_candidates(a: &RawYtDlpFormat, b: &RawYtDlpFormat) -> std::cmp::Ordering {
-    (!a.is_hls)
-        .cmp(&(!b.is_hls))
+    (!is_android_gvs_url(&a.url))
+        .cmp(&(!is_android_gvs_url(&b.url)))
+        .then_with(|| gvs_client_preference_rank(a).cmp(&gvs_client_preference_rank(b)))
+        .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
         .then_with(|| a.tbr_kbps.total_cmp(&b.tbr_kbps))
         .then_with(|| a.total_bytes.cmp(&b.total_bytes))
 }
@@ -6198,6 +6273,7 @@ fn build_youtube_quality_label(
     tier_p: u32,
     is_high_fps: bool,
     codec_family: VideoCodecFamily,
+    is_hls: bool,
 ) -> String {
     let fps_suffix = if is_high_fps { "60" } else { "" };
     let tier = match tier_p {
@@ -6206,10 +6282,16 @@ fn build_youtube_quality_label(
         h if h >= 1440 => " 2K",
         _ => "",
     };
-    format!(
-        "{tier_p}p{fps_suffix}{tier} · {}",
+    let suffix = if is_hls {
+        match codec_family {
+            VideoCodecFamily::H264 => "H.264 HLS",
+            VideoCodecFamily::Vp9 => "VP9 HLS",
+            VideoCodecFamily::Av1 => "AV1 HLS",
+        }
+    } else {
         codec_family.label_suffix()
-    )
+    };
+    format!("{tier_p}p{fps_suffix}{tier} · {suffix}")
 }
 
 fn bytes_to_mb(bytes: u64) -> f64 {

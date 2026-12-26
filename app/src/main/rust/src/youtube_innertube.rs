@@ -10,7 +10,8 @@ use log::{info, warn};
 use parking_lot::RwLock;
 use regex::Regex;
 use reqwest::header::{
-    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER,
+    USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -20,6 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 use url::Url;
 
+use crate::hls_downloader::{parse_master_playlist, parse_media_playlist};
 use crate::media_fetcher::{
     build_youtube_media_result, is_googlevideo_url, is_sabr_or_youtube_hls_url,
     is_valid_youtube_id, parse_fps_from_note, parse_height_from_text, parse_json_f64,
@@ -49,6 +51,9 @@ const PREFLIGHT_VIDEO_MIN_OFFSET: u64 = 4 * 1024 * 1024;
 const PREFLIGHT_VIDEO_MID_THRESHOLD: u64 = 8 * 1024 * 1024;
 const PREFLIGHT_AUDIO_OFFSET: u64 = 1_048_576;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const IOS_HLS_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const IOS_HLS_MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+const IOS_HLS_CLIENT_NAME: &str = "IOS_HLS";
 const QJS_EXEC_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MAX_QJS_CACHE_ENTRIES: usize = 512;
 const MAX_SESSION_VIDEOS: usize = 64;
@@ -1656,7 +1661,10 @@ async fn ensure_player_js_with_hint(
     video_id: &str,
     player_js_url_hint: Option<&str>,
 ) -> Option<CachedPlayerJs> {
-    let hint_url = player_js_url_hint.and_then(normalize_player_js_url);
+    let mut hint_url = player_js_url_hint.and_then(normalize_player_js_url);
+    if hint_url.is_none() {
+        hint_url = get_webview_player_js_url_hint(video_id).and_then(|u| normalize_player_js_url(&u));
+    }
     let hint_hash = hint_url
         .as_deref()
         .and_then(extract_player_js_hash_from_url);
@@ -2636,6 +2644,21 @@ struct PendingFormatCandidate {
     format: RawYtDlpFormat,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CandidateDiagnostics {
+    adaptive: usize,
+    direct_url: usize,
+    cipher_url: usize,
+    sabr_only: usize,
+    drm_skipped: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QjsFinalizeStats {
+    qjs_solved: usize,
+    qjs_err: Option<String>,
+}
+
 fn parse_signature_cipher(cipher_str: &str) -> Option<(String, String, String)> {
     let mut url_val: Option<String> = None;
     let mut sig_val: Option<String> = None;
@@ -2666,14 +2689,15 @@ fn parse_signature_cipher(cipher_str: &str) -> Option<(String, String, String)> 
     Some((url_val?, sig_val?, sp_val))
 }
 
-fn parse_innertube_candidates(
+fn parse_innertube_candidates_with_diag(
     video_id: &str,
     canonical_webpage: &str,
     profile: &InnerTubeClientProfile,
     session: &YoutubeSessionTokens,
     root: &Value,
     allow_missing_playability: bool,
-) -> Result<(Vec<PendingFormatCandidate>, ParsedYouTubeMeta), InnerTubeError> {
+) -> (Result<(Vec<PendingFormatCandidate>, ParsedYouTubeMeta), InnerTubeError>, CandidateDiagnostics) {
+    let mut diag = CandidateDiagnostics::default();
     let playability = root.get("playabilityStatus");
     if !(allow_missing_playability && playability.is_none()) {
         let playability_status = playability
@@ -2688,19 +2712,25 @@ fn parse_innertube_candidates(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            return Err(InnerTubeError::NonOkPlayability {
-                client: profile.client_name,
-                status: playability_status.to_string(),
-                reason,
-            });
+            return (
+                Err(InnerTubeError::NonOkPlayability {
+                    client: profile.client_name,
+                    status: playability_status.to_string(),
+                    reason,
+                }),
+                diag,
+            );
         }
     }
 
-    let streaming_data = root
-        .get("streamingData")
-        .ok_or_else(|| InnerTubeError::NoDirectFormats {
-            client: profile.client_name,
-        })?;
+    let Some(streaming_data) = root.get("streamingData") else {
+        return (
+            Err(InnerTubeError::NoDirectFormats {
+                client: profile.client_name,
+            }),
+            diag,
+        );
+    };
 
     let adaptive_arr = streaming_data
         .get("adaptiveFormats")
@@ -2712,6 +2742,7 @@ fn parse_innertube_candidates(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    diag.adaptive = adaptive_arr.len();
 
     let video_details = root.get("videoDetails");
     let title = video_details
@@ -2756,16 +2787,17 @@ fn parse_innertube_candidates(
             .and_then(|v| v.as_array())
             .is_some_and(|a| !a.is_empty())
         {
+            diag.drm_skipped += 1;
             return;
         }
 
-        let (raw_url, cipher_sig, sig_param) = if let Some(direct) = entry
+        let (raw_url, cipher_sig, sig_param, was_direct) = if let Some(direct) = entry
             .get("url")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         {
-            (direct.to_string(), None, "signature".to_string())
+            (direct.to_string(), None, "signature".to_string(), true)
         } else if let Some(cipher_str) = entry
             .get("signatureCipher")
             .or_else(|| entry.get("cipher"))
@@ -2779,13 +2811,26 @@ fn parse_innertube_candidates(
             if !u.starts_with("https://") && !u.starts_with("http://") {
                 return;
             }
-            (u, Some(s), sp)
+            (u, Some(s), sp, false)
         } else {
+            if !is_progressive_bucket {
+                diag.sabr_only += 1;
+            }
             return;
         };
 
         if is_sabr_or_youtube_hls_url(&raw_url, DownloadProtocol::YouTube) {
+            if !is_progressive_bucket {
+                diag.sabr_only += 1;
+            }
             return;
+        }
+        if !is_progressive_bucket {
+            if was_direct {
+                diag.direct_url += 1;
+            } else {
+                diag.cipher_url += 1;
+            }
         }
 
         let mime_raw = entry
@@ -2953,9 +2998,12 @@ fn parse_innertube_candidates(
     }
 
     if candidates.is_empty() {
-        return Err(InnerTubeError::NoDirectFormats {
-            client: profile.client_name,
-        });
+        return (
+            Err(InnerTubeError::NoDirectFormats {
+                client: profile.client_name,
+            }),
+            diag,
+        );
     }
 
     let meta = ParsedYouTubeMeta {
@@ -2969,7 +3017,329 @@ fn parse_innertube_candidates(
         strategy: profile.strategy_id,
     };
 
-    Ok((candidates, meta))
+    (Ok((candidates, meta)), diag)
+}
+
+/// Parses `IOS` InnerTube's `streamingData.hlsManifestUrl` when `IOS` DASH adaptive formats are
+/// rejected by the dual preflight gate (`HTTP 403`), probes ONE mid-playlist segment of the top
+/// video variant to confirm `HTTP 200`/`206`, and returns verified native Rust HLS formats.
+async fn try_resolve_ios_hls_manifest(
+    client: &Client,
+    profile: &InnerTubeClientProfile,
+    video_id: &str,
+    hls_manifest_url: &str,
+    meta: &ParsedYouTubeMeta,
+    started: Instant,
+) -> Option<InnerTubeResolved> {
+    let trimmed_url = hls_manifest_url.trim();
+    if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+        return None;
+    }
+    let master_url = Url::parse(trimmed_url).ok()?;
+    let master_resp = match client
+        .get(trimmed_url)
+        .timeout(IOS_HLS_FETCH_TIMEOUT)
+        .header(USER_AGENT, profile.user_agent)
+        .header(ACCEPT, "*/*")
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) master playlist returned HTTP {} for {} in {}ms",
+                r.status().as_u16(),
+                video_id,
+                started.elapsed().as_millis()
+            );
+            return None;
+        }
+        Err(err) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) master playlist fetch failed for {} in {}ms: {}",
+                video_id,
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let master_bytes = master_resp.bytes().await.ok()?;
+    if master_bytes.is_empty() || master_bytes.len() > IOS_HLS_MAX_PLAYLIST_BYTES {
+        return None;
+    }
+    let master_body = String::from_utf8(master_bytes.to_vec()).ok()?;
+    let master = match parse_master_playlist(&master_url, &master_body) {
+        Ok(m) => m,
+        Err(err) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) master playlist parse failed for {} in {}ms: {}",
+                video_id,
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let top_variant = master.variants.first()?;
+    let variant_url = Url::parse(&top_variant.url).ok()?;
+    let media_resp = match client
+        .get(&top_variant.url)
+        .timeout(IOS_HLS_FETCH_TIMEOUT)
+        .header(USER_AGENT, profile.user_agent)
+        .header(ACCEPT, "*/*")
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) variant playlist returned HTTP {} for {} in {}ms",
+                r.status().as_u16(),
+                video_id,
+                started.elapsed().as_millis()
+            );
+            return None;
+        }
+        Err(err) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) variant playlist fetch failed for {} in {}ms: {}",
+                video_id,
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+    let media_bytes = media_resp.bytes().await.ok()?;
+    if media_bytes.is_empty() || media_bytes.len() > IOS_HLS_MAX_PLAYLIST_BYTES {
+        return None;
+    }
+    let media_body = String::from_utf8(media_bytes.to_vec()).ok()?;
+    let media_pl = parse_media_playlist(&variant_url, &media_body).ok()?;
+    let mid_seg = media_pl
+        .segments
+        .get(media_pl.segments.len() / 2)
+        .or_else(|| media_pl.segments.first())?;
+
+    let range_hdr = if let Some(ref br) = mid_seg.byte_range {
+        let end = br.offset.saturating_add(br.length.min(128).saturating_sub(1));
+        format!("bytes={}-{}", br.offset, end)
+    } else {
+        "bytes=0-127".to_string()
+    };
+
+    let probe_res = client
+        .get(&mid_seg.url)
+        .timeout(PREFLIGHT_TIMEOUT)
+        .header(USER_AGENT, profile.user_agent)
+        .header(ACCEPT, "*/*")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(RANGE, range_hdr.as_str())
+        .send()
+        .await;
+
+    let probe_status = match probe_res {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            let status_ok =
+                resp.status() == StatusCode::OK || resp.status() == StatusCode::PARTIAL_CONTENT;
+            let has_bytes = if status_ok {
+                matches!(resp.chunk().await, Ok(Some(chunk)) if !chunk.is_empty())
+            } else {
+                false
+            };
+            drop(resp);
+            if status_ok && has_bytes {
+                code
+            } else {
+                warn!(
+                    "Rust InnerTube (IOS_HLS) mid-segment probe REJECTED for {} (HTTP {}, has_bytes={}) in {}ms",
+                    video_id,
+                    code,
+                    has_bytes,
+                    started.elapsed().as_millis()
+                );
+                return None;
+            }
+        }
+        Err(err) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) mid-segment probe failed for {} in {}ms: {}",
+                video_id,
+                started.elapsed().as_millis(),
+                err
+            );
+            return None;
+        }
+    };
+
+    let mut base_headers = HashMap::with_capacity(4);
+    base_headers.insert("User-Agent".to_string(), profile.user_agent.to_string());
+    base_headers.insert("Accept".to_string(), "*/*".to_string());
+    base_headers.insert("Accept-Encoding".to_string(), "identity".to_string());
+
+    let mut raw_formats: Vec<RawYtDlpFormat> =
+        Vec::with_capacity(master.variants.len() + master.audio_renditions.len());
+    let mut seen_audio_uris: HashSet<String> = HashSet::new();
+    for (idx, audio) in master.audio_renditions.iter().enumerate() {
+        if !seen_audio_uris.insert(audio.uri.clone()) {
+            continue;
+        }
+        let abr_kbps = if audio.is_default { 128.0 } else { 96.0 };
+        let est_bytes = if meta.duration_secs > 0 {
+            ((abr_kbps * 1000.0 / 8.0) * meta.duration_secs as f64) as u64
+        } else {
+            0
+        };
+        raw_formats.push(RawYtDlpFormat {
+            format_id: format!("ios-hls-audio-{idx}"),
+            itag: None,
+            url: audio.uri.clone(),
+            ext: "m4a".to_string(),
+            vcodec: String::new(),
+            acodec: "mp4a.40.2".to_string(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr_kbps: abr_kbps,
+            abr_kbps,
+            total_bytes: est_bytes,
+            protocol: "m3u8_native".to_string(),
+            is_hls: true,
+            has_video: false,
+            has_audio: true,
+            needs_ytdlp_url_resolve: false,
+            http_headers: base_headers.clone(),
+        });
+    }
+
+    let mut video_count: usize = 0;
+    for (idx, variant) in master.variants.iter().enumerate() {
+        let tier_height = resolve_youtube_standard_tier(variant.width, variant.height);
+        let Some(tier_p) = tier_height else {
+            continue;
+        };
+        let mut vcodec = String::new();
+        let mut acodec = String::new();
+        if let Some(ref codecs_str) = variant.codecs {
+            for part in codecs_str.split(',') {
+                let c = part.trim();
+                let cl = c.to_ascii_lowercase();
+                if cl.starts_with("avc")
+                    || cl.starts_with("vp9")
+                    || cl.starts_with("vp09")
+                    || cl.starts_with("vp8")
+                    || cl.starts_with("av01")
+                    || cl.starts_with("av1")
+                    || cl.starts_with("hvc")
+                    || cl.starts_with("hev")
+                {
+                    if vcodec.is_empty() {
+                        vcodec = c.to_string();
+                    }
+                } else if cl.starts_with("mp4a")
+                    || cl.starts_with("aac")
+                    || cl.starts_with("opus")
+                    || cl.starts_with("ec-3")
+                    || cl.starts_with("ac-3")
+                {
+                    if acodec.is_empty() {
+                        acodec = c.to_string();
+                    }
+                }
+            }
+        }
+        if vcodec.is_empty() {
+            vcodec = "avc1".to_string();
+        }
+        let has_separate_audio = variant.audio_url.is_some();
+        let has_audio = !has_separate_audio;
+        let ext = if vcodec.to_ascii_lowercase().starts_with("vp") {
+            "webm".to_string()
+        } else {
+            "mp4".to_string()
+        };
+        let eff_bw = variant.average_bandwidth.unwrap_or(variant.bandwidth);
+        let kbps = (eff_bw as f64) / 1000.0;
+        let est_bytes = if eff_bw > 0 && meta.duration_secs > 0 {
+            ((eff_bw as f64 / 8.0) * meta.duration_secs as f64) as u64
+        } else {
+            0
+        };
+        raw_formats.push(RawYtDlpFormat {
+            format_id: format!("ios-hls-{tier_p}p-{idx}"),
+            itag: None,
+            url: variant.url.clone(),
+            ext,
+            vcodec,
+            acodec,
+            width: variant.width,
+            height: Some(tier_p),
+            fps: variant.frame_rate.map(f64::from),
+            tbr_kbps: kbps,
+            abr_kbps: 0.0,
+            total_bytes: est_bytes,
+            protocol: "m3u8_native".to_string(),
+            is_hls: true,
+            has_video: true,
+            has_audio,
+            needs_ytdlp_url_resolve: false,
+            http_headers: base_headers.clone(),
+        });
+        video_count += 1;
+    }
+
+    if video_count == 0 {
+        return None;
+    }
+
+    let format_count = raw_formats.len();
+    let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
+    let mut hls_meta = ParsedYouTubeMeta {
+        extractor: meta.extractor.clone(),
+        video_id: meta.video_id.clone(),
+        webpage_url: meta.webpage_url.clone(),
+        title: meta.title.clone(),
+        author: meta.author.clone(),
+        thumbnail_url: meta.thumbnail_url.clone(),
+        duration_secs: meta.duration_secs,
+        strategy: meta.strategy,
+    };
+    hls_meta.extractor = INNERTUBE_EXTRACTOR_NAME.to_string();
+
+    match build_youtube_media_result(hls_meta, raw_formats) {
+        Ok(result) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            info!(
+                "Rust InnerTube (IOS_HLS) VERIFIED {} HLS video variants for {} (mid-seg HTTP {}, audio_renditions={}) in {}ms",
+                video_count,
+                video_id,
+                probe_status,
+                seen_audio_uris.len(),
+                elapsed_ms
+            );
+            Some(InnerTubeResolved {
+                result,
+                client_name: IOS_HLS_CLIENT_NAME,
+                user_agent: profile.user_agent,
+                direct_format_count: format_count,
+                expires_at_epoch_secs,
+                elapsed_ms,
+            })
+        }
+        Err(detail) => {
+            warn!(
+                "Rust InnerTube (IOS_HLS) format assembly error for {}: {}",
+                video_id, detail
+            );
+            None
+        }
+    }
 }
 
 /// Applies batched `libqjs.so` cipher + `n`-challenge solving to candidate formats when needed.
@@ -2980,6 +3350,7 @@ async fn finalize_candidates_with_qjs_hint(
     session: &YoutubeSessionTokens,
     candidates: Vec<PendingFormatCandidate>,
     player_js_url_hint: Option<&str>,
+    stats: &mut QjsFinalizeStats,
 ) -> Result<(Vec<RawYtDlpFormat>, usize), InnerTubeError> {
     let needs_any_sig = candidates.iter().any(|c| c.cipher_sig.is_some());
     let needs_any_n = candidates.iter().any(|c| c.n_param.is_some());
@@ -3035,8 +3406,13 @@ async fn finalize_candidates_with_qjs_hint(
                         cache.ns.insert((player_js.hash.clone(), k.clone()), v.clone());
                         solved_ns.insert(k, v);
                     }
+                } else {
+                    stats.qjs_err = Some("libqjs_batch_failed".to_string());
                 }
             }
+            stats.qjs_solved = solved_sigs.len() + solved_ns.len();
+        } else {
+            stats.qjs_err = Some("player_js_unavailable".to_string());
         }
     }
 
@@ -3099,15 +3475,13 @@ async fn resolve_single_client_profile(
             ensure_tv_visitor_data(&client, session.visitor_data.as_deref()).await;
         session.cookies = None;
     }
+    let player_js_hint = get_webview_player_js_url_hint(&clean_vid);
     let sts = if profile.send_sts {
         match initial_sts {
             Some(s) => Some(s),
-            None => {
-                let player_js_hint = get_webview_player_js_url_hint(&clean_vid);
-                ensure_player_js_with_hint(&client, &clean_vid, player_js_hint.as_deref())
-                    .await
-                    .and_then(|p| p.sts)
-            }
+            None => ensure_player_js_with_hint(&client, &clean_vid, player_js_hint.as_deref())
+                .await
+                .and_then(|p| p.sts),
         }
     } else {
         None
@@ -3203,16 +3577,72 @@ async fn resolve_single_client_profile(
         }
     };
 
-    let (candidates, meta) = match parse_innertube_candidates(
+    let (parsed_res, _diag) = parse_innertube_candidates_with_diag(
         &clean_vid,
         &canonical_webpage,
         profile,
         &session,
         &json_val,
         false,
-    ) {
+    );
+    let (candidates, meta) = match parsed_res {
         Ok(parsed) => parsed,
         Err(err) => {
+            if profile.client_name == "IOS" {
+                if let Some(hls_url) = json_val
+                    .get("streamingData")
+                    .and_then(|sd| sd.get("hlsManifestUrl"))
+                    .and_then(|v| v.as_str())
+                {
+                    let video_details = json_val.get("videoDetails");
+                    let fallback_meta = ParsedYouTubeMeta {
+                        extractor: INNERTUBE_EXTRACTOR_NAME.to_string(),
+                        video_id: Some(clean_vid.clone()),
+                        webpage_url: canonical_webpage.clone(),
+                        title: video_details
+                            .and_then(|v| v.get("title"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "YouTube Video".to_string()),
+                        author: video_details
+                            .and_then(|v| v.get("author"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        thumbnail_url: video_details
+                            .and_then(|v| v.get("thumbnail"))
+                            .and_then(|v| v.get("thumbnails"))
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| Some(format!("https://i.ytimg.com/vi/{clean_vid}/hqdefault.jpg"))),
+                        duration_secs: parse_json_f64(video_details.and_then(|v| v.get("lengthSeconds")))
+                            .unwrap_or(0.0)
+                            .max(0.0)
+                            .round() as u64,
+                        strategy: profile.strategy_id,
+                    };
+                    if let Some(hls_resolved) = try_resolve_ios_hls_manifest(
+                        &client,
+                        profile,
+                        &clean_vid,
+                        hls_url,
+                        &fallback_meta,
+                        started,
+                    )
+                    .await
+                    {
+                        return Ok(hls_resolved);
+                    }
+                }
+            }
             warn!(
                 "Rust InnerTube ({}) unusable for {} in {}ms: {}",
                 profile.client_name,
@@ -3224,13 +3654,15 @@ async fn resolve_single_client_profile(
         }
     };
 
+    let mut qjs_stats = QjsFinalizeStats::default();
     let (raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
         &client,
         &clean_vid,
         profile,
         &session,
         candidates,
-        None,
+        player_js_hint.as_deref(),
+        &mut qjs_stats,
     )
     .await
     {
@@ -3251,6 +3683,28 @@ async fn resolve_single_client_profile(
     if let Err(preflight_err) =
         verify_dual_preflight(&client, profile, &raw_formats, &session).await
     {
+        // Zero-extra-roundtrip IOS HLS fallback: reuse `streamingData.hlsManifestUrl` from the
+        // exact same IOS response when DASH video 403s at mid-file without a PO token.
+        if profile.client_name == "IOS" {
+            if let Some(hls_url) = json_val
+                .get("streamingData")
+                .and_then(|sd| sd.get("hlsManifestUrl"))
+                .and_then(|v| v.as_str())
+            {
+                if let Some(hls_resolved) = try_resolve_ios_hls_manifest(
+                    &client,
+                    profile,
+                    &clean_vid,
+                    hls_url,
+                    &meta,
+                    started,
+                )
+                .await
+                {
+                    return Ok(hls_resolved);
+                }
+            }
+        }
         return Err(preflight_err);
     }
 
@@ -3336,29 +3790,49 @@ pub async fn try_resolve_webview_direct(
     })?;
     let pr_root = json_val.get("playerResponse").unwrap_or(&json_val);
 
-    let (candidates, mut meta) = match parse_innertube_candidates(
+    let (parsed_res, diag) = parse_innertube_candidates_with_diag(
         clean_vid,
         &slot.webpage_url,
         &WEBVIEW_DIRECT_PROFILE,
         &session,
         pr_root,
         true,
-    ) {
+    );
+    let (candidates, mut meta) = match parsed_res {
         Ok(parsed) => parsed,
         Err(err) => {
-            warn!(
-                "Rust WebView-Direct (libqjs) REJECTED candidates for {} in {}ms (pot={}, has_player_js={}): {}",
-                clean_vid,
-                started.elapsed().as_millis(),
-                has_pot,
-                slot.player_js_url.is_some(),
-                err
-            );
+            if diag.direct_url == 0 && diag.cipher_url == 0 && (diag.sabr_only > 0 || diag.adaptive > 0) {
+                info!(
+                    "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, drm={}); skipping libqjs for {} in {}ms",
+                    diag.adaptive,
+                    diag.direct_url,
+                    diag.cipher_url,
+                    diag.sabr_only,
+                    diag.drm_skipped,
+                    clean_vid,
+                    started.elapsed().as_millis()
+                );
+            } else {
+                warn!(
+                    "Rust WebView-Direct (libqjs) REJECTED candidates for {} in {}ms (pot={}, has_player_js={}, adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, drm={}): {}",
+                    clean_vid,
+                    started.elapsed().as_millis(),
+                    has_pot,
+                    slot.player_js_url.is_some(),
+                    diag.adaptive,
+                    diag.direct_url,
+                    diag.cipher_url,
+                    diag.sabr_only,
+                    diag.drm_skipped,
+                    err
+                );
+            }
             return Err(err);
         }
     };
     meta.extractor = WEBVIEW_DIRECT_EXTRACTOR_NAME.to_string();
 
+    let mut qjs_stats = QjsFinalizeStats::default();
     let (raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
         client,
         clean_vid,
@@ -3366,19 +3840,39 @@ pub async fn try_resolve_webview_direct(
         &session,
         candidates,
         slot.player_js_url.as_deref(),
+        &mut qjs_stats,
     )
     .await
     {
         Ok(res) => res,
         Err(err) => {
-            warn!(
-                "Rust WebView-Direct (libqjs) decipher failed for {} in {}ms (pot={}, has_player_js={}): {}",
-                clean_vid,
-                started.elapsed().as_millis(),
-                has_pot,
-                slot.player_js_url.is_some(),
-                err
-            );
+            if diag.direct_url == 0 && diag.cipher_url == 0 {
+                info!(
+                    "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, qjs_solved={}); skipping libqjs for {} in {}ms",
+                    diag.adaptive,
+                    diag.direct_url,
+                    diag.cipher_url,
+                    diag.sabr_only,
+                    qjs_stats.qjs_solved,
+                    clean_vid,
+                    started.elapsed().as_millis()
+                );
+            } else {
+                warn!(
+                    "Rust WebView-Direct (libqjs) decipher failed for {} in {}ms (pot={}, has_player_js={}, adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, qjs_solved={}, qjs_err={:?}): {}",
+                    clean_vid,
+                    started.elapsed().as_millis(),
+                    has_pot,
+                    slot.player_js_url.is_some(),
+                    diag.adaptive,
+                    diag.direct_url,
+                    diag.cipher_url,
+                    diag.sabr_only,
+                    qjs_stats.qjs_solved,
+                    qjs_stats.qjs_err,
+                    err
+                );
+            }
             return Err(err);
         }
     };
