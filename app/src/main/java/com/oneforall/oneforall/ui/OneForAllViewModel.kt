@@ -1580,6 +1580,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         retryFailedTaskInternal(task)
       } else {
         NativeRustBridge.safePauseResume(taskId)
+        if (task == null || !task.isActive) {
+          DownloadForegroundService.ensureRunning(getApplication<Application>())
+        }
       }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
@@ -1639,13 +1642,20 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
       val tasksById = _snapshot.value.tasks.associateBy { it.id }
+      var resumedAny = false
       taskIds.forEach { id ->
         val task = tasksById[id]
         if (task != null && task.isFailed) {
           retryFailedTaskInternal(task)
         } else {
           NativeRustBridge.safePauseResume(id)
+          if (task == null || !task.isActive) {
+            resumedAny = true
+          }
         }
+      }
+      if (resumedAny) {
+        DownloadForegroundService.ensureRunning(getApplication<Application>())
       }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }

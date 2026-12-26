@@ -425,9 +425,10 @@ OFA_EXPORT void ofa_cancel_all_tools(void) {
 
 OFA_EXPORT int64_t ofa_get_page_size(void) {
   try {
-    return static_cast<int64_t>(::sysconf(_SC_PAGESIZE));
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<int64_t>(ps) : 16384;
   } catch (...) {
-    return 4096;
+    return 16384;
   }
 }
 
@@ -900,9 +901,10 @@ JNIEXPORT jlong JNICALL
 Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeGetPageSizeBytes(
     JNIEnv* /*env*/, jclass /*clazz*/) {
   try {
-    return static_cast<jlong>(::sysconf(_SC_PAGESIZE));
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<jlong>(ps) : 16384;
   } catch (...) {
-    return 4096;
+    return 16384;
   }
 }
 

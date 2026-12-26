@@ -13,6 +13,7 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -32,6 +33,7 @@ import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oneforall.oneforall.BuildConfig
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
@@ -800,23 +802,15 @@ class BrowserTabManager {
     if (pendingBackgroundPauseRef.get() != null) return
     if (!isPausedState) {
       isPausedState = true
-      val runnable =
-        object : Runnable {
-          override fun run() {
-            if (!pendingPauseTimersRef.compareAndSet(this, null)) return
-            if (!isPausedState) return
-            val activeIds =
-              _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
-                .mapTo(HashSet()) { it.id }
-            webViews.forEach { (id, wv) ->
-              if (id in activeIds) {
-                runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
-              }
-            }
-          }
+      val activeIds =
+        _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
+          .mapTo(HashSet()) { it.id }
+      webViews.forEach { (id, wv) ->
+        if (id in activeIds) {
+          runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
         }
-      pendingPauseTimersRef.getAndSet(runnable)?.let { mainHandler.removeCallbacks(it) }
-      mainHandler.postDelayed(runnable, DEFERRED_PAUSE_TIMERS_MS)
+      }
+      pendingPauseTimersRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
     }
   }
 
@@ -1484,6 +1478,13 @@ class BrowserTabManager {
           val targetTabId = webViews.entries.firstOrNull { it.value === target }?.key ?: return
           closeTab(context = target.context, tabId = targetTabId)
         }
+
+        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+          if (BuildConfig.DEBUG && consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+            Log.w(TAG, "WebView console error: ${consoleMessage.message()}")
+          }
+          return true
+        }
       }
 
     return webView
@@ -1964,9 +1965,11 @@ class BrowserTabManager {
 
       if (cleanVisitor.isNotEmpty()) {
         cachedVisitorData.set(cleanVisitor)
+        latestYoutubeVisitorData = cleanVisitor
         latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
         if (cleanVid.isNotEmpty()) {
           latestYtVisitorData[cleanVid] = cleanVisitor
+          cacheVisitorForVideo(cleanVid, cleanVisitor)
         }
       }
 
@@ -2183,15 +2186,18 @@ class BrowserTabManager {
         .orEmpty()
     if (visitor.isNotBlank()) {
       cachedVisitorData.set(visitor)
+      latestYoutubeVisitorData = visitor
       latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitor
     }
     val refererVid =
       findRequestHeaderIgnoreCase(request.requestHeaders, "Referer")?.let(::extractYouTubeVideoId)
+    val eiParam = runCatching { request.url?.getQueryParameter("ei") }.getOrNull().orEmpty().trim()
     val ytVid =
       cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
         ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
         ?: extractYouTubeVideoId(pageUrl)
         ?: refererVid
+        ?: eiParam.takeIf { it.isNotEmpty() }?.let { vidByEi[it] }
         ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
     if (ytVid == null) {
       if (pot.length >= MIN_PO_TOKEN_LENGTH) {
@@ -2200,8 +2206,12 @@ class BrowserTabManager {
       }
       return
     }
+    if (eiParam.isNotEmpty()) {
+      rememberVideoIdForEi(eiParam, ytVid)
+    }
     if (visitor.isNotBlank()) {
       latestYtVisitorData[ytVid] = visitor
+      cacheVisitorForVideo(ytVid, visitor)
     }
 
     if (pot.length >= MIN_PO_TOKEN_LENGTH) {
@@ -2213,7 +2223,6 @@ class BrowserTabManager {
       )
     } else {
       val streamId = runCatching { request.url?.getQueryParameter("id") }.getOrNull().orEmpty().trim()
-      val ei = runCatching { request.url?.getQueryParameter("ei") }.getOrNull().orEmpty().trim()
       logVideoPlaybackDiagnosticOnce(
         videoId = ytVid,
         source = source,
@@ -2221,10 +2230,10 @@ class BrowserTabManager {
         hasPotParam = false,
         bodyLen = -1,
         streamId = streamId,
-        ei = ei,
+        ei = eiParam,
         note = "no_pot_query",
       )
-      if (visitor.isNotBlank()) {
+      if (visitor.isNotBlank() && lastJsPoTokenByVid[ytVid].isNullOrEmpty()) {
         dispatchYoutubeSessionUpdate(
           videoId = ytVid,
           visitorData = visitor,
@@ -2255,7 +2264,18 @@ class BrowserTabManager {
     ei: String,
     note: String,
   ) {
-    val cleanVid = videoId.trim().ifEmpty { "unknown" }
+    val trimmedEi = ei.trim()
+    val rawVid = videoId.trim()
+    val resolvedVid =
+      rawVid.takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+        ?: trimmedEi.takeIf { it.isNotEmpty() }?.let { vidByEi[it] }
+        ?: cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
+        ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
+        ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
+    if (resolvedVid != null && trimmedEi.isNotEmpty()) {
+      rememberVideoIdForEi(trimmedEi, resolvedVid)
+    }
+    val cleanVid = resolvedVid ?: "unknown"
     // State 0 = unseen, 1 = header-only logged (bodyLen < 0), 2 = body-aware logged (bodyLen >= 0)
     val nextState = if (bodyLen >= 0) 2 else 1
     while (true) {
@@ -2299,6 +2319,7 @@ class BrowserTabManager {
 
     if (visitorHdr.isNotBlank()) {
       cachedVisitorData.set(visitorHdr)
+      latestYoutubeVisitorData = visitorHdr
       latestYtVisitorData[GLOBAL_VISITOR_KEY] = visitorHdr
     }
     val refererVid =
@@ -2318,6 +2339,7 @@ class BrowserTabManager {
     }
     if (visitorHdr.isNotBlank()) {
       latestYtVisitorData[ytVid] = visitorHdr
+      cacheVisitorForVideo(ytVid, visitorHdr)
     }
     if (queryPot.isNotEmpty()) {
       emitYoutubePoTokenOnce(
@@ -2326,7 +2348,7 @@ class BrowserTabManager {
         source = source,
         visitorData = visitorHdr,
       )
-    } else {
+    } else if (lastJsPoTokenByVid[ytVid].isNullOrEmpty()) {
       dispatchYoutubeSessionUpdate(
         videoId = ytVid,
         visitorData = visitorHdr,
@@ -2428,6 +2450,7 @@ class BrowserTabManager {
     if (!accepted) return false
 
     latestYoutubePoToken = cleanPot
+    cachePoTokenForVideo(cleanVid, cleanPot)
     lastInterceptedPot.set(cleanPot)
     lastJsPoTokenByVid[cleanVid] = cleanPot
     pendingGlobalPoToken.compareAndSet(cleanPot, "")
@@ -2448,13 +2471,15 @@ class BrowserTabManager {
     source: String = "session",
   ) {
     val cleanVid = videoId.trim()
-    if (cleanVid.isEmpty()) return
+    if (cleanVid.isEmpty() || cleanVid.equals("unknown", ignoreCase = true)) return
     val cleanVisitor = visitorData.trim()
     val cleanPot = poToken.trim().takeIf { it.length in MIN_PO_TOKEN_LENGTH..1024 }.orEmpty()
     if (cleanVisitor.isNotEmpty()) {
       cachedVisitorData.set(cleanVisitor)
+      latestYoutubeVisitorData = cleanVisitor
       latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
       latestYtVisitorData[cleanVid] = cleanVisitor
+      cacheVisitorForVideo(cleanVid, cleanVisitor)
     }
     val effectiveVisitor =
       cleanVisitor
@@ -2463,7 +2488,9 @@ class BrowserTabManager {
         .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
     val effectivePot = cleanPot.ifEmpty { lastJsPoTokenByVid[cleanVid].orEmpty() }
     if (effectiveVisitor.isEmpty() && effectivePot.isEmpty()) return
-    val dedupeKey = "$effectiveVisitor|$effectivePot"
+    // Coalesce per (vid, potHash, visitorHash) before launching IO work to prevent back-to-back
+    // pot=false then pot=true dispatches within the same frame.
+    val dedupeKey = "$effectiveVisitor|${effectivePot.hashCode()}|${effectivePot.isNotEmpty()}"
     if (lastDispatchedYtSession.put(cleanVid, dedupeKey) == dedupeKey) return
     ioScope.launch {
       runCatching {
@@ -3654,6 +3681,47 @@ class BrowserTabManager {
       """
 
     @Volatile var latestYoutubePoToken: String = ""
+    @Volatile var latestYoutubeVisitorData: String = ""
+    private val latestPoTokenByVid = ConcurrentHashMap<String, String>()
+    private val latestVisitorByVid = ConcurrentHashMap<String, String>()
+    private val vidByEi = ConcurrentHashMap<String, String>()
+
+    fun getLatestYoutubePoToken(videoId: String?): String {
+      val cleanVid = videoId?.trim().orEmpty()
+      if (cleanVid.isNotEmpty()) {
+        latestPoTokenByVid[cleanVid]?.takeIf { it.isNotEmpty() }?.let { return it }
+      }
+      return latestYoutubePoToken
+    }
+
+    fun getLatestYoutubeVisitorData(videoId: String?): String {
+      val cleanVid = videoId?.trim().orEmpty()
+      if (cleanVid.isNotEmpty()) {
+        latestVisitorByVid[cleanVid]?.takeIf { it.isNotEmpty() }?.let { return it }
+      }
+      return latestYoutubeVisitorData
+    }
+
+    private fun cachePoTokenForVideo(vid: String, pot: String) {
+      if (latestPoTokenByVid.size >= MAX_PO_TOKEN_CACHE_ENTRIES && !latestPoTokenByVid.containsKey(vid)) {
+        latestPoTokenByVid.keys.firstOrNull()?.let { latestPoTokenByVid.remove(it) }
+      }
+      latestPoTokenByVid[vid] = pot
+    }
+
+    private fun cacheVisitorForVideo(vid: String, visitor: String) {
+      if (latestVisitorByVid.size >= MAX_PO_TOKEN_CACHE_ENTRIES && !latestVisitorByVid.containsKey(vid)) {
+        latestVisitorByVid.keys.firstOrNull()?.let { latestVisitorByVid.remove(it) }
+      }
+      latestVisitorByVid[vid] = visitor
+    }
+
+    private fun rememberVideoIdForEi(ei: String, vid: String) {
+      if (vidByEi.size >= 64 && !vidByEi.containsKey(ei)) {
+        vidByEi.keys.firstOrNull()?.let { vidByEi.remove(it) }
+      }
+      vidByEi[ei] = vid
+    }
 
     private const val MIN_PO_TOKEN_LENGTH = 16
     private const val PO_TOKEN_EMIT_COOLDOWN_MS = 60_000L
@@ -4003,8 +4071,16 @@ class BrowserTabManager {
       return urlA.substringBefore('#') == urlB.substringBefore('#')
     }
 
+    internal fun isAdBannerMediaUrl(lowerUrl: String): Boolean =
+      lowerUrl.contains("banner_300x100") ||
+        lowerUrl.contains("top_banner") ||
+        lowerUrl.contains("300x100") ||
+        lowerUrl.contains("300x250") ||
+        lowerUrl.contains("728x90")
+
     private fun isSniffableGenericMediaUrl(url: String): Boolean {
       val lower = url.lowercase(Locale.US)
+      if (isAdBannerMediaUrl(lower)) return false
       return lower.contains(".m3u8") ||
         lower.contains(".mpd") ||
         lower.contains(".mp4") ||
@@ -4035,6 +4111,7 @@ class BrowserTabManager {
     private fun isSniffableAssetRequest(url: String, headers: Map<String, String>): Boolean {
       val lower = url.lowercase(Locale.US)
       if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+      if (isAdBannerMediaUrl(lower)) return false
       if (
         lower.contains("generate_204") ||
           lower.contains("/pixel") ||
@@ -4294,8 +4371,19 @@ class BrowserTabManager {
       val origin = findRequestHeaderIgnoreCase(reqHeaders, "Origin")
       val allowReqHeaders =
         findRequestHeaderIgnoreCase(reqHeaders, "Access-Control-Request-Headers")
+      val pathLower =
+        request?.url?.path?.lowercase(Locale.US).orEmpty()
+      val acceptLower =
+        findRequestHeaderIgnoreCase(reqHeaders, "Accept")?.lowercase(Locale.US).orEmpty()
+      val mimeType =
+        when {
+          pathLower.endsWith(".js") || pathLower.endsWith(".mjs") ||
+            acceptLower.contains("javascript") -> "application/javascript"
+          pathLower.endsWith(".css") || acceptLower.contains("text/css") -> "text/css"
+          else -> "text/plain"
+        }
       return WebResourceResponse(
-        "text/plain",
+        mimeType,
         "utf-8",
         200,
         "OK",

@@ -69,7 +69,7 @@ object YtDlpEngineBridge {
   private const val SLOT_CACHE_PREFIX = "yt_cache_slot_"
   private const val WARM_WORKER_SCRIPT_FILE = "yt_dlp_warm_worker.py"
   private const val MAX_PINNED_SLOTS = 2
-  private const val PINNED_SLOT_WAIT_MS = 75_000L
+  private const val PINNED_SLOT_WAIT_MS = 90_000L
   private const val WARM_WORKER_READY_TIMEOUT_MS = 20_000L
   private const val WARM_WORKER_REQ_TIMEOUT_MS = 65_000L
   private const val WARM_WORKER_STDERR_RING_MAX = 12
@@ -77,7 +77,8 @@ object YtDlpEngineBridge {
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
-  private const val DEFAULT_YOUTUBE_EXTRACTOR_ARGS = "youtube:skip=translated_subs"
+  private const val FAST_YOUTUBE_EXTRACTOR_ARGS =
+    "youtube:player_client=tv_simply,android_vr;player_skip=webpage,configs;skip=translated_subs,hls,dash"
   private const val AUDIO_RETRY_FORMAT_SELECTOR =
     "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
   private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
@@ -87,7 +88,7 @@ object YtDlpEngineBridge {
   private const val WARM_READY_PREFIX = "__OFA_READY__:"
   private const val WARM_OK_PREFIX = "__OFA_OK__:"
   private const val WARM_ERR_PREFIX = "__OFA_ERR__:"
-  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
+  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin", "cookie")
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -182,8 +183,27 @@ def _handle_request(req):
         "skip_download": True,
         "logger": _SILENT_LOGGER,
     }
-    if strategy == 0:
-        ydl_opts["extractor_args"] = {"youtube": {"skip": ["translated_subs"]}}
+    is_yt = bool(req.get("is_youtube", False))
+    po_token = str(req.get("po_token") or "").strip()
+    visitor_data = str(req.get("visitor_data") or "").strip()
+    if strategy == 0 and is_yt:
+        yt_args = {
+            "player_client": ["tv_simply", "android_vr"],
+            "player_skip": ["webpage", "configs"],
+            "skip": ["translated_subs", "hls", "dash"],
+        }
+        if visitor_data:
+            yt_args["visitor_data"] = [visitor_data]
+        if po_token:
+            yt_args["po_token"] = ["web.gvs+" + po_token]
+        ydl_opts["extractor_args"] = {"youtube": yt_args}
+    elif is_yt and (visitor_data or po_token):
+        yt_args = {}
+        if visitor_data:
+            yt_args["visitor_data"] = [visitor_data]
+        if po_token:
+            yt_args["po_token"] = ["web.gvs+" + po_token]
+        ydl_opts["extractor_args"] = {"youtube": yt_args}
     if cache_dir:
         ydl_opts["cachedir"] = str(cache_dir)
     else:
@@ -322,6 +342,9 @@ if __name__ == "__main__":
       reqId: String,
       url: String,
       strategy: Int,
+      isYouTubeTarget: Boolean,
+      poToken: String,
+      visitorData: String,
       cookieFile: File?,
       cacheDir: File?,
       qjsFile: File?,
@@ -361,7 +384,14 @@ if __name__ == "__main__":
             put("id", reqId)
             put("url", url)
             put("strategy", strategy)
+            put("is_youtube", isYouTubeTarget)
             put("use_remote_components", useRemoteComponents)
+            if (poToken.isNotEmpty()) {
+              put("po_token", poToken)
+            }
+            if (visitorData.isNotEmpty()) {
+              put("visitor_data", visitorData)
+            }
             if (cookieFile != null && cookieFile.isFile) {
               put("cookie_file", cookieFile.absolutePath)
             } else {
@@ -663,6 +693,7 @@ if __name__ == "__main__":
   private val procSeq = AtomicLong(0L)
   private val activeFetchSeq = AtomicLong(0L)
   private val activeFetchCount = AtomicInteger(0)
+  private val activeSpeculativeCount = AtomicInteger(0)
   private val activeDownloadProcs = ConcurrentHashMap<String, String>()
   private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
   private val pinnedVideoIds: ConcurrentHashMap.KeySetView<String, Boolean> =
@@ -1279,94 +1310,136 @@ if __name__ == "__main__":
     return cleanUrl
   }
 
+  private fun buildYouTubeStrategy0ExtractorArgs(
+    poToken: String,
+    visitorData: String,
+  ): String {
+    val sb = StringBuilder(FAST_YOUTUBE_EXTRACTOR_ARGS)
+    if (visitorData.isNotEmpty() && !visitorData.contains(';')) {
+      sb.append(";visitor_data=").append(visitorData)
+    }
+    if (poToken.isNotEmpty() && !poToken.contains(';')) {
+      sb.append(";po_token=web.gvs+").append(poToken)
+    }
+    return sb.toString()
+  }
+
   /**
    * Acquires one of the 2 isolated fetch slots:
-   * - `pinned=true` acquires a permit from `pinnedSlotSemaphore` (max 2 concurrent pinned resolves,
-   *   waiting up to 75s if both are busy with pinned downloads) and preempts any speculative probe
-   *   sitting on a slot.
-   * - `pinned=false` never disturbs pinned resolves and returns `null` immediately when both slots
-   *   are busy with pinned downloads.
+   * - `pinned=true` acquires a permit from the fair FIFO `pinnedSlotSemaphore` (waiting up to
+   *   90s without silently swallowing interruptions) and loops inside the permit until a free or
+   *   preemptible speculative slot is assigned, preventing premature 1-4ms rejections when a prior
+   *   task is mid-exit.
+   * - `pinned=false` reserves at least 1 slot for pinned downloads (`availablePermits() >= 2` and
+   *   no other speculative probe running) and yields immediately if pinned work is active.
    */
   private fun acquireSlot(
     incomingVideoId: String?,
     uniqueProcId: String,
     isDownloadPinned: Boolean,
   ): Pair<FetchSlot, ActiveFetchState>? {
+    val deadlineMs = SystemClock.elapsedRealtime() + PINNED_SLOT_WAIT_MS
     var holdsPinnedPermit = false
     if (isDownloadPinned) {
-      val acquired =
-        runCatching {
-          pinnedSlotSemaphore.tryAcquire(PINNED_SLOT_WAIT_MS, TimeUnit.MILLISECONDS)
-        }.getOrDefault(false)
-      if (!acquired) {
+      while (!holdsPinnedPermit) {
+        val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+        if (remainingMs <= 0L) {
+          Log.w(TAG, "Timed out after ${PINNED_SLOT_WAIT_MS}ms waiting for pinned yt-dlp slot ($uniqueProcId)")
+          return null
+        }
+        try {
+          holdsPinnedPermit = pinnedSlotSemaphore.tryAcquire(remainingMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+          Log.w(TAG, "Interrupted waiting for pinned yt-dlp slot ($uniqueProcId)")
+          return null
+        }
+      }
+    } else {
+      if (pinnedSlotSemaphore.availablePermits() < MAX_PINNED_SLOTS || !activeSpeculativeCount.compareAndSet(0, 1)) {
+        Log.i(TAG, "Skipping speculative yt-dlp fetch ($uniqueProcId) to keep pinned download slot free")
         return null
       }
-      holdsPinnedPermit = true
-    } else if (pinnedSlotSemaphore.availablePermits() == 0) {
-      Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while both pinned slots are busy")
-      return null
     }
 
-    var superseded: Pair<FetchSlot, ActiveFetchState>? = null
-    val chosen: Pair<FetchSlot, ActiveFetchState>? =
-      synchronized(slotLock) {
-        val freeSlot = slots.firstOrNull { it.activeFetch.get() == null }
-        if (freeSlot != null) {
-          val state =
-            ActiveFetchState(
-              seq = activeFetchSeq.incrementAndGet(),
-              slotId = freeSlot.slotId,
-              videoId = incomingVideoId,
-              processId = uniqueProcId,
-              isDownloadPinned = isDownloadPinned,
-            )
-          freeSlot.activeFetch.set(state)
-          freeSlot to state
-        } else {
-          // Only preempt a speculative (non-pinned) fetch.
-          val victimSlot =
-            slots.firstOrNull { slot ->
-              val st = slot.activeFetch.get()
-              st != null && !isStatePinned(st)
-            }
-          if (victimSlot == null) {
-            null
-          } else {
-            val victimState = victimSlot.activeFetch.get()
-            if (victimState != null) {
-              victimState.cancelled.set(true)
-              superseded = victimSlot to victimState
-            }
+    while (true) {
+      var superseded: Pair<FetchSlot, ActiveFetchState>? = null
+      val chosen: Pair<FetchSlot, ActiveFetchState>? =
+        synchronized(slotLock) {
+          val freeSlot = slots.firstOrNull { it.activeFetch.get() == null }
+          if (freeSlot != null) {
             val state =
               ActiveFetchState(
                 seq = activeFetchSeq.incrementAndGet(),
-                slotId = victimSlot.slotId,
+                slotId = freeSlot.slotId,
                 videoId = incomingVideoId,
                 processId = uniqueProcId,
                 isDownloadPinned = isDownloadPinned,
               )
-            victimSlot.activeFetch.set(state)
-            victimSlot to state
+            freeSlot.activeFetch.set(state)
+            freeSlot to state
+          } else if (isDownloadPinned) {
+            // Immediately preempt any speculative (non-pinned) fetch holding a slot.
+            val victimSlot =
+              slots.firstOrNull { slot ->
+                val st = slot.activeFetch.get()
+                st != null && !isStatePinned(st)
+              }
+            if (victimSlot == null) {
+              null
+            } else {
+              val victimState = victimSlot.activeFetch.get()
+              if (victimState != null) {
+                victimState.cancelled.set(true)
+                superseded = victimSlot to victimState
+              }
+              val state =
+                ActiveFetchState(
+                  seq = activeFetchSeq.incrementAndGet(),
+                  slotId = victimSlot.slotId,
+                  videoId = incomingVideoId,
+                  processId = uniqueProcId,
+                  isDownloadPinned = true,
+                )
+              victimSlot.activeFetch.set(state)
+              victimSlot to state
+            }
+          } else {
+            null
           }
         }
+
+      if (chosen != null) {
+        superseded?.let { (victimSlot, victimState) ->
+          Log.i(TAG, "Preempting speculative yt-dlp slot=${victimSlot.slotId} (${victimState.processId}) for pinned $uniqueProcId")
+          victimSlot.warmWorker.abortActive()
+          destroyProcessSafe(victimState.processId)
+          runCatching { victimState.exitedLatch.await(300L, TimeUnit.MILLISECONDS) }
+        }
+        return chosen
       }
 
-    if (chosen == null) {
-      if (holdsPinnedPermit) {
-        pinnedSlotSemaphore.release()
-      }
       if (!isDownloadPinned) {
-        Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned resolves occupy all slots")
+        activeSpeculativeCount.compareAndSet(1, 0)
+        Log.i(TAG, "Skipping speculative yt-dlp fetch ($uniqueProcId) while slots are occupied")
+        return null
       }
-      return null
-    }
 
-    superseded?.let { (victimSlot, victimState) ->
-      victimSlot.warmWorker.abortActive()
-      destroyProcessSafe(victimState.processId)
-      runCatching { victimState.exitedLatch.await(250L, TimeUnit.MILLISECONDS) }
+      // We hold a pinned permit while a previous task is finishing its finally cleanup: wait briefly.
+      if (SystemClock.elapsedRealtime() >= deadlineMs) {
+        pinnedSlotSemaphore.release()
+        Log.w(TAG, "Timed out after ${PINNED_SLOT_WAIT_MS}ms waiting for exiting yt-dlp slot ($uniqueProcId)")
+        return null
+      }
+      try {
+        Thread.sleep(25L)
+      } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        pinnedSlotSemaphore.release()
+        Log.w(TAG, "Interrupted while acquiring yt-dlp slot ($uniqueProcId)")
+        return null
+      }
     }
-    return chosen
   }
 
   /**
@@ -1426,12 +1499,22 @@ if __name__ == "__main__":
           else -> null
         }
       val hasCookies = cookiesFile != null && cookiesFile.isFile
+      val poToken =
+        if (isYouTubeTarget) BrowserTabManager.getLatestYoutubePoToken(incomingVideoId) else ""
+      val visitorData =
+        if (isYouTubeTarget) BrowserTabManager.getLatestYoutubeVisitorData(incomingVideoId) else ""
       val (extractorArgs, clientLabel) =
         if (!isYouTubeTarget) {
           null to "non_yt"
         } else if (strategy == 0) {
-          DEFAULT_YOUTUBE_EXTRACTOR_ARGS to
-            if (hasCookies) "default(cookies,skip=translated_subs)" else "default(skip=translated_subs)"
+          val s0Args = buildYouTubeStrategy0ExtractorArgs(poToken, visitorData)
+          val tokenTag =
+            buildString {
+              if (hasCookies) append(",cookies")
+              if (poToken.isNotEmpty()) append(",pot")
+              if (visitorData.isNotEmpty()) append(",vd")
+            }
+          s0Args to "tv_simply,android_vr(fast$tokenTag)"
         } else if (strategy == 1) {
           null to if (hasCookies) "default(reset_cache,cookies)" else "default(reset_cache)"
         } else {
@@ -1455,6 +1538,8 @@ if __name__ == "__main__":
         cookiesFile = cookiesFile,
         extractorArgs = extractorArgs,
         isYouTubeTarget = isYouTubeTarget,
+        poToken = poToken,
+        visitorData = visitorData,
       )
     } finally {
       activeFetchCount.decrementAndGet()
@@ -1464,6 +1549,8 @@ if __name__ == "__main__":
       }
       if (isDownloadPinned) {
         pinnedSlotSemaphore.release()
+      } else {
+        activeSpeculativeCount.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
       }
       cancelledProcessIds.remove(currentState.processId)
       cancelledProcessIds.remove(uniqueProcId)
@@ -1688,6 +1775,8 @@ if __name__ == "__main__":
     cookiesFile: File?,
     extractorArgs: String?,
     isYouTubeTarget: Boolean,
+    poToken: String = "",
+    visitorData: String = "",
   ): String {
     val activeProxy = resolveProxyForUrl(cleanUrl = cleanUrl, forceDirect = false)
 
@@ -1699,6 +1788,9 @@ if __name__ == "__main__":
         reqId = processId,
         url = cleanUrl,
         strategy = strategy,
+        isYouTubeTarget = isYouTubeTarget,
+        poToken = poToken,
+        visitorData = visitorData,
         cookieFile = cookiesFile,
         cacheDir = if (useNoCacheDir) null else cacheDir,
         qjsFile = qjsFile,
@@ -1914,17 +2006,31 @@ if __name__ == "__main__":
     val outFile = File(cleanOutput)
     val qjsFile = resolveQuickJsBinary(ctx)
     val cacheDir = resolveSlotCacheDir(ctx, 0)
-    val sanitizedHeaders = sanitizeForwardHeaders(headers)
+    val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
+    val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
+    val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
+    val baseHeaders = sanitizeForwardHeaders(headers)
+    val sanitizedHeaders =
+      if (!isYouTubeTarget && baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+        val liveCookie =
+          runCatching { CookieManager.getInstance().getCookie(effectiveUrl) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it.length <= 2048 && it.none { ch -> ch == '\r' || ch == '\n' || ch.isISOControl() } }
+        if (liveCookie != null) {
+          LinkedHashMap(baseHeaders).apply { put("Cookie", liveCookie) }
+        } else {
+          baseHeaders
+        }
+      } else {
+        baseHeaders
+      }
     val retryHeaders =
-      if (BrowserTabManager.extractYouTubeVideoId(cleanUrl) != null || isYouTubeUrl(cleanUrl)) {
+      if (isYouTubeTarget) {
         sanitizedHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
       } else {
         sanitizedHeaders
       }
-
-    val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
-    val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
-    val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
     val initialForceDirect = isYouTubeTarget && !isOnionUrl(effectiveUrl)
     val initialProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = initialForceDirect)
     val fullCookiesFile = if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
@@ -2488,7 +2594,7 @@ if __name__ == "__main__":
 
   private fun sanitizeForwardHeaders(rawHeaders: Map<String, String>): Map<String, String> {
     if (rawHeaders.isEmpty()) return emptyMap()
-    val out = LinkedHashMap<String, String>(3)
+    val out = LinkedHashMap<String, String>(4)
     rawHeaders.forEach { (rawKey, rawVal) ->
       val keyLower = rawKey.trim().lowercase(Locale.US)
       if (keyLower !in ALLOWED_FORWARD_HEADERS) return@forEach
@@ -2505,6 +2611,7 @@ if __name__ == "__main__":
           "referer" -> "Referer"
           "user-agent" -> "User-Agent"
           "origin" -> "Origin"
+          "cookie" -> "Cookie"
           else -> return@forEach
         }
       out[canonicalName] = cleanVal

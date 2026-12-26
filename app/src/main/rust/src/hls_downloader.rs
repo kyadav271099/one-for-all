@@ -859,7 +859,7 @@ fn build_hls_request_headers(
     fallback_origin_url: Option<&str>,
     range_spec: Option<&str>,
     is_googlevideo: bool,
-    refresh_referer_to_own_origin: bool,
+    retry_profile: u32,
     force_connection_close: bool,
 ) -> reqwest::header::HeaderMap {
     let mut hmap = if is_googlevideo {
@@ -892,7 +892,12 @@ fn build_hls_request_headers(
             .and_then(origin_string_from_url)
             .or_else(|| origin_string_from_url(url_str));
         let own_origin = origin_string_from_url(url_str);
-        if refresh_referer_to_own_origin {
+        // HTTP 403 header matrix for strict CDN anti-hotlink / CORS policies:
+        //   0 -> exact captured frame Origin + Referer (default)
+        //   1 -> Referer WITHOUT Origin (some CDNs reject cross-origin Origin headers)
+        //   2 -> exact Origin + Referer + Sec-Fetch-Mode: cors & Sec-Fetch-Site: cross-site
+        //   3+ -> refreshed segment own-origin Referer + Origin
+        if retry_profile >= 3 {
             if let Some(ref orig) = own_origin {
                 if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
                     hm.insert(reqwest::header::REFERER, ref_val);
@@ -909,15 +914,28 @@ fn build_hls_request_headers(
                     }
                 }
             }
-            if !hm.contains_key(reqwest::header::ORIGIN) {
-                let ref_origin = hm
-                    .get(reqwest::header::REFERER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(origin_string_from_url)
-                    .or(fallback_origin);
-                if let Some(orig) = ref_origin {
-                    if let Ok(org_val) = HeaderValue::from_str(&orig) {
-                        hm.insert(reqwest::header::ORIGIN, org_val);
+            if retry_profile == 1 {
+                hm.remove(reqwest::header::ORIGIN);
+            } else {
+                if !hm.contains_key(reqwest::header::ORIGIN) {
+                    let ref_origin = hm
+                        .get(reqwest::header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(origin_string_from_url)
+                        .or(fallback_origin);
+                    if let Some(orig) = ref_origin {
+                        if let Ok(org_val) = HeaderValue::from_str(&orig) {
+                            hm.insert(reqwest::header::ORIGIN, org_val);
+                        }
+                    }
+                }
+                if retry_profile == 2 {
+                    if let (Ok(m_name), Ok(s_name)) = (
+                        reqwest::header::HeaderName::from_bytes(b"sec-fetch-mode"),
+                        reqwest::header::HeaderName::from_bytes(b"sec-fetch-site"),
+                    ) {
+                        hm.insert(m_name, HeaderValue::from_static("cors"));
+                        hm.insert(s_name, HeaderValue::from_static("cross-site"));
                     }
                 }
             }
@@ -1025,7 +1043,7 @@ async fn fetch_playlist_text(
         Some(parsed_req_url.as_str()),
         None,
         is_googlevideo,
-        false,
+        0,
         false,
     );
 
@@ -1431,7 +1449,7 @@ async fn fetch_hls_aes_key(
             Some(fallback_origin_url),
             None,
             is_googlevideo,
-            attempt > 0,
+            attempt as u32,
             attempt > 0,
         );
         let resp = match tokio::time::timeout(
@@ -2427,9 +2445,11 @@ async fn fetch_hls_segment_once(
         bytes_counted: 0,
     })?;
 
-    // On odd retries (e.g., after a mid-stream HTTP 403), refresh Referer/Origin to the segment's
-    // own origin before falling back to the original playlist/webpage Referer on subsequent tries.
-    let refresh_referer_to_own = attempt == 1;
+    // Cycle through the HTTP 403 header matrix across attempts:
+    //   0: exact frame Origin + Referer
+    //   1: Referer without Origin
+    //   2: exact Origin + Referer + Sec-Fetch-Mode: cors / Sec-Fetch-Site: cross-site
+    //   3+: segment own-origin Referer + Origin
     let headers = build_hls_request_headers(
         network,
         &job.url,
@@ -2438,7 +2458,7 @@ async fn fetch_hls_segment_once(
         Some(fallback_origin_url),
         range_spec.as_deref(),
         is_googlevideo,
-        refresh_referer_to_own,
+        attempt,
         attempt > 0 && !use_http2_fallback,
     );
 

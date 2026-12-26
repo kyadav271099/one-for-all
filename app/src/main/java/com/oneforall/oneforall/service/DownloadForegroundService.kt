@@ -921,23 +921,34 @@ class DownloadForegroundService : Service() {
     // In-process running guard (never calls deprecated ActivityManager.getRunningServices)
     private val isServiceRunning = AtomicBoolean(false)
     private val channelRegistered = AtomicBoolean(false)
+    private val lastStartRequestMs = AtomicLong(0L)
 
     @Volatile private var activeInstance: DownloadForegroundService? = null
 
+    fun ensureRunning(context: Context) = startOrSync(context)
+
     fun startOrSync(context: Context) {
-      if (isServiceRunning.compareAndSet(false, true)) {
-        val appCtx = context.applicationContext
-        val intent = Intent(appCtx, DownloadForegroundService::class.java).setAction(ACTION_SYNC)
-        runCatching {
-          ContextCompat.startForegroundService(appCtx, intent)
-          Log.i(TAG, "Requested startForegroundService for active download")
-        }.onFailure { err ->
-          isServiceRunning.set(false)
-          Log.w(TAG, "startForegroundService failed: ${err.message}")
-        }
-      } else {
-        // Service is already running (or starting): re-arm locks & monitor if already instantiated
-        activeInstance?.onSyncRequested()
+      val nowMs = SystemClock.elapsedRealtime()
+      val existing = activeInstance
+      if (existing != null) {
+        isServiceRunning.set(true)
+        existing.onSyncRequested()
+        return
+      }
+      val shouldStart =
+        isServiceRunning.compareAndSet(false, true) ||
+          (nowMs - lastStartRequestMs.get() > 2_000L)
+      if (!shouldStart) return
+      lastStartRequestMs.set(nowMs)
+      val appCtx = context.applicationContext
+      val intent = Intent(appCtx, DownloadForegroundService::class.java).setAction(ACTION_SYNC)
+      runCatching {
+        ContextCompat.startForegroundService(appCtx, intent)
+        Log.i(TAG, "Requested startForegroundService for active download")
+      }.onFailure { err ->
+        isServiceRunning.set(false)
+        lastStartRequestMs.set(0L)
+        Log.w(TAG, "startForegroundService failed: ${err.message}")
       }
     }
 

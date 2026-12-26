@@ -530,6 +530,9 @@ pub struct MediaFetcher {
     pinned_download_vids: Mutex<HashMap<String, usize>>,
     /// Generation token incremented on `cancel_active_youtube_fetch` / video navigation so superseded fetches abort cleanly.
     active_fetch_gen: AtomicU64,
+    /// Rust-side concurrency semaphore matching the 2-slot warm `yt-dlp` worker pool so pinned
+    /// downloads are prioritized and speculative fetches never trigger slot-busy thrashing.
+    ytdlp_slot_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl MediaFetcher {
@@ -555,6 +558,7 @@ impl MediaFetcher {
             active_yt_vid: RwLock::new(None),
             pinned_download_vids: Mutex::new(HashMap::new()),
             active_fetch_gen: AtomicU64::new(1),
+            ytdlp_slot_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -2622,6 +2626,35 @@ impl MediaFetcher {
         strategy: i32,
         pinned: bool,
     ) -> Result<String, String> {
+        // Prioritize pinned downloads ahead of speculative work via Rust-side semaphore.
+        let _slot_permit = if pinned {
+            match tokio::time::timeout(
+                PINNED_YTDLP_RESOLVE_TIMEOUT,
+                Arc::clone(&self.ytdlp_slot_semaphore).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err("__YTDLP_SLOT_CLOSED__".to_string()),
+                Err(_) => {
+                    return Err(format!(
+                        "__YTDLP_SLOT_BUSY__ Timed out after {}s waiting for pinned yt-dlp slot (strategy {})",
+                        PINNED_YTDLP_RESOLVE_TIMEOUT.as_secs(),
+                        strategy
+                    ));
+                }
+            }
+        } else {
+            // Never allow speculative fetches to contend with any active pinned download.
+            if !self.pinned_download_vids.lock().is_empty() {
+                return Err("__YTDLP_SPECULATIVE_DEFERRED__".to_string());
+            }
+            match Arc::clone(&self.ytdlp_slot_semaphore).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => return Err("__YTDLP_SLOT_BUSY__".to_string()),
+            }
+        };
+
         let url_for_jni = canonical_url.to_string();
         let prefix = if pinned { "yt_dl" } else { "yt_fetch" };
         let proc_id = format!("{prefix}_{vid_log}_s{strategy}");
@@ -2645,7 +2678,7 @@ impl MediaFetcher {
                 Ok(Ok(res)) => res,
                 Ok(Err(join_err)) => Err(format!("yt-dlp worker task aborted: {join_err}")),
                 Err(_) => Err(format!(
-                    "Timed out after {}s waiting for pinned yt-dlp strategy {}",
+                    "__YTDLP_LOCAL_TIMEOUT__ Timed out after {}s waiting for pinned yt-dlp strategy {}",
                     PINNED_YTDLP_RESOLVE_TIMEOUT.as_secs(),
                     strategy
                 )),
@@ -2947,8 +2980,44 @@ impl MediaFetcher {
             return make_err_result(cancelled);
         }
 
+        // Skip speculative (`pinned=false`) Python yt-dlp spawns whenever `youtube-instant`
+        // already populated UI formats OR whenever ANY pinned download is active.
+        if !is_pinned_download && !self.is_video_pinned(video_id.as_deref(), &canonical_url) {
+            if !self.pinned_download_vids.lock().is_empty() {
+                info!(
+                    "Skipping speculative yt-dlp spawn for '{vid_log}': a pinned download is active"
+                );
+                let deferred = "__YTDLP_SPECULATIVE_DEFERRED__".to_string();
+                guard.finish(Err(deferred.clone()));
+                return make_err_result(deferred);
+            }
+            if let Some(instant) = self
+                .lookup_cached_ytdlp_with_mode(&canonical_url, false)
+                .or_else(|| self.lookup_cached_ytdlp_with_mode(page_url, false))
+            {
+                if youtube_total_format_count(&instant) > 0 {
+                    info!(
+                        "Skipping speculative yt-dlp spawn for '{vid_log}': youtube-instant already populated {} format(s)",
+                        youtube_total_format_count(&instant)
+                    );
+                    guard.finish(Ok(instant.clone()));
+                    return instant;
+                }
+            }
+        }
+
         let mut best_result: Option<MediaFetchResult> = None;
         let mut last_error: Option<String>;
+        let is_non_extractor_local_err = |msg: &str| -> bool {
+            let lower = msg.to_ascii_lowercase();
+            msg.contains("__YTDLP_SLOT_BUSY__")
+                || msg.contains("__YTDLP_SLOT_CLOSED__")
+                || msg.contains("__YTDLP_SPECULATIVE_DEFERRED__")
+                || msg.contains("__YTDLP_LOCAL_TIMEOUT__")
+                || lower.contains("timed out waiting for active download resolve")
+                || lower.contains("timed out waiting for pinned yt-dlp")
+                || lower.contains("slot busy")
+        };
 
         // --- Strategy 0: Fast Primary (skip slow HLS/DASH manifests) ---
         let use_pinned_proc =
@@ -3004,6 +3073,13 @@ impl MediaFetcher {
                 let cancelled = "__YTDLP_CANCELLED__".to_string();
                 guard.finish(Err(cancelled.clone()));
                 return make_err_result(cancelled);
+            }
+            Err(err_msg) if is_non_extractor_local_err(&err_msg) => {
+                warn!(
+                    "Strategy 0 yt-dlp skipped escalation for '{vid_log}' due to local slot/timeout error: {err_msg}"
+                );
+                guard.finish(Err(err_msg.clone()));
+                return make_err_result(err_msg);
             }
             Err(err_msg) => {
                 warn!("Strategy 0 yt-dlp extraction failed for '{vid_log}': {err_msg}");
@@ -3071,6 +3147,13 @@ impl MediaFetcher {
                 let cancelled = "__YTDLP_CANCELLED__".to_string();
                 guard.finish(Err(cancelled.clone()));
                 return make_err_result(cancelled);
+            }
+            Err(err_msg) if is_non_extractor_local_err(&err_msg) => {
+                warn!(
+                    "Strategy 1 yt-dlp skipped escalation for '{vid_log}' due to local slot/timeout error: {err_msg}"
+                );
+                guard.finish(Err(err_msg.clone()));
+                return make_err_result(err_msg);
             }
             Err(err_msg) => {
                 warn!("Strategy 1 yt-dlp extraction failed for '{vid_log}': {err_msg}");
@@ -3159,7 +3242,13 @@ impl MediaFetcher {
         let err_msg = last_error
             .unwrap_or_else(|| "YouTube extraction failed across all 3 strategies".to_string());
         warn!("All 3 yt-dlp strategies failed for '{canonical_url}': {err_msg}");
-        self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
+        if !is_non_extractor_local_err(&err_msg) && !is_ytdlp_cancelled_error(&err_msg) {
+            self.evict_cached_ytdlp(page_url, &canonical_url, video_id.as_deref());
+        } else {
+            info!(
+                "Preserving persistent yt-dlp cache for '{canonical_url}' (non-extractor error)"
+            );
+        }
         guard.finish(Err(err_msg.clone()));
         make_err_result(err_msg)
     }
@@ -3999,10 +4088,62 @@ impl MediaFetcher {
                 .keys()
                 .any(|k| k.trim().eq_ignore_ascii_case("referer"));
 
+            let is_signed_hls_url = is_hls_url(&current_url) && {
+                let lower = current_url.to_ascii_lowercase();
+                lower.contains("token=")
+                    || lower.contains("sig=")
+                    || lower.contains("signature=")
+                    || lower.contains("expire=")
+                    || lower.contains("expires=")
+                    || lower.contains("hdnts=")
+                    || lower.contains("policy=")
+                    || lower.contains("key=")
+            };
+
             // Pass 1:
+            // - Signed `.m3u8` URLs: NEVER send destructive `HEAD` or mismatched headers that burn
+            //   one-time/IP-bound playlist tokens; return an immediate HLS candidate carrying exact
+            //   captured Referer/Origin/User-Agent/Cookie headers.
             // - `.onion`: single-roundtrip GET `Range: bytes=0-0` (1 byte body; learns Content-Range,
             //   Content-Disposition, Content-Type, Accept-Ranges without stalling on 64 KiB over Tor).
             // - Clearnet: GET `Range: bytes=0-65535` for full header + magic-byte sniffing.
+            if is_signed_hls_url {
+                info!(
+                    "Universal probe skipping destructive Range/HEAD probe on signed .m3u8 URL '{}'; preserving captured headers for native HLS engine",
+                    truncate_url_for_log(&current_url)
+                );
+                let raw_name = extract_url_path_basename(&current_url)
+                    .filter(|s| !is_generic_basename(s))
+                    .unwrap_or_else(|| "hls_stream".to_string());
+                let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, ".mp4");
+                let fmt = build_direct_stream_format(
+                    &current_url,
+                    &current_url,
+                    &filename,
+                    "application/vnd.apple.mpegurl",
+                    &dot_ext,
+                    0,
+                    "m3u8_native",
+                    "HLS Stream",
+                    &forwarded_headers,
+                );
+                return UniversalProbeOutcome {
+                    is_media_page: true,
+                    cacheable_direct: false,
+                    extractor: "hls".to_string(),
+                    title: base_name.clone(),
+                    filename,
+                    base_name,
+                    extension: dot_ext,
+                    mime_type: "application/vnd.apple.mpegurl".to_string(),
+                    total_bytes: 0,
+                    supports_range: false,
+                    resolved_url: current_url,
+                    etag: None,
+                    last_modified: None,
+                    formats: vec![fmt],
+                };
+            }
             let initial_mode = if is_onion {
                 ProbeRequestMode::RangeGet { end_inclusive: 0 }
             } else {
@@ -4506,6 +4647,31 @@ impl MediaFetcher {
                 } else {
                     "Direct File".to_string()
                 };
+                // Filter tiny ad/banner MP4 candidates (e.g. /Top_Banner/, 300x250, <512 KB).
+                if is_ad_or_banner_mp4(&final_url, &effective_mime, total_bytes, initial_url) {
+                    info!(
+                        "Universal probe filtered ad/banner MP4 candidate '{}' ({}B, mime={})",
+                        truncate_url_for_log(&final_url),
+                        total_bytes,
+                        effective_mime
+                    );
+                    return UniversalProbeOutcome {
+                        is_media_page: false,
+                        cacheable_direct: false,
+                        extractor: "filtered_ad".to_string(),
+                        title: String::new(),
+                        filename: String::new(),
+                        base_name: String::new(),
+                        extension: String::new(),
+                        mime_type: effective_mime,
+                        total_bytes: 0,
+                        supports_range: false,
+                        resolved_url: final_url,
+                        etag,
+                        last_modified,
+                        formats: Vec::new(),
+                    };
+                }
                 let fmt = build_direct_stream_format(
                     &final_url,
                     &final_url,
@@ -6778,6 +6944,41 @@ fn looks_like_direct_media_url(url: &str) -> bool {
     [".mp4", ".webm", ".mkv", ".m4a", ".mp3", ".ogg", ".flac", ".ts"]
         .iter()
         .any(|ext| path.ends_with(ext))
+}
+
+/// Filters tiny ad/banner MP4 candidates (e.g. `/Top_Banner/`, `/banner`, `300x100`, `300x250`,
+/// `728x90`, or probed `video/mp4` < 512 KB from a third-party ad host).
+fn is_ad_or_banner_mp4(url: &str, mime_type: &str, total_bytes: u64, page_url: &str) -> bool {
+    let lower_url = url.to_ascii_lowercase();
+    let lower_mime = mime_type.to_ascii_lowercase();
+    let is_mp4 = lower_mime.contains("mp4") || lower_url.contains(".mp4");
+    if !is_mp4 {
+        return false;
+    }
+    if lower_url.contains("/top_banner/")
+        || lower_url.contains("/banner/")
+        || lower_url.contains("_banner.")
+        || lower_url.contains("-banner.")
+        || lower_url.contains("300x100")
+        || lower_url.contains("300x250")
+        || lower_url.contains("728x90")
+        || lower_url.contains("160x600")
+    {
+        return true;
+    }
+    if total_bytes > 0 && total_bytes < 512 * 1024 {
+        let target_host = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+        let origin_host = Url::parse(page_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+        let is_third_party = matches!((target_host, origin_host), (Some(th), Some(oh)) if th != oh && !th.ends_with(&format!(".{oh}")) && !oh.ends_with(&format!(".{th}")));
+        if is_third_party {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_cache_key(url: &str) -> String {

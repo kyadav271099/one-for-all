@@ -1800,8 +1800,9 @@ pub(crate) extern "system" fn native_pause_resume_jni(
                     .map(|m| m.len())
                     .unwrap_or(0);
                 info!(
-                    "nativePauseResume resuming task_id={} onion={} force_tor={} preserved_bytes={}/{} staging_bytes={} url='{}'",
+                    "nativePauseResume resuming task_id={} child_id={:?} onion={} force_tor={} preserved_bytes={}/{} staging_bytes={} url='{}'",
                     id,
+                    task.child_task_id,
                     is_onion_task,
                     is_onion_task,
                     task.downloaded_bytes,
@@ -1809,9 +1810,24 @@ pub(crate) extern "system" fn native_pause_resume_jni(
                     staging_bytes,
                     truncate_url_for_log(&task.url)
                 );
-                app.segment_engine.resume_task(app.runtime.handle(), &id)
+                let res = app.segment_engine.resume_task(app.runtime.handle(), &id);
+                if res.is_ok() {
+                    // Explicitly signal Kotlin DownloadFgService / snapshot listeners that active
+                    // work resumed (re-acquiring WakeLock/WifiLock and foreground notification).
+                    bump_state_version();
+                }
+                res
             }
-            DownloadStatus::Completed => Ok(()),
+            DownloadStatus::Completed => {
+                // If a Completed adaptive parent lost its mux trigger after a previous audio error,
+                // deterministically re-verify partner state and trigger PendingMux or child retry.
+                if task.child_task_id.is_some() && task.pending_mux.is_none() {
+                    app.segment_engine
+                        .try_finalize_adaptive_pair(app.runtime.handle(), &id);
+                    bump_state_version();
+                }
+                Ok(())
+            }
         };
         if rc.is_ok() {
             0

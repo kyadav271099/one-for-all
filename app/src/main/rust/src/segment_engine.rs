@@ -1598,6 +1598,12 @@ impl SegmentEngine {
         };
 
         if !did_transition {
+            // Even if parent was already Paused/Completed, ensure a linked running child is paused.
+            if let Some(ref child_id) = snap.child_task_id {
+                if child_id != task_id {
+                    let _ = self.pause_task(child_id);
+                }
+            }
             return Ok(());
         }
 
@@ -1631,54 +1637,179 @@ impl SegmentEngine {
             Arc::clone(entry.value())
         };
 
-        let (should_start_self, child_to_resume, is_gvs_parent) = {
+        let (should_start_self, child_to_resume, is_gvs_parent, parent_already_done) = {
             let mut task = state.task.write();
             let child_id = task.child_task_id.clone();
             let is_gvs = is_googlevideo_url(&task.url);
-            if state.is_running.load(Ordering::Acquire) || task.status == DownloadStatus::Completed
-            {
-                (false, child_id, is_gvs)
+            let done = task.status == DownloadStatus::Completed;
+            if state.is_running.load(Ordering::Acquire) || done {
+                (false, child_id, is_gvs, done)
             } else {
                 task.status = DownloadStatus::Downloading;
                 task.error_message = None;
                 let _ = self.storage.upsert_task(&task);
-                (true, child_id, is_gvs)
+                (true, child_id, is_gvs, false)
             }
         };
 
-        // For serialized YouTube adaptive pairs ONLY: if hidden audio child is not yet Completed,
-        // resume the audio child FIRST and keep video parent deferred until audio finishes.
-        // Concurrent adaptive pairs resume both video parent and audio child immediately.
-        let mut defer_parent_for_audio = false;
-        let is_serialized_gvs = is_gvs_parent && state.serialized_gvs_pair.load(Ordering::Acquire);
-        if is_serialized_gvs {
-            if let Some(ref child_id) = child_to_resume {
-                if child_id != task_id {
-                    if let Some(child_state) =
-                        self.tasks.get(child_id).map(|e| Arc::clone(e.value()))
-                    {
-                        let child_status = child_state.task.read().status;
-                        if child_status != DownloadStatus::Completed {
-                            defer_parent_for_audio = true;
-                        }
+        // Atomically check linked hidden audio child state before starting parent.
+        let mut child_needs_resume = false;
+        if let Some(ref child_id) = child_to_resume {
+            if child_id != task_id {
+                if let Some(child_state) =
+                    self.tasks.get(child_id).map(|e| Arc::clone(e.value()))
+                {
+                    let child_status = child_state.task.read().status;
+                    if child_status != DownloadStatus::Completed {
+                        child_needs_resume = true;
                     }
                 }
             }
         }
 
+        // For serialized YouTube adaptive pairs ONLY: if hidden audio child is not yet Completed,
+        // resume the audio child FIRST and keep video parent deferred until audio finishes.
+        // Concurrent adaptive pairs resume both video parent and audio child immediately.
+        let defer_parent_for_audio = is_gvs_parent
+            && state.serialized_gvs_pair.load(Ordering::Acquire)
+            && child_needs_resume;
+
         if should_start_self && !defer_parent_for_audio {
             crate::bump_state_version();
             self.spawn_task_runner(rt, state);
-        } else if should_start_self {
+        } else if should_start_self || child_needs_resume {
+            // Bump state version immediately so DownloadFgService re-enters foreground mode
+            // and re-acquires WakeLock/WifiLock even when parent waits on its audio child.
             crate::bump_state_version();
         }
 
-        if let Some(child_id) = child_to_resume {
+        if let Some(ref child_id) = child_to_resume {
             if child_id != task_id {
-                let _ = self.resume_task(rt, &child_id);
+                if child_needs_resume {
+                    info!(
+                        "Atomically resuming adaptive hidden audio child {} alongside parent {}",
+                        child_id, task_id
+                    );
+                    let _ = self.resume_task(rt, child_id);
+                } else if parent_already_done {
+                    // Both parent and child are Completed; deterministically trigger mux handoff
+                    // if staging files remain without a PendingMux record.
+                    self.try_finalize_adaptive_pair(rt, task_id);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Re-verifies partner task state from persisted task records whenever either half of an
+    /// adaptive video/audio pair completes or is resumed. If both tracks are `Completed` and
+    /// their staging files exist, deterministically persists `PendingMux` so `AndroidMediaMuxerBridge`
+    /// executes even if the original enqueue watcher coroutine already exited after a prior failure.
+    /// If the audio child is missing/failed while parent is complete, auto-recovers by resuming it.
+    pub fn try_finalize_adaptive_pair(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        completed_task_id: &str,
+    ) {
+        let Some(completed_snap) = self.snapshot_task_raw(completed_task_id) else {
+            return;
+        };
+        let (parent_id, child_id) = if let Some(ref cid) = completed_snap.child_task_id {
+            (completed_snap.id.clone(), cid.clone())
+        } else if let Some(ref pid) = completed_snap.parent_task_id {
+            (pid.clone(), completed_snap.id.clone())
+        } else {
+            return;
+        };
+        if parent_id == child_id {
+            return;
+        }
+
+        let Some(parent_snap) = self.snapshot_task_raw(&parent_id) else {
+            return;
+        };
+        if parent_snap.pending_mux.is_some() {
+            return;
+        }
+        // Combined HLS self-heal skips adaptive muxing.
+        if parent_snap.protocol == DownloadProtocol::Hls && parent_snap.storage_path.is_none() {
+            return;
+        }
+
+        let child_snap_opt = self.snapshot_task_raw(&child_id);
+        match (parent_snap.status, child_snap_opt.as_ref().map(|c| c.status)) {
+            (DownloadStatus::Completed, Some(DownloadStatus::Completed)) => {
+                let Some(child_snap) = child_snap_opt else {
+                    return;
+                };
+                let v_path = parent_snap.active_disk_path().to_string();
+                let a_path = child_snap.active_disk_path().to_string();
+                let v_len = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
+                let a_len = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
+                if v_len > 0 && a_len > 0 {
+                    let pending = PendingMux {
+                        video_path: v_path.clone(),
+                        audio_path: a_path.clone(),
+                        output_path: parent_snap.final_path.clone(),
+                        video_task_id: parent_id.clone(),
+                        audio_task_id: child_id.clone(),
+                        status: PendingMuxStatus::Pending,
+                        error_message: None,
+                    };
+                    if let Err(err) = self.set_pending_mux(&parent_id, pending) {
+                        error!(
+                            "Adaptive pair recovery failed persisting pending_mux for {}: {}",
+                            parent_id, err
+                        );
+                    } else {
+                        info!(
+                            "Adaptive pair recovery triggered Android MediaMuxer handoff for parent={} + child={} (video={}B, audio={}B)",
+                            parent_id, child_id, v_len, a_len
+                        );
+                    }
+                } else {
+                    warn!(
+                        "Adaptive pair recovery skipped for parent={} + child={}: staging file missing (video={}B, audio={}B)",
+                        parent_id, child_id, v_len, a_len
+                    );
+                }
+            }
+            (DownloadStatus::Completed, Some(child_status))
+                if child_status != DownloadStatus::Downloading
+                    && child_status != DownloadStatus::Verifying =>
+            {
+                let child_running = self
+                    .tasks
+                    .get(&child_id)
+                    .map(|e| e.value().is_running.load(Ordering::Acquire))
+                    .unwrap_or(false);
+                if !child_running {
+                    info!(
+                        "Adaptive parent {} completed while audio child {} is {:?}; auto-recovering child download",
+                        parent_id, child_id, child_status
+                    );
+                    let _ = self.resume_task(rt, &child_id);
+                }
+            }
+            (parent_status, Some(DownloadStatus::Completed))
+                if parent_status == DownloadStatus::Downloading
+                    || parent_status == DownloadStatus::Paused =>
+            {
+                let parent_running = self
+                    .tasks
+                    .get(&parent_id)
+                    .map(|e| e.value().is_running.load(Ordering::Acquire))
+                    .unwrap_or(false);
+                if !parent_running {
+                    info!(
+                        "Adaptive audio child {} completed while parent {} is {:?} (idle); resuming parent",
+                        child_id, parent_id, parent_status
+                    );
+                    let _ = self.resume_task(rt, &parent_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Refresh Download Address: replaces expired URL/cookies/headers for a Paused or Failed
@@ -4814,6 +4945,7 @@ impl SegmentEngine {
             first_file.size_bytes = final_total_bytes;
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
+        let completed_task_id = task.id.clone();
         let _ = self.storage.update_existing_task(&task)?;
         crate::bump_state_version();
         let elapsed_ms = state.launch_instant.read().elapsed().as_millis();
@@ -4827,6 +4959,9 @@ impl SegmentEngine {
             zero_reread_ok || report_zero_reread,
             report_status
         );
+        // Release write lock before re-reading partner/self snapshots in try_finalize_adaptive_pair.
+        drop(task);
+        self.try_finalize_adaptive_pair(&tokio::runtime::Handle::current(), &completed_task_id);
         Ok(())
     }
 
@@ -5915,6 +6050,16 @@ impl SegmentEngine {
                                                         |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
                                                     );
                                                     crate::bump_state_version();
+                                                    let chunk_crc =
+                                                        IntegrityEngine::update_streaming_crc32c(
+                                                            0,
+                                                            &write_buf,
+                                                        );
+                                                    w_integrity.record_segment_crc32c(
+                                                        written_off,
+                                                        wlen,
+                                                        chunk_crc,
+                                                    );
                                                     let _ = w_integrity.on_bytes_written(
                                                         &w_file,
                                                         written_off,
@@ -5967,6 +6112,16 @@ impl SegmentEngine {
                                                 |cur| Some(cur.saturating_add(wlen).min(total_bytes)),
                                             );
                                             crate::bump_state_version();
+                                            let chunk_crc =
+                                                IntegrityEngine::update_streaming_crc32c(
+                                                    0,
+                                                    &write_buf[..allowed],
+                                                );
+                                            w_integrity.record_segment_crc32c(
+                                                written_off,
+                                                wlen,
+                                                chunk_crc,
+                                            );
                                             let _ = w_integrity.on_bytes_written(
                                                 &w_file,
                                                 written_off,
@@ -6424,6 +6579,16 @@ impl SegmentEngine {
                                                     .store(total_done_bytes, Ordering::Release);
                                                 state.total_downloaded.store(total_done_bytes, Ordering::Release);
                                                 crate::bump_state_version();
+                                                let chunk_crc =
+                                                    IntegrityEngine::update_streaming_crc32c(
+                                                        0,
+                                                        &write_buf,
+                                                    );
+                                                integrity.record_segment_crc32c(
+                                                    written_off,
+                                                    wlen,
+                                                    chunk_crc,
+                                                );
                                                 let _ = integrity.on_bytes_written(
                                                     file,
                                                     written_off,
@@ -6475,6 +6640,15 @@ impl SegmentEngine {
                                             .store(total_done_bytes, Ordering::Release);
                                         state.total_downloaded.store(total_done_bytes, Ordering::Release);
                                         crate::bump_state_version();
+                                        let chunk_crc = IntegrityEngine::update_streaming_crc32c(
+                                            0,
+                                            &write_buf[..allowed],
+                                        );
+                                        integrity.record_segment_crc32c(
+                                            written_off,
+                                            wlen,
+                                            chunk_crc,
+                                        );
                                         let _ = integrity.on_bytes_written(
                                             file,
                                             written_off,
@@ -9479,21 +9653,59 @@ fn build_initial_slots(
 fn normalize_hls_filename(raw: &str) -> String {
     let clean = sanitize_filename(raw);
     let lower = clean.to_ascii_lowercase();
-    if lower.ends_with(".m3u8") {
-        let stem = &clean[..clean.len() - 5];
-        return format!("{}.ts", if stem.is_empty() { "hls_video" } else { stem });
-    }
-    if lower.ends_with(".m3u") {
-        let stem = &clean[..clean.len() - 4];
-        return format!("{}.ts", if stem.is_empty() { "hls_video" } else { stem });
-    }
-    if lower.ends_with(".ts") || lower.ends_with(".mp4") || lower.ends_with(".mkv") {
-        return clean;
-    }
-    if clean.is_empty() {
-        format!("hls_{}.ts", now_epoch_secs())
+    let base_stem = if lower.ends_with(".m3u8") {
+        &clean[..clean.len() - 5]
+    } else if lower.ends_with(".m3u") {
+        &clean[..clean.len() - 4]
+    } else if lower.ends_with(".ts") {
+        &clean[..clean.len() - 3]
+    } else if lower.ends_with(".mp4") || lower.ends_with(".mkv") {
+        let trimmed_stem = strip_hls_manifest_noise(&clean);
+        return if trimmed_stem.is_empty() {
+            format!("hls_video_{}.mp4", now_epoch_secs())
+        } else {
+            trimmed_stem
+        };
     } else {
-        format!("{clean}.ts")
+        clean.as_str()
+    };
+    let stem = strip_hls_manifest_noise(base_stem);
+    if stem.is_empty() {
+        format!("hls_video_{}.mp4", now_epoch_secs())
+    } else if stem.to_ascii_lowercase().ends_with(".mp4")
+        || stem.to_ascii_lowercase().ends_with(".mkv")
+    {
+        stem
+    } else {
+        format!("{stem}.mp4")
+    }
+}
+
+fn strip_hls_manifest_noise(name: &str) -> String {
+    let mut s = name.trim().to_string();
+    for noise in [
+        "_master_m3u8",
+        "-master_m3u8",
+        "master_m3u8",
+        "_index_m3u8",
+        "-index_m3u8",
+        "index_m3u8",
+        "_playlist_m3u8",
+        "playlist_m3u8",
+    ] {
+        let lower = s.to_ascii_lowercase();
+        if let Some(pos) = lower.find(noise) {
+            s.replace_range(pos..pos + noise.len(), "");
+        }
+    }
+    let trimmed = s.trim_matches(|c: char| c == '_' || c == '-' || c == '.' || c.is_whitespace());
+    if trimmed.eq_ignore_ascii_case("master")
+        || trimmed.eq_ignore_ascii_case("index")
+        || trimmed.eq_ignore_ascii_case("playlist")
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
     }
 }
 

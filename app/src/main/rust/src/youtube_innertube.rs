@@ -1398,11 +1398,33 @@ const TVHTML5_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     use_sapisidhash: false,
 };
 
+/// Updated Oculus/Meta Quest `ANDROID_VR` client (client id `28`) prioritized right beside `TVHTML5_SIMPLY`.
+const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "ANDROID_VR",
+    client_name_id: "28",
+    client_version: "1.62.27",
+    android_sdk_version: Some(32),
+    device_make: "Oculus",
+    device_model: "Quest 3",
+    os_name: "Android",
+    os_version: "12L",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    strategy_id: -11,
+    append_pot_to_url: false,
+    send_cookies: false,
+    send_pot: false,
+    send_sts: false,
+    origin: "https://www.youtube.com",
+    referer: "https://www.youtube.com/",
+    referer_watch_page: false,
+    use_sapisidhash: false,
+};
+
 /// Embedded web player client (`WEB_EMBEDDED_PLAYER`, client id `56`) with `thirdParty.embedUrl`, `sts`, cookies, and `poToken`.
 const WEB_EMBEDDED_PLAYER_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     client_name: "WEB_EMBEDDED_PLAYER",
     client_name_id: "56",
-    client_version: "1.20260101.01.00",
+    client_version: "1.20260301.01.00",
     android_sdk_version: None,
     device_make: "",
     device_model: "",
@@ -1487,8 +1509,10 @@ const WEBVIEW_DIRECT_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
 };
 
 /// Client profiles raced concurrently when a fresh WebView `poToken` or `SAPISID` auth cookie is present.
-const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 5] = [
+/// Prioritizes `TVHTML5_SIMPLY` + updated `ANDROID_VR` first, with refreshed `WEB_EMBEDDED_PLAYER`/`TVHTML5` secondary.
+const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 6] = [
     &TVHTML5_SIMPLY_PROFILE,
+    &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
     &WEB_EMBEDDED_PLAYER_PROFILE,
     &MWEB_PROFILE,
@@ -1496,8 +1520,9 @@ const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 5] = [
 ];
 
 /// Client profiles raced concurrently when both `poToken` and `SAPISID` auth cookies are absent.
-const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 4] = [
     &TVHTML5_SIMPLY_PROFILE,
+    &ANDROID_VR_PROFILE,
     &TVHTML5_PROFILE,
     &WEB_EMBEDDED_PLAYER_PROFILE,
 ];
@@ -1549,6 +1574,21 @@ fn re_n_func_ref() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"\.get\("n"\)\)\s*&&\s*\([a-zA-Z0-9$]+=([a-zA-Z0-9$]+)(?:\[(\d+)\])?\("#).ok()
+    })
+    .as_ref()
+}
+
+fn re_n_func_ref_2026() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Matches 2026 base.js patterns:
+        //  - (b=String.fromCharCode(110),c=a.get(b))&&c=...(c)
+        //  - get("n") ... =([a-zA-Z0-9$]+)[(\d+)](...)
+        //  - a.get("n")&&(b=a.get("n"),...)
+        Regex::new(
+            r#"(?:fromCharCode\(110\)|\.get\("n"\)|\[[a-zA-Z0-9$]+\[\d+\]\])[^;]{0,80}&&\s*(?:[a-zA-Z0-9$]+\s*=\s*)?([a-zA-Z0-9$]+)(?:\[(\d+)\])?\(\s*[a-zA-Z0-9$]+\s*\)"#,
+        )
+        .ok()
     })
     .as_ref()
 }
@@ -1906,12 +1946,14 @@ fn extract_js_object_by_name(js: &str, name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let pat = format!("var {name}={{");
-    if let Some(start) = js.find(&pat) {
-        let brace_idx = start + pat.len() - 1;
-        if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
-            if end_brace - start <= 32_768 {
-                return Some(format!("{};", &js[start..=end_brace]));
+    for prefix in ["var ", "let ", "const "] {
+        let pat = format!("{prefix}{name}={{");
+        if let Some(start) = js.find(&pat) {
+            let brace_idx = start + pat.len() - 1;
+            if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
+                if end_brace - start <= 32_768 {
+                    return Some(format!("{};", &js[start..=end_brace]));
+                }
             }
         }
     }
@@ -1947,23 +1989,36 @@ fn extract_sig_solver_js(js: &str) -> Option<String> {
     Some(format!("{helper_def}\n{fn_def}\nvar __ofa_sig = {fn_name};\n"))
 }
 
+fn resolve_array_entry_fn_name(js: &str, arr_name: &str, idx: usize) -> Option<String> {
+    for prefix in ["var ", "let ", "const "] {
+        let pat = format!("{prefix}{arr_name}=[");
+        if let Some(start) = js.find(&pat) {
+            let bracket = start + pat.len() - 1;
+            if let Some(end_bracket) = find_matching_delimiter(js, bracket, b'[', b']') {
+                let inner = &js[bracket + 1..end_bracket];
+                if let Some(entry) = inner
+                    .split(',')
+                    .nth(idx)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(entry.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_n_solver_js(js: &str) -> Option<String> {
-    let caps = re_n_func_ref().and_then(|re| re.captures(js))?;
+    let caps = re_n_func_ref()
+        .and_then(|re| re.captures(js))
+        .or_else(|| re_n_func_ref_2026().and_then(|re| re.captures(js)))?;
     let arr_or_fn = caps.get(1)?.as_str();
     let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
 
     let real_fn_name = if let Some(idx) = idx_opt {
-        let pat = format!("var {arr_or_fn}=[");
-        let start = js.find(&pat)?;
-        let bracket = start + pat.len() - 1;
-        let end_bracket = find_matching_delimiter(js, bracket, b'[', b']')?;
-        let inner = &js[bracket + 1..end_bracket];
-        inner
-            .split(',')
-            .nth(idx)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string()
+        resolve_array_entry_fn_name(js, arr_or_fn, idx)?
     } else {
         arr_or_fn.to_string()
     };
@@ -1974,44 +2029,76 @@ fn extract_n_solver_js(js: &str) -> Option<String> {
 
 /// Runs ONE single batched QuickJS (`libqjs.so`) invocation to decrypt all uncached `signatureCipher`
 /// values and transform all uncached `n=` challenge values for a video in ~80–250ms.
+/// Returns detailed `Err(stage_reason)` instead of opaque failure strings.
 async fn solve_ciphers_with_qjs_batched(
     player_js: &CachedPlayerJs,
     sig_inputs: &[String],
     n_inputs: &[String],
-) -> Option<(HashMap<String, String>, HashMap<String, String>)> {
+) -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
     if sig_inputs.is_empty() && n_inputs.is_empty() {
-        return Some((HashMap::new(), HashMap::new()));
+        return Ok((HashMap::new(), HashMap::new()));
     }
-    let qjs_path = discover_qjs_binary()?;
+    let Some(qjs_path) = discover_qjs_binary() else {
+        return Err("qjs_binary_missing".to_string());
+    };
 
     let mut script_parts: Vec<String> = Vec::with_capacity(4);
     script_parts.push("\"use strict\";".to_string());
+    let mut has_sig_solver = false;
+    let mut has_n_solver = false;
 
     if !sig_inputs.is_empty() {
         if let Some(sig_js) = extract_sig_solver_js(&player_js.js_source) {
             script_parts.push(sig_js);
+            has_sig_solver = true;
+        } else {
+            warn!(
+                "player.js sig solver extractor missed pattern (player={}, sig_inputs={})",
+                player_js.hash,
+                sig_inputs.len()
+            );
         }
     }
     if !n_inputs.is_empty() {
         if let Some(n_js) = extract_n_solver_js(&player_js.js_source) {
             script_parts.push(n_js);
+            has_n_solver = true;
+        } else {
+            warn!(
+                "player.js n-challenge extractor missed pattern (player={}, n_inputs={})",
+                player_js.hash,
+                n_inputs.len()
+            );
         }
     }
-    if script_parts.len() == 1 {
-        return None;
+    if !has_sig_solver && !has_n_solver {
+        let stage = if !sig_inputs.is_empty() && !n_inputs.is_empty() {
+            "extract_sig_and_n_missed"
+        } else if !sig_inputs.is_empty() {
+            "extract_sig_missed"
+        } else {
+            "extract_n_missed"
+        };
+        return Err(format!("{stage}(player={})", player_js.hash));
     }
 
-    let sig_json = serde_json::to_string(sig_inputs).ok()?;
-    let n_json = serde_json::to_string(n_inputs).ok()?;
+    let sig_json = serde_json::to_string(sig_inputs)
+        .map_err(|e| format!("sig_json_encode:{e}"))?;
+    let n_json = serde_json::to_string(n_inputs)
+        .map_err(|e| format!("n_json_encode:{e}"))?;
+    // Isolate sig vs n execution inside separate try/catch blocks so an n-challenge runtime error
+    // never aborts signatureCipher decryption or the batch output JSON.
     script_parts.push(format!(
         "(function(){{\
 var si={sig_json};\
 var ni={n_json};\
 var s={{}};\
 var n={{}};\
-if(typeof __ofa_sig==='function'){{for(var i=0;i<si.length;i++){{try{{s[si[i]]=String(__ofa_sig(si[i]));}}catch(e){{}}}}}}\
-if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{n[ni[j]]=String(__ofa_n(ni[j]));}}catch(e){{}}}}}}\
-var out=JSON.stringify({{sigs:s,ns:n}});\
+var se=null;\
+var ne=null;\
+if(typeof __ofa_sig==='function'){{for(var i=0;i<si.length;i++){{try{{s[si[i]]=String(__ofa_sig(si[i]));}}catch(e){{se=String(e);}}}}}}\
+if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{n[ni[j]]=String(__ofa_n(ni[j]));}}catch(e){{ne=String(e);}}}}}}\
+var out=JSON.stringify({{sigs:s,ns:n,se:se,ne:ne}});\
 if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&std.out){{std.out.puts(out+'\\n');}}\
 }})();"
     ));
@@ -2023,18 +2110,22 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
         std::process::id(),
         next_script_seq()
     ));
-    if std::fs::write(&script_path, full_script.as_bytes()).is_err() {
-        return None;
-    }
+    std::fs::write(&script_path, full_script.as_bytes())
+        .map_err(|e| format!("write_script_failed:{e}"))?;
     let _tmp_guard = TempScriptGuard {
         path: script_path.clone(),
     };
 
     let started = Instant::now();
+    // Explicitly set cwd/HOME/TMPDIR to our writable app cache directory so QuickJS never
+    // inherits `/` or shell paths that trigger SELinux `avc: denied { search }` faults.
     let output_res = tokio::time::timeout(
         QJS_EXEC_TIMEOUT,
         Command::new(&qjs_path)
             .arg(&script_path)
+            .current_dir(&cache_dir)
+            .env("HOME", &cache_dir)
+            .env("TMPDIR", &cache_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2047,34 +2138,57 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
         Ok(Ok(o)) if o.status.success() => o,
         Ok(Ok(o)) => {
             let stderr_owned = String::from_utf8_lossy(&o.stderr);
-            let stderr_snippet: String = stderr_owned.trim().chars().take(160).collect();
-            warn!(
-                "libqjs.so exited code={:?} in {}ms: {}",
+            let stderr_snippet: String = stderr_owned.trim().chars().take(200).collect();
+            let reason = format!(
+                "qjs_exit={:?},stderr={}",
                 o.status.code(),
-                started.elapsed().as_millis(),
                 stderr_snippet
             );
-            return None;
+            warn!(
+                "libqjs.so failed in {}ms (player={}, has_sig={}, has_n={}): {}",
+                started.elapsed().as_millis(),
+                player_js.hash,
+                has_sig_solver,
+                has_n_solver,
+                reason
+            );
+            return Err(reason);
         }
         Ok(Err(err)) => {
-            warn!("Failed spawning libqjs.so at {:?}: {}", qjs_path, err);
-            return None;
+            let reason = format!("qjs_spawn_err:{err}");
+            warn!("Failed spawning libqjs.so at {:?}: {}", qjs_path, reason);
+            return Err(reason);
         }
         Err(_) => {
+            let reason = format!("qjs_timeout_{}ms", QJS_EXEC_TIMEOUT.as_millis());
             warn!(
-                "libqjs.so cipher batch timed out after {}ms",
-                QJS_EXEC_TIMEOUT.as_millis()
+                "libqjs.so cipher batch timed out after {}ms (player={})",
+                QJS_EXEC_TIMEOUT.as_millis(),
+                player_js.hash
             );
-            return None;
+            return Err(reason);
         }
     };
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let json_line = stdout_str
+    let Some(json_line) = stdout_str
         .lines()
         .rev()
-        .find(|l| l.trim_start().starts_with('{'))?;
-    let parsed: Value = serde_json::from_str(json_line).ok()?;
+        .find(|l| l.trim_start().starts_with('{'))
+    else {
+        let stderr_owned = String::from_utf8_lossy(&output.stderr);
+        let stderr_snippet: String = stderr_owned.trim().chars().take(160).collect();
+        let reason = format!("qjs_no_json_stdout,stderr={stderr_snippet}");
+        warn!(
+            "libqjs.so produced no JSON output in {}ms (player={}): {}",
+            started.elapsed().as_millis(),
+            player_js.hash,
+            reason
+        );
+        return Err(reason);
+    };
+    let parsed: Value = serde_json::from_str(json_line)
+        .map_err(|e| format!("qjs_json_parse:{e}"))?;
 
     let mut sigs_out = HashMap::new();
     if let Some(obj) = parsed.get("sigs").and_then(|v| v.as_object()) {
@@ -2092,6 +2206,14 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
             }
         }
     }
+    let sig_eval_err = parsed.get("se").and_then(|v| v.as_str());
+    let n_eval_err = parsed.get("ne").and_then(|v| v.as_str());
+    if sig_eval_err.is_some() || n_eval_err.is_some() {
+        warn!(
+            "libqjs.so partial eval errors (player={}, se={:?}, ne={:?})",
+            player_js.hash, sig_eval_err, n_eval_err
+        );
+    }
 
     info!(
         "libqjs.so solved batch (sigs={}/{}, ns={}/{}) in {}ms (player={})",
@@ -2103,7 +2225,7 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
         player_js.hash
     );
 
-    Some((sigs_out, ns_out))
+    Ok((sigs_out, ns_out))
 }
 
 // ============================================================================
@@ -3114,26 +3236,27 @@ async fn finalize_candidates_with_qjs_hint(
             }
 
             if !missing_sigs.is_empty() || !missing_ns.is_empty() {
-                if let Some((batch_sigs, batch_ns)) =
-                    solve_ciphers_with_qjs_batched(&player_js, &missing_sigs, &missing_ns).await
-                {
-                    let mut cache = qjs_solved_cache().write();
-                    if cache.sigs.len() >= MAX_QJS_CACHE_ENTRIES {
-                        cache.sigs.clear();
+                match solve_ciphers_with_qjs_batched(&player_js, &missing_sigs, &missing_ns).await {
+                    Ok((batch_sigs, batch_ns)) => {
+                        let mut cache = qjs_solved_cache().write();
+                        if cache.sigs.len() >= MAX_QJS_CACHE_ENTRIES {
+                            cache.sigs.clear();
+                        }
+                        if cache.ns.len() >= MAX_QJS_CACHE_ENTRIES {
+                            cache.ns.clear();
+                        }
+                        for (k, v) in batch_sigs {
+                            cache.sigs.insert((player_js.hash.clone(), k.clone()), v.clone());
+                            solved_sigs.insert(k, v);
+                        }
+                        for (k, v) in batch_ns {
+                            cache.ns.insert((player_js.hash.clone(), k.clone()), v.clone());
+                            solved_ns.insert(k, v);
+                        }
                     }
-                    if cache.ns.len() >= MAX_QJS_CACHE_ENTRIES {
-                        cache.ns.clear();
+                    Err(reason) => {
+                        stats.qjs_err = Some(reason);
                     }
-                    for (k, v) in batch_sigs {
-                        cache.sigs.insert((player_js.hash.clone(), k.clone()), v.clone());
-                        solved_sigs.insert(k, v);
-                    }
-                    for (k, v) in batch_ns {
-                        cache.ns.insert((player_js.hash.clone(), k.clone()), v.clone());
-                        solved_ns.insert(k, v);
-                    }
-                } else {
-                    stats.qjs_err = Some("libqjs_batch_failed".to_string());
                 }
             }
             stats.qjs_solved = solved_sigs.len() + solved_ns.len();
@@ -3144,9 +3267,11 @@ async fn finalize_candidates_with_qjs_hint(
 
     let mut raw_formats: Vec<RawYtDlpFormat> = Vec::with_capacity(candidates.len());
     let mut adaptive_count: usize = 0;
+    let mut n_unsolved_kept: usize = 0;
 
     for mut cand in candidates {
         let mut url = cand.raw_url;
+        let is_ciphered = cand.cipher_sig.is_some();
         if let Some(ref s) = cand.cipher_sig {
             let Some(decrypted) = solved_sigs.get(s) else {
                 continue;
@@ -3154,10 +3279,15 @@ async fn finalize_candidates_with_qjs_hint(
             url = replace_or_append_query_param(&url, &cand.sig_param, decrypted);
         }
         if let Some(ref n_val) = cand.n_param {
-            let Some(solved_n) = solved_ns.get(n_val) else {
+            if let Some(solved_n) = solved_ns.get(n_val) {
+                url = replace_or_append_query_param(&url, "n", solved_n);
+            } else if !is_ciphered && !url.is_empty() {
+                // Keep already-direct URLs when n-parameter solving fails so we never discard
+                // usable formats (e.g. TVHTML5_SIMPLY direct=26, cipher=0) and fall back to yt-dlp.
+                n_unsolved_kept += 1;
+            } else {
                 continue;
-            };
-            url = replace_or_append_query_param(&url, "n", solved_n);
+            }
         }
         let stripped = strip_gvs_transient_params(&url);
         if stripped.is_empty() {
@@ -3173,6 +3303,13 @@ async fn finalize_candidates_with_qjs_hint(
             adaptive_count += 1;
         }
         raw_formats.push(cand.format);
+    }
+
+    if n_unsolved_kept > 0 {
+        warn!(
+            "Rust InnerTube ({}) kept {} direct format(s) with n_unsolved for {} (qjs_err={:?})",
+            profile.client_name, n_unsolved_kept, clean_vid, stats.qjs_err
+        );
     }
 
     if raw_formats.is_empty() || adaptive_count == 0 {
