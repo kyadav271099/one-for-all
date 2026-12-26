@@ -78,7 +78,7 @@ object YtDlpEngineBridge {
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val FAST_YOUTUBE_EXTRACTOR_ARGS =
-    "youtube:player_client=tv_simply,android_vr;player_skip=webpage,configs;skip=translated_subs,hls,dash"
+    "youtube:player_client=tv_simply,default;skip=translated_subs,hls,dash"
   private const val AUDIO_RETRY_FORMAT_SELECTOR =
     "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
   private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
@@ -88,7 +88,8 @@ object YtDlpEngineBridge {
   private const val WARM_READY_PREFIX = "__OFA_READY__:"
   private const val WARM_OK_PREFIX = "__OFA_OK__:"
   private const val WARM_ERR_PREFIX = "__OFA_ERR__:"
-  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin", "cookie")
+  private val ALLOWED_FORWARD_HEADERS =
+    setOf("referer", "user-agent", "origin", "cookie", "accept", "accept-language")
 
   private val LOGIN_COOKIE_NAMES =
     setOf("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")
@@ -188,8 +189,7 @@ def _handle_request(req):
     visitor_data = str(req.get("visitor_data") or "").strip()
     if strategy == 0 and is_yt:
         yt_args = {
-            "player_client": ["tv_simply", "android_vr"],
-            "player_skip": ["webpage", "configs"],
+            "player_client": ["tv_simply", "default"],
             "skip": ["translated_subs", "hls", "dash"],
         }
         if visitor_data:
@@ -247,6 +247,12 @@ def _handle_request(req):
 
 
 def _main():
+    _tmp_dir = os.environ.get("TMPDIR") or ""
+    if _tmp_dir and os.path.isdir(_tmp_dir):
+        try:
+            os.chdir(_tmp_dir)
+        except OSError:
+            pass
     ver = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
     _write_line("__OFA_READY__:" + str(ver))
     for raw_line in sys.stdin:
@@ -550,14 +556,19 @@ if __name__ == "__main__":
           scriptFile.absolutePath,
           paths.ytdlpZip.absolutePath,
         ).apply {
-          directory(ctx.cacheDir)
+          val appCacheDir = ctx.cacheDir.apply { if (!exists()) mkdirs() }
+          directory(appCacheDir)
           redirectErrorStream(false)
           environment().apply {
             put("PYTHONHOME", paths.pythonHome)
-            put("HOME", paths.pythonHome)
+            put("HOME", appCacheDir.absolutePath)
+            put("XDG_CACHE_HOME", appCacheDir.absolutePath)
+            put("XDG_CONFIG_HOME", appCacheDir.absolutePath)
             put("LD_LIBRARY_PATH", paths.ldLibraryPath)
             put("SSL_CERT_FILE", paths.sslCertFile)
-            put("TMPDIR", ctx.cacheDir.absolutePath)
+            put("TMPDIR", appCacheDir.absolutePath)
+            put("TMP", appCacheDir.absolutePath)
+            put("TEMP", appCacheDir.absolutePath)
             val existingPath = System.getenv("PATH").orEmpty()
             put(
               "PATH",
@@ -1188,6 +1199,95 @@ if __name__ == "__main__":
   }
 
   /**
+   * Exports host-matched live cookies from [CookieManager] for a non-YouTube URL (plus optional
+   * iframe [referer]) into a private temporary Netscape cookie jar so generic HLS/DASH `yt-dlp`
+   * fallbacks always preserve session/Cloudflare cookies across retries.
+   * Caller MUST delete the returned file when finished.
+   */
+  private fun exportCookiesForUrl(
+    context: Context,
+    targetUrl: String,
+    refererUrl: String?,
+    headerCookie: String?,
+    taskKey: String,
+  ): File? {
+    return runCatching {
+      val cm = CookieManager.getInstance()
+      val hostCookies = LinkedHashMap<String, LinkedHashMap<String, String>>()
+      fun mergeCookieString(originUrl: String?, rawCookie: String?) {
+        val raw = rawCookie?.trim().orEmpty()
+        if (raw.isEmpty()) return
+        val host =
+          originUrl?.let { u ->
+            runCatching { Uri.parse(u).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull()
+          }?.takeIf { it.isNotEmpty() } ?: return
+        val map = hostCookies.getOrPut(host) { LinkedHashMap() }
+        raw.split(';').forEach { pair ->
+          val idx = pair.indexOf('=')
+          if (idx > 0) {
+            val name = pair.substring(0, idx).trim()
+            val value = pair.substring(idx + 1).trim()
+            if (
+              name.isNotEmpty() &&
+                name.none { it == '\r' || it == '\n' || it == '\t' } &&
+                value.none { it == '\r' || it == '\n' || it == '\t' }
+            ) {
+              map[name] = value
+            }
+          }
+        }
+      }
+
+      mergeCookieString(targetUrl, runCatching { cm.getCookie(targetUrl) }.getOrNull())
+      if (!refererUrl.isNullOrBlank()) {
+        mergeCookieString(refererUrl, runCatching { cm.getCookie(refererUrl) }.getOrNull())
+      }
+      if (!headerCookie.isNullOrBlank()) {
+        mergeCookieString(targetUrl, headerCookie)
+        if (!refererUrl.isNullOrBlank()) {
+          mergeCookieString(refererUrl, headerCookie)
+        }
+      }
+      if (hostCookies.isEmpty() || hostCookies.values.all { it.isEmpty() }) {
+        return null
+      }
+
+      val expiresEpoch = (System.currentTimeMillis() / 1000L) + 24L * 60L * 60L
+      val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+      hostCookies.forEach { (host, pairs) ->
+        val domainEntry = if (host.startsWith(".")) host else ".$host"
+        pairs.forEach { (name, value) ->
+          val secure =
+            if (name.startsWith("__Secure-") || name.startsWith("__Host-")) "TRUE" else "FALSE"
+          sb.append(domainEntry)
+            .append("\tTRUE\t/\t")
+            .append(secure)
+            .append('\t')
+            .append(expiresEpoch)
+            .append('\t')
+            .append(name)
+            .append('\t')
+            .append(value)
+            .append('\n')
+        }
+      }
+      val safeKey = taskKey.replace(Regex("""[^A-Za-z0-9_-]"""), "_").take(32)
+      val tmpFile = File(context.cacheDir, "hls_cookies_${safeKey}_${System.nanoTime()}.txt")
+      tmpFile.parentFile?.mkdirs()
+      tmpFile.writeText(sb.toString(), Charsets.UTF_8)
+      runCatching {
+        tmpFile.setReadable(false, false)
+        tmpFile.setReadable(true, true)
+        tmpFile.setWritable(false, false)
+        tmpFile.setWritable(true, true)
+      }
+      tmpFile
+    }.onFailure { err ->
+      Log.w(TAG, "exportCookiesForUrl skipped: ${err.message}")
+    }.getOrNull()
+  }
+
+  /**
    * Cancels all currently running speculative metadata probes unconditionally while preserving
    * pinned download resolves across both slots.
    */
@@ -1484,14 +1584,16 @@ if __name__ == "__main__":
       if (currentState.cancelled.get()) {
         return "__YTDLP_CANCELLED__"
       }
-      if (strategy == 1) {
+      // Only clear the slot cache on Strategy 2 (last-resort recovery); Strategy 0 and 1 MUST reuse
+      // the cached player JS so resolves stay in the ~2-5s range instead of 20-28s cold downloads.
+      if (strategy == 2) {
         if (currentState.cancelled.get()) {
           return "__YTDLP_CANCELLED__"
         }
         clearSlotCacheDir(ctx, slot.slotId)
       }
       val cacheDir = resolveSlotCacheDir(ctx, slot.slotId)
-      val useNoCacheDir = strategy == 2
+      val useNoCacheDir = false
       val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
       val cookiesFile =
         when (strategy) {
@@ -1514,11 +1616,11 @@ if __name__ == "__main__":
               if (poToken.isNotEmpty()) append(",pot")
               if (visitorData.isNotEmpty()) append(",vd")
             }
-          s0Args to "tv_simply,android_vr(fast$tokenTag)"
+          s0Args to "tv_simply,default(fast$tokenTag)"
         } else if (strategy == 1) {
-          null to if (hasCookies) "default(reset_cache,cookies)" else "default(reset_cache)"
+          null to if (hasCookies) "default(cookies)" else "default"
         } else {
-          null to "default(cookieless)"
+          null to "default(reset_cache,cookieless)"
         }
       if (currentState.cancelled.get()) {
         return "__YTDLP_CANCELLED__"
@@ -1814,13 +1916,22 @@ if __name__ == "__main__":
     if (isRemoteComponentsUnsupportedError(warmOutcome.error)) {
       remoteComponentsSupported.set(false)
     }
+    if (!warmOutcome.daemonFailed) {
+      val cleanErr = warmOutcome.error.ifBlank { "yt-dlp metadata extraction failed" }
+      Log.w(
+        TAG,
+        "Warm worker slot=${slot.slotId} strategy=$strategy returned extractor error in ${warmElapsedMs}ms " +
+          "(daemonFailed=false, skipping redundant cold execute): ${cleanErr.take(240)}",
+      )
+      return "__ERR__:$cleanErr"
+    }
     Log.w(
       TAG,
       "Warm worker slot=${slot.slotId} strategy=$strategy fell back to cold YoutubeDL.execute in ${warmElapsedMs}ms " +
-        "(daemonFailed=${warmOutcome.daemonFailed}): ${warmOutcome.error.take(240)}",
+        "(daemonFailed=true): ${warmOutcome.error.take(240)}",
     )
 
-    // Zero-regression fallback: exact proven cold YoutubeDL.getInstance().execute(...) runner.
+    // Cold fallback strictly when the persistent warm Python worker failed/crashed/timed out.
     val useSlimPrint = strategy == 0
     var (firstResult, shouldRetryWithDumpJson) =
       executeMetadataInvocation(
@@ -2033,56 +2144,28 @@ if __name__ == "__main__":
       }
     val initialForceDirect = isYouTubeTarget && !isOnionUrl(effectiveUrl)
     val initialProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = initialForceDirect)
-    val fullCookiesFile = if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
+    val tempGenericCookieJar =
+      if (!isYouTubeTarget) {
+        exportCookiesForUrl(
+          context = ctx,
+          targetUrl = effectiveUrl,
+          refererUrl = sanitizedHeaders["Referer"],
+          headerCookie = sanitizedHeaders["Cookie"],
+          taskKey = taskKey,
+        )
+      } else {
+        null
+      }
+    val fullCookiesFile =
+      if (isYouTubeTarget) exportYouTubeCookies(ctx) else tempGenericCookieJar
 
-    val attempt1ProcId = allocateDownloadProcessId(taskKey)
-    var lastAttempt =
-      executeDownloadTrackAttempt(
-        cleanTaskId = cleanTaskId,
-        taskKey = taskKey,
-        processId = attempt1ProcId,
-        attemptIndex = 1,
-        cleanUrl = effectiveUrl,
-        formatSelector = cleanFormat,
-        outFile = outFile,
-        cacheDir = cacheDir,
-        qjsFile = qjsFile,
-        cookiesFile = fullCookiesFile,
-        extractorArgs = null,
-        activeProxy = initialProxy,
-        isAudio = isAudio,
-        headers = sanitizedHeaders,
-      )
-    if (lastAttempt.succeeded) {
-      return true
-    }
-    if (lastAttempt.cancelled) {
-      return false
-    }
-    if (lastAttempt.errorText.contains("unsupported url", ignoreCase = true)) {
-      Log.w(
-        TAG,
-        "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): ${lastAttempt.errorText}",
-      )
-      return false
-    }
-
-    if (
-      initialProxy != null &&
-      !isOnionUrl(effectiveUrl) &&
-      isProxyOrBotBlockError(lastAttempt.errorText)
-    ) {
-      val directProcId = allocateDownloadProcessId(taskKey)
-      Log.i(
-        TAG,
-        "Retrying yt-dlp single-track fallback directly without --proxy " +
-          "(task=$cleanTaskId, proc=$directProcId, origFormat=$cleanFormat)",
-      )
-      lastAttempt =
+    try {
+      val attempt1ProcId = allocateDownloadProcessId(taskKey)
+      var lastAttempt =
         executeDownloadTrackAttempt(
           cleanTaskId = cleanTaskId,
           taskKey = taskKey,
-          processId = directProcId,
+          processId = attempt1ProcId,
           attemptIndex = 1,
           cleanUrl = effectiveUrl,
           formatSelector = cleanFormat,
@@ -2091,7 +2174,7 @@ if __name__ == "__main__":
           qjsFile = qjsFile,
           cookiesFile = fullCookiesFile,
           extractorArgs = null,
-          activeProxy = null,
+          activeProxy = initialProxy,
           isAudio = isAudio,
           headers = sanitizedHeaders,
         )
@@ -2101,82 +2184,133 @@ if __name__ == "__main__":
       if (lastAttempt.cancelled) {
         return false
       }
-    }
-
-    if (isYouTubeTarget) {
-      ensureUpToDateOn403(ctx)
-    }
-
-    if (isCacheInvalidationError(lastAttempt.errorText)) {
-      clearYtDlpCacheDir(ctx)
-    }
-
-    val retryProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = !isOnionUrl(effectiveUrl))
-    val retrySelector =
-      if (isAudio) {
-        AUDIO_RETRY_FORMAT_SELECTOR
-      } else {
-        buildRetryVideoSelector(cleanFormat)
+      if (lastAttempt.errorText.contains("unsupported url", ignoreCase = true)) {
+        Log.w(
+          TAG,
+          "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): ${lastAttempt.errorText}",
+        )
+        return false
       }
-    val retryCookies = if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
-    val attempt2ProcId = allocateDownloadProcessId(taskKey)
-    Log.i(
-      TAG,
-      "Retrying yt-dlp track fallback with default clients and selector='$retrySelector' " +
-        "(task=$cleanTaskId, proc=$attempt2ProcId, origFormat=$cleanFormat, proxy=${retryProxy ?: "direct"}, cookies=${retryCookies != null})",
-    )
-    val attempt2 =
-      executeDownloadTrackAttempt(
+
+      if (
+        initialProxy != null &&
+        !isOnionUrl(effectiveUrl) &&
+        isProxyOrBotBlockError(lastAttempt.errorText)
+      ) {
+        val directProcId = allocateDownloadProcessId(taskKey)
+        Log.i(
+          TAG,
+          "Retrying yt-dlp single-track fallback directly without --proxy " +
+            "(task=$cleanTaskId, proc=$directProcId, origFormat=$cleanFormat)",
+        )
+        lastAttempt =
+          executeDownloadTrackAttempt(
+            cleanTaskId = cleanTaskId,
+            taskKey = taskKey,
+            processId = directProcId,
+            attemptIndex = 1,
+            cleanUrl = effectiveUrl,
+            formatSelector = cleanFormat,
+            outFile = outFile,
+            cacheDir = cacheDir,
+            qjsFile = qjsFile,
+            cookiesFile = fullCookiesFile,
+            extractorArgs = null,
+            activeProxy = null,
+            isAudio = isAudio,
+            headers = sanitizedHeaders,
+          )
+        if (lastAttempt.succeeded) {
+          return true
+        }
+        if (lastAttempt.cancelled) {
+          return false
+        }
+      }
+
+      if (isYouTubeTarget) {
+        ensureUpToDateOn403(ctx)
+        if (isCacheInvalidationError(lastAttempt.errorText)) {
+          clearSlotCacheDir(ctx, 0)
+        }
+      }
+
+      val retryProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = !isOnionUrl(effectiveUrl))
+      val retrySelector =
+        if (isAudio) {
+          AUDIO_RETRY_FORMAT_SELECTOR
+        } else {
+          buildRetryVideoSelector(cleanFormat)
+        }
+      // Always keep host-matched cookies for non-YouTube HLS fallbacks instead of dropping to cookies=false.
+      val retryCookies = if (isYouTubeTarget) exportYouTubeCookies(ctx) else tempGenericCookieJar
+      val attempt2ProcId = allocateDownloadProcessId(taskKey)
+      Log.i(
+        TAG,
+        "Retrying yt-dlp track fallback with default clients and selector='$retrySelector' " +
+          "(task=$cleanTaskId, proc=$attempt2ProcId, origFormat=$cleanFormat, proxy=${retryProxy ?: "direct"}, cookies=${retryCookies != null})",
+      )
+      val attempt2 =
+        executeDownloadTrackAttempt(
+          cleanTaskId = cleanTaskId,
+          taskKey = taskKey,
+          processId = attempt2ProcId,
+          attemptIndex = 2,
+          cleanUrl = effectiveUrl,
+          formatSelector = retrySelector,
+          outFile = outFile,
+          cacheDir = resolveSlotCacheDir(ctx, 0),
+          qjsFile = qjsFile,
+          cookiesFile = retryCookies,
+          extractorArgs = null,
+          activeProxy = retryProxy,
+          isAudio = isAudio,
+          headers = retryHeaders,
+        )
+      if (attempt2.succeeded) {
+        return true
+      }
+      if (attempt2.cancelled) {
+        return false
+      }
+      if (attempt2.errorText.contains("unsupported url", ignoreCase = true)) {
+        return false
+      }
+
+      // Never wipe shared YouTube ytdlp_cache on generic non-YouTube HLS 403 retries.
+      if (isYouTubeTarget) {
+        clearSlotCacheDir(ctx, 0)
+      }
+      val attempt3ProcId = allocateDownloadProcessId(taskKey)
+      val attempt3Selector =
+        if (isAudio) AUDIO_ULTIMATE_FORMAT_SELECTOR else VIDEO_ULTIMATE_FORMAT_SELECTOR
+      val attempt3Cookies = if (isYouTubeTarget) null else tempGenericCookieJar
+      Log.i(
+        TAG,
+        "Retrying yt-dlp track fallback (${if (isYouTubeTarget) "cookieless after slot cache reset" else "preserving headers/cookies"}) with selector='$attempt3Selector' " +
+          "(task=$cleanTaskId, proc=$attempt3ProcId, origFormat=$cleanFormat, proxy=${retryProxy ?: "direct"}, cookies=${attempt3Cookies != null})",
+      )
+      return executeDownloadTrackAttempt(
         cleanTaskId = cleanTaskId,
         taskKey = taskKey,
-        processId = attempt2ProcId,
-        attemptIndex = 2,
+        processId = attempt3ProcId,
+        attemptIndex = 3,
         cleanUrl = effectiveUrl,
-        formatSelector = retrySelector,
+        formatSelector = attempt3Selector,
         outFile = outFile,
         cacheDir = resolveSlotCacheDir(ctx, 0),
         qjsFile = qjsFile,
-        cookiesFile = retryCookies,
+        cookiesFile = attempt3Cookies,
         extractorArgs = null,
         activeProxy = retryProxy,
         isAudio = isAudio,
         headers = retryHeaders,
-      )
-    if (attempt2.succeeded) {
-      return true
+      ).succeeded
+    } finally {
+      if (tempGenericCookieJar != null) {
+        runCatching { tempGenericCookieJar.delete() }
+      }
     }
-    if (attempt2.cancelled) {
-      return false
-    }
-    if (attempt2.errorText.contains("unsupported url", ignoreCase = true)) {
-      return false
-    }
-
-    clearYtDlpCacheDir(ctx)
-    val attempt3ProcId = allocateDownloadProcessId(taskKey)
-    val attempt3Selector =
-      if (isAudio) AUDIO_ULTIMATE_FORMAT_SELECTOR else VIDEO_ULTIMATE_FORMAT_SELECTOR
-    Log.i(
-      TAG,
-      "Retrying yt-dlp track fallback cookieless after cache reset with selector='$attempt3Selector' " +
-        "(task=$cleanTaskId, proc=$attempt3ProcId, origFormat=$cleanFormat, proxy=${retryProxy ?: "direct"})",
-    )
-    return executeDownloadTrackAttempt(
-      cleanTaskId = cleanTaskId,
-      taskKey = taskKey,
-      processId = attempt3ProcId,
-      attemptIndex = 3,
-      cleanUrl = effectiveUrl,
-      formatSelector = attempt3Selector,
-      outFile = outFile,
-      cacheDir = resolveSlotCacheDir(ctx, 0),
-      qjsFile = qjsFile,
-      cookiesFile = null,
-      extractorArgs = null,
-      activeProxy = retryProxy,
-      isAudio = isAudio,
-      headers = retryHeaders,
-    ).succeeded
   }
 
   private fun findDownloadedTempFile(tmpBase: File): File? {
@@ -2612,6 +2746,8 @@ if __name__ == "__main__":
           "user-agent" -> "User-Agent"
           "origin" -> "Origin"
           "cookie" -> "Cookie"
+          "accept" -> "Accept"
+          "accept-language" -> "Accept-Language"
           else -> return@forEach
         }
       out[canonicalName] = cleanVal

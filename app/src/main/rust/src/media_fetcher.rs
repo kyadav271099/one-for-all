@@ -4088,54 +4088,65 @@ impl MediaFetcher {
                 .keys()
                 .any(|k| k.trim().eq_ignore_ascii_case("referer"));
 
-            let is_signed_hls_url = is_hls_url(&current_url) && {
-                let lower = current_url.to_ascii_lowercase();
-                lower.contains("token=")
-                    || lower.contains("sig=")
-                    || lower.contains("signature=")
-                    || lower.contains("expire=")
-                    || lower.contains("expires=")
-                    || lower.contains("hdnts=")
-                    || lower.contains("policy=")
-                    || lower.contains("key=")
-            };
+            let is_direct_hls = is_hls_url(&current_url);
+            let is_direct_dash = !is_direct_hls && is_dash_url(&current_url);
 
             // Pass 1:
-            // - Signed `.m3u8` URLs: NEVER send destructive `HEAD` or mismatched headers that burn
-            //   one-time/IP-bound playlist tokens; return an immediate HLS candidate carrying exact
-            //   captured Referer/Origin/User-Agent/Cookie headers.
+            // - ALL intercepted `.m3u8` / `.mpd` manifest URLs: NEVER send destructive `HEAD` or
+            //   range probes that burn one-time/IP-bound tokens or trigger CDN HTTP 403s; return an
+            //   immediate HLS/DASH candidate carrying exact captured Referer/Origin/User-Agent/Cookie
+            //   headers so the native manifest engine handles protocol/header fallback directly.
             // - `.onion`: single-roundtrip GET `Range: bytes=0-0` (1 byte body; learns Content-Range,
             //   Content-Disposition, Content-Type, Accept-Ranges without stalling on 64 KiB over Tor).
             // - Clearnet: GET `Range: bytes=0-65535` for full header + magic-byte sniffing.
-            if is_signed_hls_url {
+            if is_direct_hls || is_direct_dash {
+                let (extractor_name, proto_name, mime_val, quality_label, fallback_stem) =
+                    if is_direct_hls {
+                        (
+                            "hls",
+                            "hls",
+                            "application/vnd.apple.mpegurl",
+                            "HLS Stream",
+                            "hls_stream",
+                        )
+                    } else {
+                        (
+                            "dash",
+                            "dash",
+                            "application/dash+xml",
+                            "DASH Stream",
+                            "dash_stream",
+                        )
+                    };
                 info!(
-                    "Universal probe skipping destructive Range/HEAD probe on signed .m3u8 URL '{}'; preserving captured headers for native HLS engine",
+                    "Universal probe skipping destructive Range/HEAD probe on {} URL '{}'; preserving captured headers for native engine",
+                    extractor_name.to_ascii_uppercase(),
                     truncate_url_for_log(&current_url)
                 );
                 let raw_name = extract_url_path_basename(&current_url)
                     .filter(|s| !is_generic_basename(s))
-                    .unwrap_or_else(|| "hls_stream".to_string());
+                    .unwrap_or_else(|| fallback_stem.to_string());
                 let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, ".mp4");
                 let fmt = build_direct_stream_format(
                     &current_url,
                     &current_url,
                     &filename,
-                    "application/vnd.apple.mpegurl",
+                    mime_val,
                     &dot_ext,
                     0,
-                    "m3u8_native",
-                    "HLS Stream",
+                    proto_name,
+                    quality_label,
                     &forwarded_headers,
                 );
                 return UniversalProbeOutcome {
                     is_media_page: true,
                     cacheable_direct: false,
-                    extractor: "hls".to_string(),
+                    extractor: extractor_name.to_string(),
                     title: base_name.clone(),
                     filename,
                     base_name,
                     extension: dot_ext,
-                    mime_type: "application/vnd.apple.mpegurl".to_string(),
+                    mime_type: mime_val.to_string(),
                     total_bytes: 0,
                     supports_range: false,
                     resolved_url: current_url,
@@ -4399,11 +4410,18 @@ impl MediaFetcher {
             let final_url = resp.url().to_string();
             if !(status.is_success() || status == StatusCode::PARTIAL_CONTENT) {
                 warn!(
-                    "Universal probe received HTTP {} for '{}'; returning direct-download fallback candidate",
+                    "Universal probe received HTTP {} for '{}'; returning fallback candidate",
                     status.as_u16(),
                     truncate_url_for_log(&final_url)
                 );
                 drop(resp);
+                if is_hls_url(&final_url) || is_dash_url(&final_url) {
+                    return build_manifest_fallback_outcome(
+                        &final_url,
+                        &effective_hdrs,
+                        is_hls_url(&final_url),
+                    );
+                }
                 return build_auto_detect_outcome(
                     &final_url,
                     &effective_hdrs,
@@ -4616,31 +4634,66 @@ impl MediaFetcher {
 
             let is_mime_html =
                 mime_type == "text/html" || mime_type == "application/xhtml+xml";
+            // Never treat gzip-compressed HTML (`Content-Type: text/html` + magic `1F 8B`) as a `.gz` download.
+            let effective_magic_ext = if is_mime_html && magic_ext == ".gz" {
+                ""
+            } else {
+                magic_ext
+            };
             let is_non_html_explicit_mime = !mime_type.is_empty()
                 && !is_mime_html
                 && mime_type != "application/octet-stream"
                 && mime_type != "binary/octet-stream"
                 && mime_type != "text/plain";
-            let is_body_html = magic_ext.is_empty()
+            let is_body_html = effective_magic_ext.is_empty()
                 && (is_mime_html
                     || starts_with_ascii_ci(head_trim, b"<!doctype html")
                     || starts_with_ascii_ci(head_trim, b"<html"));
 
             // 3. Direct File (Content-Disposition attachment/filename, binary magic bytes, or non-HTML MIME)
-            if cd_has_attachment
-                || content_disp_name.is_some()
-                || !magic_ext.is_empty()
-                || is_non_html_explicit_mime
-                || !is_body_html
-            {
+            //    HTML responses without an explicit attachment disposition must NEVER enter this branch.
+            let allow_direct_file = !(is_mime_html && !cd_has_attachment)
+                && (cd_has_attachment
+                    || content_disp_name.is_some()
+                    || !effective_magic_ext.is_empty()
+                    || is_non_html_explicit_mime
+                    || !is_body_html);
+            if allow_direct_file {
                 drop(resp);
                 let (filename, base_name, dot_ext) = resolve_universal_filename(
                     content_disp_name.as_deref(),
                     &final_url,
                     &mime_type,
-                    magic_ext,
+                    effective_magic_ext,
                     total_bytes,
                 );
+                if matches!(
+                    dot_ext.to_ascii_lowercase().as_str(),
+                    ".html" | ".htm" | ".xhtml" | ".php"
+                ) && !cd_has_attachment
+                {
+                    info!(
+                        "Universal probe rejected HTML extension '{}' for '{}'",
+                        dot_ext,
+                        truncate_url_for_log(&final_url)
+                    );
+                    return UniversalProbeOutcome {
+                        is_media_page: false,
+                        cacheable_direct: false,
+                        extractor: "rejected_html".to_string(),
+                        title: String::new(),
+                        filename: String::new(),
+                        base_name: String::new(),
+                        extension: String::new(),
+                        mime_type: mime_type.clone(),
+                        total_bytes: 0,
+                        supports_range: false,
+                        resolved_url: final_url,
+                        etag,
+                        last_modified,
+                        formats: Vec::new(),
+                    };
+                }
                 let effective_mime = upgrade_generic_mime(&mime_type, &dot_ext);
                 let label = if !dot_ext.is_empty() {
                     format!("Direct · {}", dot_ext.trim_start_matches('.').to_ascii_uppercase())
@@ -4805,12 +4858,32 @@ impl MediaFetcher {
                 }
             }
 
-            // ZERO DEAD-END GUARANTEE: return fallback "Direct File / Page Download" candidate
-            return build_auto_detect_outcome(
-                &final_url,
-                &effective_hdrs,
-                "Direct File / Page Download",
+            // Confirmed HTML webpage with zero extracted media links and no yt-dlp hits:
+            // never emit a fake downloadable `.gz` / `.mp4` entry for the webpage itself.
+            info!(
+                "Universal probe found no downloadable media links on HTML page '{}'",
+                truncate_url_for_log(&final_url)
             );
+            return UniversalProbeOutcome {
+                is_media_page: false,
+                cacheable_direct: false,
+                extractor: "html_empty".to_string(),
+                title: String::new(),
+                filename: String::new(),
+                base_name: String::new(),
+                extension: String::new(),
+                mime_type: if mime_type.is_empty() {
+                    "text/html".to_string()
+                } else {
+                    mime_type
+                },
+                total_bytes: 0,
+                supports_range: false,
+                resolved_url: final_url,
+                etag: None,
+                last_modified: None,
+                formats: Vec::new(),
+            };
         }
 
         // Unreachable in normal flow (hop 1 always returns), retained as a non-panicking fallback.
@@ -7230,11 +7303,72 @@ impl UniversalProbeOutcome {
     }
 }
 
+fn build_manifest_fallback_outcome(
+    url: &str,
+    hdrs: &HashMap<String, String>,
+    is_hls: bool,
+) -> UniversalProbeOutcome {
+    let (extractor_name, proto_name, mime_val, label, fallback_stem) = if is_hls {
+        (
+            "hls",
+            "hls",
+            "application/vnd.apple.mpegurl",
+            "HLS Stream",
+            "hls_stream",
+        )
+    } else {
+        (
+            "dash",
+            "dash",
+            "application/dash+xml",
+            "DASH Stream",
+            "dash_stream",
+        )
+    };
+    let raw_name = extract_url_path_basename(url)
+        .filter(|s| !is_generic_basename(s))
+        .unwrap_or_else(|| fallback_stem.to_string());
+    let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, ".mp4");
+    let fmt = build_direct_stream_format(
+        url,
+        url,
+        &filename,
+        mime_val,
+        &dot_ext,
+        0,
+        proto_name,
+        label,
+        hdrs,
+    );
+    UniversalProbeOutcome {
+        is_media_page: true,
+        cacheable_direct: false,
+        extractor: extractor_name.to_string(),
+        title: base_name.clone(),
+        filename,
+        base_name,
+        extension: dot_ext,
+        mime_type: mime_val.to_string(),
+        total_bytes: 0,
+        supports_range: false,
+        resolved_url: url.to_string(),
+        etag: None,
+        last_modified: None,
+        formats: vec![fmt],
+    }
+}
+
 fn build_auto_detect_outcome(
     url: &str,
     hdrs: &HashMap<String, String>,
     label: &str,
 ) -> UniversalProbeOutcome {
+    if is_hls_url(url) {
+        return build_manifest_fallback_outcome(url, hdrs, true);
+    }
+    if is_dash_url(url) {
+        return build_manifest_fallback_outcome(url, hdrs, false);
+    }
     let raw_name = extract_url_path_basename(url)
         .filter(|s| !is_generic_basename(s))
         .unwrap_or_else(|| host_slug_from_url(url));
@@ -7447,8 +7581,15 @@ fn resolve_universal_filename(
         .or(url_clean)
         .unwrap_or_else(|| host_slug_from_url(final_url));
 
-    let prelim_ext = if !magic_ext.is_empty() {
-        magic_ext.to_string()
+    let mime_lower = mime_type.trim().to_ascii_lowercase();
+    let is_html_mime = mime_lower == "text/html" || mime_lower == "application/xhtml+xml";
+    let safe_magic_ext = if is_html_mime && magic_ext == ".gz" {
+        ""
+    } else {
+        magic_ext
+    };
+    let prelim_ext = if !safe_magic_ext.is_empty() {
+        safe_magic_ext.to_string()
     } else {
         resolve_display_extension_with_size(Some(&raw_name), final_url, Some(mime_type), total_bytes)
     };
@@ -7885,6 +8026,47 @@ fn is_downloadable_file_link(url_str: &str) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
+fn normalize_url_for_equality(raw: &str) -> String {
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let trimmed = no_query.trim().trim_end_matches('/');
+    trimmed.to_ascii_lowercase()
+}
+
+fn is_same_webpage_or_non_media_url(candidate_url: &str, base_url: &str) -> bool {
+    let cand_norm = normalize_url_for_equality(candidate_url);
+    let base_norm = normalize_url_for_equality(base_url);
+    if !cand_norm.is_empty() && cand_norm == base_norm {
+        return true;
+    }
+    if is_hls_url(candidate_url) || is_dash_url(candidate_url) {
+        return false;
+    }
+    let path_only = candidate_url
+        .split('#')
+        .next()
+        .unwrap_or(candidate_url)
+        .split('?')
+        .next()
+        .unwrap_or(candidate_url)
+        .trim();
+    if path_only.ends_with('/') {
+        return true;
+    }
+    let path_lower = path_only.to_ascii_lowercase();
+    if path_lower.ends_with(".html")
+        || path_lower.ends_with(".htm")
+        || path_lower.ends_with(".xhtml")
+        || path_lower.ends_with(".php")
+        || path_lower.ends_with(".asp")
+        || path_lower.ends_with(".aspx")
+        || path_lower.ends_with(".jsp")
+    {
+        return true;
+    }
+    false
+}
+
 fn extract_html_media_and_file_links(
     html: &str,
     base_url: &str,
@@ -7901,11 +8083,24 @@ fn extract_html_media_and_file_links(
         let Some(abs_url) = resolve_relative_url(base_url, raw_url) else {
             return;
         };
+        if is_same_webpage_or_non_media_url(&abs_url, base_url) {
+            return;
+        }
         if !seen.insert(abs_url.clone()) {
             return;
         }
         let guessed_mime = guess_mime_from_url(&abs_url).to_string();
+        if guessed_mime.starts_with("text/html") || guessed_mime.starts_with("application/xhtml") {
+            return;
+        }
         let dot_ext = resolve_display_extension(None, &abs_url, Some(&guessed_mime));
+        if matches!(
+            dot_ext.to_ascii_lowercase().as_str(),
+            ".html" | ".htm" | ".xhtml" | ".php" | ".gz"
+        ) && !tag_label.eq_ignore_ascii_case("File Link")
+        {
+            return;
+        }
         let proto = if is_hls_url(&abs_url) {
             "hls"
         } else if is_dash_url(&abs_url) {

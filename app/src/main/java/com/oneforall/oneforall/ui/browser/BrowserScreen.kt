@@ -29,8 +29,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.zIndex
@@ -638,7 +638,7 @@ private fun BrowserWebViewStage(
       modifier =
         Modifier.fillMaxSize()
           .zIndex(if (isScreenVisible && !isHomePage) 0f else -1f)
-          .alpha(if (isScreenVisible && !isHomePage) 1f else 0f),
+          .graphicsLayer { alpha = if (isScreenVisible && !isHomePage) 1f else 0f },
     )
     if (isHomePage) {
       Surface(
@@ -986,15 +986,23 @@ private fun mergeSniffedAssetsIntoMediaResult(
   for (asset in sniffedAssets) {
     val canon = BrowserTabManager.canonicalizeMediaUrl(asset.url)
     if (canon.isEmpty() || !existingCanonicalUrls.add(canon)) continue
-    val liveCookie = tabManager.getCookiesForUrl(asset.url)
+    val effectiveReferer = asset.referer.ifBlank { pageUrl }
+    val liveCookie =
+      BrowserTabManager.mergeCookieHeaders(
+        tabManager.getCookiesForUrl(asset.url),
+        if (effectiveReferer.isNotBlank() && effectiveReferer != asset.url) {
+          tabManager.getCookiesForUrl(effectiveReferer)
+        } else {
+          ""
+        },
+      )
     val headers =
       BrowserTabManager.sanitizeMediaRequestHeaders(
         buildMap {
           if (liveCookie.isNotBlank()) put("Cookie", liveCookie)
-          if (asset.referer.isNotBlank()) put("Referer", asset.referer)
-          else if (pageUrl.isNotBlank()) put("Referer", pageUrl)
+          if (effectiveReferer.isNotBlank()) put("Referer", effectiveReferer)
           if (asset.userAgent.isNotBlank()) put("User-Agent", asset.userAgent)
-          BrowserTabManager.extractOrigin(asset.referer.ifBlank { pageUrl })?.let {
+          BrowserTabManager.extractOrigin(effectiveReferer)?.let {
             put("Origin", it)
           }
         }

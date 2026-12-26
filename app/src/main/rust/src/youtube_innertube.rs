@@ -45,11 +45,11 @@ const LIVE_STREAM_EXPIRE_SAFETY_MARGIN_SECS: u64 = 60;
 const DEFAULT_LIVE_STREAM_UA: &str =
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
 
-/// Hardened dual preflight gate thresholds (catches mid-file 403 cutoffs before caching).
-const PREFLIGHT_VIDEO_MIN_OFFSET: u64 = 4 * 1024 * 1024;
-const PREFLIGHT_VIDEO_MID_THRESHOLD: u64 = 8 * 1024 * 1024;
-const PREFLIGHT_AUDIO_OFFSET: u64 = 1_048_576;
+/// Small initial-range preflight gate thresholds (avoids GVS 403 on deep offsets).
+const PREFLIGHT_INITIAL_RANGE_END: u64 = 1023;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CLIENT_COOLDOWN_FAILURE_THRESHOLD: u32 = 2;
+const CLIENT_COOLDOWN_SECS: u64 = 15 * 60;
 const QJS_EXEC_TIMEOUT: Duration = Duration::from_millis(3_500);
 const MAX_QJS_CACHE_ENTRIES: usize = 512;
 const MAX_SESSION_VIDEOS: usize = 64;
@@ -258,6 +258,62 @@ fn visitor_data_cache() -> &'static RwLock<Option<(String, u64)>> {
 fn tv_visitor_data_cache() -> &'static RwLock<Option<(String, u64)>> {
     static CACHE: OnceLock<RwLock<Option<(String, u64)>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Per-session InnerTube client circuit breaker: `client_name -> (consecutive_failures, cooldown_until_epoch)`.
+/// After 2 consecutive `UNPLAYABLE`/`ERROR`/`LOGIN_REQUIRED` responses, cools the client down for 15 minutes.
+fn client_cooldown_map() -> &'static Mutex<HashMap<&'static str, (u32, u64)>> {
+    static MAP: OnceLock<Mutex<HashMap<&'static str, (u32, u64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_client_in_cooldown(client_name: &'static str) -> bool {
+    let now = now_epoch_secs();
+    let map = client_cooldown_map().lock();
+    map.get(client_name)
+        .is_some_and(|&(_, until)| until > now)
+}
+
+fn record_client_success(client_name: &'static str) {
+    let mut map = client_cooldown_map().lock();
+    map.remove(client_name);
+}
+
+fn record_client_hard_failure(client_name: &'static str, status: &str) {
+    let upper = status.to_ascii_uppercase();
+    let is_hard = upper == "UNPLAYABLE" || upper == "ERROR" || upper == "LOGIN_REQUIRED";
+    if !is_hard {
+        return;
+    }
+    let now = now_epoch_secs();
+    let mut map = client_cooldown_map().lock();
+    let entry = map.entry(client_name).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(1);
+    if entry.0 >= CLIENT_COOLDOWN_FAILURE_THRESHOLD {
+        entry.1 = now.saturating_add(CLIENT_COOLDOWN_SECS);
+        warn!(
+            "InnerTube client {} entered {}s cooldown after {} consecutive {} responses",
+            client_name, CLIENT_COOLDOWN_SECS, entry.0, upper
+        );
+    }
+}
+
+/// Per-hash player JS bundle cache so desktop/TV (`e03ac44d`) and mobile (`4c4e7363`) never overwrite each other.
+fn player_js_by_hash_cache() -> &'static RwLock<HashMap<String, CachedPlayerJs>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedPlayerJs>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Extracted QuickJS solver JS cached per `player_hash` (in-memory + disk `<hash>.solver.js`).
+#[derive(Debug, Clone)]
+struct CachedSolverBundle {
+    sig_js: Option<String>,
+    n_js: Option<String>,
+}
+
+fn solver_bundle_cache() -> &'static RwLock<HashMap<String, CachedSolverBundle>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedSolverBundle>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone)]
@@ -1547,15 +1603,42 @@ fn re_player_hash_iframe() -> Option<&'static Regex> {
 
 fn re_sts() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?:"sts"|signatureTimestamp)\s*[:=]\s*(\d{5,6})"#).ok())
+    // Strictly match exact 5-digit signatureTimestamp/sts (prevents grabbing unrelated 6-digit numbers like 208100).
+    RE.get_or_init(|| Regex::new(r#"(?:"sts"|signatureTimestamp)\s*[:=]\s*(\d{5})\b"#).ok())
         .as_ref()
+}
+
+fn is_valid_sts(sts: u32) -> bool {
+    (10_000..=99_999).contains(&sts)
 }
 
 fn re_sig_func_name() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"\b[a-zA-Z0-9$]+\s*&&\s*[a-zA-Z0-9$]+\.set\(\s*[a-zA-Z0-9$]+\s*,\s*(?:encodeURIComponent\s*\(\s*)?([a-zA-Z0-9$]+)\("#,
+            r#"\b[a-zA-Z0-9$]+\s*&&\s*[a-zA-Z0-9$]+\.set\(\s*[a-zA-Z0-9$]+\s*,\s*(?:encodeURIComponent\s*\(\s*)?([a-zA-Z0-9$]+)\(\s*(?:decodeURIComponent\s*\(\s*)?[a-zA-Z0-9$]+"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn re_sig_alr_set() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\.set\([^,]{1,40},\s*(?:encodeURIComponent\s*\(\s*)?([a-zA-Z0-9$]+)\(\s*(?:decodeURIComponent\s*\(\s*)?[a-zA-Z0-9$]+\s*\)?"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn re_sig_global_array_call() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\b[a-zA-Z0-9$]+\[[a-zA-Z0-9$]+\[\d+\]\]\([^,]{1,40},\s*(?:encodeURIComponent\s*\(\s*)?([a-zA-Z0-9$]+)\(\s*(?:decodeURIComponent\s*\(\s*)?[a-zA-Z0-9$]+"#,
         )
         .ok()
     })
@@ -1565,7 +1648,10 @@ fn re_sig_func_name() -> Option<&'static Regex> {
 fn re_sig_inline_def() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"([a-zA-Z0-9$]+)=function\(a\)\{a=a\.split\(""\);([a-zA-Z0-9$]+)\."#).ok()
+        Regex::new(
+            r#"([a-zA-Z0-9$]+)=function\(a\)\{a=a\.(?:split\(""\)|\[[a-zA-Z0-9$]+\[\d+\]\]\([^)]{0,20}\));([a-zA-Z0-9$]+)(?:\.|\[)"#,
+        )
+        .ok()
     })
     .as_ref()
 }
@@ -1581,21 +1667,45 @@ fn re_n_func_ref() -> Option<&'static Regex> {
 fn re_n_func_ref_2026() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        // Matches 2026 base.js patterns:
-        //  - (b=String.fromCharCode(110),c=a.get(b))&&c=...(c)
-        //  - get("n") ... =([a-zA-Z0-9$]+)[(\d+)](...)
-        //  - a.get("n")&&(b=a.get("n"),...)
         Regex::new(
-            r#"(?:fromCharCode\(110\)|\.get\("n"\)|\[[a-zA-Z0-9$]+\[\d+\]\])[^;]{0,80}&&\s*(?:[a-zA-Z0-9$]+\s*=\s*)?([a-zA-Z0-9$]+)(?:\[(\d+)\])?\(\s*[a-zA-Z0-9$]+\s*\)"#,
+            r#"(?:fromCharCode\(110\)|\.get\("n"\)|\.get\([a-zA-Z0-9$]+\[\d+\]\)|\[[a-zA-Z0-9$]+\[\d+\]\])[^;]{0,120}&&\s*(?:\(?\s*[a-zA-Z0-9$]+\s*=\s*)?([a-zA-Z0-9$]+)(?:\[(\d+)\])?\(\s*[a-zA-Z0-9$]+\s*\)"#,
         )
         .ok()
     })
     .as_ref()
 }
 
+fn re_n_array_dispatch() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"typeof\s+[a-zA-Z0-9$]+\s*!==?\s*["']undefined["'][^;]{0,120}?([a-zA-Z0-9$]+)\[(\d+)\]\(\s*[a-zA-Z0-9$]+\s*\)"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn re_n_enhanced_except() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"([a-zA-Z0-9$]+)=function\([a-zA-Z0-9$]+\)\{[^}]{0,300}String\.prototype\.split\.call"#)
+            .ok()
+    })
+    .as_ref()
+}
+
 fn re_helper_ref() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"([a-zA-Z0-9$]+)\.[a-zA-Z0-9$]+\(a,"#).ok())
+    RE.get_or_init(|| {
+        Regex::new(r#"([a-zA-Z0-9$]+)(?:\.[a-zA-Z0-9$]+|\[[a-zA-Z0-9$]+\[\d+\]\])\(a,"#).ok()
+    })
+    .as_ref()
+}
+
+fn re_global_table_ref() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"\b([a-zA-Z_$][a-zA-Z0-9_$]{0,3})\[\d{1,5}\]"#).ok())
         .as_ref()
 }
 
@@ -1604,13 +1714,24 @@ fn extract_sts_from_js(js: &str) -> Option<u32> {
     re.captures(js)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
+        .filter(|&s| is_valid_sts(s))
 }
 
-fn get_cached_player_js_mem() -> Option<CachedPlayerJs> {
+fn get_cached_player_js_mem(preferred_hash: Option<&str>) -> Option<CachedPlayerJs> {
     let now = now_epoch_secs();
+    if let Some(hash) = preferred_hash {
+        let map = player_js_by_hash_cache().read();
+        if let Some(entry) = map.get(hash) {
+            if now.saturating_sub(entry.fetched_at_epoch) < PLAYER_JS_CACHE_TTL_SECS {
+                return Some(entry.clone());
+            }
+        }
+    }
     let guard = player_js_cache().read();
     let entry = guard.as_ref()?;
-    if now.saturating_sub(entry.fetched_at_epoch) < PLAYER_JS_CACHE_TTL_SECS {
+    if preferred_hash.map_or(true, |hh| hh == entry.hash)
+        && now.saturating_sub(entry.fetched_at_epoch) < PLAYER_JS_CACHE_TTL_SECS
+    {
         Some(entry.clone())
     } else {
         None
@@ -1618,8 +1739,8 @@ fn get_cached_player_js_mem() -> Option<CachedPlayerJs> {
 }
 
 fn get_cached_sts_fast() -> Option<u32> {
-    if let Some(mem) = get_cached_player_js_mem() {
-        return mem.sts;
+    if let Some(mem) = get_cached_player_js_mem(None) {
+        return mem.sts.filter(|&s| is_valid_sts(s));
     }
     let meta_path = discover_player_js_cache_dir().join("latest.meta");
     let raw = std::fs::read_to_string(meta_path).ok()?;
@@ -1630,18 +1751,51 @@ fn get_cached_sts_fast() -> Option<u32> {
     if now_epoch_secs().saturating_sub(fetched_epoch) >= PLAYER_JS_CACHE_TTL_SECS {
         return None;
     }
-    sts_str.parse::<u32>().ok().filter(|&s| s > 0)
+    sts_str.parse::<u32>().ok().filter(|&s| is_valid_sts(s))
 }
 
-fn load_player_js_from_disk() -> Option<CachedPlayerJs> {
+fn load_player_js_from_disk(preferred_hash: Option<&str>) -> Option<CachedPlayerJs> {
     let dir = discover_player_js_cache_dir();
+    if let Some(hash) = preferred_hash {
+        if !hash.is_empty()
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            let js_path = dir.join(format!("{hash}.js"));
+            if let Ok(js_source) = std::fs::read_to_string(&js_path) {
+                if (10_000..=PLAYER_JS_MAX_BYTES).contains(&js_source.len()) {
+                    let meta_epoch = std::fs::metadata(&js_path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or_else(now_epoch_secs);
+                    if now_epoch_secs().saturating_sub(meta_epoch) < PLAYER_JS_CACHE_TTL_SECS {
+                        return Some(CachedPlayerJs {
+                            hash: hash.to_string(),
+                            sts: extract_sts_from_js(&js_source),
+                            js_source,
+                            fetched_at_epoch: meta_epoch,
+                        });
+                    }
+                }
+            }
+        }
+    }
     let meta_raw = std::fs::read_to_string(dir.join("latest.meta")).ok()?;
     let mut lines = meta_raw.lines();
     let hash = lines.next()?.trim().to_string();
     if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return None;
     }
-    let sts = lines.next().and_then(|s| s.trim().parse::<u32>().ok()).filter(|&s| s > 0);
+    if preferred_hash.is_some_and(|hh| hh != hash) {
+        return None;
+    }
+    let sts = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&s| is_valid_sts(s));
     let fetched_at_epoch = lines.next()?.trim().parse::<u64>().ok()?;
     if now_epoch_secs().saturating_sub(fetched_at_epoch) >= PLAYER_JS_CACHE_TTL_SECS {
         return None;
@@ -1659,7 +1813,7 @@ fn load_player_js_from_disk() -> Option<CachedPlayerJs> {
     })
 }
 
-fn save_player_js_to_disk(entry: &CachedPlayerJs) {
+fn save_player_js_to_disk(entry: &CachedPlayerJs, is_default_bundle: bool) {
     let dir = discover_player_js_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     let js_tmp = dir.join(format!("{}.js.tmp", entry.hash));
@@ -1667,15 +1821,26 @@ fn save_player_js_to_disk(entry: &CachedPlayerJs) {
     if std::fs::write(&js_tmp, entry.js_source.as_bytes()).is_ok() {
         let _ = std::fs::rename(&js_tmp, &js_final);
     }
-    let meta_content = format!(
-        "{}\n{}\n{}\n",
-        entry.hash,
-        entry.sts.unwrap_or(0),
-        entry.fetched_at_epoch
-    );
-    let meta_tmp = dir.join("latest.meta.tmp");
-    if std::fs::write(&meta_tmp, meta_content.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&meta_tmp, dir.join("latest.meta"));
+    {
+        let mut by_hash = player_js_by_hash_cache().write();
+        if by_hash.len() >= 8 && !by_hash.contains_key(&entry.hash) {
+            if let Some(evict) = by_hash.keys().next().cloned() {
+                by_hash.remove(&evict);
+            }
+        }
+        by_hash.insert(entry.hash.clone(), entry.clone());
+    }
+    if is_default_bundle {
+        let meta_content = format!(
+            "{}\n{}\n{}\n",
+            entry.hash,
+            entry.sts.filter(|&s| is_valid_sts(s)).unwrap_or(0),
+            entry.fetched_at_epoch
+        );
+        let meta_tmp = dir.join("latest.meta.tmp");
+        if std::fs::write(&meta_tmp, meta_content.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&meta_tmp, dir.join("latest.meta"));
+        }
     }
 }
 
@@ -1739,23 +1904,24 @@ async fn ensure_player_js_with_hint(
     let hint_hash = hint_url
         .as_deref()
         .and_then(extract_player_js_hash_from_url);
+    let is_hint_bundle = hint_url.is_some();
 
-    if let Some(mem) = get_cached_player_js_mem() {
-        if hint_hash.as_deref().map_or(true, |hh| hh == mem.hash) {
-            return Some(mem);
-        }
+    if let Some(mem) = get_cached_player_js_mem(hint_hash.as_deref()) {
+        return Some(mem);
     }
     let _guard = player_js_fetch_lock().lock().await;
-    if let Some(mem) = get_cached_player_js_mem() {
-        if hint_hash.as_deref().map_or(true, |hh| hh == mem.hash) {
-            return Some(mem);
-        }
+    if let Some(mem) = get_cached_player_js_mem(hint_hash.as_deref()) {
+        return Some(mem);
     }
-    if let Some(disk) = load_player_js_from_disk() {
-        if hint_hash.as_deref().map_or(true, |hh| hh == disk.hash) {
-            *player_js_cache().write() = Some(disk.clone());
-            return Some(disk);
+    if let Some(disk) = load_player_js_from_disk(hint_hash.as_deref()) {
+        {
+            let mut by_hash = player_js_by_hash_cache().write();
+            by_hash.insert(disk.hash.clone(), disk.clone());
         }
+        if !is_hint_bundle {
+            *player_js_cache().write() = Some(disk.clone());
+        }
+        return Some(disk);
     }
 
     let started = Instant::now();
@@ -1808,14 +1974,16 @@ async fn ensure_player_js_with_hint(
             js_source,
             fetched_at_epoch: now_epoch_secs(),
         };
-        save_player_js_to_disk(&entry);
-        *player_js_cache().write() = Some(entry.clone());
+        save_player_js_to_disk(&entry, !is_hint_bundle);
+        if !is_hint_bundle {
+            *player_js_cache().write() = Some(entry.clone());
+        }
         info!(
             "Cached YouTube player JS (hash={}, sts={:?}, bytes={}, from_hint={}) in {}ms",
             entry.hash,
             entry.sts,
             entry.js_source.len(),
-            hint_url.is_some(),
+            is_hint_bundle,
             started.elapsed().as_millis()
         );
         return Some(entry);
@@ -1960,11 +2128,73 @@ fn extract_js_object_by_name(js: &str, name: &str) -> Option<String> {
     None
 }
 
+fn extract_global_string_table_for_snippet(js: &str, snippet: &str) -> Option<String> {
+    let re = re_global_table_ref()?;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for caps in re.captures_iter(snippet) {
+        if let Some(m) = caps.get(1) {
+            let name = m.as_str();
+            if name != "a" && name != "b" && name != "c" && name != "d" && name != "e" {
+                *counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    let best_name = counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(name, _)| name)?;
+    for prefix in ["var ", "let ", "const "] {
+        let pat_eq = format!("{prefix}{best_name}=");
+        if let Some(start) = js.find(&pat_eq) {
+            let rhs = start + pat_eq.len();
+            let rhs_bytes = js.as_bytes();
+            if rhs >= rhs_bytes.len() {
+                continue;
+            }
+            // Match `var G = "...".split("...");` / `var G = '...'.split('...');`
+            if rhs_bytes[rhs] == b'"' || rhs_bytes[rhs] == b'\'' {
+                if let Some(semi_rel) = js[rhs..].find(';') {
+                    if semi_rel <= 262_144 && js[rhs..rhs + semi_rel].contains(".split(") {
+                        return Some(format!("{};", &js[start..start + pat_eq.len() + semi_rel]));
+                    }
+                }
+            } else if rhs_bytes[rhs] == b'[' {
+                // Match `var G = [...];`
+                if let Some(end_bracket) = find_matching_delimiter(js, rhs, b'[', b']') {
+                    if end_bracket - start <= 262_144 {
+                        return Some(format!("{};", &js[start..=end_bracket]));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_sig_solver_js(js: &str) -> Option<String> {
     let mut func_name = re_sig_func_name()
         .and_then(|re| re.captures(js))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string());
+
+    if func_name.is_none() {
+        if let Some(alr_pos) = js.find("\"alr\",\"yes\"").or_else(|| js.find("'alr','yes'")) {
+            let window_start = alr_pos.saturating_sub(600);
+            let window_end = (alr_pos + 1200).min(js.len());
+            let slice = &js[window_start..window_end];
+            func_name = re_sig_alr_set()
+                .and_then(|re| re.captures(slice))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+        }
+    }
+
+    if func_name.is_none() {
+        func_name = re_sig_global_array_call()
+            .and_then(|re| re.captures(js))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+    }
 
     let mut helper_name: Option<String> = None;
     if func_name.is_none() {
@@ -1976,7 +2206,9 @@ fn extract_sig_solver_js(js: &str) -> Option<String> {
 
     let fn_name = func_name?;
     let fn_def = extract_js_function_by_name(js, &fn_name)?;
-    if !fn_def.contains("split(\"\")") || !fn_def.contains("join(\"\")") {
+    let has_split_join = (fn_def.contains("split(\"\")") && fn_def.contains("join(\"\")"))
+        || (fn_def.contains('[') && fn_def.contains(']'));
+    if !has_split_join {
         return None;
     }
     let helper = helper_name.or_else(|| {
@@ -1984,9 +2216,15 @@ fn extract_sig_solver_js(js: &str) -> Option<String> {
             .and_then(|re| re.captures(&fn_def))
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string())
-    })?;
-    let helper_def = extract_js_object_by_name(js, &helper)?;
-    Some(format!("{helper_def}\n{fn_def}\nvar __ofa_sig = {fn_name};\n"))
+    });
+    let helper_def = helper
+        .as_deref()
+        .and_then(|h| extract_js_object_by_name(js, h))
+        .unwrap_or_default();
+    let combined_core = format!("{helper_def}\n{fn_def}\nvar __ofa_sig = {fn_name};\n");
+    let table_preamble = extract_global_string_table_for_snippet(js, &combined_core)
+        .unwrap_or_default();
+    Some(format!("{table_preamble}\n{combined_core}"))
 }
 
 fn resolve_array_entry_fn_name(js: &str, arr_name: &str, idx: usize) -> Option<String> {
@@ -2011,25 +2249,86 @@ fn resolve_array_entry_fn_name(js: &str, arr_name: &str, idx: usize) -> Option<S
 }
 
 fn extract_n_solver_js(js: &str) -> Option<String> {
-    let caps = re_n_func_ref()
+    let real_fn_name = if let Some(caps) = re_n_func_ref()
         .and_then(|re| re.captures(js))
-        .or_else(|| re_n_func_ref_2026().and_then(|re| re.captures(js)))?;
-    let arr_or_fn = caps.get(1)?.as_str();
-    let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
-
-    let real_fn_name = if let Some(idx) = idx_opt {
-        resolve_array_entry_fn_name(js, arr_or_fn, idx)?
+        .or_else(|| re_n_func_ref_2026().and_then(|re| re.captures(js)))
+        .or_else(|| re_n_array_dispatch().and_then(|re| re.captures(js)))
+    {
+        let arr_or_fn = caps.get(1)?.as_str();
+        let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
+        if let Some(idx) = idx_opt {
+            resolve_array_entry_fn_name(js, arr_or_fn, idx)?
+        } else {
+            arr_or_fn.to_string()
+        }
+    } else if let Some(caps) = re_n_enhanced_except().and_then(|re| re.captures(js)) {
+        caps.get(1)?.as_str().to_string()
+    } else if let Some(ee_pos) = js.find("enhanced_except_") {
+        let win_start = ee_pos.saturating_sub(2400);
+        let win_end = (ee_pos + 100).min(js.len());
+        let slice = &js[win_start..win_end];
+        let fn_marker = slice.rfind("=function(")?;
+        let name_end = fn_marker;
+        let name_start = slice[..name_end]
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '$' && c != '_')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let candidate = slice[name_start..name_end].trim();
+        if candidate.is_empty() {
+            return None;
+        }
+        candidate.to_string()
     } else {
-        arr_or_fn.to_string()
+        return None;
     };
 
     let fn_def = extract_js_function_by_name(js, &real_fn_name)?;
-    Some(format!("{fn_def}\nvar __ofa_n = {real_fn_name};\n"))
+    let core = format!("{fn_def}\nvar __ofa_n = {real_fn_name};\n");
+    let table_preamble =
+        extract_global_string_table_for_snippet(js, &core).unwrap_or_default();
+    Some(format!("{table_preamble}\n{core}"))
+}
+
+fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBundle {
+    {
+        let cache = solver_bundle_cache().read();
+        if let Some(bundle) = cache.get(&player_js.hash) {
+            return bundle.clone();
+        }
+    }
+    let dir = discover_player_js_cache_dir();
+    let sig_disk = dir.join(format!("{}.sig.solver.js", player_js.hash));
+    let n_disk = dir.join(format!("{}.n.solver.js", player_js.hash));
+    let sig_js = std::fs::read_to_string(&sig_disk)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let extracted = extract_sig_solver_js(&player_js.js_source)?;
+            let _ = std::fs::write(&sig_disk, extracted.as_bytes());
+            Some(extracted)
+        });
+    let n_js = std::fs::read_to_string(&n_disk)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let extracted = extract_n_solver_js(&player_js.js_source)?;
+            let _ = std::fs::write(&n_disk, extracted.as_bytes());
+            Some(extracted)
+        });
+    let bundle = CachedSolverBundle { sig_js, n_js };
+    let mut cache = solver_bundle_cache().write();
+    if cache.len() >= 8 && !cache.contains_key(&player_js.hash) {
+        if let Some(evict) = cache.keys().next().cloned() {
+            cache.remove(&evict);
+        }
+    }
+    cache.insert(player_js.hash.clone(), bundle.clone());
+    bundle
 }
 
 /// Runs ONE single batched QuickJS (`libqjs.so`) invocation to decrypt all uncached `signatureCipher`
-/// values and transform all uncached `n=` challenge values for a video in ~80–250ms.
-/// Returns detailed `Err(stage_reason)` instead of opaque failure strings.
+/// values and transform all uncached `n=` challenge values for a video in ~15–200ms.
+/// Caches extracted solver JS slices per `player_hash` on disk.
 async fn solve_ciphers_with_qjs_batched(
     player_js: &CachedPlayerJs,
     sig_inputs: &[String],
@@ -2042,14 +2341,17 @@ async fn solve_ciphers_with_qjs_batched(
         return Err("qjs_binary_missing".to_string());
     };
 
-    let mut script_parts: Vec<String> = Vec::with_capacity(4);
-    script_parts.push("\"use strict\";".to_string());
+    let solver = load_or_extract_solver_bundle(player_js);
+    let mut script_parts: Vec<String> = Vec::with_capacity(5);
+    script_parts.push(
+        "var window=globalThis,self=globalThis,document={},navigator={userAgent:\"\"},location={href:\"https://www.youtube.com/\"};".to_string(),
+    );
     let mut has_sig_solver = false;
     let mut has_n_solver = false;
 
     if !sig_inputs.is_empty() {
-        if let Some(sig_js) = extract_sig_solver_js(&player_js.js_source) {
-            script_parts.push(sig_js);
+        if let Some(ref sig_js) = solver.sig_js {
+            script_parts.push(sig_js.clone());
             has_sig_solver = true;
         } else {
             warn!(
@@ -2060,8 +2362,8 @@ async fn solve_ciphers_with_qjs_batched(
         }
     }
     if !n_inputs.is_empty() {
-        if let Some(n_js) = extract_n_solver_js(&player_js.js_source) {
-            script_parts.push(n_js);
+        if let Some(ref n_js) = solver.n_js {
+            script_parts.push(n_js.clone());
             has_n_solver = true;
         } else {
             warn!(
@@ -2561,33 +2863,19 @@ fn build_preflight_url(clean_url: &str, start: u64, end: u64) -> String {
 }
 
 fn compute_video_mid_probe_range(total_bytes: u64) -> (u64, u64) {
-    if total_bytes <= 128 {
-        return (0, total_bytes.saturating_sub(1));
+    if total_bytes == 0 {
+        return (0, PREFLIGHT_INITIAL_RANGE_END);
     }
-    let max_start = total_bytes.saturating_sub(128);
-    let start = if total_bytes > PREFLIGHT_VIDEO_MID_THRESHOLD {
-        (total_bytes / 2)
-            .max(PREFLIGHT_VIDEO_MIN_OFFSET)
-            .min(max_start)
-    } else {
-        (total_bytes / 2).min(max_start)
-    };
-    let end = start.saturating_add(127).min(total_bytes.saturating_sub(1));
-    (start, end)
+    let end = PREFLIGHT_INITIAL_RANGE_END.min(total_bytes.saturating_sub(1));
+    (0, end)
 }
 
 fn compute_audio_probe_range(total_bytes: u64) -> (u64, u64) {
-    if total_bytes <= 128 {
-        return (0, total_bytes.saturating_sub(1));
+    if total_bytes == 0 {
+        return (0, PREFLIGHT_INITIAL_RANGE_END);
     }
-    let max_start = total_bytes.saturating_sub(128);
-    let start = if total_bytes > 2 * 1024 * 1024 {
-        PREFLIGHT_AUDIO_OFFSET.min(max_start)
-    } else {
-        (total_bytes / 2).min(max_start)
-    };
-    let end = start.saturating_add(127).min(total_bytes.saturating_sub(1));
-    (start, end)
+    let end = PREFLIGHT_INITIAL_RANGE_END.min(total_bytes.saturating_sub(1));
+    (0, end)
 }
 
 async fn send_single_preflight_probe(
@@ -2598,7 +2886,12 @@ async fn send_single_preflight_probe(
     range_start: u64,
     range_end: u64,
 ) -> Result<(u64, u64, u16), (u64, u64, u16)> {
-    let probe_url = build_preflight_url(&sample.url, range_start, range_end);
+    let probe_base_url = if profile.send_pot || profile.append_pot_to_url {
+        append_pot_param_if_missing(&sample.url, session.po_token.as_deref())
+    } else {
+        sample.url.clone()
+    };
+    let probe_url = build_preflight_url(&probe_base_url, range_start, range_end);
     let mut req = client
         .get(&probe_url)
         .timeout(PREFLIGHT_TIMEOUT)
@@ -3341,14 +3634,28 @@ async fn resolve_single_client_profile(
             session.cookies = None;
         }
     }
-    let player_js_hint = get_webview_player_js_url_hint(&clean_vid);
+    let use_desktop_bundle = profile.client_name == "TVHTML5_SIMPLY" || profile.client_name == "TVHTML5";
+    let player_js_hint = if use_desktop_bundle {
+        None
+    } else {
+        get_webview_player_js_url_hint(&clean_vid)
+    };
+    // Always match `sts` to the exact player JS bundle used to solve `sig`/`n` for this client.
     let sts = if profile.send_sts {
-        match get_webview_sts_hint(&clean_vid).or(initial_sts) {
-            Some(s) => Some(s),
-            None => ensure_player_js_with_hint(&client, &clean_vid, player_js_hint.as_deref())
-                .await
-                .and_then(|p| p.sts),
-        }
+        let bundle_sts = ensure_player_js_with_hint(&client, &clean_vid, player_js_hint.as_deref())
+            .await
+            .and_then(|p| p.sts)
+            .filter(|&s| is_valid_sts(s));
+        bundle_sts
+            .or_else(|| {
+                if use_desktop_bundle {
+                    initial_sts.filter(|&s| is_valid_sts(s))
+                } else {
+                    get_webview_sts_hint(&clean_vid)
+                        .or(initial_sts)
+                        .filter(|&s| is_valid_sts(s))
+                }
+            })
     } else {
         None
     };
@@ -3460,6 +3767,9 @@ async fn resolve_single_client_profile(
     let (candidates, meta) = match parsed_res {
         Ok(parsed) => parsed,
         Err(err) => {
+            if let InnerTubeError::Unplayable { ref status, .. } = err {
+                record_client_hard_failure(profile.client_name, status);
+            }
             warn!(
                 "Rust InnerTube ({}) unusable for {} in {}ms (adaptive={}, direct={}, cipher={}, sabr_only={}, has_hls={}, drm={}): {}",
                 profile.client_name,
@@ -3530,6 +3840,7 @@ async fn resolve_single_client_profile(
     let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
     match build_youtube_media_result(meta, raw_formats) {
         Ok(result) => {
+            record_client_success(profile.client_name);
             let elapsed_ms = started.elapsed().as_millis() as u64;
             info!(
                 "Rust InnerTube ({}) VERIFIED {} formats for {} (pot={}, sts={:?}) in {}ms",
@@ -3651,6 +3962,19 @@ pub async fn try_resolve_webview_direct(
     };
     meta.extractor = WEBVIEW_DIRECT_EXTRACTOR_NAME.to_string();
 
+    if diag.direct_url == 0 && diag.cipher_url == 0 {
+        info!(
+            "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url=0, cipher_url=0, sabr_only={}); skipping libqjs for {} in {}ms",
+            diag.adaptive,
+            diag.sabr_only,
+            clean_vid,
+            started.elapsed().as_millis()
+        );
+        return Err(InnerTubeError::NoDirectFormats {
+            client: WEBVIEW_DIRECT_PROFILE.client_name,
+        });
+    }
+
     let mut qjs_stats = QjsFinalizeStats::default();
     let (raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
         client,
@@ -3770,7 +4094,17 @@ pub async fn resolve_youtube_formats(
             try_resolve_webview_direct(&client_clone, &vid_owned).await
         });
     }
-    for &profile in profile_order {
+    let active_profiles: Vec<&'static InnerTubeClientProfile> = profile_order
+        .iter()
+        .copied()
+        .filter(|p| !is_client_in_cooldown(p.client_name))
+        .collect();
+    let effective_profiles: Vec<&'static InnerTubeClientProfile> = if active_profiles.is_empty() {
+        vec![&TVHTML5_SIMPLY_PROFILE]
+    } else {
+        active_profiles
+    };
+    for profile in effective_profiles.iter().copied() {
         let client_clone = client.clone();
         let vid_owned = clean_vid.to_string();
         let webpage_owned = canonical_webpage.clone();
@@ -3789,7 +4123,7 @@ pub async fn resolve_youtube_formats(
         });
     }
 
-    let total_clients = profile_order.len() + usize::from(spawned_webview_direct);
+    let total_clients = effective_profiles.len() + usize::from(spawned_webview_direct);
     let mut last_err = InnerTubeError::NoDirectFormats {
         client: TVHTML5_SIMPLY_PROFILE.client_name,
     };

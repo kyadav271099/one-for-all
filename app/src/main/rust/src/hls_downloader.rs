@@ -888,35 +888,34 @@ fn build_hls_request_headers(
         hm
     } else {
         let mut hm = network.build_request_headers(url_str, settings, custom_headers, range_spec);
+        // Strip internal transport-hint header before emitting HTTP request on the wire.
+        let top_tab_url = custom_headers
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("x-oneforall-top-url"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(hint_name) = reqwest::header::HeaderName::from_bytes(b"x-oneforall-top-url") {
+            hm.remove(hint_name);
+        }
+
         let fallback_origin = fallback_origin_url
             .and_then(origin_string_from_url)
             .or_else(|| origin_string_from_url(url_str));
         let own_origin = origin_string_from_url(url_str);
         // HTTP 403 header matrix for strict CDN anti-hotlink / CORS policies:
         //   0 -> exact captured frame Origin + Referer (default)
-        //   1 -> Referer WITHOUT Origin (some CDNs reject cross-origin Origin headers)
-        //   2 -> exact Origin + Referer + Sec-Fetch-Mode: cors & Sec-Fetch-Site: cross-site
-        //   3+ -> refreshed segment own-origin Referer + Origin
-        if retry_profile >= 3 {
-            if let Some(ref orig) = own_origin {
-                if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
-                    hm.insert(reqwest::header::REFERER, ref_val);
-                }
-                if let Ok(org_val) = HeaderValue::from_str(orig) {
-                    hm.insert(reqwest::header::ORIGIN, org_val);
-                }
-            }
-        } else {
-            if !hm.contains_key(reqwest::header::REFERER) {
-                if let Some(ref orig) = fallback_origin {
-                    if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
-                        hm.insert(reqwest::header::REFERER, ref_val);
+        //   1 -> frame Referer WITHOUT Origin (some CDNs reject cross-origin Origin headers)
+        //   2 -> top-level tab URL Referer + Origin (from X-OneForAll-Top-Url when present)
+        //   3+ -> segment own-origin Referer + Origin + Connection: close
+        match retry_profile {
+            0 => {
+                if !hm.contains_key(reqwest::header::REFERER) {
+                    if let Some(ref orig) = fallback_origin {
+                        if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
+                            hm.insert(reqwest::header::REFERER, ref_val);
+                        }
                     }
                 }
-            }
-            if retry_profile == 1 {
-                hm.remove(reqwest::header::ORIGIN);
-            } else {
                 if !hm.contains_key(reqwest::header::ORIGIN) {
                     let ref_origin = hm
                         .get(reqwest::header::REFERER)
@@ -929,13 +928,54 @@ fn build_hls_request_headers(
                         }
                     }
                 }
-                if retry_profile == 2 {
-                    if let (Ok(m_name), Ok(s_name)) = (
-                        reqwest::header::HeaderName::from_bytes(b"sec-fetch-mode"),
-                        reqwest::header::HeaderName::from_bytes(b"sec-fetch-site"),
-                    ) {
-                        hm.insert(m_name, HeaderValue::from_static("cors"));
-                        hm.insert(s_name, HeaderValue::from_static("cross-site"));
+            }
+            1 => {
+                if !hm.contains_key(reqwest::header::REFERER) {
+                    if let Some(ref orig) = fallback_origin {
+                        if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
+                            hm.insert(reqwest::header::REFERER, ref_val);
+                        }
+                    }
+                }
+                hm.remove(reqwest::header::ORIGIN);
+            }
+            2 => {
+                if let Some(ref top_url) = top_tab_url {
+                    if let Ok(ref_val) = HeaderValue::from_str(top_url) {
+                        hm.insert(reqwest::header::REFERER, ref_val);
+                    }
+                    if let Some(top_orig) = origin_string_from_url(top_url) {
+                        if let Ok(org_val) = HeaderValue::from_str(&top_orig) {
+                            hm.insert(reqwest::header::ORIGIN, org_val);
+                        }
+                    }
+                } else {
+                    if !hm.contains_key(reqwest::header::REFERER) {
+                        if let Some(ref orig) = fallback_origin {
+                            if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
+                                hm.insert(reqwest::header::REFERER, ref_val);
+                            }
+                        }
+                    }
+                    if let Some(orig) = hm
+                        .get(reqwest::header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(origin_string_from_url)
+                        .or(fallback_origin)
+                    {
+                        if let Ok(org_val) = HeaderValue::from_str(&orig) {
+                            hm.insert(reqwest::header::ORIGIN, org_val);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(ref orig) = own_origin {
+                    if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
+                        hm.insert(reqwest::header::REFERER, ref_val);
+                    }
+                    if let Ok(org_val) = HeaderValue::from_str(orig) {
+                        hm.insert(reqwest::header::ORIGIN, org_val);
                     }
                 }
             }
@@ -943,7 +983,41 @@ fn build_hls_request_headers(
         if !hm.contains_key(reqwest::header::ACCEPT) {
             hm.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
         }
-        if force_connection_close {
+        if !hm.contains_key(reqwest::header::ACCEPT_LANGUAGE) {
+            hm.insert(
+                reqwest::header::ACCEPT_LANGUAGE,
+                HeaderValue::from_static("en-US,en;q=0.9"),
+            );
+        }
+        if let (Ok(m_name), Ok(s_name), Ok(d_name)) = (
+            reqwest::header::HeaderName::from_bytes(b"sec-fetch-mode"),
+            reqwest::header::HeaderName::from_bytes(b"sec-fetch-site"),
+            reqwest::header::HeaderName::from_bytes(b"sec-fetch-dest"),
+        ) {
+            if !hm.contains_key(&m_name) {
+                hm.insert(m_name, HeaderValue::from_static("cors"));
+            }
+            if !hm.contains_key(&s_name) {
+                let same_site = hm
+                    .get(reqwest::header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(origin_string_from_url)
+                    .zip(own_origin.as_deref())
+                    .is_some_and(|(r_orig, o_orig)| r_orig.eq_ignore_ascii_case(o_orig));
+                hm.insert(
+                    s_name,
+                    HeaderValue::from_static(if same_site {
+                        "same-origin"
+                    } else {
+                        "cross-site"
+                    }),
+                );
+            }
+            if !hm.contains_key(&d_name) {
+                hm.insert(d_name, HeaderValue::from_static("empty"));
+            }
+        }
+        if force_connection_close || retry_profile >= 3 {
             hm.insert(CONNECTION, HeaderValue::from_static("close"));
         }
         hm
@@ -1015,8 +1089,8 @@ fn select_master_variant<'a>(
 }
 
 /// Fetches an HLS playlist body using the multi-socket HTTP/1.1 client (falling back cleanly to
-/// the HTTP/2+HTTP/3 client if the origin rejects HTTP/1.1), using `Accept-Encoding: identity`
-/// so raw `#EXTM3U` arrives without decompression mismatch.
+/// the HTTP/2+HTTP/3 client if the origin rejects HTTP/1.1), cycling through the 4-profile HTTP 403
+/// header fallback matrix before returning `HlsError::HttpStatus(403)`.
 async fn fetch_playlist_text(
     network: &NetworkManager,
     url_str: &str,
@@ -1035,18 +1109,6 @@ async fn fetch_playlist_text(
         })
         .unwrap_or(false);
 
-    let headers = build_hls_request_headers(
-        network,
-        parsed_req_url.as_str(),
-        settings,
-        custom_headers,
-        Some(parsed_req_url.as_str()),
-        None,
-        is_googlevideo,
-        0,
-        false,
-    );
-
     let is_tor = settings.orbot_enabled || is_onion_url(parsed_req_url.as_str());
     let playlist_timeout = Duration::from_secs(if is_tor { 40 } else { PLAYLIST_TIMEOUT_SECS });
 
@@ -1054,6 +1116,17 @@ async fn fetch_playlist_text(
     // to match mobile/Safari TLS & HTTP/2 fingerprints; keep multi-socket HTTP/1.1 first for
     // non-YouTube HLS origins (e.g. Vidara) and `.onion` via `get_tor_http1_client()`.
     let mut resp = if is_googlevideo {
+        let headers = build_hls_request_headers(
+            network,
+            parsed_req_url.as_str(),
+            settings,
+            custom_headers,
+            Some(parsed_req_url.as_str()),
+            None,
+            true,
+            0,
+            false,
+        );
         let h2_client = resolve_hls_client(network, parsed_req_url.as_str(), true, false).await?;
         tokio::time::timeout(
             playlist_timeout,
@@ -1065,40 +1138,100 @@ async fn fetch_playlist_text(
         .await
         .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching YouTube HLS playlist".into()))??
     } else {
-        let primary_client =
-            resolve_hls_client(network, parsed_req_url.as_str(), false, false).await?;
-        let primary_resp = tokio::time::timeout(
-            playlist_timeout,
-            primary_client
-                .get(parsed_req_url.as_str())
-                .headers(headers.clone())
-                .send(),
-        )
-        .await;
+        let is_onion = is_onion_url(parsed_req_url.as_str());
+        let mut last_resp: Option<reqwest::Response> = None;
+        for retry_profile in 0u32..=3 {
+            let headers = build_hls_request_headers(
+                network,
+                parsed_req_url.as_str(),
+                settings,
+                custom_headers,
+                Some(parsed_req_url.as_str()),
+                None,
+                false,
+                retry_profile,
+                retry_profile >= 3,
+            );
+            let prefer_h2 = !is_onion && retry_profile >= 2;
+            let fresh_socket = retry_profile >= 3;
+            let primary_client =
+                resolve_hls_client(network, parsed_req_url.as_str(), prefer_h2, fresh_socket)
+                    .await?;
+            let primary_resp = tokio::time::timeout(
+                playlist_timeout,
+                primary_client
+                    .get(parsed_req_url.as_str())
+                    .headers(headers.clone())
+                    .send(),
+            )
+            .await;
 
-        match primary_resp {
-            Ok(Ok(r)) if !matches!(r.status().as_u16(), 426 | 505) => r,
-            Ok(Ok(_)) | Ok(Err(_)) if !is_onion_url(parsed_req_url.as_str()) => {
-                // Fallback to HTTP/2 + HTTP/3 client if clearnet origin strictly requires HTTP/2+
-                let fallback_client =
-                    resolve_hls_client(network, parsed_req_url.as_str(), true, false).await?;
-                tokio::time::timeout(
-                    playlist_timeout,
-                    fallback_client
-                        .get(parsed_req_url.as_str())
-                        .headers(headers)
-                        .send(),
-                )
-                .await
-                .map_err(|_| HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into()))??
+            let r = match primary_resp {
+                Ok(Ok(r)) if !matches!(r.status().as_u16(), 426 | 505) => r,
+                Ok(Ok(_)) | Ok(Err(_)) if !is_onion && !prefer_h2 => {
+                    // Fallback to HTTP/2 + HTTP/3 client if clearnet origin strictly requires HTTP/2+
+                    let fallback_client =
+                        resolve_hls_client(network, parsed_req_url.as_str(), true, false).await?;
+                    tokio::time::timeout(
+                        playlist_timeout,
+                        fallback_client
+                            .get(parsed_req_url.as_str())
+                            .headers(headers)
+                            .send(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        HlsError::InvalidPlaylist("Timed out fetching HLS playlist".into())
+                    })??
+                }
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
+                    if retry_profile == 0 {
+                        return Err(HlsError::Http(err));
+                    }
+                    warn!(
+                        "HLS playlist 403 fallback profile={} hit transport error for '{}': {}",
+                        retry_profile,
+                        parsed_req_url.as_str(),
+                        err
+                    );
+                    break;
+                }
+                Err(_) => {
+                    if retry_profile == 0 {
+                        return Err(HlsError::InvalidPlaylist(
+                            "Timed out fetching HLS playlist".into(),
+                        ));
+                    }
+                    break;
+                }
+            };
+
+            let status_code = r.status().as_u16();
+            if status_code == 403 && retry_profile < 3 {
+                warn!(
+                    "HLS playlist HTTP 403 with profile={} for '{}'; retrying with fallback profile={}",
+                    retry_profile,
+                    parsed_req_url.as_str(),
+                    retry_profile + 1
+                );
+                last_resp = Some(r);
+                continue;
             }
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => return Err(HlsError::Http(err)),
-            Err(_) => {
-                return Err(HlsError::InvalidPlaylist(
-                    "Timed out fetching HLS playlist".into(),
-                ));
+            if status_code != 403 && retry_profile > 0 {
+                info!(
+                    "HLS playlist fallback profile={} succeeded with HTTP {} for '{}'",
+                    retry_profile,
+                    status_code,
+                    parsed_req_url.as_str()
+                );
             }
+            last_resp = Some(r);
+            break;
+        }
+        match last_resp {
+            Some(r) => r,
+            None => return Err(HlsError::HttpStatus(403)),
         }
     };
 

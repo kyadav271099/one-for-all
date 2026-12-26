@@ -592,6 +592,74 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             truncate_url_for_log(url_trimmed)
         );
 
+        // Hard ingestion guard: reject HTML webpages falsely tagged as `video/mp4` (e.g. JSON-LD
+        // self-links or bare trailing-`/` article URLs) without blocking HLS/DASH, torrent, ed2k, or
+        // real direct/CDN/.onion file downloads.
+        if !matches!(
+            normalized_protocol,
+            DownloadProtocol::Ed2k | DownloadProtocol::Torrent | DownloadProtocol::Hls
+        ) && !url_trimmed.to_ascii_lowercase().starts_with("ed2k://")
+            && !url_trimmed.to_ascii_lowercase().starts_with("magnet:")
+            && !crate::hls_downloader::is_hls_url(url_trimmed)
+            && !url_trimmed
+                .split('?')
+                .next()
+                .unwrap_or(url_trimmed)
+                .to_ascii_lowercase()
+                .ends_with(".mpd")
+            && !url_trimmed.to_ascii_lowercase().contains(".onion/")
+            && !url_trimmed.to_ascii_lowercase().ends_with(".onion")
+        {
+            let incoming_mime_lower = effective_incoming_mime
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let path_no_query = url_trimmed
+                .split('#')
+                .next()
+                .unwrap_or(url_trimmed)
+                .split('?')
+                .next()
+                .unwrap_or(url_trimmed)
+                .trim();
+            let path_lower = path_no_query.to_ascii_lowercase();
+            let is_html_mime = incoming_mime_lower.starts_with("text/html")
+                || incoming_mime_lower.starts_with("application/xhtml");
+            let is_html_ext = path_lower.ends_with(".html")
+                || path_lower.ends_with(".htm")
+                || path_lower.ends_with(".xhtml")
+                || path_lower.ends_with(".php")
+                || path_lower.ends_with(".asp")
+                || path_lower.ends_with(".aspx")
+                || path_lower.ends_with(".jsp");
+            let has_explicit_filename = payload
+                .file_name
+                .as_deref()
+                .is_some_and(|f| !f.trim().is_empty());
+            let is_bare_dir_url = path_no_query.ends_with('/');
+            let fake_video_webpage = (incoming_mime_lower.starts_with("video/")
+                || incoming_mime_lower.is_empty())
+                && normalized_protocol == DownloadProtocol::Http
+                && (is_html_ext || (is_bare_dir_url && !has_explicit_filename));
+            if is_html_mime
+                || (normalized_protocol == DownloadProtocol::Http
+                    && is_html_ext
+                    && incoming_mime_lower.starts_with("video/"))
+                || fake_video_webpage
+            {
+                warn!(
+                    "nativeEnqueueDownload rejected HTML webpage URL (mime={:?}, url='{}')",
+                    effective_incoming_mime.as_deref(),
+                    truncate_url_for_log(url_trimmed)
+                );
+                return encode_enqueue_response(
+                    &env,
+                    EnqueueResponse::failure("Rejected HTML webpage URL instead of a media stream"),
+                );
+            }
+        }
+
         // 1. eD2k protocol URI handling
         if url_trimmed.to_ascii_lowercase().starts_with("ed2k://")
             || normalized_protocol == DownloadProtocol::Ed2k
@@ -1823,7 +1891,7 @@ pub(crate) extern "system" fn native_pause_resume_jni(
                 // deterministically re-verify partner state and trigger PendingMux or child retry.
                 if task.child_task_id.is_some() && task.pending_mux.is_none() {
                     app.segment_engine
-                        .try_finalize_adaptive_pair(app.runtime.handle(), &id);
+                        .try_finalize_adaptive_pair(app.runtime.handle(), &id, true);
                     bump_state_version();
                 }
                 Ok(())

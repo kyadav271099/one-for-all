@@ -710,6 +710,9 @@ struct TaskState {
     ///   global Orbot ON mid-download never breaks IP-bound GVS URLs.
     /// - Other clearnet tasks snapshot `network.is_orbot_enabled()` at task start.
     pinned_use_tor: AtomicBool,
+    /// Guarantees adaptive MediaMuxer handoff (`set_pending_mux`) is dispatched at most once per
+    /// parent task across concurrent parent/child completions and resume recovery paths.
+    mux_handoff_dispatched: AtomicBool,
 }
 
 /// RAII execution slot guaranteeing `is_running`, `running_task_ids`, speed, ETA, `started_at`,
@@ -821,6 +824,7 @@ impl TaskState {
             launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
             pinned_use_tor: AtomicBool::new(pinned_use_tor),
+            mux_handoff_dispatched: AtomicBool::new(false),
         })
     }
 
@@ -1694,7 +1698,7 @@ impl SegmentEngine {
                 } else if parent_already_done {
                     // Both parent and child are Completed; deterministically trigger mux handoff
                     // if staging files remain without a PendingMux record.
-                    self.try_finalize_adaptive_pair(rt, task_id);
+                    self.try_finalize_adaptive_pair(rt, task_id, true);
                 }
             }
         }
@@ -1710,6 +1714,7 @@ impl SegmentEngine {
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
         completed_task_id: &str,
+        is_recovery: bool,
     ) {
         let Some(completed_snap) = self.snapshot_task_raw(completed_task_id) else {
             return;
@@ -1742,6 +1747,16 @@ impl SegmentEngine {
                 let Some(child_snap) = child_snap_opt else {
                     return;
                 };
+                let parent_state_opt = self.tasks.get(&parent_id).map(|e| Arc::clone(e.value()));
+                if let Some(ref p_state) = parent_state_opt {
+                    if p_state
+                        .mux_handoff_dispatched
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 let v_path = parent_snap.active_disk_path().to_string();
                 let a_path = child_snap.active_disk_path().to_string();
                 let v_len = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
@@ -1757,20 +1772,41 @@ impl SegmentEngine {
                         error_message: None,
                     };
                     if let Err(err) = self.set_pending_mux(&parent_id, pending) {
+                        if let Some(ref p_state) = parent_state_opt {
+                            p_state
+                                .mux_handoff_dispatched
+                                .store(false, Ordering::Release);
+                        }
                         error!(
-                            "Adaptive pair recovery failed persisting pending_mux for {}: {}",
-                            parent_id, err
+                            "Adaptive pair {} failed persisting pending_mux for {}: {}",
+                            if is_recovery { "recovery" } else { "completion" },
+                            parent_id,
+                            err
                         );
-                    } else {
+                    } else if is_recovery {
                         info!(
                             "Adaptive pair recovery triggered Android MediaMuxer handoff for parent={} + child={} (video={}B, audio={}B)",
                             parent_id, child_id, v_len, a_len
                         );
+                    } else {
+                        info!(
+                            "Adaptive pair ready -> Android MediaMuxer handoff for parent={} + child={} (video={}B, audio={}B)",
+                            parent_id, child_id, v_len, a_len
+                        );
                     }
                 } else {
+                    if let Some(ref p_state) = parent_state_opt {
+                        p_state
+                            .mux_handoff_dispatched
+                            .store(false, Ordering::Release);
+                    }
                     warn!(
-                        "Adaptive pair recovery skipped for parent={} + child={}: staging file missing (video={}B, audio={}B)",
-                        parent_id, child_id, v_len, a_len
+                        "Adaptive pair {} skipped for parent={} + child={}: staging file missing (video={}B, audio={}B)",
+                        if is_recovery { "recovery" } else { "completion" },
+                        parent_id,
+                        child_id,
+                        v_len,
+                        a_len
                     );
                 }
             }
@@ -4961,7 +4997,11 @@ impl SegmentEngine {
         );
         // Release write lock before re-reading partner/self snapshots in try_finalize_adaptive_pair.
         drop(task);
-        self.try_finalize_adaptive_pair(&tokio::runtime::Handle::current(), &completed_task_id);
+        self.try_finalize_adaptive_pair(
+            &tokio::runtime::Handle::current(),
+            &completed_task_id,
+            false,
+        );
         Ok(())
     }
 
