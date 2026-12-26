@@ -33,6 +33,7 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.oneforall.oneforall.OneForAllApp
+import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
@@ -252,8 +253,9 @@ class BrowserTabManager {
   private val mediaTeardownTabs = ConcurrentHashMap.newKeySet<String>()
   private val lastCookieFlushMs = AtomicLong(0L)
   private val lastInterceptedPot = AtomicReference("")
-  private val lastEmittedPotKey = AtomicReference("")
-  private val lastLoggedPoTokenByVid = ConcurrentHashMap<String, String>()
+  private val potEmitLock = Any()
+  private val lastEmittedPotByVid = ConcurrentHashMap<String, String>()
+  private val lastPotEmitMsByVid = ConcurrentHashMap<String, Long>()
   private val pendingPoTokenSourceByVid = ConcurrentHashMap<String, String>()
   private val pendingGlobalPoToken = AtomicReference("")
   private val pendingGlobalPoTokenSource = AtomicReference("")
@@ -877,7 +879,10 @@ class BrowserTabManager {
       lastDispatchedSessionByVid.clear()
       loggedVideoPlaybackDiagByVid.clear()
       lastJsPoTokenByVid.clear()
-      lastLoggedPoTokenByVid.clear()
+      synchronized(potEmitLock) {
+        lastEmittedPotByVid.clear()
+        lastPotEmitMsByVid.clear()
+      }
       pendingPoTokenSourceByVid.clear()
       pendingGlobalPoToken.set("")
       pendingGlobalPoTokenSource.set("")
@@ -889,7 +894,6 @@ class BrowserTabManager {
       cachedActiveYoutubeVideoId.set("")
       cachedVisitorData.set("")
       lastInterceptedPot.set("")
-      lastEmittedPotKey.set("")
       activeTabUserAgent = ""
       _state.value = BrowserTabsUiState()
       _currentYouTubeUrl.value = null
@@ -1502,6 +1506,7 @@ class BrowserTabManager {
 
   private fun injectYouTubePlayerHook(webView: WebView, tabId: String, pageUrl: String) {
     if (tabId in mediaTeardownTabs) return
+    YtDlpEngineBridge.prewarmWarmWorkerAsync(webView.context)
     if (hasDocumentStartHookForUrl(webView, pageUrl)) {
       // Document-start script is already active before base.js; only re-run inspection on SPA hops.
       if (extractYouTubeVideoId(pageUrl) != null) {
@@ -1900,11 +1905,11 @@ class BrowserTabManager {
         val playerJsUrl = parsedMeta?.third?.first.orEmpty()
         val adaptiveCount = parsedMeta?.third?.second ?: 0
         if (embeddedPot.length >= MIN_PO_TOKEN_LENGTH) {
-          recordCapturedPoToken(
-            videoId = cleanVid,
-            poToken = embeddedPot,
-            visitorData = visitorData,
+          emitYoutubePoTokenOnce(
+            vid = cleanVid,
+            pot = embeddedPot,
             source = "js_player_resp",
+            visitorData = visitorData,
           )
         } else if (visitorData.isNotBlank()) {
           dispatchYoutubeSessionUpdate(
@@ -1981,32 +1986,14 @@ class BrowserTabManager {
 
       if (cleanPot.isNotEmpty()) {
         val pendingSrc = pendingPoTokenSourceByVid.remove(cleanVid).orEmpty()
-        val potKey = "$cleanVid|$cleanPot"
-        if (potKey == lastEmittedPotKey.get()) {
-          pendingGlobalPoTokenSource.compareAndSet(pendingSrc, "")
-          return
-        }
         val effectiveSource =
           pendingSrc.ifEmpty { pendingGlobalPoTokenSource.getAndSet("") }.ifEmpty { "js_session" }
-        val emitted =
-          recordCapturedPoToken(
-            videoId = cleanVid,
-            poToken = cleanPot,
-            visitorData = cleanVisitor,
-            source = effectiveSource,
-          )
-        if (!emitted) return
-        val reqUa =
-          activeTabUserAgent
-            .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
-            .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
-        ioScope.launch {
-          NativeRustBridge.safeIngestLiveYoutubeStream(
-            videoId = cleanVid,
-            streamUrl = "pot://token/$cleanPot",
-            userAgent = reqUa,
-          )
-        }
+        emitYoutubePoTokenOnce(
+          vid = cleanVid,
+          pot = cleanPot,
+          source = effectiveSource,
+          visitorData = cleanVisitor,
+        )
       } else if (cleanVisitor.isNotEmpty()) {
         dispatchYoutubeSessionUpdate(
           videoId = cleanVid,
@@ -2036,25 +2023,11 @@ class BrowserTabManager {
       }
       if (isWatchOrShortsVideoUrl(activeTabUrl) && urlVid != null && cleanVid != urlVid) return
 
-      val emitted =
-        recordCapturedPoToken(
-          videoId = cleanVid,
-          poToken = cleanPot,
-          visitorData = "",
-          source = "js_hook",
-        )
-      if (!emitted) return
-      val reqUa =
-        activeTabUserAgent
-          .ifBlank { lastUserAgentByTab[tabId].orEmpty() }
-          .ifBlank { resolveCleanChromeUserAgent(activeTabUrl, currentSettings) }
-      ioScope.launch {
-        NativeRustBridge.safeIngestLiveYoutubeStream(
-          videoId = cleanVid,
-          streamUrl = "pot://token/$cleanPot",
-          userAgent = reqUa,
-        )
-      }
+      emitYoutubePoTokenOnce(
+        vid = cleanVid,
+        pot = cleanPot,
+        source = "js_hook",
+      )
     }
 
     @Keep
@@ -2079,10 +2052,9 @@ class BrowserTabManager {
       val hasPot = pot.length >= MIN_PO_TOKEN_LENGTH
       if (hasPot) {
         if (cleanVid != null && (activeVid == null || cleanVid == activeVid)) {
-          recordCapturedPoToken(
-            videoId = cleanVid,
-            poToken = pot,
-            visitorData = "",
+          emitYoutubePoTokenOnce(
+            vid = cleanVid,
+            pot = pot,
             source = "js_gvs",
           )
         } else if (cleanVid == null) {
@@ -2233,11 +2205,11 @@ class BrowserTabManager {
     }
 
     if (pot.length >= MIN_PO_TOKEN_LENGTH) {
-      recordCapturedPoToken(
-        videoId = ytVid,
-        poToken = pot,
-        visitorData = visitor,
+      emitYoutubePoTokenOnce(
+        vid = ytVid,
+        pot = pot,
         source = source,
+        visitorData = visitor,
       )
     } else {
       val streamId = runCatching { request.url?.getQueryParameter("id") }.getOrNull().orEmpty().trim()
@@ -2348,11 +2320,11 @@ class BrowserTabManager {
       latestYtVisitorData[ytVid] = visitorHdr
     }
     if (queryPot.isNotEmpty()) {
-      recordCapturedPoToken(
-        videoId = ytVid,
-        poToken = queryPot,
-        visitorData = visitorHdr,
+      emitYoutubePoTokenOnce(
+        vid = ytVid,
+        pot = queryPot,
         source = source,
+        visitorData = visitorHdr,
       )
     } else {
       dispatchYoutubeSessionUpdate(
@@ -2404,39 +2376,61 @@ class BrowserTabManager {
       }
     }
     if (hasPot) {
-      recordCapturedPoToken(
-        videoId = ytVid,
-        poToken = pot,
-        visitorData = visitorHdr,
+      emitYoutubePoTokenOnce(
+        vid = ytVid,
+        pot = pot,
         source = "intercept_gvs",
+        visitorData = visitorHdr,
       )
     }
   }
 
-  private fun claimNewPoTokenKey(cleanVid: String, cleanPot: String): Boolean {
-    val potKey = "$cleanVid|$cleanPot"
-    while (true) {
-      val prev = lastEmittedPotKey.get()
-      if (prev == potKey) return false
-      if (lastEmittedPotKey.compareAndSet(prev, potKey)) return true
-    }
-  }
-
-  private fun recordCapturedPoToken(
-    videoId: String,
-    poToken: String,
-    visitorData: String,
+  /**
+   * Single unified cross-thread gate for ALL `poToken` captures (JS bridge on main thread,
+   * `fetch_gvs` SABR protobuf parser, `playerResponse`, and network intercepts).
+   * - Atomically rejects identical `(vid, pot)` pairs via bounded `ConcurrentHashMap` (max 32).
+   * - Enforces a minimum 60-second cooldown per `vid` even when YouTube rotates tokens every ~15s.
+   * - Emits exactly ONE log line and dispatches exactly ONE JNI call (`safeUpdateYoutubeSession`).
+   */
+  private fun emitYoutubePoTokenOnce(
+    vid: String,
+    pot: String,
     source: String,
+    visitorData: String = "",
   ): Boolean {
-    val cleanVid = videoId.trim()
-    val cleanPot = poToken.trim()
-    if (cleanVid.isEmpty() || cleanPot.length < MIN_PO_TOKEN_LENGTH) return false
-    if (!claimNewPoTokenKey(cleanVid, cleanPot)) return false
+    val cleanVid = vid.trim()
+    val cleanPot = pot.trim()
+    if (cleanVid.length !in 6..20 || cleanPot.length !in MIN_PO_TOKEN_LENGTH..1024) return false
+
+    val nowMs = SystemClock.elapsedRealtime()
+    val accepted =
+      synchronized(potEmitLock) {
+        val prevPot = lastEmittedPotByVid[cleanVid]
+        if (prevPot == cleanPot) {
+          return@synchronized false
+        }
+        val prevEmitMs = lastPotEmitMsByVid[cleanVid]
+        if (prevEmitMs != null && nowMs - prevEmitMs < PO_TOKEN_EMIT_COOLDOWN_MS) {
+          return@synchronized false
+        }
+        if (lastEmittedPotByVid.size >= MAX_PO_TOKEN_CACHE_ENTRIES && !lastEmittedPotByVid.containsKey(cleanVid)) {
+          val evictKey = lastPotEmitMsByVid.minByOrNull { it.value }?.key
+            ?: lastEmittedPotByVid.keys.firstOrNull()
+          if (evictKey != null) {
+            lastEmittedPotByVid.remove(evictKey)
+            lastPotEmitMsByVid.remove(evictKey)
+          }
+        }
+        lastEmittedPotByVid[cleanVid] = cleanPot
+        lastPotEmitMsByVid[cleanVid] = nowMs
+        true
+      }
+    if (!accepted) return false
+
     latestYoutubePoToken = cleanPot
     lastInterceptedPot.set(cleanPot)
     lastJsPoTokenByVid[cleanVid] = cleanPot
     pendingGlobalPoToken.compareAndSet(cleanPot, "")
-    lastLoggedPoTokenByVid[cleanVid] = cleanPot
     Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
     dispatchYoutubeSessionUpdate(
       videoId = cleanVid,
@@ -2456,15 +2450,7 @@ class BrowserTabManager {
     val cleanVid = videoId.trim()
     if (cleanVid.isEmpty()) return
     val cleanVisitor = visitorData.trim()
-    val cleanPot = poToken.trim().takeIf { it.length >= MIN_PO_TOKEN_LENGTH }.orEmpty()
-    if (cleanPot.isNotEmpty()) {
-      latestYoutubePoToken = cleanPot
-      lastJsPoTokenByVid[cleanVid] = cleanPot
-      if (claimNewPoTokenKey(cleanVid, cleanPot)) {
-        lastLoggedPoTokenByVid[cleanVid] = cleanPot
-        Log.i(TAG, "Captured WebView poToken (source=$source, vid=$cleanVid, len=${cleanPot.length})")
-      }
-    }
+    val cleanPot = poToken.trim().takeIf { it.length in MIN_PO_TOKEN_LENGTH..1024 }.orEmpty()
     if (cleanVisitor.isNotEmpty()) {
       cachedVisitorData.set(cleanVisitor)
       latestYtVisitorData[GLOBAL_VISITOR_KEY] = cleanVisitor
@@ -2505,7 +2491,7 @@ class BrowserTabManager {
           cookies = cookies,
         )
       }.onFailure { err ->
-        Log.w(TAG, "YouTube session token bridge failed for $cleanVid: ${err.message}")
+        Log.w(TAG, "YouTube session token bridge failed for $cleanVid ($source): ${err.message}")
       }
     }
   }
@@ -2547,11 +2533,11 @@ class BrowserTabManager {
       val pendingPot = pendingGlobalPoToken.getAndSet("")
       if (pendingPot.length >= MIN_PO_TOKEN_LENGTH) {
         val pendingSrc = pendingGlobalPoTokenSource.getAndSet("").ifBlank { "pending_early" }
-        recordCapturedPoToken(
-          videoId = vid,
-          poToken = pendingPot,
-          visitorData = cachedVisitorData.get(),
+        emitYoutubePoTokenOnce(
+          vid = vid,
+          pot = pendingPot,
           source = pendingSrc,
+          visitorData = cachedVisitorData.get(),
         )
       }
       val canonical = "https://www.youtube.com/watch?v=$vid"
@@ -3670,6 +3656,8 @@ class BrowserTabManager {
     @Volatile var latestYoutubePoToken: String = ""
 
     private const val MIN_PO_TOKEN_LENGTH = 16
+    private const val PO_TOKEN_EMIT_COOLDOWN_MS = 60_000L
+    private const val MAX_PO_TOKEN_CACHE_ENTRIES = 32
     private const val GLOBAL_VISITOR_KEY = "__global__"
     private const val DEFAULT_ALLOWED_CORS_HEADERS =
       "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser"

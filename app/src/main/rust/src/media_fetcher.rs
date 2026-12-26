@@ -50,6 +50,8 @@ const MAX_YTDLP_CACHE_ENTRIES: usize = 64;
 const MAX_DIRECT_PROBE_ENTRIES: usize = 128;
 /// Cooldown after a video's InnerTube stream URL returns HTTP 403/410 so retries go straight to yt-dlp.
 const INNERTUBE_403_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// 5-minute TTL suppressing repeated `pot=true` Phase 1 InnerTube races after exhaustion for a video.
+const INNERTUBE_EXHAUSTED_POT_TTL: Duration = Duration::from_secs(5 * 60);
 /// Total cancelable dwell time before spawning heavy Python `yt-dlp` on speculative (`pinned=false`) prewarms.
 const SPECULATIVE_YTDLP_DEBOUNCE_MS: u64 = 2500;
 /// Maximum Phase 2 wait for a late PlayCore/WebView `poToken` on speculative (`pinned=false`) prewarms.
@@ -501,6 +503,9 @@ pub struct MediaFetcher {
     /// Short cooldown map for videos whose InnerTube stream returned HTTP 403/410 so recovery
     /// routes directly to pinned `yt-dlp` (Strategy 0) without repeating the failing InnerTube URL.
     innertube_blocked_vids: DashMap<String, Instant>,
+    /// 5-minute TTL map recording videos where Phase 1 InnerTube ALREADY ran and failed with `pot=true`.
+    /// Prevents repeating the InnerTube race on duplicate token refreshes or Download taps.
+    innertube_exhausted_with_pot: DashMap<String, Instant>,
     /// Last `poToken` for which a Phase 1 InnerTube race was triggered per `yt:<video_id>`.
     last_pot_race_key: DashMap<String, String>,
     /// Active embedded `yt-dlp` subprocess IDs keyed by `yt:<video_id>` for clean cancellation
@@ -539,6 +544,7 @@ impl MediaFetcher {
             innertube_cache: DashMap::new(),
             inflight_innertube: DashMap::new(),
             innertube_blocked_vids: DashMap::new(),
+            innertube_exhausted_with_pot: DashMap::new(),
             last_pot_race_key: DashMap::new(),
             inflight_ytdlp_procs: DashMap::new(),
             yt_wakeup_notifies: DashMap::new(),
@@ -719,6 +725,27 @@ impl MediaFetcher {
         false
     }
 
+    fn is_innertube_exhausted_with_pot(&self, video_id: &str) -> bool {
+        let key = format!("yt:{}", video_id.trim());
+        if let Some(ts) = self.innertube_exhausted_with_pot.get(&key) {
+            if ts.elapsed() < INNERTUBE_EXHAUSTED_POT_TTL {
+                return true;
+            }
+            drop(ts);
+            self.innertube_exhausted_with_pot.remove(&key);
+        }
+        false
+    }
+
+    fn mark_innertube_exhausted_with_pot(&self, video_id: &str) {
+        let vk = format!("yt:{}", video_id.trim());
+        if self.innertube_exhausted_with_pot.len() >= MAX_YTDLP_CACHE_ENTRIES {
+            self.innertube_exhausted_with_pot
+                .retain(|_, ts| ts.elapsed() < INNERTUBE_EXHAUSTED_POT_TTL);
+        }
+        self.innertube_exhausted_with_pot.insert(vk, Instant::now());
+    }
+
     /// Looks up a fresh (unexpired, non-blocked) pure-Rust InnerTube entry by `video_id` or URL.
     pub fn lookup_cached_innertube(&self, key: &str) -> Option<MediaFetchResult> {
         let vid = if is_valid_youtube_id(key.trim()) {
@@ -855,6 +882,11 @@ impl MediaFetcher {
         }
         let vk = format!("yt:{clean_vid}");
         let canonical = format!("https://www.youtube.com/watch?v={clean_vid}");
+        self.notify_video_wakeup(Some(clean_vid), &canonical, false);
+        // At most ONE `pot=true` Phase 1 InnerTube race per video per 5 minutes.
+        if self.is_innertube_exhausted_with_pot(clean_vid) {
+            return 1;
+        }
         let current_pot = youtube_innertube::get_latest_po_token(Some(clean_vid)).unwrap_or_default();
         let already_raced_pot = !current_pot.is_empty()
             && self
@@ -866,7 +898,6 @@ impl MediaFetcher {
         let has_cached_it = self.lookup_cached_innertube(clean_vid).is_some();
         let ytdlp_inflight = self.inflight_ytdlp_procs.contains_key(&vk)
             || self.inflight_yt_fetches.contains_key(&vk);
-        self.notify_video_wakeup(Some(clean_vid), &canonical, false);
         let should_retrigger =
             !has_cached_it && !already_raced_pot && !race_inflight && (was_blocked || ytdlp_inflight);
         if should_retrigger {
@@ -1074,6 +1105,11 @@ impl MediaFetcher {
         if !is_valid_youtube_id(clean_vid) {
             return Err(format!("Invalid YouTube video ID: '{clean_vid}'"));
         }
+        if self.is_innertube_exhausted_with_pot(clean_vid) {
+            return Err(format!(
+                "InnerTube already exhausted with poToken within 5m for '{clean_vid}'"
+            ));
+        }
         if self.is_innertube_blocked(clean_vid) {
             return Err(format!(
                 "InnerTube temporarily bypassed after 403 for '{clean_vid}'"
@@ -1127,8 +1163,11 @@ impl MediaFetcher {
         }
 
         let client = self.network.clearnet_client();
+        let had_pot_at_start = youtube_innertube::has_fresh_po_token(clean_vid);
         match youtube_innertube::resolve_youtube_formats(&client, clean_vid, webpage_url).await {
             Ok(resolved) => {
+                self.innertube_exhausted_with_pot
+                    .remove(&format!("yt:{clean_vid}"));
                 let final_res =
                     self.store_innertube_resolved(clean_vid, &canonical_url, webpage_url, resolved);
                 guard.finish(Ok(final_res.clone()));
@@ -1137,6 +1176,9 @@ impl MediaFetcher {
             Err(err) => {
                 let msg = err.to_string();
                 let vk = format!("yt:{clean_vid}");
+                if had_pot_at_start {
+                    self.mark_innertube_exhausted_with_pot(clean_vid);
+                }
                 if self.innertube_blocked_vids.len() >= MAX_YTDLP_CACHE_ENTRIES {
                     self.innertube_blocked_vids
                         .retain(|_, ts| ts.elapsed() < INNERTUBE_403_COOLDOWN);
@@ -1748,10 +1790,14 @@ impl MediaFetcher {
             }
         }
 
-        // --- Tier 1 (~300ms): pure-Rust InnerTube (ANDROID_VR runs immediately with 0ms pot wait for pinned downloads) ---
+        // --- Tier 1 (~300ms): pure-Rust InnerTube (skip in 0ms if already exhausted with pot=true within 5m) ---
         if !hint_came_from_innertube {
             if let Some(ref vid) = resolved_vid {
-                if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+                if is_valid_youtube_id(vid) && self.is_innertube_exhausted_with_pot(vid) {
+                    info!(
+                        "Skipping Rust InnerTube in 0ms for pinned download vid={vid} (already exhausted with pot=true within 5m); jumping straight to pinned yt-dlp"
+                    );
+                } else if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
                     let target_itag = target_format_id
                         .as_deref()
                         .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
@@ -2265,9 +2311,12 @@ impl MediaFetcher {
             }
         }
 
-        // Phase 1b: pure-Rust InnerTube race (MWEB + ANDROID_VR + TVHTML5 + IOS with pot; cookieless trio without pot)
+        // Phase 1b: pure-Rust InnerTube race (TVHTML5_SIMPLY + TVHTML5 + WEB_EMBEDDED_PLAYER + MWEB + WEB)
         if let Some(ref vid) = vid_opt {
-            if is_valid_youtube_id(vid) && !self.is_innertube_blocked(vid) {
+            if is_valid_youtube_id(vid)
+                && !self.is_innertube_blocked(vid)
+                && !self.is_innertube_exhausted_with_pot(vid)
+            {
                 match self.resolve_via_innertube_coalesced(vid, &canonical_url).await {
                     Ok(it_res) if youtube_total_format_count(&it_res) > 0 => {
                         if normalize_cache_key(yt_url) != normalize_cache_key(&canonical_url) {
@@ -2489,7 +2538,7 @@ impl MediaFetcher {
                     return cached;
                 }
 
-                if late_pot_ready {
+                if late_pot_ready && !self.is_innertube_exhausted_with_pot(vid) {
                     let vk = format!("yt:{vid}");
                     self.innertube_blocked_vids.remove(&vk);
                     info!(
@@ -5041,14 +5090,6 @@ pub fn parse_ytdlp_info_json_with_strategy(
                 && (ua_val.is_empty()
                     || ua_lower.contains("mozilla/5.0")
                     || (!ua_lower.contains("android") && !ua_lower.contains("youtube")));
-            let mismatched_ios = gvs_client == "IOS"
-                && (ua_val.is_empty()
-                    || (!ua_lower.contains("iphone")
-                        && !ua_lower.contains("ios")
-                        && !ua_lower.contains("cfnetwork")));
-            let mismatched_vr = gvs_client == "ANDROID_VR"
-                && (ua_val.is_empty()
-                    || (!ua_lower.contains("android") && !ua_lower.contains("youtube")));
             if mismatched_android {
                 let was_present = !ua_val.is_empty();
                 http_headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
@@ -5063,14 +5104,6 @@ pub fn parse_ytdlp_info_json_with_strategy(
                         format_id, was_present
                     );
                 }
-            } else if (mismatched_ios || mismatched_vr) && has_video && !checked_video_ua {
-                checked_video_ua = true;
-                warn!(
-                    "yt-dlp video format '{}' (c={}) has missing/mismatched User-Agent (present={})",
-                    format_id,
-                    gvs_client,
-                    !ua_val.is_empty()
-                );
             }
         }
 
@@ -6403,7 +6436,11 @@ fn gvs_client_preference_rank(fmt: &RawYtDlpFormat) -> u8 {
         return 3;
     }
     match extract_gvs_client_name(&fmt.url).as_deref() {
-        Some("TVHTML5") | Some("WEB_SAFARI") | Some("MWEB") | Some("WEB") | Some("ANDROID_VR") => 3,
+        Some("TVHTML5_SIMPLY")
+        | Some("TVHTML5")
+        | Some("WEB_EMBEDDED_PLAYER")
+        | Some("MWEB")
+        | Some("WEB") => 3,
         Some("ANDROID") => 0,
         Some(_) => 2,
         None => 1,

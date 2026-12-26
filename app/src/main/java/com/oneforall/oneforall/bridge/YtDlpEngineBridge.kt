@@ -10,12 +10,23 @@ import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
@@ -27,42 +38,41 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * Thin YTDLnis-style process runner wrapping `io.github.junkfood02.youtubedl-android:library:0.18.1`
  * (embedded CPython + `yt-dlp` + QuickJS `libqjs.so`).
  *
  * Architectural invariants:
- * - ZERO JSON parsing, ZERO format ranking/sorting, ZERO metadata caching, and ZERO speed math
- *   live in Kotlin — raw JSON stdout and raw progress byte counts are forwarded directly into the
- *   native Rust core.
- * - Uses a persistent on-disk `--cache-dir <noBackupFilesDir>/ytdlp_cache` so `yt-dlp` + `yt-dlp-ejs`
- *   reuse YouTube's `base.js` and solved JS challenge functions across runs instead of
- *   re-downloading/re-solving (~22s) on every fetch. Cache is NOT cleared on startup; it is cleared
- *   ONLY on player URL or signature extraction errors (or Strategy 2 recovery).
- * - Thin single-strategy runner controlled by Rust's 3-strategy extraction ladder:
- *   - Strategy 0: Uses `yt-dlp`'s proven default YouTube clients (`youtube:skip=translated_subs` —
- *     NO custom `player_client`, NO `player_skip`, NO `po_token` override) + full WebView cookies
- *     (`yt_cookies.txt`, including anonymous session cookies) + QuickJS
- *     (`--js-runtimes quickjs:<libqjs.so>`) + `--remote-components ejs:github` +
- *     `--ignore-no-formats-error` + slim JSON projection via
- *     `--skip-download --print "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"`
- *     (with automatic one-shot fallback to `--dump-single-json` if `--print` produces empty/non-JSON
- *     output), `--no-playlist`, `--no-write-subs`, `--no-write-auto-subs`, `--no-write-thumbnail`,
- *     `--no-write-comments`, `--no-check-formats`, `--socket-timeout 10`, `--retries 1`, and
- *     persistent `--cache-dir <noBackupFilesDir>/ytdlp_cache`.
- *   - Strategy 1: Clears `ytdlp_cache`, uses default YouTube clients + full WebView cookies +
- *     QuickJS + `--ignore-no-formats-error` + `--dump-single-json`.
- *   - Strategy 2: Clean cookieless recovery (`--no-cache-dir`, NO `--cookies`, default YouTube
- *     clients + QuickJS + `--ignore-no-formats-error` + `--dump-single-json`).
- * - Keeps zero `--no-call-home` flags, preserves direct clearnet routing for clearnet YouTube, and
- *   updates outdated or `unknown` bundled `yt-dlp` once per session on startup or on HTTP 403.
+ * - ZERO media format parsing, ZERO format ranking/sorting, ZERO metadata caching, and ZERO speed
+ *   math live in Kotlin — raw JSON stdout and raw progress byte counts are forwarded verbatim into
+ *   the native Rust core.
+ * - **Warm Persistent Python `yt_dlp` Daemon Pool (2 isolated slots)**:
+ *   Eliminates the 5–10s Python 3.12 + `yt_dlp` cold-import penalty and TLS/player-JS cold start.
+ *   Each slot keeps a persistent `yt_dlp_warm_worker.py` subprocess with its own isolated cache dir
+ *   (`ytdlp_cache/yt_cache_slot_0`, `ytdlp_cache/yt_cache_slot_1`) and auto-restarts on crash,
+ *   timeout (65s), cancel, or `yt-dlp` binary update.
+ * - **2 Concurrent Pinned Slots (`Semaphore(2, true)`)**:
+ *   Up to 2 user-initiated (`pinned=true`) resolves run concurrently with isolated cache dirs and
+ *   per-slot cancellation flags (`ActiveFetchState.cancelled`), while speculative (`pinned=false`)
+ *   probes yield immediately whenever both pinned slots are busy.
+ * - **Zero-Regression Fallback**:
+ *   If a warm worker fails to spawn, crashes, times out, or returns an error, `fetchInfoJson` falls
+ *   back seamlessly to the proven `YoutubeDL.getInstance().execute(...)` strategy=0/1/2 runner.
  */
 object YtDlpEngineBridge {
   private const val TAG = "YtDlpEngineBridge"
   private const val UPDATE_STAMP_FILE = "yt_dlp_last_update_ts"
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
   private const val YTDLP_CACHE_DIR_NAME = "ytdlp_cache"
+  private const val SLOT_CACHE_PREFIX = "yt_cache_slot_"
+  private const val WARM_WORKER_SCRIPT_FILE = "yt_dlp_warm_worker.py"
+  private const val MAX_PINNED_SLOTS = 2
+  private const val PINNED_SLOT_WAIT_MS = 75_000L
+  private const val WARM_WORKER_READY_TIMEOUT_MS = 20_000L
+  private const val WARM_WORKER_REQ_TIMEOUT_MS = 65_000L
+  private const val WARM_WORKER_STDERR_RING_MAX = 12
   private const val MIN_YTDLP_VERSION = "2026.01.01"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
@@ -74,6 +84,9 @@ object YtDlpEngineBridge {
   private const val VIDEO_ULTIMATE_FORMAT_SELECTOR = "best[height<=2160]/best"
   private const val SLIM_JSON_PRINT_TEMPLATE =
     "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"
+  private const val WARM_READY_PREFIX = "__OFA_READY__:"
+  private const val WARM_OK_PREFIX = "__OFA_OK__:"
+  private const val WARM_ERR_PREFIX = "__OFA_ERR__:"
   private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
 
   private val LOGIN_COOKIE_NAMES =
@@ -81,6 +94,161 @@ object YtDlpEngineBridge {
   private val VIDEO_4K_ITAGS = setOf("401", "313", "315", "337", "571")
   private val VIDEO_2K_ITAGS = setOf("400", "271", "308", "336")
   private const val MAX_ERROR_SUMMARY_CHARS = 400
+
+  private const val WARM_WORKER_SCRIPT = """import contextlib
+import json
+import os
+import sys
+import traceback
+
+if len(sys.argv) < 2:
+    sys.stderr.write("missing yt-dlp zipapp path\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+_ytdlp_zip = sys.argv[1]
+if _ytdlp_zip not in sys.path:
+    sys.path.insert(0, _ytdlp_zip)
+
+import yt_dlp
+
+
+class _SilentLogger:
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+_SLIM_KEYS = (
+    "id",
+    "title",
+    "duration",
+    "thumbnail",
+    "webpage_url",
+    "uploader",
+    "channel",
+    "formats",
+)
+_SILENT_LOGGER = _SilentLogger()
+
+
+def _write_line(line):
+    sys.stdout.write(line)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def _sanitize_error_line(err_text):
+    clean = " ".join(str(err_text or "").replace("\r", " ").split())
+    return clean[:400]
+
+
+def _handle_request(req):
+    req_id = str(req.get("id") or "")
+    url = str(req.get("url") or "").strip()
+    if not url:
+        _write_line("__OFA_ERR__:" + req_id + ":empty url")
+        return
+
+    strategy = int(req.get("strategy") or 0)
+    cookie_file = req.get("cookie_file")
+    cache_dir = req.get("cache_dir")
+    qjs_path = req.get("qjs_path")
+    use_rc = bool(req.get("use_remote_components", True))
+    proxy = req.get("proxy")
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "nocheckcertificate": True,
+        "noplaylist": True,
+        "ignore_no_formats_error": True,
+        "check_formats": False,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+        "writethumbnail": False,
+        "writeinfojson": False,
+        "getcomments": False,
+        "socket_timeout": 10,
+        "retries": 1,
+        "skip_download": True,
+        "logger": _SILENT_LOGGER,
+    }
+    if strategy == 0:
+        ydl_opts["extractor_args"] = {"youtube": {"skip": ["translated_subs"]}}
+    if cache_dir:
+        ydl_opts["cachedir"] = str(cache_dir)
+    else:
+        ydl_opts["cachedir"] = False
+    if cookie_file and os.path.isfile(str(cookie_file)):
+        ydl_opts["cookiefile"] = str(cookie_file)
+    if qjs_path and os.path.isfile(str(qjs_path)):
+        ydl_opts["js_runtimes"] = {"quickjs": {"path": str(qjs_path)}}
+    if use_rc:
+        ydl_opts["remote_components"] = ["ejs:github"]
+    if proxy:
+        ydl_opts["proxy"] = str(proxy)
+
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not isinstance(info, dict):
+                    _write_line("__OFA_ERR__:" + req_id + ":yt-dlp returned empty info")
+                    return
+                slim = {}
+                for k in _SLIM_KEYS:
+                    if k == "formats":
+                        slim[k] = info.get(k) or []
+                    else:
+                        slim[k] = info.get(k)
+                sanitized = ydl.sanitize_info(slim)
+        payload = json.dumps(
+            sanitized,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+        _write_line("__OFA_OK__:" + req_id)
+        _write_line(payload)
+    except Exception as exc:
+        err_msg = _sanitize_error_line(exc)
+        if not err_msg:
+            err_msg = _sanitize_error_line(traceback.format_exc(limit=2))
+        _write_line("__OFA_ERR__:" + req_id + ":" + err_msg)
+
+
+def _main():
+    ver = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
+    _write_line("__OFA_READY__:" + str(ver))
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "__OFA_QUIT__":
+            break
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            _write_line("__OFA_ERR__::invalid request json: " + _sanitize_error_line(exc))
+            continue
+        if not isinstance(req, dict):
+            _write_line("__OFA_ERR__::request must be json object")
+            continue
+        _handle_request(req)
+
+
+if __name__ == "__main__":
+    _main()
+"""
 
   // Lazily compiled so attachApplicationContext() during Application.onCreate() does zero regex work
   private val validFormatIdRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -98,10 +266,19 @@ object YtDlpEngineBridge {
 
   private data class ActiveFetchState(
     val seq: Long,
+    val slotId: Int,
     val videoId: String?,
     @Volatile var processId: String,
     val isDownloadPinned: Boolean,
+    val cancelled: AtomicBoolean = AtomicBoolean(false),
     val exitedLatch: CountDownLatch = CountDownLatch(1),
+  )
+
+  private data class WarmOutcome(
+    val json: String? = null,
+    val error: String = "",
+    val cancelled: Boolean = false,
+    val daemonFailed: Boolean = false,
   )
 
   private data class TrackAttemptResult(
@@ -110,21 +287,382 @@ object YtDlpEngineBridge {
     val errorText: String = "",
   )
 
+  private class FetchSlot(val slotId: Int) {
+    val activeFetch = AtomicReference<ActiveFetchState?>(null)
+    val warmWorker = YtDlpWarmWorker(slotId)
+  }
+
+  private class YtDlpWarmWorker(val slotId: Int) {
+    private val execLock = Any()
+    private val procLock = Any()
+    private val stderrLock = Any()
+    private val stderrTail = ArrayDeque<String>(WARM_WORKER_STDERR_RING_MAX)
+    private val readerExecutor: ExecutorService =
+      Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ytdlp-warm-reader-$slotId").apply { isDaemon = true }
+      }
+
+    @Volatile private var process: java.lang.Process? = null
+    @Volatile private var stdinWriter: BufferedWriter? = null
+    @Volatile private var stdoutReader: BufferedReader? = null
+    @Volatile private var loadedVersion: String = "unknown"
+
+    fun isAlive(): Boolean {
+      val proc = process ?: return false
+      return runCatching { proc.isAlive }.getOrDefault(false)
+    }
+
+    fun prewarm(ctx: Context): Boolean =
+      synchronized(execLock) {
+        ensureStartedLocked(ctx)
+      }
+
+    fun execute(
+      ctx: Context,
+      reqId: String,
+      url: String,
+      strategy: Int,
+      cookieFile: File?,
+      cacheDir: File?,
+      qjsFile: File?,
+      useRemoteComponents: Boolean,
+      proxy: String?,
+      fetchState: ActiveFetchState,
+    ): WarmOutcome {
+      return synchronized(execLock) {
+        if (fetchState.cancelled.get()) {
+          return@synchronized WarmOutcome(cancelled = true)
+        }
+        if (!ensureStartedLocked(ctx)) {
+          return@synchronized WarmOutcome(
+            error = "warm worker unavailable (${getStderrSummary()})",
+            daemonFailed = true,
+          )
+        }
+        if (fetchState.cancelled.get()) {
+          return@synchronized WarmOutcome(cancelled = true)
+        }
+        val writer = stdinWriter
+        val reader = stdoutReader
+        if (writer == null || reader == null || !isAlive()) {
+          restartLocked()
+          if (!ensureStartedLocked(ctx)) {
+            return@synchronized WarmOutcome(
+              error = "warm worker respawn failed (${getStderrSummary()})",
+              daemonFailed = true,
+            )
+          }
+        }
+        val activeWriter = stdinWriter ?: return@synchronized WarmOutcome(error = "warm stdin closed", daemonFailed = true)
+        val activeReader = stdoutReader ?: return@synchronized WarmOutcome(error = "warm stdout closed", daemonFailed = true)
+
+        val payload =
+          JSONObject().apply {
+            put("id", reqId)
+            put("url", url)
+            put("strategy", strategy)
+            put("use_remote_components", useRemoteComponents)
+            if (cookieFile != null && cookieFile.isFile) {
+              put("cookie_file", cookieFile.absolutePath)
+            } else {
+              put("cookie_file", JSONObject.NULL)
+            }
+            if (cacheDir != null) {
+              put("cache_dir", cacheDir.absolutePath)
+            } else {
+              put("cache_dir", JSONObject.NULL)
+            }
+            if (qjsFile != null && qjsFile.isFile) {
+              put("qjs_path", qjsFile.absolutePath)
+            } else {
+              put("qjs_path", JSONObject.NULL)
+            }
+            if (!proxy.isNullOrBlank()) {
+              put("proxy", proxy)
+            } else {
+              put("proxy", JSONObject.NULL)
+            }
+          }.toString()
+
+        try {
+          activeWriter.write(payload)
+          activeWriter.newLine()
+          activeWriter.flush()
+        } catch (err: Throwable) {
+          restartLocked()
+          if (fetchState.cancelled.get()) {
+            return@synchronized WarmOutcome(cancelled = true)
+          }
+          return@synchronized WarmOutcome(
+            error = "warm stdin write failed: ${err.message.orEmpty()}",
+            daemonFailed = true,
+          )
+        }
+
+        val okHeader = "$WARM_OK_PREFIX$reqId"
+        val errPrefix = "$WARM_ERR_PREFIX$reqId:"
+        val deadlineMs = SystemClock.elapsedRealtime() + WARM_WORKER_REQ_TIMEOUT_MS
+
+        try {
+          while (true) {
+            if (fetchState.cancelled.get()) {
+              restartLocked()
+              return@synchronized WarmOutcome(cancelled = true)
+            }
+            val remainingMs = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+            val line = readLineWithTimeout(activeReader, remainingMs)
+            if (line == null) {
+              restartLocked()
+              if (fetchState.cancelled.get()) {
+                return@synchronized WarmOutcome(cancelled = true)
+              }
+              return@synchronized WarmOutcome(
+                error = "warm worker EOF (${getStderrSummary()})",
+                daemonFailed = true,
+              )
+            }
+            when {
+              line == okHeader -> {
+                val jsonRemainingMs = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                val jsonLine = readLineWithTimeout(activeReader, jsonRemainingMs)
+                if (jsonLine.isNullOrBlank() || !jsonLine.trimStart().startsWith("{")) {
+                  restartLocked()
+                  if (fetchState.cancelled.get()) {
+                    return@synchronized WarmOutcome(cancelled = true)
+                  }
+                  return@synchronized WarmOutcome(
+                    error = "warm worker returned malformed json payload",
+                    daemonFailed = true,
+                  )
+                }
+                return@synchronized WarmOutcome(json = jsonLine.trim())
+              }
+              line.startsWith(errPrefix) -> {
+                return@synchronized WarmOutcome(
+                  error = line.removePrefix(errPrefix).trim().ifEmpty { "warm worker error" },
+                  daemonFailed = false,
+                )
+              }
+              line.startsWith(WARM_ERR_PREFIX) && line.contains(":invalid request json") -> {
+                return@synchronized WarmOutcome(
+                  error = line.substringAfter(":").trim(),
+                  daemonFailed = true,
+                )
+              }
+              else -> {
+                // Skip any unexpected stray line while waiting for our exact reqId header.
+                if (SystemClock.elapsedRealtime() >= deadlineMs) {
+                  restartLocked()
+                  return@synchronized WarmOutcome(
+                    error = "warm worker timed out waiting for response",
+                    daemonFailed = true,
+                  )
+                }
+              }
+            }
+          }
+        } catch (_: TimeoutException) {
+          restartLocked()
+          if (fetchState.cancelled.get()) {
+            return@synchronized WarmOutcome(cancelled = true)
+          }
+          return@synchronized WarmOutcome(
+            error = "warm worker timed out after ${WARM_WORKER_REQ_TIMEOUT_MS}ms",
+            daemonFailed = true,
+          )
+        } catch (err: Throwable) {
+          restartLocked()
+          if (fetchState.cancelled.get()) {
+            return@synchronized WarmOutcome(cancelled = true)
+          }
+          return@synchronized WarmOutcome(
+            error = "warm worker read failed: ${err.message.orEmpty()} (${getStderrSummary()})",
+            daemonFailed = true,
+          )
+        }
+        WarmOutcome(error = "warm worker loop terminated unexpectedly", daemonFailed = true)
+      }
+    }
+
+    /**
+     * Thread-safe non-blocking abort callable from any thread to kill a hung or superseded warm
+     * worker without waiting on [execLock].
+     */
+    fun abortActive() {
+      val proc =
+        synchronized(procLock) {
+          val p = process
+          process = null
+          stdinWriter = null
+          stdoutReader = null
+          p
+        } ?: return
+      runCatching { proc.outputStream?.close() }
+      runCatching { proc.inputStream?.close() }
+      runCatching { proc.errorStream?.close() }
+      runCatching { proc.destroyForcibly() }
+    }
+
+    private fun ensureStartedLocked(ctx: Context): Boolean {
+      if (isAlive() && stdinWriter != null && stdoutReader != null) {
+        return true
+      }
+      restartLocked()
+      val paths = resolvePythonRuntimePaths(ctx) ?: return false
+      val scriptFile = ensureWarmWorkerScript(ctx) ?: return false
+      synchronized(stderrLock) { stderrTail.clear() }
+
+      val startMs = SystemClock.elapsedRealtime()
+      val pb =
+        ProcessBuilder(
+          paths.pythonBin.absolutePath,
+          "-u",
+          scriptFile.absolutePath,
+          paths.ytdlpZip.absolutePath,
+        ).apply {
+          directory(ctx.cacheDir)
+          redirectErrorStream(false)
+          environment().apply {
+            put("PYTHONHOME", paths.pythonHome)
+            put("HOME", paths.pythonHome)
+            put("LD_LIBRARY_PATH", paths.ldLibraryPath)
+            put("SSL_CERT_FILE", paths.sslCertFile)
+            put("TMPDIR", ctx.cacheDir.absolutePath)
+            val existingPath = System.getenv("PATH").orEmpty()
+            put(
+              "PATH",
+              if (existingPath.isNotEmpty()) {
+                "${ctx.applicationInfo.nativeLibraryDir}:$existingPath"
+              } else {
+                ctx.applicationInfo.nativeLibraryDir
+              },
+            )
+            put("PYTHONDONTWRITEBYTECODE", "1")
+          }
+        }
+
+      val spawned =
+        runCatching { pb.start() }.getOrElse { err ->
+          Log.w(TAG, "Warm worker slot=$slotId failed to spawn: ${err.message}")
+          return false
+        }
+      val writer = BufferedWriter(OutputStreamWriter(spawned.outputStream, Charsets.UTF_8))
+      val reader = BufferedReader(InputStreamReader(spawned.inputStream, Charsets.UTF_8), 64 * 1024)
+      startStderrDrain(spawned)
+
+      synchronized(procLock) {
+        process = spawned
+        stdinWriter = writer
+        stdoutReader = reader
+      }
+
+      return try {
+        val readyLine = readLineWithTimeout(reader, WARM_WORKER_READY_TIMEOUT_MS)
+        if (readyLine != null && readyLine.startsWith(WARM_READY_PREFIX)) {
+          loadedVersion = readyLine.removePrefix(WARM_READY_PREFIX).trim().ifEmpty { "unknown" }
+          val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+          Log.i(TAG, "Warm yt-dlp worker slot=$slotId ready in ${elapsedMs}ms (yt-dlp=$loadedVersion)")
+          true
+        } else {
+          Log.w(
+            TAG,
+            "Warm worker slot=$slotId did not emit ready marker (line='$readyLine', stderr=${getStderrSummary()})",
+          )
+          restartLocked()
+          false
+        }
+      } catch (err: Throwable) {
+        Log.w(
+          TAG,
+          "Warm worker slot=$slotId startup failed: ${err.message} (stderr=${getStderrSummary()})",
+        )
+        restartLocked()
+        false
+      }
+    }
+
+    private fun startStderrDrain(spawned: java.lang.Process) {
+      val thread =
+        Thread(
+          {
+            runCatching {
+              BufferedReader(InputStreamReader(spawned.errorStream, Charsets.UTF_8)).use { errReader ->
+                while (true) {
+                  val line = errReader.readLine() ?: break
+                  val clean = line.trim()
+                  if (clean.isEmpty()) continue
+                  synchronized(stderrLock) {
+                    if (stderrTail.size >= WARM_WORKER_STDERR_RING_MAX) {
+                      stderrTail.removeFirst()
+                    }
+                    stderrTail.addLast(clean.take(200))
+                  }
+                }
+              }
+            }
+          },
+          "ytdlp-warm-stderr-$slotId",
+        )
+      thread.isDaemon = true
+      thread.start()
+    }
+
+    private fun getStderrSummary(): String =
+      synchronized(stderrLock) {
+        stderrTail.joinToString(" | ").ifEmpty { "none" }.take(300)
+      }
+
+    private fun readLineWithTimeout(reader: BufferedReader, timeoutMs: Long): String? {
+      val future = readerExecutor.submit(Callable { reader.readLine() })
+      return try {
+        future.get(timeoutMs, TimeUnit.MILLISECONDS)
+      } catch (e: TimeoutException) {
+        future.cancel(true)
+        throw e
+      }
+    }
+
+    private fun restartLocked() {
+      val proc =
+        synchronized(procLock) {
+          val p = process
+          process = null
+          stdinWriter = null
+          stdoutReader = null
+          p
+        } ?: return
+      runCatching { proc.outputStream?.close() }
+      runCatching { proc.inputStream?.close() }
+      runCatching { proc.errorStream?.close() }
+      runCatching { proc.destroyForcibly() }
+    }
+  }
+
+  private data class PythonRuntimePaths(
+    val pythonBin: File,
+    val ytdlpZip: File,
+    val pythonHome: String,
+    val ldLibraryPath: String,
+    val sslCertFile: String,
+  )
+
   private val bgScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   }
   private val initMutex by lazy(LazyThreadSafetyMode.PUBLICATION) { Mutex() }
-  private val fetchSlotLock = Any()
+  private val slotLock = Any()
+  private val pinnedSlotSemaphore = Semaphore(MAX_PINNED_SLOTS, true)
+  private val slots = Array(MAX_PINNED_SLOTS) { idx -> FetchSlot(idx) }
   private val updateLock = Any()
   private val updateScheduled = AtomicBoolean(false)
   private val sessionUpdateAttempted = AtomicBoolean(false)
   private val sessionUpdateUpdated = AtomicBoolean(false)
   private val updateInProgress = AtomicBoolean(false)
   private val remoteComponentsSupported = AtomicBoolean(true)
+  private val prewarmTriggered = AtomicBoolean(false)
   private val procSeq = AtomicLong(0L)
   private val activeFetchSeq = AtomicLong(0L)
-  private val activeFetchVideoId = AtomicReference<String?>(null)
-  private val activeFetchState = AtomicReference<ActiveFetchState?>(null)
+  private val activeFetchCount = AtomicInteger(0)
   private val activeDownloadProcs = ConcurrentHashMap<String, String>()
   private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
   private val pinnedVideoIds: ConcurrentHashMap.KeySetView<String, Boolean> =
@@ -136,6 +674,23 @@ object YtDlpEngineBridge {
 
   fun attachApplicationContext(context: Context) {
     appContext = context.applicationContext
+  }
+
+  /**
+   * Lazily pre-warms Slot 0 in the background on the user's first YouTube visit so Python 3.12 +
+   * `yt_dlp` are already hot before Download is tapped. Never blocks cold startup or the UI thread.
+   */
+  fun prewarmWarmWorkerAsync(context: Context? = appContext) {
+    if (!prewarmTriggered.compareAndSet(false, true)) return
+    val ctx = (context ?: appContext)?.applicationContext ?: run {
+      prewarmTriggered.set(false)
+      return
+    }
+    bgScope.launch {
+      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+      if (!ensureInitialized(ctx)) return@launch
+      slots[0].warmWorker.prewarm(ctx)
+    }
   }
 
   /**
@@ -177,12 +732,91 @@ object YtDlpEngineBridge {
     return qjsFile.takeIf { it.exists() && it.canExecute() }
   }
 
+  private fun resolvePythonRuntimePaths(ctx: Context): PythonRuntimePaths? {
+    val nativeDir = ctx.applicationInfo?.nativeLibraryDir ?: return null
+    val pythonBin = File(nativeDir, "libpython.so")
+    if (!pythonBin.isFile || !pythonBin.canExecute()) {
+      return null
+    }
+    val baseDir = File(ctx.noBackupFilesDir, "youtubedl-android")
+    val ytdlpZip = File(File(baseDir, "yt-dlp"), "yt-dlp")
+    if (!ytdlpZip.isFile) {
+      return null
+    }
+    val packagesDir = File(baseDir, "packages")
+    val pythonDir = File(packagesDir, "python")
+    if (!pythonDir.isDirectory) {
+      return null
+    }
+    val ffmpegDir = File(packagesDir, "ffmpeg")
+    val aria2cDir = File(packagesDir, "aria2c")
+    val pythonHome = "${pythonDir.absolutePath}/usr"
+    val ldLibraryPath =
+      listOf(
+        "${pythonDir.absolutePath}/usr/lib",
+        "${ffmpegDir.absolutePath}/usr/lib",
+        "${aria2cDir.absolutePath}/usr/lib",
+      ).joinToString(":")
+    val sslCertFile = "${pythonDir.absolutePath}/usr/etc/tls/cert.pem"
+    return PythonRuntimePaths(
+      pythonBin = pythonBin,
+      ytdlpZip = ytdlpZip,
+      pythonHome = pythonHome,
+      ldLibraryPath = ldLibraryPath,
+      sslCertFile = sslCertFile,
+    )
+  }
+
+  private fun ensureWarmWorkerScript(ctx: Context): File? =
+    runCatching {
+      val scriptFile = File(ctx.cacheDir, WARM_WORKER_SCRIPT_FILE)
+      val existing = if (scriptFile.isFile) scriptFile.readText(Charsets.UTF_8) else null
+      if (existing != WARM_WORKER_SCRIPT) {
+        scriptFile.parentFile?.mkdirs()
+        scriptFile.writeText(WARM_WORKER_SCRIPT, Charsets.UTF_8)
+        runCatching {
+          scriptFile.setReadable(false, false)
+          scriptFile.setReadable(true, true)
+          scriptFile.setWritable(false, false)
+          scriptFile.setWritable(true, true)
+        }
+      }
+      scriptFile
+    }.onFailure { err ->
+      Log.w(TAG, "Failed writing $WARM_WORKER_SCRIPT_FILE: ${err.message}")
+    }.getOrNull()
+
+  private fun shutdownAllWarmWorkers() {
+    slots.forEach { it.warmWorker.abortActive() }
+  }
+
   private fun resolveYtDlpCacheDir(ctx: Context): File =
     File(ctx.noBackupFilesDir, YTDLP_CACHE_DIR_NAME).apply {
       if (!exists()) {
         mkdirs()
       }
     }
+
+  private fun resolveSlotCacheDir(ctx: Context, slotId: Int): File =
+    File(resolveYtDlpCacheDir(ctx), "$SLOT_CACHE_PREFIX$slotId").apply {
+      if (!exists()) {
+        mkdirs()
+      }
+    }
+
+  private fun clearSlotCacheDir(ctx: Context, slotId: Int) {
+    runCatching {
+      val dir = File(resolveYtDlpCacheDir(ctx), "$SLOT_CACHE_PREFIX$slotId")
+      if (dir.exists()) {
+        dir.listFiles()?.forEach { child -> child.deleteRecursively() }
+      } else {
+        dir.mkdirs()
+      }
+      Log.i(TAG, "Cleared yt-dlp slot=$slotId cache dir (${dir.absolutePath})")
+    }.onFailure { err ->
+      Log.w(TAG, "Failed to clear yt-dlp slot=$slotId cache dir: ${err.message}")
+    }
+  }
 
   private fun clearYtDlpCacheDir(ctx: Context) {
     runCatching {
@@ -221,7 +855,8 @@ object YtDlpEngineBridge {
         val ok =
           runCatching {
             YoutubeDL.getInstance().init(ctx)
-            resolveYtDlpCacheDir(ctx)
+            resolveSlotCacheDir(ctx, 0)
+            resolveSlotCacheDir(ctx, 1)
             initialized = true
             val version = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
             initVersion = version
@@ -335,7 +970,7 @@ object YtDlpEngineBridge {
           }
         if (
           activeDownloadProcs.isNotEmpty() ||
-            activeFetchState.get() != null ||
+            activeFetchCount.get() > 0 ||
             rustActiveDownloads > 0
         ) {
           Log.i(TAG, "Skipping background yt-dlp update while download/fetch is active")
@@ -373,8 +1008,7 @@ object YtDlpEngineBridge {
 
   /**
    * Updates the bundled `yt-dlp` binary via `UpdateChannel.STABLE` (falling back to
-   * `UpdateChannel.NIGHTLY` if `STABLE` fails) and logs the exact [YoutubeDL.UpdateStatus] and
-   * resulting `yt-dlp` version. Returns `true` if either channel completed without throwing.
+   * `UpdateChannel.NIGHTLY` if `STABLE` fails) and restarts warm workers whenever the binary changes.
    */
   private fun runYoutubeDlSelfUpdate(ctx: Context, reason: String): Boolean =
     synchronized(updateLock) {
@@ -394,6 +1028,7 @@ object YtDlpEngineBridge {
           if (binaryChanged) {
             sessionUpdateUpdated.set(true)
             remoteComponentsSupported.set(true)
+            shutdownAllWarmWorkers()
           }
           Log.i(
             TAG,
@@ -419,6 +1054,7 @@ object YtDlpEngineBridge {
           if (binaryChanged) {
             sessionUpdateUpdated.set(true)
             remoteComponentsSupported.set(true)
+            shutdownAllWarmWorkers()
           }
           Log.i(
             TAG,
@@ -439,18 +1075,13 @@ object YtDlpEngineBridge {
 
   /**
    * Reads live YouTube WebView cookies (including anonymous session cookies such as
-   * `VISITOR_INFO1_LIVE`, `YSC`, `CONSENT`, `PREF`, and `__Secure-ROLLOUT_TOKEN` — does NOT
-   * require `SAPISID`) off the main thread and writes a private `0600` Netscape `yt_cookies.txt`
-   * file in `context.cacheDir`.
+   * `VISITOR_INFO1_LIVE`, `YSC`, `CONSENT`, `PREF`, and `__Secure-ROLLOUT_TOKEN`) off the main
+   * thread and atomically writes a private `0600` Netscape `yt_cookies.txt` file in `cacheDir`
+   * so concurrent warm workers never read a partially written file.
    */
   fun exportYouTubeCookies(context: Context): File? =
     exportYouTubeCookiesInternal(context = context, requireLoginCookies = false)
 
-  /**
-   * Reads live YouTube WebView cookies off the main thread and writes a Netscape `cookies.txt`
-   * file ONLY when authenticated login cookies (`SID`, `HSID`, `SSID`, `SAPISID`, or
-   * `__Secure-3PSID`) are present.
-   */
   fun exportYouTubeCookiesIfLoggedIn(context: Context): File? =
     exportYouTubeCookiesInternal(context = context, requireLoginCookies = true)
 
@@ -507,12 +1138,17 @@ object YtDlpEngineBridge {
           .append('\n')
       }
       target.parentFile?.mkdirs()
-      target.writeText(sb.toString())
+      val tmpFile = File(context.cacheDir, "$COOKIES_CACHE_FILE.tmp.${Thread.currentThread().id}.${System.nanoTime()}")
+      tmpFile.writeText(sb.toString())
       runCatching {
-        target.setReadable(false, false)
-        target.setReadable(true, true)
-        target.setWritable(false, false)
-        target.setWritable(true, true)
+        tmpFile.setReadable(false, false)
+        tmpFile.setReadable(true, true)
+        tmpFile.setWritable(false, false)
+        tmpFile.setWritable(true, true)
+      }
+      if (!tmpFile.renameTo(target)) {
+        target.writeText(sb.toString())
+        tmpFile.delete()
       }
       target
     }.onFailure { err ->
@@ -521,27 +1157,29 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Cancels any currently running speculative metadata `--dump-single-json` probe unconditionally
-   * (e.g. when leaving YouTube, closing the tab, or tapping manual Refresh).
-   * Pinned download resolves (`yt_dl_` or IDs in [pinnedVideoIds]) are preserved unless explicitly
-   * cancelled via task ID.
+   * Cancels all currently running speculative metadata probes unconditionally while preserving
+   * pinned download resolves across both slots.
    */
   fun cancelActiveFetch() {
-    val prev =
-      synchronized(fetchSlotLock) {
-        val current = activeFetchState.get() ?: return
-        if (isStatePinned(current)) return
-        activeFetchSeq.incrementAndGet()
-        activeFetchVideoId.set(null)
-        activeFetchState.set(null)
-        current
+    val toCancel =
+      synchronized(slotLock) {
+        slots.mapNotNull { slot ->
+          val current = slot.activeFetch.get() ?: return@mapNotNull null
+          if (isStatePinned(current)) return@mapNotNull null
+          current.cancelled.set(true)
+          slot.activeFetch.compareAndSet(current, null)
+          slot to current
+        }
       }
-    destroyProcessSafe(prev.processId)
+    toCancel.forEach { (slot, state) ->
+      slot.warmWorker.abortActive()
+      destroyProcessSafe(state.processId)
+    }
   }
 
   /**
-   * Cancels an active speculative metadata probe ONLY if it is for a DIFFERENT YouTube [videoId].
-   * Never kills an already in-flight fetch for the same video or a pinned download resolve.
+   * Cancels any active speculative metadata probe for a DIFFERENT YouTube [videoId].
+   * Never kills an already in-flight fetch for the same video or any pinned download resolve.
    */
   fun cancelActiveFetchIfDifferent(videoId: String?) {
     val cleanVid = videoId?.trim()?.takeIf { it.isNotEmpty() }
@@ -549,22 +1187,24 @@ object YtDlpEngineBridge {
       cancelActiveFetch()
       return
     }
-    val prev =
-      synchronized(fetchSlotLock) {
-        val current = activeFetchState.get() ?: return
-        if (isStatePinned(current) || current.videoId == cleanVid) return
-        activeFetchSeq.incrementAndGet()
-        activeFetchVideoId.set(null)
-        activeFetchState.set(null)
-        current
+    val toCancel =
+      synchronized(slotLock) {
+        slots.mapNotNull { slot ->
+          val current = slot.activeFetch.get() ?: return@mapNotNull null
+          if (isStatePinned(current) || current.videoId == cleanVid) return@mapNotNull null
+          current.cancelled.set(true)
+          slot.activeFetch.compareAndSet(current, null)
+          slot to current
+        }
       }
-    destroyProcessSafe(prev.processId)
+    toCancel.forEach { (slot, state) ->
+      slot.warmWorker.abortActive()
+      destroyProcessSafe(state.processId)
+    }
   }
 
   /**
    * Terminates an active `yt-dlp` subprocess by process ID or Rust task ID.
-   * Resolves the exact monotonic `dl_<taskId>_<seq>` ID from [activeDownloadProcs] first so
-   * task cancellations/deletions always hit the live subprocess.
    */
   fun cancelProcess(processId: String) {
     val cleanId = processId.trim()
@@ -628,10 +1268,6 @@ object YtDlpEngineBridge {
     return nextId
   }
 
-  /**
-   * Canonicalizes YouTube `watch?v=<id>&list=...` radio/mix URLs down to the single video watch
-   * URL so `yt-dlp` never wastes time inspecting mix/radio playlist parameters.
-   */
   private fun stripYouTubePlaylistParamIfWatchUrl(cleanUrl: String, videoId: String?): String {
     if (videoId == null) return cleanUrl
     if (
@@ -644,22 +1280,100 @@ object YtDlpEngineBridge {
   }
 
   /**
-   * Pure strategy-mapped single-invocation runner controlled strictly by Rust's 3-strategy
-   * extraction ladder (`media_fetcher.rs`):
-   * - `strategy == 0` (Fast Primary): default YouTube clients (`youtube:skip=translated_subs`,
-   *   NO custom `player_client`, NO `player_skip`, NO `po_token` override) + full WebView cookies
-   *   (`yt_cookies.txt`, including anonymous cookies) + QuickJS `libqjs.so` +
-   *   `--remote-components ejs:github` + `--ignore-no-formats-error` + slim JSON projection via
-   *   `--skip-download --print "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"`
-   *   (with safe one-shot fallback to `--dump-single-json`), `--no-playlist`, `--no-write-subs`,
-   *   `--no-write-auto-subs`, `--no-write-thumbnail`, `--no-write-comments`, `--no-check-formats`,
-   *   `--socket-timeout 10`, `--retries 1`, and persistent `--cache-dir`.
-   * - `strategy == 1` (Cache-Reset Fallback): clears `ytdlp_cache`, uses default YouTube clients +
-   *   full WebView cookies + QuickJS + `--ignore-no-formats-error` + `--dump-single-json`.
-   * - `strategy == 2` (Clean Cookieless Fallback): `--no-cache-dir` + NO `--cookies` + default
-   *   YouTube clients + QuickJS + `--ignore-no-formats-error` + `--dump-single-json`.
-   *
-   * ZERO JSON parsing and ZERO ad-hoc retry loops live in Kotlin.
+   * Acquires one of the 2 isolated fetch slots:
+   * - `pinned=true` acquires a permit from `pinnedSlotSemaphore` (max 2 concurrent pinned resolves,
+   *   waiting up to 75s if both are busy with pinned downloads) and preempts any speculative probe
+   *   sitting on a slot.
+   * - `pinned=false` never disturbs pinned resolves and returns `null` immediately when both slots
+   *   are busy with pinned downloads.
+   */
+  private fun acquireSlot(
+    incomingVideoId: String?,
+    uniqueProcId: String,
+    isDownloadPinned: Boolean,
+  ): Pair<FetchSlot, ActiveFetchState>? {
+    var holdsPinnedPermit = false
+    if (isDownloadPinned) {
+      val acquired =
+        runCatching {
+          pinnedSlotSemaphore.tryAcquire(PINNED_SLOT_WAIT_MS, TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+      if (!acquired) {
+        return null
+      }
+      holdsPinnedPermit = true
+    } else if (pinnedSlotSemaphore.availablePermits() == 0) {
+      Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while both pinned slots are busy")
+      return null
+    }
+
+    var superseded: Pair<FetchSlot, ActiveFetchState>? = null
+    val chosen: Pair<FetchSlot, ActiveFetchState>? =
+      synchronized(slotLock) {
+        val freeSlot = slots.firstOrNull { it.activeFetch.get() == null }
+        if (freeSlot != null) {
+          val state =
+            ActiveFetchState(
+              seq = activeFetchSeq.incrementAndGet(),
+              slotId = freeSlot.slotId,
+              videoId = incomingVideoId,
+              processId = uniqueProcId,
+              isDownloadPinned = isDownloadPinned,
+            )
+          freeSlot.activeFetch.set(state)
+          freeSlot to state
+        } else {
+          // Only preempt a speculative (non-pinned) fetch.
+          val victimSlot =
+            slots.firstOrNull { slot ->
+              val st = slot.activeFetch.get()
+              st != null && !isStatePinned(st)
+            }
+          if (victimSlot == null) {
+            null
+          } else {
+            val victimState = victimSlot.activeFetch.get()
+            if (victimState != null) {
+              victimState.cancelled.set(true)
+              superseded = victimSlot to victimState
+            }
+            val state =
+              ActiveFetchState(
+                seq = activeFetchSeq.incrementAndGet(),
+                slotId = victimSlot.slotId,
+                videoId = incomingVideoId,
+                processId = uniqueProcId,
+                isDownloadPinned = isDownloadPinned,
+              )
+            victimSlot.activeFetch.set(state)
+            victimSlot to state
+          }
+        }
+      }
+
+    if (chosen == null) {
+      if (holdsPinnedPermit) {
+        pinnedSlotSemaphore.release()
+      }
+      if (!isDownloadPinned) {
+        Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned resolves occupy all slots")
+      }
+      return null
+    }
+
+    superseded?.let { (victimSlot, victimState) ->
+      victimSlot.warmWorker.abortActive()
+      destroyProcessSafe(victimState.processId)
+      runCatching { victimState.exitedLatch.await(250L, TimeUnit.MILLISECONDS) }
+    }
+    return chosen
+  }
+
+  /**
+   * 2-slot concurrent metadata runner controlled strictly by Rust's 3-strategy extraction ladder:
+   * - Tries the slot's warm persistent Python `yt_dlp` worker first (zero cold-import penalty).
+   * - Falls back seamlessly to `YoutubeDL.getInstance().execute(...)` on any daemon error, crash,
+   *   timeout, or empty response for zero regression.
    */
   fun fetchInfoJson(
     url: String,
@@ -683,77 +1397,27 @@ object YtDlpEngineBridge {
         (incomingVideoId != null && pinnedVideoIds.contains(incomingVideoId))
     val uniqueProcId = nextUniqueFetchProcessId(processId)
 
-    var mySeq: Long
-    var currentState: ActiveFetchState
-    var supersededState: ActiveFetchState?
-    while (true) {
-      var waitForPinned: ActiveFetchState? = null
-      var slotAcquired = false
-      mySeq = 0L
-      supersededState = null
-      currentState =
-        ActiveFetchState(
-          seq = 0L,
-          videoId = incomingVideoId,
-          processId = uniqueProcId,
-          isDownloadPinned = isDownloadPinned,
-        )
-      synchronized(fetchSlotLock) {
-        val existing = activeFetchState.get()
-        val existingPinned = existing != null && isStatePinned(existing)
-        // Never allow a speculative browse/preview probe to kill an active user-initiated download resolve.
-        if (existingPinned && !isDownloadPinned) {
-          Log.i(TAG, "Ignoring speculative yt-dlp fetch ($uniqueProcId) while pinned download resolve runs")
-          return "__YTDLP_CANCELLED__"
-        }
-        // Do not kill another pinned download's active yt-dlp resolve; serialize briefly instead.
-        if (existingPinned && isDownloadPinned && existing.processId != uniqueProcId) {
-          waitForPinned = existing
-        } else {
-          mySeq = activeFetchSeq.incrementAndGet()
-          activeFetchVideoId.set(incomingVideoId)
-          currentState =
-            ActiveFetchState(
-              seq = mySeq,
-              videoId = incomingVideoId,
-              processId = uniqueProcId,
-              isDownloadPinned = isDownloadPinned,
-            )
-          supersededState =
-            if (existing != null && !existingPinned && existing.processId != uniqueProcId) {
-              existing
-            } else {
-              null
-            }
-          activeFetchState.set(currentState)
-          slotAcquired = true
-        }
+    val acquired = acquireSlot(incomingVideoId, uniqueProcId, isDownloadPinned)
+      ?: return if (isDownloadPinned) {
+        "__ERR__:Timed out waiting for active download resolve"
+      } else {
+        "__YTDLP_CANCELLED__"
       }
-      if (slotAcquired) break
-      val target = waitForPinned ?: continue
-      val finished = runCatching { target.exitedLatch.await(75_000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-      if (!finished) {
-        return "__ERR__:Timed out waiting for active download resolve"
-      }
-    }
 
-    if (supersededState != null) {
-      destroyProcessSafe(supersededState.processId)
-      // Give the killed yt-dlp/CPython process up to 250ms to exit cleanly before spawning the next one.
-      runCatching { supersededState.exitedLatch.await(250L, TimeUnit.MILLISECONDS) }
-    }
+    val (slot, currentState) = acquired
+    activeFetchCount.incrementAndGet()
 
     return try {
-      if (mySeq != activeFetchSeq.get()) {
+      if (currentState.cancelled.get()) {
         return "__YTDLP_CANCELLED__"
       }
       if (strategy == 1) {
-        if (mySeq != activeFetchSeq.get()) {
+        if (currentState.cancelled.get()) {
           return "__YTDLP_CANCELLED__"
         }
-        clearYtDlpCacheDir(ctx)
+        clearSlotCacheDir(ctx, slot.slotId)
       }
-      val cacheDir = resolveYtDlpCacheDir(ctx)
+      val cacheDir = resolveSlotCacheDir(ctx, slot.slotId)
       val useNoCacheDir = strategy == 2
       val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
       val cookiesFile =
@@ -773,16 +1437,16 @@ object YtDlpEngineBridge {
         } else {
           null to "default(cookieless)"
         }
-      if (mySeq != activeFetchSeq.get()) {
+      if (currentState.cancelled.get()) {
         return "__YTDLP_CANCELLED__"
       }
 
       executeDumpSingleJson(
         ctx = ctx,
+        slot = slot,
         cleanUrl = effectiveUrl,
         fetchState = currentState,
         processId = uniqueProcId,
-        mySeq = mySeq,
         strategy = strategy,
         clientLabel = clientLabel,
         cacheDir = cacheDir,
@@ -793,12 +1457,13 @@ object YtDlpEngineBridge {
         isYouTubeTarget = isYouTubeTarget,
       )
     } finally {
+      activeFetchCount.decrementAndGet()
       currentState.exitedLatch.countDown()
-      synchronized(fetchSlotLock) {
-        activeFetchState.compareAndSet(currentState, null)
-        if (activeFetchSeq.get() == mySeq) {
-          activeFetchVideoId.compareAndSet(incomingVideoId, null)
-        }
+      synchronized(slotLock) {
+        slot.activeFetch.compareAndSet(currentState, null)
+      }
+      if (isDownloadPinned) {
+        pinnedSlotSemaphore.release()
       }
       cancelledProcessIds.remove(currentState.processId)
       cancelledProcessIds.remove(uniqueProcId)
@@ -831,7 +1496,8 @@ object YtDlpEngineBridge {
       (lower.contains("no such option") ||
         lower.contains("unrecognized") ||
         lower.contains("invalid option") ||
-        lower.contains("unknown option"))
+        lower.contains("unknown option") ||
+        lower.contains("unexpected keyword"))
   }
 
   private fun is403OrFormatUnavailableError(errorText: String): Boolean {
@@ -847,7 +1513,6 @@ object YtDlpEngineBridge {
     cleanUrl: String,
     fetchState: ActiveFetchState,
     processId: String,
-    mySeq: Long,
     strategy: Int,
     clientLabel: String,
     cacheDir: File,
@@ -906,23 +1571,22 @@ object YtDlpEngineBridge {
               addOption("--cookies", cookiesFile.absolutePath)
             }
           }
-        if (mySeq != activeFetchSeq.get()) {
+        if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__" to false
         }
         val response = YoutubeDL.getInstance().execute(request, processId)
         val rawOut = response.out.orEmpty()
         val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-        val superseded = mySeq != activeFetchSeq.get()
-        if (superseded) {
+        if (fetchState.cancelled.get()) {
           cancelledProcessIds.remove(processId)
-          Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) superseded in ${elapsedMs}ms for $cleanUrl")
+          Log.i(TAG, "yt-dlp slot=${fetchState.slotId} strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
           return "__YTDLP_CANCELLED__" to false
         }
         val jsonLine = extractJsonObjectLine(rawOut)
         if (!jsonLine.isNullOrEmpty()) {
           Log.i(
             TAG,
-            "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (mode=$modeLabel, client=$clientLabel, bytes=${jsonLine.length}) for $cleanUrl",
+            "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (slot=${fetchState.slotId}, mode=$modeLabel, client=$clientLabel, bytes=${jsonLine.length}) for $cleanUrl",
           )
           jsonLine to false
         } else {
@@ -934,7 +1598,7 @@ object YtDlpEngineBridge {
               lowerErr.contains("cancelled") ||
               lowerErr.contains("interrupted")
           ) {
-            Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
+            Log.i(TAG, "yt-dlp slot=${fetchState.slotId} strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
             "__YTDLP_CANCELLED__" to false
           } else {
             val errDetail = extractYtDlpErrorSummary(rawErr)
@@ -950,7 +1614,7 @@ object YtDlpEngineBridge {
               }
             Log.w(
               TAG,
-              "yt-dlp strategy=$strategy ($modeLabel) produced no JSON in ${elapsedMs}ms " +
+              "yt-dlp slot=${fetchState.slotId} strategy=$strategy ($modeLabel) produced no JSON in ${elapsedMs}ms " +
                 "(proxy=${activeProxy ?: "direct"}, retryDumpJson=$shouldRetryWithDumpJson, stdoutLen=${rawOut.length}) for $cleanUrl: $fallbackReason",
             )
             "__ERR__:$fallbackReason" to shouldRetryWithDumpJson
@@ -958,17 +1622,16 @@ object YtDlpEngineBridge {
         }
       }.getOrElse { err ->
         val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-        val superseded = mySeq != activeFetchSeq.get()
-        if (superseded || isCancellationThrowable(processId, err)) {
+        if (fetchState.cancelled.get() || isCancellationThrowable(processId, err)) {
           cancelledProcessIds.remove(processId)
-          Log.i(TAG, "yt-dlp strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
+          Log.i(TAG, "yt-dlp slot=${fetchState.slotId} strategy=$strategy ($modeLabel) cancelled in ${elapsedMs}ms for $cleanUrl")
           "__YTDLP_CANCELLED__" to false
         } else {
           val shortErr = extractYtDlpErrorSummary(err.message)
           val shouldRetryWithDumpJson = useSlimPrint && isPrintTemplateSyntaxError(err.message.orEmpty())
           Log.w(
             TAG,
-            "yt-dlp strategy=$strategy ($modeLabel) failed in ${elapsedMs}ms " +
+            "yt-dlp slot=${fetchState.slotId} strategy=$strategy ($modeLabel) failed in ${elapsedMs}ms " +
               "(proxy=${activeProxy ?: "direct"}, retryDumpJson=$shouldRetryWithDumpJson) for $cleanUrl: $shortErr",
           )
           "__ERR__:${shortErr.ifEmpty { "yt-dlp metadata extraction failed" }}" to shouldRetryWithDumpJson
@@ -980,12 +1643,12 @@ object YtDlpEngineBridge {
       allowRemoteComponentsRetry &&
       result.first.startsWith("__ERR__:") &&
       isRemoteComponentsUnsupportedError(result.first) &&
-      mySeq == activeFetchSeq.get()
+      !fetchState.cancelled.get()
     ) {
       remoteComponentsSupported.set(false)
       val retryProcId = "${processId}_no_rc"
-      synchronized(fetchSlotLock) {
-        if (mySeq != activeFetchSeq.get()) {
+      synchronized(slotLock) {
+        if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__" to false
         }
         fetchState.processId = retryProcId
@@ -995,7 +1658,6 @@ object YtDlpEngineBridge {
         cleanUrl = cleanUrl,
         fetchState = fetchState,
         processId = retryProcId,
-        mySeq = mySeq,
         strategy = strategy,
         clientLabel = clientLabel,
         cacheDir = cacheDir,
@@ -1014,10 +1676,10 @@ object YtDlpEngineBridge {
 
   private fun executeDumpSingleJson(
     ctx: Context,
+    slot: FetchSlot,
     cleanUrl: String,
     fetchState: ActiveFetchState,
     processId: String,
-    mySeq: Long,
     strategy: Int,
     clientLabel: String,
     cacheDir: File,
@@ -1029,13 +1691,50 @@ object YtDlpEngineBridge {
   ): String {
     val activeProxy = resolveProxyForUrl(cleanUrl = cleanUrl, forceDirect = false)
 
+    // Fast path: persistent warm Python yt_dlp daemon for this slot (zero cold-import penalty).
+    val warmStartMs = SystemClock.elapsedRealtime()
+    val warmOutcome =
+      slot.warmWorker.execute(
+        ctx = ctx,
+        reqId = processId,
+        url = cleanUrl,
+        strategy = strategy,
+        cookieFile = cookiesFile,
+        cacheDir = if (useNoCacheDir) null else cacheDir,
+        qjsFile = qjsFile,
+        useRemoteComponents = remoteComponentsSupported.get(),
+        proxy = activeProxy,
+        fetchState = fetchState,
+      )
+    if (warmOutcome.cancelled || fetchState.cancelled.get()) {
+      return "__YTDLP_CANCELLED__"
+    }
+    val warmJson = warmOutcome.json
+    if (!warmJson.isNullOrEmpty() && warmJson.startsWith("{") && warmJson.endsWith("}")) {
+      val elapsedMs = (SystemClock.elapsedRealtime() - warmStartMs).coerceAtLeast(0L)
+      Log.i(
+        TAG,
+        "yt-dlp strategy=$strategy finished in ${elapsedMs}ms (slot=${slot.slotId}, mode=warm_worker, client=$clientLabel, bytes=${warmJson.length}) for $cleanUrl",
+      )
+      return warmJson
+    }
+    val warmElapsedMs = (SystemClock.elapsedRealtime() - warmStartMs).coerceAtLeast(0L)
+    if (isRemoteComponentsUnsupportedError(warmOutcome.error)) {
+      remoteComponentsSupported.set(false)
+    }
+    Log.w(
+      TAG,
+      "Warm worker slot=${slot.slotId} strategy=$strategy fell back to cold YoutubeDL.execute in ${warmElapsedMs}ms " +
+        "(daemonFailed=${warmOutcome.daemonFailed}): ${warmOutcome.error.take(240)}",
+    )
+
+    // Zero-regression fallback: exact proven cold YoutubeDL.getInstance().execute(...) runner.
     val useSlimPrint = strategy == 0
     var (firstResult, shouldRetryWithDumpJson) =
       executeMetadataInvocation(
         cleanUrl = cleanUrl,
         fetchState = fetchState,
         processId = processId,
-        mySeq = mySeq,
         strategy = strategy,
         clientLabel = clientLabel,
         cacheDir = cacheDir,
@@ -1052,24 +1751,23 @@ object YtDlpEngineBridge {
       isYouTubeTarget &&
       firstResult.startsWith("__ERR__:") &&
       is403OrFormatUnavailableError(firstResult) &&
-      mySeq == activeFetchSeq.get() &&
+      !fetchState.cancelled.get() &&
       ensureUpToDateOn403(ctx) &&
-      mySeq == activeFetchSeq.get()
+      !fetchState.cancelled.get()
     ) {
       val updatedProcId = "${processId}_upd"
-      synchronized(fetchSlotLock) {
-        if (mySeq != activeFetchSeq.get()) {
+      synchronized(slotLock) {
+        if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__"
         }
         fetchState.processId = updatedProcId
       }
-      Log.i(TAG, "Retrying yt-dlp strategy=$strategy after on-demand STABLE update for $cleanUrl")
+      Log.i(TAG, "Retrying yt-dlp slot=${slot.slotId} strategy=$strategy after on-demand STABLE update for $cleanUrl")
       val updatedPair =
         executeMetadataInvocation(
           cleanUrl = cleanUrl,
           fetchState = fetchState,
           processId = updatedProcId,
-          mySeq = mySeq,
           strategy = strategy,
           clientLabel = clientLabel,
           cacheDir = cacheDir,
@@ -1090,25 +1788,24 @@ object YtDlpEngineBridge {
       !isOnionUrl(cleanUrl) &&
       firstResult.startsWith("__ERR__:") &&
       isProxyOrBotBlockError(firstResult) &&
-      mySeq == activeFetchSeq.get()
+      !fetchState.cancelled.get()
     ) {
       val directProcId = "${processId}_direct"
-      synchronized(fetchSlotLock) {
-        if (mySeq != activeFetchSeq.get()) {
+      synchronized(slotLock) {
+        if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__"
         }
         fetchState.processId = directProcId
       }
       Log.i(
         TAG,
-        "Retrying yt-dlp strategy=$strategy directly without --proxy after Tor/proxy block for $cleanUrl",
+        "Retrying yt-dlp slot=${slot.slotId} strategy=$strategy directly without --proxy after Tor/proxy block for $cleanUrl",
       )
       val (directResult, directRetryDump) =
         executeMetadataInvocation(
           cleanUrl = cleanUrl,
           fetchState = fetchState,
           processId = directProcId,
-          mySeq = mySeq,
           strategy = strategy,
           clientLabel = clientLabel,
           cacheDir = cacheDir,
@@ -1120,12 +1817,12 @@ object YtDlpEngineBridge {
           useSlimPrint = useSlimPrint,
           modeLabel = if (useSlimPrint) "print_slim_direct" else "dump_single_json_direct",
         )
-      if (!directRetryDump || mySeq != activeFetchSeq.get()) {
+      if (!directRetryDump || fetchState.cancelled.get()) {
         return directResult
       }
       val directDumpProcId = "${directProcId}_j"
-      synchronized(fetchSlotLock) {
-        if (mySeq != activeFetchSeq.get()) {
+      synchronized(slotLock) {
+        if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__"
         }
         fetchState.processId = directDumpProcId
@@ -1135,7 +1832,6 @@ object YtDlpEngineBridge {
           cleanUrl = cleanUrl,
           fetchState = fetchState,
           processId = directDumpProcId,
-          mySeq = mySeq,
           strategy = strategy,
           clientLabel = clientLabel,
           cacheDir = cacheDir,
@@ -1149,24 +1845,23 @@ object YtDlpEngineBridge {
         )
       return directDumpResult
     }
-    if (!shouldRetryWithDumpJson || mySeq != activeFetchSeq.get()) {
+    if (!shouldRetryWithDumpJson || fetchState.cancelled.get()) {
       return firstResult
     }
 
     val fallbackProcId = "${processId}_j"
-    synchronized(fetchSlotLock) {
-      if (mySeq != activeFetchSeq.get()) {
+    synchronized(slotLock) {
+      if (fetchState.cancelled.get()) {
         return "__YTDLP_CANCELLED__"
       }
       fetchState.processId = fallbackProcId
     }
-    Log.i(TAG, "Retrying yt-dlp strategy=$strategy with --dump-single-json fallback for $cleanUrl")
+    Log.i(TAG, "Retrying yt-dlp slot=${slot.slotId} strategy=$strategy with --dump-single-json fallback for $cleanUrl")
     val (retryResult, _) =
       executeMetadataInvocation(
         cleanUrl = cleanUrl,
         fetchState = fetchState,
         processId = fallbackProcId,
-        mySeq = mySeq,
         strategy = strategy,
         clientLabel = clientLabel,
         cacheDir = cacheDir,
@@ -1184,19 +1879,6 @@ object YtDlpEngineBridge {
   /**
    * Multi-client default-first single-track fallback downloader invoked by Rust ONLY if Rust's
    * fast direct 16-conn HTTP engine encounters HTTP 403/410 or HLS/SABR on a specific track.
-   *
-   * - Writes to a clean sibling temp path (`<outputPath>.ytdlp_<attempt>.%(ext)s`) with
-   *   `--force-overwrites --no-continue --no-part` so it never collides with Rust's pre-existing
-   *   `.part` file, then locates the produced file and atomically replaces [outputPartPath].
-   * - Attempt 1: Exact requested `formatId` with default YouTube clients + full WebView cookies +
-   *   QuickJS (`libqjs.so`).
-   * - Attempt 2: Calls `ensureUpToDateOn403`, then retries with default YouTube clients + full
-   *   WebView cookies + QuickJS and a resolution-preserving fallback selector.
-   * - Attempt 3: Clears `ytdlp_cache`, runs without cookies with default YouTube clients +
-   *   `bestaudio/best` (audio) or `best[height<=2160]/best` (video).
-   * - Clearnet YouTube always bypasses Tor/Orbot `--proxy`; `.onion` URLs keep Tor routing enabled.
-   * - Assigns a strictly unique monotonic process ID (`dl_<taskKey>_<seq>`) to every attempt so
-   *   `Process ID already exists` can never occur on retries or resumes.
    */
   fun downloadTrackFallback(
     taskId: String,
@@ -1231,7 +1913,7 @@ object YtDlpEngineBridge {
     val taskKey = cleanTaskId.removePrefix("dl_").ifEmpty { cleanTaskId }
     val outFile = File(cleanOutput)
     val qjsFile = resolveQuickJsBinary(ctx)
-    val cacheDir = resolveYtDlpCacheDir(ctx)
+    val cacheDir = resolveSlotCacheDir(ctx, 0)
     val sanitizedHeaders = sanitizeForwardHeaders(headers)
     val retryHeaders =
       if (BrowserTabManager.extractYouTubeVideoId(cleanUrl) != null || isYouTubeUrl(cleanUrl)) {
@@ -1243,13 +1925,10 @@ object YtDlpEngineBridge {
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
     val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
-    // Clearnet YouTube NEVER traps behind Orbot's `.onion` Tor exit node; `.onion` URLs keep
-    // Tor `--proxy` strictly enabled.
     val initialForceDirect = isYouTubeTarget && !isOnionUrl(effectiveUrl)
     val initialProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = initialForceDirect)
     val fullCookiesFile = if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
 
-    // Attempt 1: exact requested format ID with default YouTube clients + full WebView cookies
     val attempt1ProcId = allocateDownloadProcessId(taskKey)
     var lastAttempt =
       executeDownloadTrackAttempt(
@@ -1282,7 +1961,6 @@ object YtDlpEngineBridge {
       return false
     }
 
-    // If a non-YouTube clearnet URL used Orbot and hit a 403/bot/proxy block, retry directly.
     if (
       initialProxy != null &&
       !isOnionUrl(effectiveUrl) &&
@@ -1328,7 +2006,6 @@ object YtDlpEngineBridge {
     }
 
     val retryProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = !isOnionUrl(effectiveUrl))
-    // Attempt 2: default YouTube clients + full WebView cookies + resolution-preserving selector
     val retrySelector =
       if (isAudio) {
         AUDIO_RETRY_FORMAT_SELECTOR
@@ -1351,7 +2028,7 @@ object YtDlpEngineBridge {
         cleanUrl = effectiveUrl,
         formatSelector = retrySelector,
         outFile = outFile,
-        cacheDir = resolveYtDlpCacheDir(ctx),
+        cacheDir = resolveSlotCacheDir(ctx, 0),
         qjsFile = qjsFile,
         cookiesFile = retryCookies,
         extractorArgs = null,
@@ -1369,7 +2046,6 @@ object YtDlpEngineBridge {
       return false
     }
 
-    // Attempt 3: clear cache and retry cookieless with ultimate fallback selector
     clearYtDlpCacheDir(ctx)
     val attempt3ProcId = allocateDownloadProcessId(taskKey)
     val attempt3Selector =
@@ -1387,7 +2063,7 @@ object YtDlpEngineBridge {
       cleanUrl = effectiveUrl,
       formatSelector = attempt3Selector,
       outFile = outFile,
-      cacheDir = resolveYtDlpCacheDir(ctx),
+      cacheDir = resolveSlotCacheDir(ctx, 0),
       qjsFile = qjsFile,
       cookiesFile = null,
       extractorArgs = null,
@@ -1724,7 +2400,6 @@ object YtDlpEngineBridge {
   private fun resolveProxyForUrl(cleanUrl: String, forceDirect: Boolean): String? {
     if (forceDirect) return null
     val isOnion = isOnionUrl(cleanUrl)
-    // Never trap clearnet YouTube behind a bot-blocked Tor exit node enabled for `.onion` tasks.
     if (!isOnion && isYouTubeUrl(cleanUrl)) {
       return null
     }

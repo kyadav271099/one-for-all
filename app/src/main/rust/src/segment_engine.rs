@@ -135,6 +135,8 @@ const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(25);
 const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(45);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
 const YT_HLS_MAX_CONNECTIONS: u8 = 4;
+/// Dedicated semaphore permits for hidden adaptive audio children so they never starve behind parent videos.
+const MAX_CONCURRENT_HIDDEN_AUDIO_CHILDREN: usize = 4;
 /// Deterministic jittered exponential backoff curve for `.onion` transient retries (ms).
 const ONION_BACKOFF_SCHEDULE_MS: [u64; 7] = [1_000, 2_000, 4_000, 6_000, 10_000, 15_000, 20_000];
 
@@ -978,6 +980,9 @@ pub struct SegmentEngine {
     /// runners or overlapping `yt-dlp` fallback processes (`Process ID already exists`).
     running_task_ids: Arc<DashSet<String>>,
     concurrency_limit: RwLock<Arc<Semaphore>>,
+    /// Dedicated permit pool for hidden adaptive audio companion tasks so they start in parallel
+    /// immediately after their parent video resolves instead of starving behind other parent videos.
+    hidden_audio_semaphore: Arc<Semaphore>,
     next_id_seq: AtomicU64,
     /// When a GVS endpoint rejects concurrent requests with HTTP 429, temporarily fall back to
     /// serialized audio-then-video scheduling for adaptive pairs.
@@ -1021,6 +1026,7 @@ impl SegmentEngine {
             cached_task_order: RwLock::new(Vec::new()),
             running_task_ids: Arc::new(DashSet::new()),
             concurrency_limit: RwLock::new(Arc::new(Semaphore::new(max_conc))),
+            hidden_audio_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HIDDEN_AUDIO_CHILDREN)),
             next_id_seq: AtomicU64::new(1),
             gvs_prefer_serialized_until: Mutex::new(None),
         });
@@ -3025,10 +3031,26 @@ impl SegmentEngine {
         let state_for_handle = Arc::clone(&state);
         let join_handle = rt.spawn(async move {
             let _running_slot = run_slot;
-            let sem = Arc::clone(&engine.concurrency_limit.read());
-            let _permit = match sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
+            let is_hidden_audio_child = {
+                let t = state.task.read();
+                t.internal_hidden
+                    && (t.parent_task_id.is_some()
+                        || state.is_audio_track.load(Ordering::Acquire))
+            };
+            let _permit = if is_hidden_audio_child {
+                match Arc::clone(&engine.hidden_audio_semaphore)
+                    .acquire_owned()
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
+            } else {
+                let sem = Arc::clone(&engine.concurrency_limit.read());
+                match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                }
             };
 
             if engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
