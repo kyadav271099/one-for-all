@@ -15,7 +15,7 @@ use reqwest::header::{
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
+use sha2::Sha256;
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
@@ -2877,13 +2877,24 @@ fn oneforall_ejs_n_override_path(player_hash: &str) -> Option<PathBuf> {
     Some(discover_app_cache_dir()?.join(format!("oneforall_ejs_n_{clean_hash}.js")))
 }
 
-fn oneforall_ejs_bundle_candidates(player_hash: &str) -> Vec<PathBuf> {
-    let Some(clean_hash) = sanitize_player_hash(player_hash) else {
+const MAX_EJS_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn player_sha256_prefix16(js_source: &str) -> Option<String> {
+    if js_source.len() < 1024 {
+        return None;
+    }
+    let digest = Sha256::digest(js_source.as_bytes());
+    let encoded = hex::encode(digest);
+    encoded.get(..16).map(|s| s.to_ascii_lowercase())
+}
+
+fn oneforall_ejs_bundle_candidates(key: &str) -> Vec<PathBuf> {
+    let Some(clean_key) = sanitize_player_hash(key) else {
         return Vec::new();
     };
     let mut paths = Vec::with_capacity(2);
     if let Some(app_cache) = discover_app_cache_dir() {
-        let file_name = format!("oneforall_ejs_bundle_{clean_hash}.json");
+        let file_name = format!("oneforall_ejs_bundle_{clean_key}.json");
         paths.push(app_cache.join(&file_name));
         paths.push(app_cache.join("ytdlp_cache").join(&file_name));
     }
@@ -2900,32 +2911,54 @@ fn has_oneforall_ejs_bundle(player_hash: &str) -> bool {
         .any(|p| p.is_file())
 }
 
+fn has_oneforall_ejs_bundle_for_player(player_js: &CachedPlayerJs) -> bool {
+    if has_oneforall_ejs_bundle(&player_js.hash) {
+        return true;
+    }
+    if let Some(sha_key) = player_sha256_prefix16(&player_js.js_source) {
+        if has_oneforall_ejs_bundle(&sha_key) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 struct EjsPreprocessedBundle {
+    source_key: String,
     preprocessed_player: String,
     solver_preamble: String,
     solver_call_template: String,
 }
 
-type EjsBundleMemCache = HashMap<String, (Option<SystemTime>, EjsPreprocessedBundle)>;
+type EjsBundleMemCache = HashMap<String, (Option<SystemTime>, u64, EjsPreprocessedBundle)>;
 
 fn ejs_bundle_mem_cache() -> &'static RwLock<EjsBundleMemCache> {
     static CACHE: OnceLock<RwLock<EjsBundleMemCache>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn load_oneforall_ejs_bundle(player_hash: &str) -> Option<EjsPreprocessedBundle> {
-    let hash_lower = sanitize_player_hash(player_hash)?;
-    for path in oneforall_ejs_bundle_candidates(&hash_lower) {
-        if !path.is_file() {
+fn ejs_bundle_warned_keys() -> &'static RwLock<HashSet<String>> {
+    static WARNED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    WARNED.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn load_oneforall_ejs_bundle_by_key(raw_key: &str) -> Option<EjsPreprocessedBundle> {
+    let key_lower = sanitize_player_hash(raw_key)?;
+    for path in oneforall_ejs_bundle_candidates(&key_lower) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EJS_BUNDLE_BYTES {
             continue;
         }
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mtime = meta.modified().ok();
+        let file_len = meta.len();
         {
             let mem = ejs_bundle_mem_cache().read();
-            if let Some((cached_mtime, bundle)) = mem.get(&hash_lower) {
-                if *cached_mtime == mtime && mtime.is_some() {
-                    n_unsolved_preflight_fail_cache().write().remove(&hash_lower);
+            if let Some((cached_mtime, cached_len, bundle)) = mem.get(&key_lower) {
+                if *cached_mtime == mtime && *cached_len == file_len && mtime.is_some() {
+                    n_unsolved_preflight_fail_cache().write().remove(&key_lower);
                     return Some(bundle.clone());
                 }
             }
@@ -2934,6 +2967,9 @@ fn load_oneforall_ejs_bundle(player_hash: &str) -> Option<EjsPreprocessedBundle>
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            if ejs_bundle_warned_keys().write().insert(format!("parse:{key_lower}")) {
+                warn!("Ignoring malformed EJS bundle JSON for key={key_lower} at {:?}", path);
+            }
             continue;
         };
         let Some(pre) = parsed
@@ -2953,25 +2989,69 @@ fn load_oneforall_ejs_bundle(player_hash: &str) -> Option<EjsPreprocessedBundle>
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if solver_preamble.trim().is_empty() && solver_call_template.trim().is_empty() {
+            if ejs_bundle_warned_keys().write().insert(format!("harness:{key_lower}")) {
+                warn!(
+                    "Skipping EJS bundle key={key_lower} at {:?}: missing solver_preamble/solver_call_template",
+                    path
+                );
+            }
+            continue;
+        }
         let bundle = EjsPreprocessedBundle {
+            source_key: key_lower.clone(),
             preprocessed_player: pre.to_string(),
             solver_preamble,
             solver_call_template,
         };
         {
             let mut mem = ejs_bundle_mem_cache().write();
-            if mem.len() >= 8 && !mem.contains_key(&hash_lower) {
+            if mem.len() >= 8 && !mem.contains_key(&key_lower) {
                 if let Some(evict) = mem.keys().next().cloned() {
                     mem.remove(&evict);
                 }
             }
-            mem.insert(hash_lower.clone(), (mtime, bundle.clone()));
+            mem.insert(key_lower.clone(), (mtime, file_len, bundle.clone()));
         }
         // A valid EJS bundle supersedes any prior `n_unsolved+403` fail-fast mark for this hash.
-        n_unsolved_preflight_fail_cache().write().remove(&hash_lower);
+        n_unsolved_preflight_fail_cache().write().remove(&key_lower);
         return Some(bundle);
     }
     None
+}
+
+fn load_oneforall_ejs_bundle_for_player(player_js: &CachedPlayerJs) -> Option<EjsPreprocessedBundle> {
+    if let Some(bundle) = load_oneforall_ejs_bundle_by_key(&player_js.hash) {
+        return Some(bundle);
+    }
+    if let Some(sha_key) = player_sha256_prefix16(&player_js.js_source) {
+        if let Some(bundle) = load_oneforall_ejs_bundle_by_key(&sha_key) {
+            if let Some(hash_lower) = sanitize_player_hash(&player_js.hash) {
+                n_unsolved_preflight_fail_cache().write().remove(&hash_lower);
+            }
+            return Some(bundle);
+        }
+    }
+    None
+}
+
+fn extract_ejs_result_json(stdout_str: &str) -> Option<Value> {
+    let mut fallback: Option<Value> = None;
+    for (idx, ch) in stdout_str.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut iter = serde_json::Deserializer::from_str(&stdout_str[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = iter.next() {
+            if val.is_object() {
+                if val.get("responses").and_then(|v| v.as_array()).is_some() {
+                    return Some(val);
+                }
+                fallback = Some(val);
+            }
+        }
+    }
+    fallback
 }
 
 async fn solve_with_ejs_bundle_qjs(
@@ -3000,82 +3080,90 @@ async fn solve_with_ejs_bundle_qjs(
         "preprocessed_player": bundle.preprocessed_player,
         "requests": requests,
     });
-    let req_str = serde_json::to_string(&req_json)
-        .map_err(|e| format!("ejs_bundle_encode:{e}"))?;
-    let stdin_payload = if bundle.solver_preamble.is_empty() && bundle.solver_call_template.is_empty() {
-        format!("{req_str}\n")
-    } else {
-        format!(
-            "{}{}{}",
-            bundle.solver_preamble, req_str, bundle.solver_call_template
-        )
-    };
+    let req_str =
+        serde_json::to_string(&req_json).map_err(|e| format!("ejs_bundle_encode:{e}"))?;
+    let script_payload = format!(
+        "{}{}{}",
+        bundle.solver_preamble, req_str, bundle.solver_call_template
+    );
 
     let cache_dir = discover_player_js_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
-    let started = Instant::now();
-
-    let mut child = Command::new(qjs_path)
-        .current_dir(&cache_dir)
-        .env("HOME", &cache_dir)
-        .env("TMPDIR", &cache_dir)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("ejs_qjs_spawn_err:{e}"))?;
-
-    let write_and_wait = async {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_payload.as_bytes())
-                .await
-                .map_err(|e| format!("ejs_qjs_stdin_write:{e}"))?;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-        child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("ejs_qjs_wait:{e}"))
+    let script_path = cache_dir.join(format!(
+        "ejs_solve_{}_{}.js",
+        std::process::id(),
+        next_script_seq()
+    ));
+    std::fs::write(&script_path, script_payload.as_bytes())
+        .map_err(|e| format!("ejs_write_script:{e}"))?;
+    let _tmp_guard = TempScriptGuard {
+        path: script_path.clone(),
     };
 
-    let output = tokio::time::timeout(QJS_EXEC_TIMEOUT, write_and_wait)
-        .await
-        .map_err(|_| format!("ejs_qjs_timeout_{}ms", QJS_EXEC_TIMEOUT.as_millis()))??;
+    let started = Instant::now();
+    // Execute via temp script file (matching the proven QuickJS path) to avoid 64 KB stdin pipe
+    // deadlocks on large preprocessed bundles, REPL quirks, and SELinux cwd/HOME denials.
+    let output = tokio::time::timeout(
+        QJS_EXEC_TIMEOUT,
+        Command::new(qjs_path)
+            .arg(&script_path)
+            .current_dir(&cache_dir)
+            .env("HOME", &cache_dir)
+            .env("TMPDIR", &cache_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("ejs_qjs_timeout_{}ms", QJS_EXEC_TIMEOUT.as_millis()))?
+    .map_err(|e| format!("ejs_qjs_spawn_err:{e}"))?;
 
     if !output.status.success() {
         let stderr_owned = String::from_utf8_lossy(&output.stderr);
         let snippet: String = stderr_owned.trim().chars().take(200).collect();
-        return Err(format!("ejs_qjs_exit={:?},stderr={snippet}", output.status.code()));
+        return Err(format!(
+            "ejs_qjs_exit={:?},stderr={snippet}",
+            output.status.code()
+        ));
     }
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let Some(json_line) = stdout_str
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-    else {
-        return Err("ejs_qjs_no_json_stdout".to_string());
+    let Some(parsed) = extract_ejs_result_json(&stdout_str) else {
+        let snippet: String = stdout_str.trim().chars().take(160).collect();
+        return Err(format!("ejs_qjs_no_json_stdout:{snippet}"));
     };
-    let parsed: Value = serde_json::from_str(json_line)
-        .map_err(|e| format!("ejs_qjs_json_parse:{e}"))?;
 
     let mut sigs_out = HashMap::new();
     let mut ns_out = HashMap::new();
     if let Some(responses) = parsed.get("responses").and_then(|v| v.as_array()) {
         for (idx, resp) in responses.iter().enumerate() {
+            let kind = req_kinds.get(idx).copied().unwrap_or("");
+            if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
+                let err_msg = resp
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                warn!(
+                    "libqjs.so ejs-bundle returned {kind} error (player={}, key={}): {err_msg}",
+                    player_hash, bundle.source_key
+                );
+                continue;
+            }
             let Some(data_obj) = resp.get("data").and_then(|v| v.as_object()) else {
                 continue;
             };
-            let kind = req_kinds.get(idx).copied().unwrap_or("");
             if kind == "n" {
                 for (k, v) in data_obj {
                     if let Some(s) = v
                         .as_str()
-                        .filter(|s| !s.is_empty() && *s != k.as_str() && !s.starts_with("enhanced_except_"))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && *s != k.as_str()
+                                && !s.starts_with("enhanced_except_")
+                        })
                     {
                         ns_out.insert(k.clone(), s.to_string());
                     }
@@ -3091,13 +3179,14 @@ async fn solve_with_ejs_bundle_qjs(
     }
 
     info!(
-        "libqjs.so solved ejs-bundle batch (sigs={}/{}, ns={}/{}) in {}ms (player={})",
+        "libqjs.so solved ejs-bundle batch (sigs={}/{}, ns={}/{}) in {}ms (player={}, key={})",
         sigs_out.len(),
         sig_inputs.len(),
         ns_out.len(),
         n_inputs.len(),
         started.elapsed().as_millis(),
-        player_hash
+        player_hash,
+        bundle.source_key
     );
 
     Ok((sigs_out, ns_out))
@@ -3804,9 +3893,9 @@ async fn solve_ciphers_with_qjs_batched(
         return Err("qjs_binary_missing".to_string());
     };
 
-    // Fast path: execute Prompt 1's pre-compiled `<cache_dir>/oneforall_ejs_bundle_<hash>.json`
-    // directly in Rust's `libqjs.so` so both `sigs` and `ns` solve in ~100ms without regex misses.
-    if let Some(ejs_bundle) = load_oneforall_ejs_bundle(&player_js.hash) {
+    // Fast path: execute the pre-compiled `<cache_dir>/oneforall_ejs_bundle_<hash>.json`
+    // (or sha256[:16] alias) directly in Rust's `libqjs.so` so both `sigs` and `ns` solve in ~100ms.
+    if let Some(ejs_bundle) = load_oneforall_ejs_bundle_for_player(player_js) {
         match solve_with_ejs_bundle_qjs(&qjs_path, &player_js.hash, &ejs_bundle, sig_inputs, n_inputs).await {
             Ok((sigs_out, ns_out)) => {
                 let got_sigs = sig_inputs.is_empty() || !sigs_out.is_empty();
@@ -5107,7 +5196,7 @@ async fn finalize_candidates_with_qjs_hint(
 
             if !missing_sigs.is_empty() || !missing_ns.is_empty() {
                 let skip_for_cached_n_403 = !missing_ns.is_empty()
-                    && !has_oneforall_ejs_bundle(&player_js.hash)
+                    && !has_oneforall_ejs_bundle_for_player(player_js)
                     && !has_oneforall_ejs_n_override(&player_js.hash)
                     && is_player_n_unsolved_fail_fast(&player_js.hash);
                 if skip_for_cached_n_403 {
