@@ -4864,7 +4864,7 @@ impl SegmentEngine {
                             32
                         }
                         .min(max_allowed);
-                        let _ = worker_state.target_concurrency.fetch_update(
+                        let _ = worker_state.target_concurrency.try_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
                             |cur| {
@@ -5779,6 +5779,7 @@ impl SegmentEngine {
         );
         let hint_height = extract_height_hint_from_name(&initial_task.name);
 
+        let orbot_enabled = settings.orbot_enabled;
         let hls_res = run_hls_download_with_context(
             Arc::clone(&self.network),
             settings,
@@ -5835,14 +5836,14 @@ impl SegmentEngine {
                 }
                 if is_fresh_403 {
                     // Auto-probe local Orbot/Tor SOCKS5 (127.0.0.1:9050 / 8118) once on fresh HLS 403.
-                    if !settings.orbot_enabled && self.network.is_orbot_reachable() {
+                    if !orbot_enabled && self.network.is_orbot_reachable() {
                         info!(
                             "HLS task {} direct + yt-dlp returned HTTP 403; local Orbot/Tor detected, retrying once over Tor",
                             initial_task.id
                         );
                         clear_hls_403_cooldown(&initial_task.url);
                         state.pinned_use_tor.store(true, Ordering::Release);
-                        let mut tor_settings = settings.clone();
+                        let mut tor_settings = self.settings.read().clone();
                         tor_settings.orbot_enabled = true;
                         let tor_file_handle = Arc::new(self.open_output_file_with_fallback(
                             &state,
