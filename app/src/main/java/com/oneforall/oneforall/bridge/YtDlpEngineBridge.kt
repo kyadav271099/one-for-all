@@ -84,6 +84,7 @@ object YtDlpEngineBridge {
     "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
   private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
   private const val VIDEO_ULTIMATE_FORMAT_SELECTOR = "best[height<=2160]/best"
+  private const val GENERIC_VIDEO_FALLBACK_SELECTOR = "bestvideo+bestaudio/best"
   private const val SLIM_JSON_PRINT_TEMPLATE =
     "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"
   private const val WARM_READY_PREFIX = "__OFA_READY__:"
@@ -99,12 +100,17 @@ object YtDlpEngineBridge {
   private const val MAX_ERROR_SUMMARY_CHARS = 400
 
   private const val WARM_WORKER_SCRIPT = """import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -116,6 +122,10 @@ if len(sys.argv) < 2:
 _ytdlp_zip = sys.argv[1]
 _CACHE_DIR = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[2] else (os.environ.get("XDG_CACHE_HOME") or os.environ.get("TMPDIR") or os.environ.get("HOME") or "")
 _APP_CACHE_DIR = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else (os.path.dirname(_CACHE_DIR) if _CACHE_DIR else "")
+_NATIVE_LIB_DIR = sys.argv[4] if len(sys.argv) >= 5 and sys.argv[4] else ""
+
+_SAFE_MIN_PATH = ((_NATIVE_LIB_DIR + ":/system/bin") if _NATIVE_LIB_DIR else "/system/bin")
+os.environ["PATH"] = _SAFE_MIN_PATH
 
 if _CACHE_DIR:
     try:
@@ -124,6 +134,7 @@ if _CACHE_DIR:
         os.environ["TMP"] = _CACHE_DIR
         os.environ["TEMP"] = _CACHE_DIR
         os.environ["HOME"] = _CACHE_DIR
+        os.environ["PWD"] = _CACHE_DIR
         os.environ["XDG_CACHE_HOME"] = _CACHE_DIR
         os.environ["XDG_CONFIG_HOME"] = _CACHE_DIR
         os.chdir(_CACHE_DIR)
@@ -181,6 +192,8 @@ _PLAYER_HASH_RE = re.compile(r"(?:player/|/)([0-9a-f]{8})(?:/|_|-|\.|\x22|'|$)",
 _HEX_HASH_RE = re.compile(r"\b([0-9a-f]{8})\b", re.IGNORECASE)
 _EJS_TYPE_RE = re.compile(r'"type"\s*:\s*"(?:player|preprocessed)"')
 _QJS_BASENAMES = ("libqjs.so", "qjs")
+_EJS_MAX_SCRIPT_FILE_BYTES = 12 * 1024 * 1024
+_EJS_LOCK_DIR = _CACHE_DIR or _APP_CACHE_DIR or tempfile.gettempdir()
 
 
 def _log_cache_once(event_key, message):
@@ -353,6 +366,33 @@ def _is_qjs_invocation(cmd_args):
     return base in _QJS_BASENAMES or base.startswith("libqjs.so")
 
 
+def _ejs_preprocess_lock_path(lock_key):
+    safe_key = re.sub(r"[^0-9a-fA-F_-]", "", str(lock_key or "").strip().lower())[:32] or "global"
+    return os.path.join(_EJS_LOCK_DIR, ".ofa_ejs_" + safe_key + ".lock")
+
+
+@contextlib.contextmanager
+def _ejs_preprocess_lock(lock_key):
+    fh = None
+    try:
+        if fcntl is not None and _EJS_LOCK_DIR:
+            os.makedirs(_EJS_LOCK_DIR, exist_ok=True)
+            fh = open(_ejs_preprocess_lock_path(lock_key), "a+", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def _extract_embedded_ejs_request(text):
     if not text:
         return None
@@ -365,35 +405,43 @@ def _extract_embedded_ejs_request(text):
                 return obj, text[:lead], text[end_idx:]
         except Exception:
             pass
-    m = _EJS_TYPE_RE.search(text)
-    if not m:
-        return None
-    search_end = m.start()
-    for _ in range(4):
-        brace_idx = text.rfind("{", 0, search_end)
-        if brace_idx < 0:
-            return None
-        try:
-            obj, end_idx = _JSON_DECODER.raw_decode(text, brace_idx)
-            if isinstance(obj, dict) and obj.get("type") in ("player", "preprocessed"):
-                return obj, text[:brace_idx], text[end_idx:]
-        except Exception:
-            pass
-        search_end = brace_idx
+    for m in _EJS_TYPE_RE.finditer(text):
+        search_end = m.start()
+        for _ in range(16):
+            brace_idx = text.rfind("{", 0, search_end)
+            if brace_idx < 0:
+                break
+            try:
+                obj, end_idx = _JSON_DECODER.raw_decode(text, brace_idx)
+                if isinstance(obj, dict) and obj.get("type") in ("player", "preprocessed"):
+                    return obj, text[:brace_idx], text[end_idx:]
+            except Exception:
+                pass
+            search_end = brace_idx
     return None
 
 
 def _extract_json_object_from_stdout(text):
     if not text:
         return None
-    brace_idx = text.find("{")
-    if brace_idx < 0:
-        return None
-    try:
-        obj, _ = _JSON_DECODER.raw_decode(text, brace_idx)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
+    fallback = None
+    start = 0
+    while True:
+        brace_idx = text.find("{", start)
+        if brace_idx < 0:
+            break
+        try:
+            obj, end_idx = _JSON_DECODER.raw_decode(text, brace_idx)
+            if isinstance(obj, dict):
+                if "responses" in obj or "preprocessed_player" in obj:
+                    return obj
+                fallback = obj
+                start = max(end_idx, brace_idx + 1)
+                continue
+        except Exception:
+            pass
+        start = brace_idx + 1
+    return fallback
 
 
 def _read_preamble_from_args(cmd_args):
@@ -415,39 +463,187 @@ def _read_preamble_from_args(cmd_args):
     return "\n".join(parts)
 
 
+def _find_qjs_script_file_arg(cmd_args):
+    if not isinstance(cmd_args, (list, tuple)):
+        return -1, ""
+    for idx in range(1, len(cmd_args)):
+        s = str(cmd_args[idx] or "")
+        if not s or s.startswith("-") or len(s) > 512:
+            continue
+        if s.endswith(".js") and os.path.isfile(s):
+            try:
+                sz = os.path.getsize(s)
+                if 256 <= sz <= _EJS_MAX_SCRIPT_FILE_BYTES:
+                    return idx, s
+            except Exception:
+                pass
+    return -1, ""
+
+
+def _solved_cache_path(player_key):
+    safe_key = re.sub(r"[^0-9a-fA-F_-]", "", str(player_key or "").strip().lower())[:32]
+    if not safe_key or not _CACHE_DIR:
+        return ""
+    return os.path.join(_CACHE_DIR, "oneforall_ejs_solved_" + safe_key + ".json")
+
+
+def _load_solved_cache_for_key(player_key):
+    if not player_key:
+        return {}
+    if player_key in _EJS_SOLVE_CACHE:
+        return _EJS_SOLVE_CACHE[player_key]
+    path = _solved_cache_path(player_key)
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                if len(_EJS_SOLVE_CACHE) >= _EJS_SOLVE_CACHE_MAX:
+                    _EJS_SOLVE_CACHE.pop(next(iter(_EJS_SOLVE_CACHE)), None)
+                _EJS_SOLVE_CACHE[player_key] = loaded
+                return loaded
+        except Exception:
+            pass
+    bucket = {}
+    if len(_EJS_SOLVE_CACHE) >= _EJS_SOLVE_CACHE_MAX:
+        _EJS_SOLVE_CACHE.pop(next(iter(_EJS_SOLVE_CACHE)), None)
+    _EJS_SOLVE_CACHE[player_key] = bucket
+    return bucket
+
+
+def _save_solved_cache_for_key(player_key, bucket):
+    if not player_key or not isinstance(bucket, dict) or not bucket:
+        return
+    path = _solved_cache_path(player_key)
+    if not path:
+        return
+    try:
+        _atomic_write_text(path, json.dumps(bucket, ensure_ascii=False, separators=(",", ":")))
+    except Exception:
+        pass
+
+
+def _lookup_cached_ejs_response(player_key, requests):
+    if not player_key or not isinstance(requests, list) or not requests:
+        return None
+    bucket = _load_solved_cache_for_key(player_key)
+    if not bucket:
+        return None
+    responses = []
+    for req in requests:
+        if not isinstance(req, dict):
+            return None
+        rtype = str(req.get("type") or "")
+        challenges = req.get("challenges")
+        if rtype not in ("n", "sig") or not isinstance(challenges, list) or not challenges:
+            return None
+        data_out = {}
+        for ch in challenges:
+            ckey = rtype + ":" + str(ch)
+            if ckey not in bucket:
+                return None
+            data_out[str(ch)] = bucket[ckey]
+        responses.append({"type": "result", "data": data_out})
+    return {"type": "result", "responses": responses}
+
+
+def _record_solved_ejs_response(player_key, requests, out_obj):
+    if not player_key or not isinstance(requests, list) or not isinstance(out_obj, dict):
+        return
+    responses = out_obj.get("responses")
+    if not isinstance(responses, list):
+        return
+    bucket = _load_solved_cache_for_key(player_key)
+    changed = False
+    for idx, resp in enumerate(responses):
+        if idx >= len(requests) or not isinstance(resp, dict) or resp.get("type") == "error":
+            continue
+        req = requests[idx]
+        if not isinstance(req, dict):
+            continue
+        rtype = str(req.get("type") or "")
+        data = resp.get("data")
+        if rtype not in ("n", "sig") or not isinstance(data, dict):
+            continue
+        for k, v in data.items():
+            if isinstance(v, str) and v and (rtype != "n" or (v != k and not v.startswith("enhanced_except_"))):
+                ckey = rtype + ":" + str(k)
+                if bucket.get(ckey) != v:
+                    bucket[ckey] = v
+                    changed = True
+    if changed:
+        _save_solved_cache_for_key(player_key, bucket)
+
+
 def _rewrite_qjs_input(raw_input, cmd_args):
     if raw_input is None:
-        return raw_input, None
+        return raw_input, None, None
     was_bytes = isinstance(raw_input, (bytes, bytearray))
     try:
         text = raw_input.decode("utf-8", "ignore") if was_bytes else str(raw_input)
     except Exception:
-        return raw_input, None
+        return raw_input, None, None
     if '"type"' not in text:
-        return raw_input, None
+        _log_cache_once(
+            ("qjs_diag_notype", len(text) > 0),
+            "qjs_diag no_type_token input_len=" + str(len(text)) + " args=" + str(len(cmd_args) if isinstance(cmd_args, (list, tuple)) else 0),
+        )
+        return raw_input, None, None
     extracted = _extract_embedded_ejs_request(text)
     if not extracted:
-        return raw_input, None
+        _log_cache_once(
+            ("qjs_diag_noextract",),
+            "qjs_diag extract_miss input_len=" + str(len(text)) + " has_player=" + str('"player"' in text) + " has_pre=" + str('"preprocessed_player"' in text),
+        )
+        return raw_input, None, None
     obj, preamble, suffix = extracted
     req_type = obj.get("type")
+    requests = obj.get("requests") if isinstance(obj.get("requests"), list) else []
     if req_type == "preprocessed":
-        pre_len = len(str(obj.get("preprocessed_player") or ""))
+        pre_js = str(obj.get("preprocessed_player") or "")
+        pre_len = len(pre_js)
+        sha_key = hashlib.sha256(pre_js.encode("utf-8", "ignore")).hexdigest()[:16] if pre_len >= 64 else ""
+        p_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH, pre_js[:512])
+        primary_key = p_hash or sha_key
         if _REQ_EJS_STATE["cache"] == "none":
             _REQ_EJS_STATE["cache"] = "hit"
         if pre_len > _REQ_EJS_STATE["bundle_bytes"]:
             _REQ_EJS_STATE["bundle_bytes"] = pre_len
-        return raw_input, None
+        if pre_len >= 64:
+            effective_preamble = preamble if len(preamble.strip()) >= 64 else _read_preamble_from_args(cmd_args)
+            if effective_preamble or suffix:
+                _store_ejs_bundle(p_hash, sha_key, pre_js, effective_preamble, suffix)
+        cached_resp = _lookup_cached_ejs_response(primary_key, requests)
+        meta = {
+            "player_hash": p_hash,
+            "sha256_key": sha_key,
+            "primary_key": primary_key,
+            "requests": requests,
+            "preamble": preamble if len(preamble.strip()) >= 64 else _read_preamble_from_args(cmd_args),
+            "suffix": suffix,
+        }
+        return raw_input, meta, cached_resp
 
     raw_player = obj.get("player")
     if req_type != "player" or not isinstance(raw_player, str) or len(raw_player) < 1024:
-        return raw_input, None
+        _log_cache_once(
+            ("qjs_diag_skip", str(req_type)),
+            "qjs_diag skip req_type=" + str(req_type) + " player_len=" + str(len(raw_player) if isinstance(raw_player, str) else -1),
+        )
+        return raw_input, None, None
 
     sha256_key = hashlib.sha256(raw_player.encode("utf-8", "ignore")).hexdigest()[:16]
     player_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH, raw_player[:512])
+    primary_key = player_hash or sha256_key
     if player_hash:
         _PLAYER_SHA256_TO_HASH[sha256_key] = player_hash
 
+    cached_resp = _lookup_cached_ejs_response(primary_key, requests)
+    if cached_resp is None and sha256_key != primary_key:
+        cached_resp = _lookup_cached_ejs_response(sha256_key, requests)
+
     cached_bundle, hit_key = _load_ejs_bundle(player_hash, sha256_key)
+    effective_preamble = preamble if len(preamble.strip()) >= 64 else _read_preamble_from_args(cmd_args)
     if cached_bundle is not None:
         pre_js = cached_bundle.get("preprocessed_player", "")
         obj["type"] = "preprocessed"
@@ -456,29 +652,39 @@ def _rewrite_qjs_input(raw_input, cmd_args):
         obj.pop("output_preprocessed", None)
         new_text = preamble + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + suffix
         _REQ_EJS_STATE["cache"] = "hit"
-        _REQ_EJS_STATE["bundle_bytes"] = len(pre_js)
+        if len(pre_js) > _REQ_EJS_STATE["bundle_bytes"]:
+            _REQ_EJS_STATE["bundle_bytes"] = len(pre_js)
         _log_cache_once(
             ("ejs_qjs_hit", hit_key),
             "ejs_qjs_hit player=" + hit_key + " bytes=" + str(len(pre_js)),
         )
-        return (new_text.encode("utf-8") if was_bytes else new_text), None
+        meta = {
+            "player_hash": player_hash,
+            "sha256_key": sha256_key,
+            "primary_key": hit_key or primary_key,
+            "requests": requests,
+            "preamble": cached_bundle.get("solver_preamble") or effective_preamble,
+            "suffix": cached_bundle.get("solver_call_template") or suffix,
+        }
+        return (new_text.encode("utf-8") if was_bytes else new_text), meta, cached_resp
 
     # Cache miss: request preprocessed_player so QuickJS returns the compiled AST once.
     obj["output_preprocessed"] = True
     new_text = preamble + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + suffix
-    effective_preamble = preamble if len(preamble.strip()) >= 64 else _read_preamble_from_args(cmd_args)
     _REQ_EJS_STATE["cache"] = "miss"
     meta = {
         "player_hash": player_hash,
         "sha256_key": sha256_key,
+        "primary_key": primary_key,
+        "requests": requests,
         "preamble": effective_preamble,
         "suffix": suffix,
     }
-    return (new_text.encode("utf-8") if was_bytes else new_text), meta
+    return (new_text.encode("utf-8") if was_bytes else new_text), meta, cached_resp
 
 
 def _capture_qjs_output(stdout_data, meta):
-    if not meta or stdout_data is None:
+    if stdout_data is None:
         return
     try:
         out_text = stdout_data.decode("utf-8", "ignore") if isinstance(stdout_data, (bytes, bytearray)) else str(stdout_data)
@@ -486,19 +692,33 @@ def _capture_qjs_output(stdout_data, meta):
         return
     out_obj = _extract_json_object_from_stdout(out_text)
     if not isinstance(out_obj, dict):
+        if meta is not None:
+            _log_cache_once(
+                ("qjs_diag_nojson_out",),
+                "qjs_diag stdout_no_json len=" + str(len(out_text)),
+            )
         return
     pre_out = out_obj.get("preprocessed_player")
     if isinstance(pre_out, str) and len(pre_out) >= 64:
-        p_hash = meta.get("player_hash") or _LAST_URL_PLAYER_HASH
-        stored_len = _store_ejs_bundle(
-            p_hash,
-            meta.get("sha256_key", ""),
-            pre_out,
-            meta.get("preamble", ""),
-            meta.get("suffix", ""),
-        )
+        p_hash = (meta.get("player_hash") if meta else "") or _LAST_URL_PLAYER_HASH
+        sha_key = (meta.get("sha256_key") if meta else "") or hashlib.sha256(pre_out.encode("utf-8", "ignore")).hexdigest()[:16]
+        preamble = (meta.get("preamble") if meta else "") or ""
+        suffix = (meta.get("suffix") if meta else "") or ""
+        stored_len = _store_ejs_bundle(p_hash, sha_key, pre_out, preamble, suffix)
         if stored_len > _REQ_EJS_STATE["bundle_bytes"]:
             _REQ_EJS_STATE["bundle_bytes"] = stored_len
+    elif meta is not None:
+        _log_cache_once(
+            ("qjs_diag_out_keys", tuple(sorted(out_obj.keys()))),
+            "qjs_diag stdout_keys=" + ",".join(sorted(str(k) for k in out_obj.keys())[:8]) + " out_len=" + str(len(out_text)),
+        )
+    if meta is not None:
+        p_key = meta.get("primary_key") or meta.get("player_hash") or _LAST_URL_PLAYER_HASH
+        if p_key:
+            _record_solved_ejs_response(p_key, meta.get("requests"), out_obj)
+        s_key = meta.get("sha256_key")
+        if s_key and s_key != p_key:
+            _record_solved_ejs_response(s_key, meta.get("requests"), out_obj)
 
 
 def _build_rust_n_solver_js(data):
@@ -607,13 +827,64 @@ def _install_cache_and_ejs_hooks():
     except Exception as exc:
         _log_cache_once(("cache_hook_err",), "cache_hook_err=" + str(exc)[:120])
 
-    # Universal QuickJS subprocess hook: intercepts libqjs.so calls regardless of yt-dlp EJS internal
-    # refactorings so meriyah's ~18s AST preprocessing runs at most once per YouTube player hash.
+    # Universal QuickJS subprocess hook: sanitizes env["PATH"] before execve(), intercepts both
+    # stdin and .js script-file invocations, serializes cold AST preprocessing across slots via
+    # fcntl.flock, caches solved n/sig responses, and captures preprocessed_player bundles once.
     try:
         def _wrap_popen_class(cls):
             if cls is None or getattr(cls, "_ofa_qjs_hooked", False):
                 return
+            _orig_init = cls.__init__
             _orig_comm = cls.communicate
+
+            def _ofa_init(self, args, *pargs, **kwargs):
+                temp_patched_js = None
+                file_meta = None
+                if _is_qjs_invocation(args):
+                    env_arg = kwargs.get("env")
+                    clean_env = dict(os.environ if env_arg is None else env_arg)
+                    clean_env["PATH"] = _SAFE_MIN_PATH
+                    if _CACHE_DIR:
+                        clean_env["HOME"] = _CACHE_DIR
+                        clean_env["TMPDIR"] = _CACHE_DIR
+                        clean_env["XDG_CACHE_HOME"] = _CACHE_DIR
+                    kwargs["env"] = clean_env
+                    if isinstance(args, (list, tuple)):
+                        arg_idx, script_file = _find_qjs_script_file_arg(args)
+                        if arg_idx >= 1 and script_file:
+                            try:
+                                with open(script_file, "r", encoding="utf-8", errors="ignore") as sfh:
+                                    raw_script = sfh.read()
+                                patched_script, file_meta, _ = _rewrite_qjs_input(raw_script, args)
+                                if patched_script != raw_script and _CACHE_DIR:
+                                    fd, tmp_js = tempfile.mkstemp(prefix="ofa_qjs_", suffix=".js", dir=_CACHE_DIR)
+                                    try:
+                                        with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                                            tfh.write(patched_script)
+                                    except Exception:
+                                        try:
+                                            os.unlink(tmp_js)
+                                        except Exception:
+                                            pass
+                                        raise
+                                    temp_patched_js = tmp_js
+                                    new_args = list(args)
+                                    new_args[arg_idx] = tmp_js
+                                    args = new_args if isinstance(args, list) else tuple(new_args)
+                            except Exception:
+                                file_meta = None
+                self._ofa_file_meta = file_meta
+                self._ofa_temp_js = temp_patched_js
+                try:
+                    _orig_init(self, args, *pargs, **kwargs)
+                except Exception:
+                    if temp_patched_js:
+                        try:
+                            os.unlink(temp_patched_js)
+                        except Exception:
+                            pass
+                        self._ofa_temp_js = None
+                    raise
 
             def _ofa_communicate(self, input=None, timeout=None):
                 if getattr(self, "_ofa_in_qjs_hook", False):
@@ -623,26 +894,62 @@ def _install_cache_and_ejs_hooks():
                     return _orig_comm(self, input=input, timeout=timeout)
                 self._ofa_in_qjs_hook = True
                 t0 = time.monotonic()
-                meta = None
+                temp_js = getattr(self, "_ofa_temp_js", None)
+                file_meta = getattr(self, "_ofa_file_meta", None)
+                lock_key = (
+                    (file_meta.get("player_hash") if file_meta else "")
+                    or _LAST_URL_PLAYER_HASH
+                    or "global"
+                )
                 try:
-                    patched_input, meta = _rewrite_qjs_input(input, cmd_args)
-                    out, err = _orig_comm(self, input=patched_input, timeout=timeout)
-                    if meta is not None:
-                        _capture_qjs_output(out, meta)
-                    return out, err
+                    with _ejs_preprocess_lock(lock_key):
+                        if input is not None:
+                            patched_input, meta, cached_resp = _rewrite_qjs_input(input, cmd_args)
+                            if cached_resp is not None and _REQ_EJS_STATE["cache"] == "hit":
+                                try:
+                                    if getattr(self, "stdin", None) is not None:
+                                        self.stdin.close()
+                                except Exception:
+                                    pass
+                                try:
+                                    self.terminate()
+                                    self.wait(timeout=1)
+                                except Exception:
+                                    pass
+                                cached_json = json.dumps(cached_resp, ensure_ascii=False, separators=(",", ":")) + "\n"
+                                is_bytes = isinstance(input, (bytes, bytearray))
+                                return (
+                                    (cached_json.encode("utf-8") if is_bytes else cached_json),
+                                    (b"" if is_bytes else ""),
+                                )
+                            out, err = _orig_comm(self, input=patched_input, timeout=timeout)
+                            _capture_qjs_output(out, meta)
+                            return out, err
+                        out, err = _orig_comm(self, input=None, timeout=timeout)
+                        _capture_qjs_output(out, file_meta)
+                        return out, err
                 finally:
+                    if temp_js:
+                        try:
+                            os.unlink(temp_js)
+                        except Exception:
+                            pass
+                        self._ofa_temp_js = None
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     _REQ_EJS_STATE["qjs_calls"] += 1
                     _REQ_EJS_STATE["qjs_ms"] += elapsed_ms
                     self._ofa_in_qjs_hook = False
 
+            cls.__init__ = _ofa_init
             cls.communicate = _ofa_communicate
             cls._ofa_qjs_hooked = True
 
         _wrap_popen_class(subprocess.Popen)
         try:
             from yt_dlp.utils import Popen as _YtDlpPopen
-            if _YtDlpPopen is not subprocess.Popen and "communicate" in _YtDlpPopen.__dict__:
+            if _YtDlpPopen is not subprocess.Popen and (
+                "communicate" in _YtDlpPopen.__dict__ or "__init__" in _YtDlpPopen.__dict__
+            ):
                 _wrap_popen_class(_YtDlpPopen)
         except Exception:
             pass
@@ -881,6 +1188,9 @@ if __name__ == "__main__":
   // Lazily compiled so attachApplicationContext() during Application.onCreate() does zero regex work
   private val validFormatIdRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
     Regex("^[A-Za-z0-9_+.-]{1,64}$")
+  }
+  private val safeFormatSelectorRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    Regex("^[A-Za-z0-9_+./\\[<>=,\\]-]{1,128}$")
   }
   private val safeHostRegex by lazy(LazyThreadSafetyMode.PUBLICATION) {
     Regex("^[A-Za-z0-9._:\\[\\]-]{1,128}$")
@@ -1163,6 +1473,7 @@ if __name__ == "__main__":
           paths.ytdlpZip.absolutePath,
           ytdlpCacheDir.absolutePath,
           appCacheDir.absolutePath,
+          ctx.applicationInfo.nativeLibraryDir.orEmpty(),
         ).apply {
           directory(ytdlpCacheDir)
           redirectErrorStream(false)
@@ -1177,15 +1488,7 @@ if __name__ == "__main__":
             put("TMPDIR", ytdlpCacheDir.absolutePath)
             put("TMP", ytdlpCacheDir.absolutePath)
             put("TEMP", ytdlpCacheDir.absolutePath)
-            val sanitizedPath = stripDataLocalTmpFromPath(System.getenv("PATH").orEmpty())
-            put(
-              "PATH",
-              if (sanitizedPath.isNotEmpty()) {
-                "${ctx.applicationInfo.nativeLibraryDir}:$sanitizedPath"
-              } else {
-                ctx.applicationInfo.nativeLibraryDir
-              },
-            )
+            put("PATH", buildMinimalSafePath(ctx.applicationInfo.nativeLibraryDir))
             put("PYTHONDONTWRITEBYTECODE", "1")
           }
         }
@@ -2769,7 +3072,7 @@ if __name__ == "__main__":
   ): Boolean {
     val cleanTaskId = taskId.trim()
     val cleanUrl = webpageUrl.trim()
-    val cleanFormat = formatId.trim()
+    val rawFormat = formatId.trim()
     val cleanOutput = outputPartPath.trim()
     if (
       cleanTaskId.isEmpty() ||
@@ -2778,10 +3081,6 @@ if __name__ == "__main__":
         cleanOutput.startsWith("-")
     ) {
       Log.w(TAG, "Rejected invalid yt-dlp fallback arguments for task=$cleanTaskId")
-      return false
-    }
-    if (!validFormatIdRegex.matches(cleanFormat) || cleanFormat.startsWith("-") || cleanFormat.contains('+')) {
-      Log.w(TAG, "Rejected invalid single-track yt-dlp formatId='$cleanFormat' for task=$cleanTaskId")
       return false
     }
     val ctx = appContext ?: return false
@@ -2796,7 +3095,32 @@ if __name__ == "__main__":
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
     val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
-    val baseHeaders = sanitizeForwardHeaders(headers)
+    val cleanFormat =
+      if (!isYouTubeTarget && !isAudio && (rawFormat.isEmpty() || rawFormat.equals("bestvideo", ignoreCase = true))) {
+        GENERIC_VIDEO_FALLBACK_SELECTOR
+      } else {
+        rawFormat
+      }
+    val formatAllowed =
+      if (isYouTubeTarget) {
+        validFormatIdRegex.matches(cleanFormat) && !cleanFormat.startsWith("-") && !cleanFormat.contains('+')
+      } else {
+        safeFormatSelectorRegex.matches(cleanFormat) && !cleanFormat.startsWith("-")
+      }
+    if (!formatAllowed) {
+      Log.w(TAG, "Rejected invalid yt-dlp format selector='$cleanFormat' for task=$cleanTaskId")
+      return false
+    }
+    val baseHeaders =
+      LinkedHashMap(sanitizeForwardHeaders(headers)).apply {
+        if (!isYouTubeTarget && keys.none { it.equals("Origin", ignoreCase = true) }) {
+          val ref = entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+          val derivedOrigin = ref?.let(::extractOriginFromUrl)
+          if (!derivedOrigin.isNullOrBlank()) {
+            put("Origin", derivedOrigin)
+          }
+        }
+      }
     val sanitizedHeaders =
       if (!isYouTubeTarget && baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
         val cm = CookieManager.getInstance()
@@ -2955,8 +3279,10 @@ if __name__ == "__main__":
       val retrySelector =
         if (isAudio) {
           AUDIO_RETRY_FORMAT_SELECTOR
-        } else {
+        } else if (isYouTubeTarget) {
           buildRetryVideoSelector(cleanFormat)
+        } else {
+          GENERIC_VIDEO_FALLBACK_SELECTOR
         }
       // Always keep host-matched cookies for non-YouTube HLS fallbacks instead of dropping to cookies=false.
       val retryCookies = if (isYouTubeTarget) exportYouTubeCookies(ctx) else tempGenericCookieJar
@@ -2999,7 +3325,13 @@ if __name__ == "__main__":
       }
       val attempt3ProcId = allocateDownloadProcessId(taskKey)
       val attempt3Selector =
-        if (isAudio) AUDIO_ULTIMATE_FORMAT_SELECTOR else VIDEO_ULTIMATE_FORMAT_SELECTOR
+        if (isAudio) {
+          AUDIO_ULTIMATE_FORMAT_SELECTOR
+        } else if (isYouTubeTarget) {
+          VIDEO_ULTIMATE_FORMAT_SELECTOR
+        } else {
+          GENERIC_VIDEO_FALLBACK_SELECTOR
+        }
       val attempt3Cookies = if (isYouTubeTarget) null else tempGenericCookieJar
       Log.i(
         TAG,
@@ -3158,7 +3490,7 @@ if __name__ == "__main__":
                   addOption("--add-header", "$name:$value")
                 }
               }
-              if (qjsFile != null) {
+              if (qjsFile != null && qjsFile.isFile) {
                 addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
               }
               if (useRemoteComponents) {
@@ -3501,21 +3833,31 @@ if __name__ == "__main__":
     return out
   }
 
+  private fun extractOriginFromUrl(rawUrl: String): String? =
+    runCatching {
+      val uri = Uri.parse(rawUrl.trim())
+      val scheme = uri.scheme?.lowercase(Locale.US) ?: return@runCatching null
+      if (scheme != "https" && scheme != "http") return@runCatching null
+      val host = uri.host?.trim()?.takeIf { it.isNotEmpty() } ?: return@runCatching null
+      val port = uri.port
+      val defaultPort = if (scheme == "https") 443 else 80
+      if (port > 0 && port != defaultPort) "$scheme://$host:$port" else "$scheme://$host"
+    }.getOrNull()
+
   /**
-   * Strips any `/data/local/tmp` segments from `PATH` so embedded CPython/QuickJS subprocesses
-   * never trigger SELinux `shell_test_data_file` denials while probing executables.
+   * Returns a strict minimal `PATH` containing ONLY the app-private native library directory and
+   * `/system/bin`, preventing embedded CPython/QuickJS from probing `/data/local/tmp`,
+   * `/data/nativetest*`, or other paths that trigger SELinux `shell_test_data_file` AVC denials.
    */
-  private fun stripDataLocalTmpFromPath(rawPath: String): String =
-    rawPath
-      .split(':')
-      .map { it.trim() }
-      .filter { it.isNotEmpty() && !it.startsWith("/data/local/tmp") }
-      .joinToString(":")
+  private fun buildMinimalSafePath(nativeLibDir: String?): String {
+    val cleanLib = nativeLibDir?.trim().orEmpty()
+    return if (cleanLib.isNotEmpty()) "$cleanLib:/system/bin" else "/system/bin"
+  }
 
   /**
    * Ensures cold `youtubedl-android` CPython subprocesses inherit app-private writable
-   * `HOME`/`TMPDIR`/`TMP`/`TEMP`/`XDG_CACHE_HOME`/`XDG_CONFIG_HOME`/`PWD` paths and a clean
-   * `PATH` without `/data/local/tmp`, avoiding SELinux `shell_test_data_file` denials on `libpython.so`.
+   * `HOME`/`TMPDIR`/`TMP`/`TEMP`/`XDG_CACHE_HOME`/`XDG_CONFIG_HOME`/`PWD` paths and a strict
+   * minimal `PATH`, avoiding SELinux `shell_test_data_file` denials on `libpython.so`/`libqjs.so`.
    */
   private fun ensureSafeColdPythonEnv(ctx: Context): File {
     val appCache = ctx.cacheDir.apply { if (!exists()) mkdirs() }
@@ -3544,10 +3886,9 @@ if __name__ == "__main__":
       }
     }
     runCatching {
-      val currentPath = Os.getenv("PATH").orEmpty()
-      val cleanedPath = stripDataLocalTmpFromPath(currentPath)
-      if (cleanedPath != currentPath) {
-        Os.setenv("PATH", cleanedPath, true)
+      val minimalPath = buildMinimalSafePath(ctx.applicationInfo.nativeLibraryDir)
+      if (Os.getenv("PATH") != minimalPath) {
+        Os.setenv("PATH", minimalPath, true)
       }
     }
     return safeTmp

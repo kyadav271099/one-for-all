@@ -240,6 +240,7 @@ class BrowserTabManager {
     ConcurrentHashMap<String, CopyOnWriteArrayList<SniffedBrowserAsset>>()
   private val lastDownloadStartMsByKey = ConcurrentHashMap<String, Long>()
   private val lastPageUrlByTab = ConcurrentHashMap<String, String>()
+  private val navGenerationByTab = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
   private val lastPageTitleByTab = ConcurrentHashMap<String, String>()
   private val lastUserAgentByTab = ConcurrentHashMap<String, String>()
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
@@ -489,7 +490,14 @@ class BrowserTabManager {
       sniffedTotalBytesByTab[tabId]?.get(canonicalUrl) ?: 0L
     }
 
+  private fun currentNavGeneration(tabId: String): Long =
+    navGenerationByTab.getOrPut(tabId) { java.util.concurrent.atomic.AtomicLong(1L) }.get()
+
+  private fun bumpNavGeneration(tabId: String): Long =
+    navGenerationByTab.getOrPut(tabId) { java.util.concurrent.atomic.AtomicLong(1L) }.incrementAndGet()
+
   private fun clearTabSniffedMedia(tabId: String) {
+    bumpNavGeneration(tabId)
     synchronized(sniffedLock) {
       sniffedEntriesByTab[tabId]?.clear()
       sniffedTotalBytesByTab[tabId]?.clear()
@@ -521,6 +529,7 @@ class BrowserTabManager {
     val cleanInitialUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
     val isHome = cleanInitialUrl == null
     lastPageUrlByTab[tabId] = cleanInitialUrl.orEmpty()
+    navGenerationByTab[tabId] = java.util.concurrent.atomic.AtomicLong(1L)
 
     val ytVid = cleanInitialUrl?.let(::extractYouTubeVideoId)
     val newTab =
@@ -589,6 +598,7 @@ class BrowserTabManager {
     }
     sniffedAssetsByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
+    navGenerationByTab.remove(tabId)
     lastPageTitleByTab.remove(tabId)
     lastUserAgentByTab.remove(tabId)
     mediaTeardownTabs.remove(tabId)
@@ -1325,12 +1335,43 @@ class BrowserTabManager {
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {
-          injectLightweightUrlObserver(view, tabId)
-          if (!url.isNullOrBlank()) {
-            if (isYouTubeUrl(url)) {
-              injectYouTubePlayerHook(view, tabId, url)
+          val safeUrl = url.orEmpty()
+          if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) {
+            val prevUrl = lastPageUrlByTab[tabId].orEmpty()
+            val changedLogicalPage = !isSameLogicalPage(prevUrl, safeUrl)
+            if (changedLogicalPage) {
+              clearTabSniffedMedia(tabId)
+              lastPageTitleByTab.remove(tabId)
+              lastPageUrlByTab[tabId] = safeUrl
+              val ytVid = extractYouTubeVideoId(safeUrl)
+              if (tabId == _state.value.activeTabId) {
+                activeTabUrl = safeUrl
+                val vidStr = ytVid.orEmpty()
+                activeTabYoutubeVideoId = vidStr
+                cachedActiveYoutubeVideoId.set(vidStr)
+              }
+              updateTab(tabId) {
+                it.copy(
+                  url = safeUrl,
+                  isHomePage = false,
+                  sniffedMediaCount = 0,
+                  sniffedRevision = 0,
+                  youtubeVideoId = ytVid,
+                  detectedDownloadUrl = null,
+                  detectedDownloadFileName = null,
+                  detectedDownloadMimeType = null,
+                  detectedDownloadContentLength = 0L,
+                  detectedDownloadHeaders = emptyMap(),
+                )
+              }
             }
-            injectAdblockCosmeticsAsync(view, tabId, url)
+          }
+          injectLightweightUrlObserver(view, tabId)
+          if (safeUrl.isNotBlank()) {
+            if (isYouTubeUrl(safeUrl)) {
+              injectYouTubePlayerHook(view, tabId, safeUrl)
+            }
+            injectAdblockCosmeticsAsync(view, tabId, safeUrl)
           }
         }
 
@@ -1705,7 +1746,9 @@ class BrowserTabManager {
     reqUrl: String,
     pageUrl: String,
     reqHeaders: Map<String, String>,
+    expectedNavGen: Long = currentNavGeneration(tabId),
   ) {
+    if (currentNavGeneration(tabId) != expectedNavGen) return
     val dedupKey = canonicalizeMediaUrl(reqUrl)
     if (dedupKey.isEmpty()) return
     val referer =
@@ -1757,6 +1800,7 @@ class BrowserTabManager {
     }
     if (isNewEntry && !isSniffableGenericMediaUrl(reqUrl)) {
       mainHandler.post {
+        if (currentNavGeneration(tabId) != expectedNavGen) return@post
         updateTab(tabId) { tab ->
           tab.copy(
             sniffedMediaCount = maxOf(tab.sniffedMediaCount, updatedSize),
@@ -1771,7 +1815,9 @@ class BrowserTabManager {
     tabId: String,
     reqUrl: String,
     reqHeaders: Map<String, String>,
+    expectedNavGen: Long = currentNavGeneration(tabId),
   ) {
+    if (currentNavGeneration(tabId) != expectedNavGen) return
     // Extract full total size after '/' from Content-Range BEFORE stripping poisoned headers.
     val contentRangeTotal =
       parseContentRangeTotalBytes(findHeaderIgnoreCase(reqHeaders, "Content-Range"))
@@ -1792,6 +1838,7 @@ class BrowserTabManager {
     val cookieLookupReferer: String?
     val needsAsyncCookieLookup: Boolean
     synchronized(sniffedLock) {
+      if (currentNavGeneration(tabId) != expectedNavGen) return
       val map = sniffedEntriesByTab[tabId] ?: return
       val sizeMap = sniffedTotalBytesByTab.getOrPut(tabId) { LinkedHashMap() }
       val prev = map[dedupKey]
@@ -1806,6 +1853,11 @@ class BrowserTabManager {
       cookieLookupReferer = referer
       needsAsyncCookieLookup = cookie.isNullOrBlank()
 
+      val prevTotal = sizeMap[dedupKey] ?: 0L
+      bestTotal = maxOf(prevTotal, contentRangeTotal)
+      if (bestTotal > 0L) {
+        sizeMap[dedupKey] = bestTotal
+      }
       val pageTitle = lastPageTitleByTab[tabId]?.takeIf { it.isNotBlank() } ?: prev?.pageTitle
       val parentPageUrl = pageUrl.takeIf { it.isNotBlank() } ?: prev?.parentPageUrl
       val entry =
@@ -1818,14 +1870,11 @@ class BrowserTabManager {
           userAgent = userAgent,
           pageTitle = pageTitle,
           parentPageUrl = parentPageUrl,
+          navigationGeneration = expectedNavGen,
+          totalBytes = bestTotal,
         )
       map[dedupKey] = entry
       isNewEntry = prev == null
-      val prevTotal = sizeMap[dedupKey] ?: 0L
-      bestTotal = maxOf(prevTotal, contentRangeTotal)
-      if (bestTotal > 0L) {
-        sizeMap[dedupKey] = bestTotal
-      }
       updatedCount = map.size
       shouldNotify = isNewEntry || bestTotal > prevTotal
       resolvedHeaders =
@@ -1848,10 +1897,13 @@ class BrowserTabManager {
             cookieLookupReferer?.let(::getCookiesForUrl).orEmpty(),
           )
         if (mergedCookie.isBlank()) return@launch
+        if (currentNavGeneration(tabId) != expectedNavGen) return@launch
         val updatedHeaders: Map<String, String>
         synchronized(sniffedLock) {
+          if (currentNavGeneration(tabId) != expectedNavGen) return@launch
           val map = sniffedEntriesByTab[tabId] ?: return@launch
           val cur = map[dedupKey] ?: return@launch
+          if (cur.navigationGeneration != expectedNavGen) return@launch
           val finalCookie = mergeCookieHeaders(cur.cookie.orEmpty(), mergedCookie)
           if (finalCookie == cur.cookie.orEmpty()) return@launch
           map[dedupKey] = cur.copy(cookie = finalCookie)
@@ -1866,6 +1918,7 @@ class BrowserTabManager {
             )
         }
         mainHandler.post {
+          if (currentNavGeneration(tabId) != expectedNavGen) return@post
           updateTab(tabId) { tab ->
             val matchesDetected =
               tab.detectedDownloadUrl != null &&
@@ -1878,6 +1931,7 @@ class BrowserTabManager {
 
     if (shouldNotify) {
       mainHandler.post {
+        if (currentNavGeneration(tabId) != expectedNavGen) return@post
         updateTab(tabId) { tab ->
           val matchesDetected =
             tab.detectedDownloadUrl != null &&
@@ -2896,9 +2950,11 @@ class BrowserTabManager {
   private fun destroyWebViewSafely(webView: WebView) {
     try {
       synchronized(docStartHookLock) { docStartHookWebViews.remove(webView) }
-      runCatching { webView.visibility = View.INVISIBLE }
+      // Pause HTML5 decoders cleanly before stopping/detaching to avoid Viz SharedImageManager bursts.
+      runCatching { webView.evaluateJavascript(PAUSE_MEDIA_JS, null) }
       runCatching { webView.stopLoading() }
       runCatching { webView.onPause() }
+      runCatching { webView.visibility = View.INVISIBLE }
       runCatching { webView.webChromeClient = null }
       runCatching { webView.webViewClient = WebViewClient() }
       runCatching { webView.setDownloadListener(null) }
@@ -4614,7 +4670,9 @@ class BrowserTabManager {
       return lower.contains("static.cloudflareinsights.com") ||
         (lower.contains("permissions policy violation") && lower.contains("accelerometer")) ||
         ((lower.contains("touchmove") || lower.contains("touchend")) && lower.contains("cancelable=false")) ||
-        lower.contains("cannot read properties of undefined (reading 'ph')")
+        lower.contains("cannot read properties of undefined (reading 'ph')") ||
+        lower.contains("aborterror") ||
+        lower.contains("play() request was interrupted by a call to pause")
     }
 
     private fun isBenignThirdPartyConsoleError(rawMessage: String): Boolean {
@@ -4622,7 +4680,9 @@ class BrowserTabManager {
       return lower.contains("has been blocked by cors policy") ||
         lower.contains("[object object]") ||
         lower.contains("[object mediaerror]") ||
-        lower.contains("jw player error")
+        lower.contains("jw player error") ||
+        lower.contains("aborterror") ||
+        lower.contains("play() request was interrupted by a call to pause")
     }
 
     private fun isLegitimateMediaOrHlsRequest(

@@ -1264,9 +1264,11 @@ async fn fetch_playlist_text(
     if !status.is_success() {
         if status.as_u16() == 403 {
             if !is_googlevideo && !is_tor {
-                // Attempt 1: Referer + Cookie without Origin (profile=1).
-                // Attempt 2 (only if Attempt 1 returns HTTP 403): bare User-Agent without Referer/Origin (profile=3).
-                for (attempt_idx, fb_profile) in [1u32, 3u32].into_iter().enumerate() {
+                // Attempt 0: full XHR headers (Origin + Referer + UA + Cookie + Sec-Fetch-*) to match Chromium.
+                // Attempt 1 (if 403): Referer + Cookie without Origin (profile=1).
+                // Attempt 2 (if 403): bare User-Agent without Referer/Origin (profile=3).
+                let fallback_profiles = [0u32, 1u32, 3u32];
+                for (attempt_idx, fb_profile) in fallback_profiles.into_iter().enumerate() {
                     let fb_hdr_map = build_hls_request_headers(
                         network,
                         parsed_req_url.as_str(),
@@ -1319,7 +1321,7 @@ async fn fetch_playlist_text(
                             return Ok((resolved, fb.body));
                         }
                         Ok(Ok(fb)) => {
-                            let retry_bare = attempt_idx == 0 && fb.status == 403;
+                            let has_next = attempt_idx + 1 < fallback_profiles.len() && fb.status == 403;
                             warn!(
                                 "HLS playlist Android Conscrypt fallback rejected (profile={}) for '{}': ok={} status={} err='{}' content_type='{}' Referer='{}' Origin='{}' body_len={}{}",
                                 fb_profile,
@@ -1331,9 +1333,13 @@ async fn fetch_playlist_text(
                                 ref_hdr,
                                 orig_hdr,
                                 fb.body.len(),
-                                if retry_bare { "; retrying bare without Referer/Origin" } else { "" }
+                                if has_next {
+                                    format!("; retrying profile={}", fallback_profiles[attempt_idx + 1])
+                                } else {
+                                    String::new()
+                                }
                             );
-                            if !retry_bare {
+                            if !has_next {
                                 break;
                             }
                         }

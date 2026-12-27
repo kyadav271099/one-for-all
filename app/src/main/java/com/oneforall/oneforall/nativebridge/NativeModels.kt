@@ -72,6 +72,8 @@ data class SniffedMediaInputDto(
   @SerialName("player_js_url") val playerJsUrl: String? = null,
   @SerialName("page_title") val pageTitle: String? = null,
   @SerialName("parent_page_url") val parentPageUrl: String? = null,
+  @SerialName("navigation_generation") val navigationGeneration: Long = 0L,
+  @SerialName("total_bytes") val totalBytes: Long = 0L,
 )
 
 @Keep

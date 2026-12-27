@@ -4340,7 +4340,7 @@ impl SegmentEngine {
 
                                 if tor_reachable {
                                     warn!(
-                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback",
+                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback (onion=true)",
                                         initial_task.id,
                                         truncate_url_for_log(&active_url),
                                         socks_host,
@@ -4376,6 +4376,176 @@ impl SegmentEngine {
                         }
                     }
                 };
+
+                // Fast Path B HTTP 403 recovery for non-YouTube direct files:
+                //   (a) exact Referer + Origin (synthesized if missing) + UA + Cookie + Sec-Fetch-*
+                //   (b) Referer + UA + Cookie without Origin
+                //   (c) Android Conscrypt/BoringSSL redirect/TLS-fingerprint probe
+                //   (d) Single automatic retry over Orbot SOCKS5h if reachable (onion=true)
+                let mut resp = resp;
+                if resp.status() == StatusCode::FORBIDDEN
+                    && !task_use_tor
+                    && !is_googlevideo_url(&active_url)
+                {
+                    let mut recovered = false;
+                    let referer_val = active_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|v| !v.is_empty());
+                    let synthesized_origin = active_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| {
+                            referer_val
+                                .as_deref()
+                                .and_then(|r| Url::parse(r).ok())
+                                .and_then(|u| {
+                                    u.host_str().map(|h| {
+                                        if let Some(port) = u.port() {
+                                            format!("{}://{h}:{port}", u.scheme())
+                                        } else {
+                                            format!("{}://{h}", u.scheme())
+                                        }
+                                    })
+                                })
+                        });
+
+                    // (a) Exact Referer + Origin + Sec-Fetch-Mode: cors / Sec-Fetch-Site: cross-site
+                    let mut hdrs_with_origin = active_headers.clone();
+                    if let Some(ref orig) = synthesized_origin {
+                        hdrs_with_origin.insert("Origin".to_string(), orig.clone());
+                    }
+                    hdrs_with_origin
+                        .entry("Sec-Fetch-Mode".to_string())
+                        .or_insert_with(|| "cors".to_string());
+                    hdrs_with_origin
+                        .entry("Sec-Fetch-Site".to_string())
+                        .or_insert_with(|| "cross-site".to_string());
+                    hdrs_with_origin
+                        .entry("Sec-Fetch-Dest".to_string())
+                        .or_insert_with(|| "empty".to_string());
+
+                    // (b) Referer without Origin
+                    let mut hdrs_no_origin = active_headers.clone();
+                    hdrs_no_origin.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
+
+                    for (label, candidate_hdrs) in [
+                        ("origin+sec-fetch", hdrs_with_origin.clone()),
+                        ("referer-no-origin", hdrs_no_origin),
+                    ] {
+                        if let Ok(r_retry) = self
+                            .send_initial_probe(
+                                &active_url,
+                                &settings,
+                                &candidate_hdrs,
+                                false,
+                                false,
+                            )
+                            .await
+                        {
+                            info!(
+                                "Task {} Fast Path B 403 header retry ({}) -> HTTP {} for {}",
+                                initial_task.id,
+                                label,
+                                r_retry.status().as_u16(),
+                                truncate_url_for_log(&active_url)
+                            );
+                            if r_retry.status().is_success() {
+                                active_headers = candidate_hdrs;
+                                resp = r_retry;
+                                recovered = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // (c) Android Conscrypt/BoringSSL TLS-fingerprint redirect check
+                    if !recovered {
+                        let fb_url = active_url.clone();
+                        let mut fb_hdrs = hdrs_with_origin;
+                        fb_hdrs.insert("Range".to_string(), "bytes=0-0".to_string());
+                        if let Ok(Ok(fb)) = tokio::task::spawn_blocking(move || {
+                            crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_hdrs, true)
+                        })
+                        .await
+                        {
+                            let new_url = fb.final_url.trim();
+                            if !new_url.is_empty()
+                                && new_url != active_url
+                                && (new_url.starts_with("https://")
+                                    || new_url.starts_with("http://"))
+                            {
+                                info!(
+                                    "Task {} Conscrypt 403 fallback resolved redirect (status={}): '{}' -> '{}'",
+                                    initial_task.id,
+                                    fb.status,
+                                    truncate_url_for_log(&active_url),
+                                    truncate_url_for_log(new_url)
+                                );
+                                active_url = new_url.to_string();
+                                {
+                                    let mut task = state.task.write();
+                                    task.url = active_url.clone();
+                                    let _ = self.storage.update_existing_task(&task);
+                                }
+                                crate::bump_state_version();
+                                if let Ok(r_redir) = self
+                                    .send_initial_probe(
+                                        &active_url,
+                                        &settings,
+                                        &active_headers,
+                                        false,
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    if r_redir.status().is_success() {
+                                        resp = r_redir;
+                                        recovered = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // (d) Single automatic retry over Orbot SOCKS5h if already running/reachable
+                    if !recovered && self.network.is_orbot_reachable() {
+                        warn!(
+                            "Task {} HTTP 403 persisted on clearnet for '{}'; Orbot reachable — retrying once over SOCKS5h (onion=true)",
+                            initial_task.id,
+                            truncate_url_for_log(&active_url)
+                        );
+                        state.pinned_use_tor.store(true, Ordering::Release);
+                        let mut tor_ok = false;
+                        if let Ok(r_tor) = self
+                            .send_initial_probe(
+                                &active_url,
+                                &settings,
+                                &active_headers,
+                                false,
+                                true,
+                            )
+                            .await
+                        {
+                            info!(
+                                "Task {} Orbot SOCKS5h 403 retry -> HTTP {} (onion=true) for {}",
+                                initial_task.id,
+                                r_tor.status().as_u16(),
+                                truncate_url_for_log(&active_url)
+                            );
+                            if r_tor.status().is_success() {
+                                resp = r_tor;
+                                tor_ok = true;
+                            }
+                        }
+                        if !tor_ok {
+                            state.pinned_use_tor.store(false, Ordering::Release);
+                        }
+                    }
+                }
 
                 let status = resp.status();
                 info!(
@@ -4516,6 +4686,7 @@ impl SegmentEngine {
                         first_file.relative_path = updated_name;
                         first_file.size_bytes = probe.total_bytes;
                     }
+                    let _ = self.storage.update_existing_task(&task);
                 }
                 state
                     .max_target_concurrency
@@ -6062,7 +6233,7 @@ impl SegmentEngine {
                 if is_audio {
                     "bestaudio".to_string()
                 } else {
-                    "bestvideo".to_string()
+                    "bestvideo+bestaudio/best".to_string()
                 }
             });
 
@@ -9398,11 +9569,18 @@ impl SegmentEngine {
                     let t = state.task.read();
                     (t.id.clone(), t.url.clone())
                 };
-                if rollback_cap < cur_target {
-                    *state.throttle_stepdown_at.lock() = Some(Instant::now());
-                    state
+                if rollback_cap < cur_target
+                    && state
                         .target_concurrency
-                        .store(rollback_cap, Ordering::Release);
+                        .compare_exchange(
+                            cur_target,
+                            rollback_cap,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    *state.throttle_stepdown_at.lock() = Some(Instant::now());
                     state
                         .max_target_concurrency
                         .store(rollback_cap, Ordering::Release);

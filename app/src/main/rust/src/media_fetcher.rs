@@ -87,6 +87,10 @@ pub struct SniffedMediaInput {
     pub video_id: Option<String>,
     #[serde(default)]
     pub hls_manifest_url: Option<String>,
+    #[serde(default)]
+    pub navigation_generation: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2317,7 +2321,7 @@ impl MediaFetcher {
             }
         }
 
-        // Phase 1b: pure-Rust InnerTube race (TVHTML5_SIMPLY + TVHTML5 + WEB_EMBEDDED_PLAYER + MWEB + WEB)
+        // Phase 1b: pure-Rust InnerTube race (VISIONOS + TV_SAMSUNG + TVHTML5_SIMPLY)
         if let Some(ref vid) = vid_opt {
             if is_valid_youtube_id(vid)
                 && !self.is_innertube_blocked(vid)
@@ -2349,7 +2353,9 @@ impl MediaFetcher {
             if is_valid_youtube_id(vid) {
                 if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
                     let pot_now = youtube_innertube::has_fresh_po_token(vid);
-                    if Some(seq) != tried_webview_seq || (pot_now && !tried_webview_with_pot) {
+                    if !youtube_innertube::is_webview_payload_sabr_only(vid, seq)
+                        && (Some(seq) != tried_webview_seq || (pot_now && !tried_webview_with_pot))
+                    {
                         tried_webview_seq = Some(seq);
                         tried_webview_with_pot = pot_now;
                         info!(
@@ -2421,7 +2427,9 @@ impl MediaFetcher {
                                 break;
                             }
                             if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
-                                if Some(seq) != tried_webview_seq {
+                                if !youtube_innertube::is_webview_payload_sabr_only(vid, seq)
+                                    && Some(seq) != tried_webview_seq
+                                {
                                     let pot_now = youtube_innertube::has_fresh_po_token(vid);
                                     tried_webview_seq = Some(seq);
                                     tried_webview_with_pot = pot_now;
@@ -2553,7 +2561,9 @@ impl MediaFetcher {
                         fetch_started.elapsed().as_millis()
                     );
                     if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
-                        if Some(seq) != tried_webview_seq || !tried_webview_with_pot {
+                        if !youtube_innertube::is_webview_payload_sabr_only(vid, seq)
+                            && (Some(seq) != tried_webview_seq || !tried_webview_with_pot)
+                        {
                             let wv_client = self.network.clearnet_client();
                             match youtube_innertube::try_resolve_webview_direct(&wv_client, vid)
                                 .await
@@ -3263,14 +3273,23 @@ impl MediaFetcher {
         let mut adaptive_audio = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
         let mut hls_candidates: Vec<(String, HashMap<String, String>)> = Vec::new();
-        let mut direct_candidates: Vec<(String, Option<String>, HashMap<String, String>)> =
+        let mut direct_candidates: Vec<(String, Option<String>, HashMap<String, String>, u64)> =
             Vec::new();
 
         if is_hls_url(page_url) {
             hls_candidates.push((page_url.to_string(), HashMap::new()));
         }
 
+        // Discard any sniffed candidates belonging to an older tab navigation generation so
+        // expired tokenized URLs from a prior page can never bleed into the current page.
+        let latest_nav_gen = sniffed.iter().filter_map(|s| s.navigation_generation).max();
+
         for item in sniffed {
+            if let (Some(max_gen), Some(item_gen)) = (latest_nav_gen, item.navigation_generation) {
+                if item_gen < max_gen {
+                    continue;
+                }
+            }
             let u = item.url.trim();
             if u.is_empty() || !seen_urls.insert(u.to_string()) {
                 continue;
@@ -3313,7 +3332,14 @@ impl MediaFetcher {
                 || mime_lower.starts_with("audio/")
                 || looks_like_direct_media_url(u)
             {
-                direct_candidates.push((u.to_string(), item.mime_type.clone(), hdrs));
+                let known_bytes = if item.total_bytes > 0 {
+                    item.total_bytes
+                } else {
+                    self.lookup_probed_metadata(u)
+                        .map(|p| p.total_bytes)
+                        .unwrap_or(0)
+                };
+                direct_candidates.push((u.to_string(), item.mime_type.clone(), hdrs, known_bytes));
             }
         }
 
@@ -3369,7 +3395,7 @@ impl MediaFetcher {
         }
 
         // Add direct sniffed video/audio streams
-        for (url, mime_opt, hdrs) in direct_candidates.into_iter().take(12) {
+        for (url, mime_opt, hdrs, known_bytes) in direct_candidates.into_iter().take(12) {
             let mime = mime_opt
                 .unwrap_or_else(|| guess_mime_from_url(&url).to_string())
                 .to_ascii_lowercase();
@@ -3409,9 +3435,9 @@ impl MediaFetcher {
                 height: None,
                 fps: None,
                 bitrate_bps: 0,
-                content_length_bytes: 0,
-                total_bytes: 0,
-                size_mb: 0.0,
+                content_length_bytes: known_bytes,
+                total_bytes: known_bytes,
+                size_mb: bytes_to_mb(known_bytes),
                 is_progressive: !is_audio,
                 has_video: !is_audio,
                 has_audio: true,
@@ -6671,11 +6697,7 @@ fn gvs_client_preference_rank(fmt: &RawYtDlpFormat) -> u8 {
         return 3;
     }
     match extract_gvs_client_name(&fmt.url).as_deref() {
-        Some("TVHTML5_SIMPLY")
-        | Some("TVHTML5")
-        | Some("WEB_EMBEDDED_PLAYER")
-        | Some("MWEB")
-        | Some("WEB") => 3,
+        Some("TVHTML5_SIMPLY") | Some("TVHTML5") | Some("VISIONOS") => 3,
         Some("ANDROID") => 0,
         Some(_) => 2,
         None => 1,
@@ -7284,17 +7306,29 @@ fn is_tiny_preview_mp4(fmt: &MediaStreamFormat) -> bool {
 }
 
 fn filter_or_deprioritize_tiny_preview_clips(progressive: &mut Vec<MediaStreamFormat>) {
+    const FULL_STREAM_FILTER_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+    let mut has_preview = false;
+    let mut has_full_or_adaptive_stream = false;
     for fmt in progressive.iter_mut() {
+        let bytes = if fmt.total_bytes > 0 {
+            fmt.total_bytes
+        } else {
+            fmt.content_length_bytes
+        };
         if is_tiny_preview_mp4(fmt) {
-            let bytes = if fmt.total_bytes > 0 {
-                fmt.total_bytes
-            } else {
-                fmt.content_length_bytes
-            };
             let kb = bytes.div_ceil(1024);
             fmt.is_preview = true;
             fmt.quality_label = format!("Preview clip · {kb} KB");
+            has_preview = true;
+        } else if fmt.is_hls
+            || fmt.protocol.eq_ignore_ascii_case("dash")
+            || bytes >= FULL_STREAM_FILTER_THRESHOLD_BYTES
+        {
+            has_full_or_adaptive_stream = true;
         }
+    }
+    if has_preview && has_full_or_adaptive_stream {
+        progressive.retain(|fmt| !fmt.is_preview);
     }
 }
 

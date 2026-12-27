@@ -513,6 +513,39 @@ pub fn webview_player_payload_seq(video_id: &str) -> Option<u64> {
         .map(|s| s.slot_seq)
 }
 
+const MAX_WEBVIEW_SABR_ONLY_CACHE_ENTRIES: usize = 128;
+
+fn webview_sabr_only_cache() -> &'static RwLock<HashSet<(String, u64)>> {
+    static CACHE: OnceLock<RwLock<HashSet<(String, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Records that `(video_id, slot_seq)` was already confirmed to contain zero direct/cipher URLs
+/// (100% SABR-only), preventing redundant post-Phase-1 and Phase-2 `libqjs` re-runs even when a
+/// late `poToken` arrives for the same WebView payload sequence.
+pub fn mark_webview_payload_sabr_only(video_id: &str, seq: u64) {
+    let clean_vid = video_id.trim();
+    if !is_valid_youtube_id(clean_vid) {
+        return;
+    }
+    let mut cache = webview_sabr_only_cache().write();
+    if cache.len() >= MAX_WEBVIEW_SABR_ONLY_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert((clean_vid.to_string(), seq));
+}
+
+/// Returns `true` if `(video_id, slot_seq)` has already been confirmed 100% SABR-only.
+pub fn is_webview_payload_sabr_only(video_id: &str, seq: u64) -> bool {
+    let clean_vid = video_id.trim();
+    if !is_valid_youtube_id(clean_vid) {
+        return false;
+    }
+    webview_sabr_only_cache()
+        .read()
+        .contains(&(clean_vid.to_string(), seq))
+}
+
 /// Returns the WebView-captured `playerJsUrl` hint for `video_id`, if present and non-expired.
 pub fn get_webview_player_js_url_hint(video_id: &str) -> Option<String> {
     let clean_vid = video_id.trim();
@@ -1433,40 +1466,19 @@ const TVHTML5_SIMPLY_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     use_sapisidhash: false,
 };
 
-/// Cookieless `TVHTML5` client with Cobalt UA, TV referer, `sts`, `visitorData`, and `poToken`.
-const TVHTML5_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "TVHTML5",
-    client_name_id: "7",
-    client_version: "7.20260101.00.00",
+/// Apple `VISIONOS` client (client id `101`, Dec 2026): avoids iOS PO Token 403s while returning
+/// direct non-SABR formats without requiring cookies or `sts`.
+const VISIONOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "VISIONOS",
+    client_name_id: "101",
+    client_version: "1.02",
     android_sdk_version: None,
-    device_make: "",
-    device_model: "",
-    os_name: "",
-    os_version: "",
-    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-    strategy_id: -15,
-    append_pot_to_url: true,
-    send_cookies: false,
-    send_pot: true,
-    send_sts: true,
-    origin: "https://www.youtube.com",
-    referer: "https://www.youtube.com/tv",
-    referer_watch_page: false,
-    use_sapisidhash: false,
-};
-
-/// Updated Oculus/Meta Quest `ANDROID_VR` client (client id `28`) prioritized right beside `TVHTML5_SIMPLY`.
-const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "ANDROID_VR",
-    client_name_id: "28",
-    client_version: "1.62.27",
-    android_sdk_version: Some(32),
-    device_make: "Oculus",
-    device_model: "Quest 3",
-    os_name: "Android",
-    os_version: "12L",
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    strategy_id: -11,
+    device_make: "Apple",
+    device_model: "RealityDevice14,1",
+    os_name: "visionOS",
+    os_version: "2.3",
+    user_agent: "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU visionOS 2_3 like Mac OS X; en_US)",
+    strategy_id: -18,
     append_pot_to_url: false,
     send_cookies: false,
     send_pot: false,
@@ -1477,70 +1489,26 @@ const ANDROID_VR_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     use_sapisidhash: false,
 };
 
-/// Embedded web player client (`WEB_EMBEDDED_PLAYER`, client id `56`) with `thirdParty.embedUrl`, `sts`, cookies, and `poToken`.
-const WEB_EMBEDDED_PLAYER_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "WEB_EMBEDDED_PLAYER",
-    client_name_id: "56",
-    client_version: "1.20260301.01.00",
+/// Samsung Tizen smart-TV `TVHTML5` client (`client_name: "TVHTML5"`, id `7`, `5.20260707`).
+const TV_SAMSUNG_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
+    client_name: "TVHTML5",
+    client_name_id: "7",
+    client_version: "5.20260707",
     android_sdk_version: None,
-    device_make: "",
-    device_model: "",
+    device_make: "Samsung",
+    device_model: "UKS9800",
     os_name: "",
     os_version: "",
-    user_agent: DEFAULT_LIVE_STREAM_UA,
-    strategy_id: -17,
+    user_agent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+    strategy_id: -15,
     append_pot_to_url: true,
-    send_cookies: true,
+    send_cookies: false,
     send_pot: true,
     send_sts: true,
     origin: "https://www.youtube.com",
-    referer: "https://www.youtube.com/",
-    referer_watch_page: true,
-    use_sapisidhash: true,
-};
-
-/// Secondary client when `pot=true`: sends `SAPISIDHASH` if SAPISID cookie exists, else cookieless.
-const MWEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "MWEB",
-    client_name_id: "2",
-    client_version: "2.20260301.00.00",
-    android_sdk_version: None,
-    device_make: "Apple",
-    device_model: "iPhone",
-    os_name: "iPhone",
-    os_version: "18.3",
-    user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
-    strategy_id: -10,
-    append_pot_to_url: true,
-    send_cookies: true,
-    send_pot: true,
-    send_sts: true,
-    origin: "https://m.youtube.com",
-    referer: "https://m.youtube.com/",
-    referer_watch_page: true,
-    use_sapisidhash: true,
-};
-
-/// Secondary authenticated desktop `WEB` profile paired with WebView cookies + `SAPISIDHASH` + `sts` + `poToken`.
-const WEB_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
-    client_name: "WEB",
-    client_name_id: "1",
-    client_version: "2.20260301.00.00",
-    android_sdk_version: None,
-    device_make: "",
-    device_model: "",
-    os_name: "",
-    os_version: "",
-    user_agent: DEFAULT_LIVE_STREAM_UA,
-    strategy_id: -14,
-    append_pot_to_url: true,
-    send_cookies: true,
-    send_pot: true,
-    send_sts: true,
-    origin: "https://www.youtube.com",
-    referer: "https://www.youtube.com/",
-    referer_watch_page: true,
-    use_sapisidhash: true,
+    referer: "https://www.youtube.com/tv",
+    referer_watch_page: false,
+    use_sapisidhash: false,
 };
 
 /// Profile used when deciphering WebView's live `streamingData` directly via `libqjs.so`.
@@ -1565,23 +1533,18 @@ const WEBVIEW_DIRECT_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     use_sapisidhash: false,
 };
 
-/// Client profiles raced concurrently when a fresh WebView `poToken` or `SAPISID` auth cookie is present.
-/// Prioritizes `TVHTML5_SIMPLY` + updated `ANDROID_VR` first, with refreshed `WEB_EMBEDDED_PLAYER`/`TVHTML5` secondary.
-const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 6] = [
+/// Working Dec 2026 Phase-1 InnerTube clients raced concurrently when `poToken` or `SAPISID` auth is present.
+const CLIENT_ORDER_WITH_POT_OR_AUTH: [&InnerTubeClientProfile; 3] = [
+    &VISIONOS_PROFILE,
+    &TV_SAMSUNG_PROFILE,
     &TVHTML5_SIMPLY_PROFILE,
-    &ANDROID_VR_PROFILE,
-    &TVHTML5_PROFILE,
-    &WEB_EMBEDDED_PLAYER_PROFILE,
-    &MWEB_PROFILE,
-    &WEB_PROFILE,
 ];
 
-/// Client profiles raced concurrently when both `poToken` and `SAPISID` auth cookies are absent.
-const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 4] = [
+/// Working Dec 2026 Phase-1 InnerTube clients raced concurrently when both `poToken` and `SAPISID` auth are absent.
+const CLIENT_ORDER_NO_POT: [&InnerTubeClientProfile; 3] = [
+    &VISIONOS_PROFILE,
+    &TV_SAMSUNG_PROFILE,
     &TVHTML5_SIMPLY_PROFILE,
-    &ANDROID_VR_PROFILE,
-    &TVHTML5_PROFILE,
-    &WEB_EMBEDDED_PLAYER_PROFILE,
 ];
 
 fn has_sapisid_cookie(session: &YoutubeSessionTokens) -> bool {
@@ -1817,6 +1780,13 @@ fn load_player_js_from_disk(preferred_hash: Option<&str>) -> Option<CachedPlayer
 fn save_player_js_to_disk(entry: &CachedPlayerJs, is_default_bundle: bool) {
     let dir = discover_player_js_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
+    let preserve_existing_sts = entry.sts.is_none() && {
+        let map = player_js_by_hash_cache().read();
+        map.get(&entry.hash).is_some_and(|e| e.sts.is_some())
+    };
+    if preserve_existing_sts {
+        return;
+    }
     let js_tmp = dir.join(format!("{}.js.tmp", entry.hash));
     let js_final = dir.join(format!("{}.js", entry.hash));
     if std::fs::write(&js_tmp, entry.js_source.as_bytes()).is_ok() {
@@ -1824,6 +1794,9 @@ fn save_player_js_to_disk(entry: &CachedPlayerJs, is_default_bundle: bool) {
     }
     {
         let mut by_hash = player_js_by_hash_cache().write();
+        if entry.sts.is_none() && by_hash.get(&entry.hash).is_some_and(|e| e.sts.is_some()) {
+            return;
+        }
         if by_hash.len() >= 8 && !by_hash.contains_key(&entry.hash) {
             if let Some(evict) = by_hash.keys().next().cloned() {
                 by_hash.remove(&evict);
@@ -1831,16 +1804,22 @@ fn save_player_js_to_disk(entry: &CachedPlayerJs, is_default_bundle: bool) {
         }
         by_hash.insert(entry.hash.clone(), entry.clone());
     }
-    if is_default_bundle {
-        let meta_content = format!(
-            "{}\n{}\n{}\n",
-            entry.hash,
-            entry.sts.filter(|&s| is_valid_sts(s)).unwrap_or(0),
-            entry.fetched_at_epoch
-        );
-        let meta_tmp = dir.join("latest.meta.tmp");
-        if std::fs::write(&meta_tmp, meta_content.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&meta_tmp, dir.join("latest.meta"));
+    if is_default_bundle || entry.sts.is_some() {
+        let existing_default_has_sts = player_js_cache()
+            .read()
+            .as_ref()
+            .is_some_and(|e| e.hash == entry.hash && e.sts.is_some());
+        if entry.sts.is_some() || !existing_default_has_sts {
+            let meta_content = format!(
+                "{}\n{}\n{}\n",
+                entry.hash,
+                entry.sts.filter(|&s| is_valid_sts(s)).unwrap_or(0),
+                entry.fetched_at_epoch
+            );
+            let meta_tmp = dir.join("latest.meta.tmp");
+            if std::fs::write(&meta_tmp, meta_content.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&meta_tmp, dir.join("latest.meta"));
+            }
         }
     }
 }
@@ -1850,7 +1829,7 @@ async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
     if let Ok(resp) = client
         .get(YOUTUBE_IFRAME_API_URL)
         .timeout(PLAYER_JS_FETCH_TIMEOUT)
-        .header(USER_AGENT, TVHTML5_PROFILE.user_agent)
+        .header(USER_AGENT, TV_SAMSUNG_PROFILE.user_agent)
         .send()
         .await
     {
@@ -1872,7 +1851,7 @@ async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
         if let Ok(resp) = client
             .get(&watch_url)
             .timeout(PLAYER_JS_FETCH_TIMEOUT)
-            .header(USER_AGENT, MWEB_PROFILE.user_agent)
+            .header(USER_AGENT, VISIONOS_PROFILE.user_agent)
             .send()
             .await
         {
@@ -1891,8 +1870,9 @@ async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
     None
 }
 
-/// Ensures `base.js` is cached, preferring a WebView-supplied `playerJsUrl` when provided so
-/// direct WebView deciphering skips scraping `iframe_api` completely.
+/// Ensures `base.js` is cached, always fetching canonical desktop `player_ias.vflset/en_US/base.js`
+/// first (which includes `sts=Some(...)`) before falling back to any mobile `playerJsUrl` hint,
+/// and never overwriting an existing `sts=Some(...)` entry with `sts=None`.
 async fn ensure_player_js_with_hint(
     client: &Client,
     video_id: &str,
@@ -1908,49 +1888,74 @@ async fn ensure_player_js_with_hint(
     let is_hint_bundle = hint_url.is_some();
 
     if let Some(mem) = get_cached_player_js_mem(hint_hash.as_deref()) {
-        return Some(mem);
+        if mem.sts.is_some() || !is_hint_bundle {
+            return Some(mem);
+        }
     }
     let _guard = player_js_fetch_lock().lock().await;
     if let Some(mem) = get_cached_player_js_mem(hint_hash.as_deref()) {
-        return Some(mem);
+        if mem.sts.is_some() || !is_hint_bundle {
+            return Some(mem);
+        }
     }
     if let Some(disk) = load_player_js_from_disk(hint_hash.as_deref()) {
-        {
-            let mut by_hash = player_js_by_hash_cache().write();
-            by_hash.insert(disk.hash.clone(), disk.clone());
+        if disk.sts.is_some() || !is_hint_bundle {
+            {
+                let mut by_hash = player_js_by_hash_cache().write();
+                let keep_existing = disk.sts.is_none()
+                    && by_hash.get(&disk.hash).is_some_and(|e| e.sts.is_some());
+                if !keep_existing {
+                    by_hash.insert(disk.hash.clone(), disk.clone());
+                }
+            }
+            if !is_hint_bundle || disk.sts.is_some() {
+                let mut default_cache = player_js_cache().write();
+                let keep_existing = disk.sts.is_none()
+                    && default_cache
+                        .as_ref()
+                        .is_some_and(|e| e.hash == disk.hash && e.sts.is_some());
+                if !keep_existing {
+                    *default_cache = Some(disk.clone());
+                }
+            }
+            return Some(disk);
         }
-        if !is_hint_bundle {
-            *player_js_cache().write() = Some(disk.clone());
-        }
-        return Some(disk);
     }
 
     let started = Instant::now();
-    let mut player_urls: Vec<String> = Vec::with_capacity(3);
+    let mut player_urls: Vec<(String, bool)> = Vec::with_capacity(3);
     let resolved_hash = if let Some(h) = hint_hash {
-        if let Some(ref u) = hint_url {
-            player_urls.push(u.clone());
-        }
-        player_urls.push(format!(
-            "https://www.youtube.com/s/player/{h}/player_ias.vflset/en_US/base.js"
+        let canonical_desktop =
+            format!("https://www.youtube.com/s/player/{h}/player_ias.vflset/en_US/base.js");
+        player_urls.push((canonical_desktop.clone(), false));
+        player_urls.push((
+            format!("https://www.youtube.com/s/player/{h}/tv-player-ias.vflset/tv-player-ias.js"),
+            false,
         ));
+        if let Some(ref u) = hint_url {
+            if u != &canonical_desktop {
+                player_urls.push((u.clone(), true));
+            }
+        }
         h
     } else {
         let h = fetch_player_hash(client, video_id).await?;
-        player_urls.push(format!(
-            "https://www.youtube.com/s/player/{h}/player_ias.vflset/en_US/base.js"
+        player_urls.push((
+            format!("https://www.youtube.com/s/player/{h}/player_ias.vflset/en_US/base.js"),
+            false,
         ));
-        player_urls.push(format!(
-            "https://www.youtube.com/s/player/{h}/tv-player-ias.vflset/tv-player-ias.js"
+        player_urls.push((
+            format!("https://www.youtube.com/s/player/{h}/tv-player-ias.vflset/tv-player-ias.js"),
+            false,
         ));
         h
     };
 
-    for url in &player_urls {
+    for (url, from_hint_fallback) in &player_urls {
         let Ok(resp) = client
             .get(url)
             .timeout(PLAYER_JS_FETCH_TIMEOUT)
-            .header(USER_AGENT, TVHTML5_PROFILE.user_agent)
+            .header(USER_AGENT, TV_SAMSUNG_PROFILE.user_agent)
             .send()
             .await
         else {
@@ -1975,16 +1980,24 @@ async fn ensure_player_js_with_hint(
             js_source,
             fetched_at_epoch: now_epoch_secs(),
         };
-        save_player_js_to_disk(&entry, !is_hint_bundle);
-        if !is_hint_bundle {
-            *player_js_cache().write() = Some(entry.clone());
+        let treat_as_default = !*from_hint_fallback || entry.sts.is_some();
+        save_player_js_to_disk(&entry, treat_as_default);
+        if treat_as_default {
+            let mut default_cache = player_js_cache().write();
+            let keep_existing = entry.sts.is_none()
+                && default_cache
+                    .as_ref()
+                    .is_some_and(|e| e.hash == entry.hash && e.sts.is_some());
+            if !keep_existing {
+                *default_cache = Some(entry.clone());
+            }
         }
         info!(
             "Cached YouTube player JS (hash={}, sts={:?}, bytes={}, from_hint={}) in {}ms",
             entry.hash,
             entry.sts,
             entry.js_source.len(),
-            is_hint_bundle,
+            *from_hint_fallback,
             started.elapsed().as_millis()
         );
         return Some(entry);
@@ -3259,17 +3272,23 @@ fn locate_n_fn_after_alr_anchor(js: &str, table: Option<&ResolvedStringTable>) -
     }
     let post_alr = &js[start..end];
 
-    let mut search_regions: Vec<String> = Vec::with_capacity(6);
+    let mut search_regions: Vec<String> = Vec::with_capacity(10);
     search_regions.push(post_alr.to_string());
 
-    // Extract bodies of helper calls appearing immediately after `d.set("alr","yes")` (e.g. `BSa(...)`)
+    // Extract bodies of helper calls appearing immediately after `d.set("alr","yes")` (e.g.
+    // `a.B&&BSa(d,a.B)`) plus one level of nested helper calls for late-2026 player layouts.
     static RE_HELPER_CALL: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut seen_helpers: HashSet<String> = HashSet::new();
-    if let Some(re_helper) = RE_HELPER_CALL
+    let re_helper_opt = RE_HELPER_CALL
         .get_or_init(|| Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]{1,24})\s*\(").ok())
-        .as_ref()
-    {
-        for caps in re_helper.captures_iter(&post_alr[..post_alr.len().min(600)]) {
+        .as_ref();
+    static RE_COND_HELPER_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    let re_cond_helper_opt = RE_COND_HELPER_CALL
+        .get_or_init(|| Regex::new(r"&&\s*([A-Za-z_$][A-Za-z0-9_$]{1,24})\s*\(").ok())
+        .as_ref();
+    let mut seen_helpers: HashSet<String> = HashSet::new();
+    let mut first_level_bodies: Vec<String> = Vec::with_capacity(6);
+    if let Some(re_cond) = re_cond_helper_opt {
+        for caps in re_cond.captures_iter(&post_alr[..post_alr.len().min(600)]) {
             let Some(name) = caps.get(1).map(|m| m.as_str()) else {
                 continue;
             };
@@ -3278,9 +3297,54 @@ fn locate_n_fn_after_alr_anchor(js: &str, table: Option<&ResolvedStringTable>) -
             }
             if let Some(helper_body) = extract_js_function_by_name(js, name) {
                 if helper_body.len() <= 24_000 {
+                    first_level_bodies.push(helper_body.clone());
                     search_regions.push(helper_body);
                     if search_regions.len() >= 6 {
                         break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(re_helper) = re_helper_opt {
+        if search_regions.len() < 6 {
+            for caps in re_helper.captures_iter(&post_alr[..post_alr.len().min(600)]) {
+                let Some(name) = caps.get(1).map(|m| m.as_str()) else {
+                    continue;
+                };
+                if is_js_reserved_or_builtin(name) || !seen_helpers.insert(name.to_string()) {
+                    continue;
+                }
+                if let Some(helper_body) = extract_js_function_by_name(js, name) {
+                    if helper_body.len() <= 24_000 {
+                        first_level_bodies.push(helper_body.clone());
+                        search_regions.push(helper_body);
+                        if search_regions.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // One-level nested helper scan inside `BSa(...)`-style wrappers (late-2026 `alr` layout)
+        for body in &first_level_bodies {
+            if search_regions.len() >= 10 {
+                break;
+            }
+            let scan_slice = &body[..body.len().min(800)];
+            for caps in re_helper.captures_iter(scan_slice) {
+                let Some(name) = caps.get(1).map(|m| m.as_str()) else {
+                    continue;
+                };
+                if is_js_reserved_or_builtin(name) || !seen_helpers.insert(name.to_string()) {
+                    continue;
+                }
+                if let Some(nested_body) = extract_js_function_by_name(js, name) {
+                    if nested_body.len() <= 24_000 {
+                        search_regions.push(nested_body);
+                        if search_regions.len() >= 10 {
+                            break;
+                        }
                     }
                 }
             }
@@ -3291,7 +3355,7 @@ fn locate_n_fn_after_alr_anchor(js: &str, table: Option<&ResolvedStringTable>) -
     let re_n_call = RE_POST_ALR_N_CALL
         .get_or_init(|| {
             Regex::new(
-                r#"(?:\.get\(\s*(?:"n"|'n')\s*\)|\.set\(\s*(?:"n"|'n')\s*,)[\s\S]{0,180}?\b([A-Za-z_$][A-Za-z0-9_$]{1,24})(?:\[\s*(\d+)\s*\])?\s*\("#,
+                r#"(?:\.get\(\s*(?:"n"|'n')\s*\)|\.set\(\s*(?:"n"|'n')\s*,)[\s\S]{0,320}?\b([A-Za-z_$][A-Za-z0-9_$]{1,24})(?:\[\s*(\d+)\s*\])?\s*\("#,
             )
             .ok()
         })
@@ -4211,17 +4275,9 @@ fn build_request_body(
         }
     }
 
-    let mut context_obj = json!({
+    let context_obj = json!({
         "client": client_obj
     });
-    if profile.client_name == "WEB_EMBEDDED_PLAYER" {
-        if let Some(ctx_map) = context_obj.as_object_mut() {
-            ctx_map.insert(
-                "thirdParty".to_string(),
-                json!({ "embedUrl": "https://www.youtube.com/" }),
-            );
-        }
-    }
 
     let mut body = json!({
         "videoId": video_id,
@@ -5509,21 +5565,29 @@ async fn resolve_single_client_profile(
         }
     };
 
-    // Fail-fast TTL gate: skip doomed 2.5s preflight probe on `n_unsolved` URLs when this
-    // `player_hash` previously returned HTTP 403 and no new `oneforall_ejs_n_<hash>.js` exists.
+    // 0ms fail-fast gate: never burn a doomed dual-preflight HTTP 403 round-trip on URLs whose
+    // `n` challenge remained unsolved. Only record the negative cache when no EJS bundle exists so
+    // a freshly persisted `oneforall_ejs_bundle_<hash>.json` is picked up immediately next call.
     if qjs_stats.n_unsolved_kept > 0 {
         if let Some(ref ph) = qjs_stats.player_hash {
-            if is_player_n_unsolved_fail_fast(ph) {
-                info!(
-                    "Rust InnerTube ({}) fast-failing preflight for {} (player={} cached n_unsolved+403); handing off to yt-dlp",
-                    profile.client_name, clean_vid, ph
-                );
-                return Err(InnerTubeError::PreflightRejected {
-                    client: profile.client_name,
-                    status: 403,
-                });
+            let has_bundle = has_oneforall_ejs_bundle(ph) || has_oneforall_ejs_n_override(ph);
+            if !has_bundle {
+                record_player_n_unsolved_403(ph);
             }
+            info!(
+                "Rust InnerTube ({}) fast-failing preflight for {} in 0ms (player={} n_unsolved_kept={}, has_bundle={}); handing off to yt-dlp",
+                profile.client_name, clean_vid, ph, qjs_stats.n_unsolved_kept, has_bundle
+            );
+        } else {
+            info!(
+                "Rust InnerTube ({}) fast-failing preflight for {} in 0ms (n_unsolved_kept={}); handing off to yt-dlp",
+                profile.client_name, clean_vid, qjs_stats.n_unsolved_kept
+            );
         }
+        return Err(InnerTubeError::PreflightRejected {
+            client: profile.client_name,
+            status: 403,
+        });
     }
 
     // Hardened dual preflight gate: mid-file video (>= 4 MiB when clen > 8 MiB) + audio in parallel.
@@ -5641,6 +5705,7 @@ pub async fn try_resolve_webview_direct(
         Ok(parsed) => parsed,
         Err(err) => {
             if diag.direct_url == 0 && diag.cipher_url == 0 && (diag.sabr_only > 0 || diag.adaptive > 0) {
+                mark_webview_payload_sabr_only(clean_vid, slot.slot_seq);
                 info!(
                     "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, drm={}); skipping libqjs for {} in {}ms",
                     diag.adaptive,
@@ -5672,6 +5737,7 @@ pub async fn try_resolve_webview_direct(
     meta.extractor = WEBVIEW_DIRECT_EXTRACTOR_NAME.to_string();
 
     if diag.direct_url == 0 && diag.cipher_url == 0 {
+        mark_webview_payload_sabr_only(clean_vid, slot.slot_seq);
         info!(
             "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url=0, cipher_url=0, sabr_only={}); skipping libqjs for {} in {}ms",
             diag.adaptive,
@@ -5699,6 +5765,7 @@ pub async fn try_resolve_webview_direct(
         Ok(res) => res,
         Err(err) => {
             if diag.direct_url == 0 && diag.cipher_url == 0 {
+                mark_webview_payload_sabr_only(clean_vid, slot.slot_seq);
                 info!(
                     "WebView playerResponse is SABR-only (0 direct/cipher URLs; adaptive={}, direct_url={}, cipher_url={}, sabr_only={}, qjs_solved={}); skipping libqjs for {} in {}ms",
                     diag.adaptive,
@@ -5731,17 +5798,24 @@ pub async fn try_resolve_webview_direct(
 
     if qjs_stats.n_unsolved_kept > 0 {
         if let Some(ref ph) = qjs_stats.player_hash {
-            if is_player_n_unsolved_fail_fast(ph) {
-                info!(
-                    "Rust WebView-Direct (libqjs) fast-failing preflight for {} (player={} cached n_unsolved+403); handing off to yt-dlp",
-                    clean_vid, ph
-                );
-                return Err(InnerTubeError::PreflightRejected {
-                    client: WEBVIEW_DIRECT_PROFILE.client_name,
-                    status: 403,
-                });
+            let has_bundle = has_oneforall_ejs_bundle(ph) || has_oneforall_ejs_n_override(ph);
+            if !has_bundle {
+                record_player_n_unsolved_403(ph);
             }
+            info!(
+                "Rust WebView-Direct (libqjs) fast-failing preflight for {} in 0ms (player={} n_unsolved_kept={}, has_bundle={}); handing off to yt-dlp",
+                clean_vid, ph, qjs_stats.n_unsolved_kept, has_bundle
+            );
+        } else {
+            info!(
+                "Rust WebView-Direct (libqjs) fast-failing preflight for {} in 0ms (n_unsolved_kept={}); handing off to yt-dlp",
+                clean_vid, qjs_stats.n_unsolved_kept
+            );
         }
+        return Err(InnerTubeError::PreflightRejected {
+            client: WEBVIEW_DIRECT_PROFILE.client_name,
+            status: 403,
+        });
     }
 
     let used_pot_url = match verify_dual_preflight(client, &WEBVIEW_DIRECT_PROFILE, &raw_formats, &session).await {
@@ -5794,7 +5868,7 @@ pub async fn try_resolve_webview_direct(
 
 /// Resolves direct or QuickJS-solved YouTube stream URLs in pure Rust by **racing**:
 /// - `WEBVIEW_DIRECT` (`strategy=-12`) when WebView already supplied raw `streamingData`
-/// - `TVHTML5_SIMPLY`, `TVHTML5`, `WEB_EMBEDDED_PLAYER`, `MWEB`, `WEB`
+/// - `VISIONOS`, `TV_SAMSUNG` (`TVHTML5` v5.20260707), `TVHTML5_SIMPLY`
 ///
 /// Auto-refreshes a 30-minute cached `X-Goog-Visitor-Id` (separate cache for `TVHTML5`/`TVHTML5_SIMPLY`)
 /// and a 24-hour cached player JS (`sts`).
