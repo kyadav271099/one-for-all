@@ -10,8 +10,7 @@ use log::{info, warn};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use reqwest::header::{
-    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER,
-    USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -3767,7 +3766,7 @@ async fn resolve_single_client_profile(
     let (candidates, meta) = match parsed_res {
         Ok(parsed) => parsed,
         Err(err) => {
-            if let InnerTubeError::Unplayable { ref status, .. } = err {
+            if let InnerTubeError::NonOkPlayability { ref status, .. } = err {
                 record_client_hard_failure(profile.client_name, status);
             }
             warn!(

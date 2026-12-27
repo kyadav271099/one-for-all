@@ -2552,8 +2552,6 @@ impl MediaFetcher {
                     );
                     if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
                         if Some(seq) != tried_webview_seq || !tried_webview_with_pot {
-                            tried_webview_seq = Some(seq);
-                            tried_webview_with_pot = true;
                             let wv_client = self.network.clearnet_client();
                             match youtube_innertube::try_resolve_webview_direct(&wv_client, vid)
                                 .await
