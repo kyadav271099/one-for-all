@@ -824,6 +824,8 @@ struct TaskState {
     ramp_halted: AtomicBool,
     /// Set to true on the first non-empty payload chunk received during the active run.
     first_bytes_received: AtomicBool,
+    /// Bitmask of distinct worker slots (0..63) that received HTTP 206 header + first payload bytes.
+    first_bytes_worker_mask: AtomicU64,
     /// Monotonic start instant for diagnostic elapsed-ms logs (`first_bytes_received`, completion).
     launch_instant: RwLock<Instant>,
     /// Merged inclusive `[start, end]` intervals of bytes actually written via `pwrite64`.
@@ -947,6 +949,7 @@ impl TaskState {
             recent_burst_errors: Mutex::new(VecDeque::with_capacity(16)),
             ramp_halted: AtomicBool::new(false),
             first_bytes_received: AtomicBool::new(false),
+            first_bytes_worker_mask: AtomicU64::new(0),
             launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
             pinned_use_tor: AtomicBool::new(pinned_use_tor),
@@ -4172,6 +4175,8 @@ impl SegmentEngine {
                                 )
                             })
                             .await;
+                            let mut tor_fallback_resp: Option<Response> = None;
+                            let mut redirect_retry_err_msg: Option<String> = None;
                             match fb_res {
                                 Ok(Ok(fb))
                                     if !fb.final_url.trim().is_empty()
@@ -4194,48 +4199,93 @@ impl SegmentEngine {
                                         let _ = self.storage.upsert_task(&task);
                                     }
                                     crate::bump_state_version();
-                                    self.send_initial_probe(
-                                        &active_url,
-                                        &settings,
-                                        &active_headers,
-                                        false,
-                                        false,
-                                    )
-                                    .await
-                                    .map_err(|retry_err| {
-                                        let retry_msg = format_engine_error(&retry_err);
-                                        if is_tls_close_notify_or_handshake_error(
-                                            &retry_msg.to_ascii_lowercase(),
-                                        ) {
-                                            EngineError::InvalidState(format!(
-                                                "Origin CDN rejected TLS even after Android BoringSSL redirect (status={}): {}",
-                                                fb.status, retry_msg
-                                            ))
-                                        } else {
-                                            retry_err
+                                    match self
+                                        .send_initial_probe(
+                                            &active_url,
+                                            &settings,
+                                            &active_headers,
+                                            false,
+                                            false,
+                                        )
+                                        .await
+                                    {
+                                        Ok(r) => tor_fallback_resp = Some(r),
+                                        Err(retry_err) => {
+                                            let retry_msg = format_engine_error(&retry_err);
+                                            if !is_tls_close_notify_or_handshake_error(
+                                                &retry_msg.to_ascii_lowercase(),
+                                            ) {
+                                                return Err(retry_err);
+                                            }
+                                            redirect_retry_err_msg = Some(retry_msg);
                                         }
-                                    })?
+                                    }
                                 }
                                 Ok(Ok(fb)) => {
                                     warn!(
                                         "Task {} Android BoringSSL fallback did not yield new redirect URL (status={}, err='{}', ct='{}')",
                                         initial_task.id, fb.status, fb.error, fb.content_type
                                     );
-                                    return Err(probe_err);
                                 }
                                 Ok(Err(cb_err)) => {
                                     warn!(
                                         "Task {} Android BoringSSL fallback unavailable: {}",
                                         initial_task.id, cb_err
                                     );
-                                    return Err(probe_err);
                                 }
                                 Err(join_err) => {
                                     warn!(
                                         "Task {} Android BoringSSL fallback join failed: {}",
                                         initial_task.id, join_err
                                     );
-                                    return Err(probe_err);
+                                }
+                            }
+
+                            if let Some(r) = tor_fallback_resp {
+                                r
+                            } else {
+                                // Both direct Rust TLS and Android BoringSSL hit CloseNotify / handshake alert.
+                                // Fast 300ms TCP probe to local Tor/Orbot SOCKS5 proxy; auto-route over SOCKS5 if reachable.
+                                let socks_host = settings.orbot_socks_host.trim().to_string();
+                                let socks_port = settings.orbot_socks_port;
+                                let tor_reachable = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    tokio::net::TcpStream::connect((socks_host.as_str(), socks_port)),
+                                )
+                                .await
+                                .is_ok_and(|res| res.is_ok());
+
+                                if tor_reachable {
+                                    warn!(
+                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback",
+                                        initial_task.id,
+                                        truncate_url_for_log(&active_url),
+                                        socks_host,
+                                        socks_port
+                                    );
+                                    state.pinned_use_tor.store(true, Ordering::Release);
+                                    self.send_initial_probe(
+                                        &active_url,
+                                        &settings,
+                                        &active_headers,
+                                        false,
+                                        true,
+                                    )
+                                    .await?
+                                } else {
+                                    let host = Url::parse(&active_url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| "remote host".to_string());
+                                    if let Some(ref detail) = redirect_retry_err_msg {
+                                        warn!(
+                                            "Task {} TLS CloseNotify persisted after BoringSSL redirect on {}: {}",
+                                            initial_task.id, host, detail
+                                        );
+                                    }
+                                    return Err(EngineError::InvalidState(format!(
+                                        "Blocked by network/ISP TLS reset (CloseNotify) on {host} — enable Orbot/Tor or VPN and retry"
+                                    )));
                                 }
                             }
                         } else {
@@ -4477,6 +4527,7 @@ impl SegmentEngine {
         *state.throttle_stepdown_at.lock() = None;
         state.recent_burst_errors.lock().clear();
         state.first_bytes_received.store(false, Ordering::Release);
+        state.first_bytes_worker_mask.store(0, Ordering::Release);
         *state.launch_instant.write() = Instant::now();
         if is_onion_task {
             state
@@ -4598,13 +4649,30 @@ impl SegmentEngine {
                 } else {
                     0
                 };
+                // Staged clearnet ramp gate for non-YouTube generic HTTP downloads:
+                // - Workers 0..4 launch immediately (`initial_conns = conns.min(4)`).
+                // - Workers 4..8 wait until >= 4 workers complete HTTP 206 header + first-bytes with zero errors.
+                // - Workers 8..16 wait until >= 8 workers complete HTTP 206 header + first-bytes with zero errors.
+                // - Workers 16.. wait until >= 16 workers complete HTTP 206 header + first-bytes with zero errors.
+                let required_healthy_workers: u32 = if !stagger_clearnet || idx < 4 {
+                    0
+                } else if idx < 8 {
+                    4
+                } else if idx < 16 {
+                    8
+                } else {
+                    16
+                };
 
                 join_handles.push(tokio::spawn(async move {
                     if launch_delay_ms > 0 {
-                        // Healthy-aware clearnet ramp-up: wait until an initial worker (0..4)
-                        // receives actual HTTP 206 bytes, stopping immediately on ECONNREFUSED/429/503.
-                        let wait_deadline = Instant::now() + Duration::from_secs(4);
-                        while !worker_state.first_bytes_received.load(Ordering::Acquire) {
+                        let wait_deadline = Instant::now() + Duration::from_secs(6);
+                        while worker_state
+                            .first_bytes_worker_mask
+                            .load(Ordering::Acquire)
+                            .count_ones()
+                            < required_healthy_workers
+                        {
                             if worker_state.ramp_halted.load(Ordering::Acquire)
                                 || worker_engine
                                     .is_task_cancelled_or_terminal(&worker_state, &worker_cancel)
@@ -4627,7 +4695,22 @@ impl SegmentEngine {
                                 return Ok(());
                             }
                             if Instant::now() >= wait_deadline {
-                                break;
+                                // Do not flood a slow/rate-limiting host when prior stage hasn't proven healthy.
+                                if let Some((cur, end)) = worker_slot.drain_remaining_range() {
+                                    worker_state.repair_queue.lock().push_back(RepairOrder {
+                                        start_byte: cur,
+                                        end_byte: end,
+                                        reason: format!(
+                                            "Deferred ramp-up worker #{idx} (healthy<{required_healthy_workers})"
+                                        ),
+                                        override_mirror_url: None,
+                                    });
+                                }
+                                worker_slot.pending_bytes.store(0, Ordering::Release);
+                                worker_slot.speed_bps.store(0, Ordering::Release);
+                                worker_slot.set_status(SegmentStatus::Idle);
+                                crate::bump_state_version();
+                                return Ok(());
                             }
                             tokio::select! {
                                 _ = worker_cancel.changed() => {
@@ -5772,9 +5855,29 @@ impl SegmentEngine {
         }
         crate::bump_state_version();
 
+        let captured_headers: HashMap<String, String> = {
+            let t = state.task.read();
+            t.custom_headers
+                .iter()
+                .filter(|(k, v)| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    !kl.is_empty() && !v.trim().is_empty() && kl != "x-oneforall-top-url"
+                })
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect()
+        };
+        let has_ref_hdr = captured_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("referer"));
+        let has_cookie_hdr = captured_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"));
+        let jni_headers_json =
+            serde_json::to_string(&captured_headers).unwrap_or_else(|_| "{}".to_string());
+
         info!(
-            "Task {} activating automatic yt-dlp fallback (webpage='{}', format_id='{}', audio={}, out='{}')",
-            task_id, webpage_url, format_id, is_audio, output_part_path
+            "Task {} activating automatic yt-dlp fallback (webpage='{}', format_id='{}', audio={}, referer={}, cookies={}, out='{}')",
+            task_id, webpage_url, format_id, is_audio, has_ref_hdr, has_cookie_hdr, output_part_path
         );
 
         let jni_task_id = task_id.clone();
@@ -5797,6 +5900,7 @@ impl SegmentEngine {
                 &jni_format,
                 &jni_out,
                 is_audio,
+                &jni_headers_json,
             )
         })
         .await
@@ -8951,6 +9055,11 @@ impl SegmentEngine {
                     crate::bump_state_version();
                 }
                 let is_first = !state.first_bytes_received.swap(true, Ordering::AcqRel);
+                if slot.connection_index < 64 {
+                    state
+                        .first_bytes_worker_mask
+                        .fetch_or(1u64 << slot.connection_index, Ordering::Release);
+                }
                 if let Err(err) = writer.push(write_slice) {
                     writer.commit_span();
                     return Err(err);
@@ -9114,7 +9223,7 @@ impl SegmentEngine {
                 });
             }
             warn!(
-                "Worker #{} retired after concurrency step-down {cur_target} -> {next_target} ({reason}); chunk requeued",
+                "Worker #{} retired (active_cap={next_target}); chunk requeued",
                 slot.connection_index
             );
             slot.pending_bytes.store(0, Ordering::Release);

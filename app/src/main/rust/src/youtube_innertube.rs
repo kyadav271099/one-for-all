@@ -2787,6 +2787,13 @@ fn locate_n_fn_via_anchors(
         }
     }
 
+    // Anchor B2: scan 1,500 chars immediately FOLLOWING `d.set("alr","yes")` (and the body of
+    // any helper function called right after it, e.g. `BSa(...)`) for `"n"` getter/setter or
+    // string-table lookup referencing the `n`-challenge transform function.
+    if let Some(found) = locate_n_fn_after_alr_anchor(js, table) {
+        return Some(found);
+    }
+
     // Anchor C: structural n-transform function (1 param, split into array, large closure array `c=[...]`, try/catch, join)
     let split_tok = table
         .and_then(|t| t.idx_split.map(|si| format!("{}[{}]", t.var_name, si)));
@@ -2860,18 +2867,20 @@ fn locate_n_fn_via_anchors(
     None
 }
 
-fn discover_ytdlp_nsig_cache_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(4);
-    if let Some(app_cache) = discover_player_js_cache_dir().parent() {
-        let base = app_cache.join("ytdlp_cache");
-        dirs.push(base.join("youtube-nsig"));
-        dirs.push(base.join("yt_cache_slot_0").join("youtube-nsig"));
-        dirs.push(base.join("yt_cache_slot_1").join("youtube-nsig"));
-    }
-    dirs
+fn discover_app_cache_dir() -> Option<PathBuf> {
+    discover_player_js_cache_dir().parent().map(Path::to_path_buf)
 }
 
-fn load_ytdlp_nsig_cache_fn(player_hash: &str) -> Option<String> {
+fn oneforall_ejs_n_override_path(player_hash: &str) -> Option<PathBuf> {
+    let clean_hash = sanitize_player_hash(player_hash)?;
+    Some(discover_app_cache_dir()?.join(format!("oneforall_ejs_n_{clean_hash}.js")))
+}
+
+fn has_oneforall_ejs_n_override(player_hash: &str) -> bool {
+    oneforall_ejs_n_override_path(player_hash).is_some_and(|p| p.exists())
+}
+
+fn sanitize_player_hash(player_hash: &str) -> Option<String> {
     let clean_hash = player_hash.trim();
     if clean_hash.len() < 6
         || !clean_hash
@@ -2880,97 +2889,415 @@ fn load_ytdlp_nsig_cache_fn(player_hash: &str) -> Option<String> {
     {
         return None;
     }
-    let hash_lower = clean_hash.to_ascii_lowercase();
-    for dir in discover_ytdlp_nsig_cache_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let name_lower = name.to_ascii_lowercase();
-            if !name_lower.ends_with(".json") || !name_lower.contains(&hash_lower) {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if raw.len() > N_FN_MAX_BYTES.saturating_mul(2) {
-                continue;
-            }
-            let Ok(json) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let data = json.get("data").unwrap_or(&json);
-            let parsed_pair: Option<(Vec<String>, String)> =
-                if let Some(arr) = data.as_array() {
-                    if arr.len() == 2 {
-                        let args = arr[0]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str().map(str::trim))
-                                    .filter(|s| {
-                                        !s.is_empty()
-                                            && s.bytes()
-                                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-                                    })
-                                    .map(str::to_string)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        let code = arr[1].as_str().map(str::trim).unwrap_or("").to_string();
-                        if !args.is_empty() && !code.is_empty() {
-                            Some((args, code))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else if let Some(obj) = data.as_object() {
-                    let args = obj
-                        .get("args")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::trim))
-                                .filter(|s| {
-                                    !s.is_empty()
-                                        && s.bytes()
-                                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-                                })
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let code = obj
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .to_string();
-                    if !args.is_empty() && !code.is_empty() {
-                        Some((args, code))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+    Some(clean_hash.to_ascii_lowercase())
+}
 
-            if let Some((args, code)) = parsed_pair {
-                if code.len() <= N_FN_MAX_BYTES {
-                    let joined_args = args.join(",");
-                    info!(
-                        "Loaded yt-dlp youtube-nsig cached n-function for player={} from {:?} (args={})",
-                        clean_hash, path, joined_args
-                    );
-                    return Some(format!("var __ofa_n = function({joined_args}){{{code}}};\n"));
+const N_UNSOLVED_PREFLIGHT_FAIL_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_EJS_CACHE_SCAN_DEPTH: usize = 3;
+const MAX_EJS_CACHE_FILES_PER_ROOT: usize = 256;
+const EJS_JS_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn n_unsolved_preflight_fail_cache() -> &'static RwLock<HashMap<String, Instant>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn n_miss_logged_hashes() -> &'static RwLock<HashSet<String>> {
+    static LOGGED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    LOGGED.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn is_player_n_unsolved_fail_fast(player_hash: &str) -> bool {
+    let Some(hash_lower) = sanitize_player_hash(player_hash) else {
+        return false;
+    };
+    if has_oneforall_ejs_n_override(&hash_lower) {
+        n_unsolved_preflight_fail_cache().write().remove(&hash_lower);
+        return false;
+    }
+    let cache = n_unsolved_preflight_fail_cache().read();
+    if let Some(failed_at) = cache.get(&hash_lower) {
+        if failed_at.elapsed() < N_UNSOLVED_PREFLIGHT_FAIL_TTL {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_player_n_unsolved_403(player_hash: &str) {
+    let Some(hash_lower) = sanitize_player_hash(player_hash) else {
+        return;
+    };
+    let mut cache = n_unsolved_preflight_fail_cache().write();
+    if cache.len() >= 32 {
+        cache.retain(|_, ts| ts.elapsed() < N_UNSOLVED_PREFLIGHT_FAIL_TTL);
+    }
+    cache.insert(hash_lower, Instant::now());
+}
+
+fn locate_n_fn_after_alr_anchor(js: &str, table: Option<&ResolvedStringTable>) -> Option<(String, String)> {
+    let alr_pos = find_alr_anchor_pos(js)?;
+    let mut start = alr_pos;
+    while start > 0 && !js.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (alr_pos + 1500).min(js.len());
+    while end > alr_pos && !js.is_char_boundary(end) {
+        end -= 1;
+    }
+    let post_alr = &js[start..end];
+
+    let mut search_regions: Vec<String> = Vec::with_capacity(6);
+    search_regions.push(post_alr.to_string());
+
+    // Extract bodies of helper calls appearing immediately after `d.set("alr","yes")` (e.g. `BSa(...)`)
+    static RE_HELPER_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    let mut seen_helpers: HashSet<String> = HashSet::new();
+    if let Some(re_helper) = RE_HELPER_CALL
+        .get_or_init(|| Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]{1,24})\s*\(").ok())
+        .as_ref()
+    {
+        for caps in re_helper.captures_iter(&post_alr[..post_alr.len().min(600)]) {
+            let Some(name) = caps.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            if is_js_reserved_or_builtin(name) || !seen_helpers.insert(name.to_string()) {
+                continue;
+            }
+            if let Some(helper_body) = extract_js_function_by_name(js, name) {
+                if helper_body.len() <= 24_000 {
+                    search_regions.push(helper_body);
+                    if search_regions.len() >= 6 {
+                        break;
+                    }
                 }
             }
+        }
+    }
+
+    static RE_POST_ALR_N_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    let re_n_call = RE_POST_ALR_N_CALL
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?:\.get\(\s*(?:"n"|'n')\s*\)|\.set\(\s*(?:"n"|'n')\s*,)[\s\S]{0,180}?\b([A-Za-z_$][A-Za-z0-9_$]{1,24})(?:\[\s*(\d+)\s*\])?\s*\("#,
+            )
+            .ok()
+        })
+        .as_ref();
+    static RE_POST_ALR_GENERIC_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    let re_generic_call = RE_POST_ALR_GENERIC_CALL
+        .get_or_init(|| {
+            Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]{1,24})(?:\[\s*(\d+)\s*\])?\s*\(").ok()
+        })
+        .as_ref();
+
+    let n_tok = table
+        .and_then(|t| t.idx_n.map(|ni| format!("{}[{}]", t.var_name, ni)));
+    let get_tok = table
+        .and_then(|t| t.idx_get.map(|gi| format!("{}[{}]", t.var_name, gi)));
+    let set_tok = table
+        .and_then(|t| t.idx_set.map(|si| format!("{}[{}]", t.var_name, si)));
+
+    let mut candidates: Vec<String> = Vec::with_capacity(12);
+    let push_candidate = |name: &str, idx_opt: Option<usize>, out: &mut Vec<String>| {
+        if is_js_reserved_or_builtin(name) {
+            return;
+        }
+        if table.is_some_and(|t| t.var_name == name) {
+            return;
+        }
+        let resolved = if let Some(idx) = idx_opt {
+            resolve_array_entry_fn_name(js, name, idx)
+        } else {
+            resolve_array_entry_fn_name(js, name, 0)
+        };
+        if let Some(r) = resolved {
+            if !is_js_reserved_or_builtin(&r) && !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        if !out.iter().any(|c| c == name) {
+            out.push(name.to_string());
+        }
+    };
+
+    for region in &search_regions {
+        if let Some(re) = re_n_call {
+            for caps in re.captures_iter(region) {
+                if let Some(name) = caps.get(1).map(|m| m.as_str()) {
+                    let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
+                    push_candidate(name, idx_opt, &mut candidates);
+                }
+            }
+        }
+        if let Some(ref nt) = n_tok {
+            let mut from = 0usize;
+            while let Some(rel) = region[from..].find(nt.as_str()) {
+                let pos = from + rel;
+                let win_end = (pos + 280).min(region.len());
+                let slice = &region[pos..win_end];
+                let has_getter_setter = get_tok
+                    .as_deref()
+                    .is_some_and(|gt| region[pos.saturating_sub(48)..win_end].contains(gt))
+                    || set_tok
+                        .as_deref()
+                        .is_some_and(|st| slice.contains(st))
+                    || slice.contains(".set(")
+                    || region[pos.saturating_sub(48)..win_end].contains(".get(");
+                if has_getter_setter {
+                    if let Some(re) = re_generic_call {
+                        for caps in re.captures_iter(slice) {
+                            if let Some(name) = caps.get(1).map(|m| m.as_str()) {
+                                let idx_opt =
+                                    caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
+                                push_candidate(name, idx_opt, &mut candidates);
+                            }
+                        }
+                    }
+                }
+                from = pos + nt.len();
+            }
+        }
+    }
+
+    for cand in candidates {
+        let Some(fn_def) = extract_js_function_by_name(js, &cand) else {
+            continue;
+        };
+        if !(400..=N_FN_MAX_BYTES).contains(&fn_def.len()) {
+            continue;
+        }
+        let looks_like_n_fn = (fn_def.contains("try{") || fn_def.contains("try {"))
+            && fn_def.contains("catch(")
+            && fn_def.contains('[');
+        if looks_like_n_fn {
+            return Some((cand, fn_def));
+        }
+    }
+    None
+}
+
+fn find_alr_anchor_pos(js: &str) -> Option<usize> {
+    js.find("d.set(\"alr\",\"yes\")")
+        .or_else(|| js.find(".set(\"alr\",\"yes\")"))
+        .or_else(|| js.find("\"alr\",\"yes\""))
+        .or_else(|| js.find("'alr','yes'"))
+}
+
+fn discover_ytdlp_nsig_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(8);
+    if let Some(app_cache) = discover_app_cache_dir() {
+        let base = app_cache.join("ytdlp_cache");
+        dirs.push(base.join("youtube-ejs"));
+        dirs.push(base.join("youtube-nsig"));
+        dirs.push(base.join("youtube-sigfuncs"));
+        dirs.push(base.join("ejs"));
+        dirs.push(base.clone());
+    }
+    dirs
+}
+
+fn collect_matching_cache_files(
+    root: &Path,
+    hash_lower: &str,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    visited: &mut usize,
+) {
+    if depth > MAX_EJS_CACHE_SCAN_DEPTH || *visited >= MAX_EJS_CACHE_FILES_PER_ROOT {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *visited >= MAX_EJS_CACHE_FILES_PER_ROOT {
+            break;
+        }
+        *visited += 1;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_matching_cache_files(&path, hash_lower, out, depth + 1, visited);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let name_lower = name.to_ascii_lowercase();
+        if (name_lower.ends_with(".json") || name_lower.ends_with(".js"))
+            && name_lower.contains(hash_lower)
+            && !name_lower.ends_with(".sig.v2.solver.js")
+            && !name_lower.ends_with(".n.v2.solver.js")
+            && !name_lower.ends_with(".tbl.v2.solver.js")
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn wrap_ejs_preprocessed_n_js(raw_js: &str) -> Option<String> {
+    let trimmed = raw_js.trim();
+    if trimmed.is_empty() || trimmed.len() > EJS_JS_MAX_BYTES {
+        return None;
+    }
+    if trimmed.contains("__ofa_n") {
+        return Some(format!("{trimmed}\n"));
+    }
+    // Support `yt-dlp-ejs` preprocessed scripts (`exportedRawValues` / `n` / `module.exports`)
+    if trimmed.contains("exportedRawValues")
+        || trimmed.contains("module.exports")
+        || trimmed.contains("exports.n")
+        || trimmed.contains("function n(")
+        || trimmed.contains("var n=")
+        || trimmed.contains("const n=")
+        || trimmed.contains("let n=")
+    {
+        return Some(format!(
+            "var __ofa_ejs_ret = (function(){{\n{trimmed}\nif(typeof exportedRawValues!=='undefined'&&exportedRawValues){{globalThis.exportedRawValues=exportedRawValues;}}\nif(typeof n==='function'){{return n;}}\nif(typeof exportedRawValues!=='undefined'&&exportedRawValues&&typeof exportedRawValues.n==='function'){{return exportedRawValues.n;}}\nif(typeof module!=='undefined'&&module.exports&&typeof module.exports.n==='function'){{return module.exports.n;}}\nif(typeof exports!=='undefined'&&exports&&typeof exports.n==='function'){{return exports.n;}}\nreturn null;\n}})();\nif(typeof __ofa_n!=='function'&&typeof __ofa_ejs_ret==='function'){{var __ofa_n=__ofa_ejs_ret;}}\n"
+        ));
+    }
+    None
+}
+
+fn parse_ytdlp_nsig_json(raw: &str) -> Option<(Vec<String>, String)> {
+    let json = serde_json::from_str::<Value>(raw).ok()?;
+    let data = json.get("data").unwrap_or(&json);
+    if let Some(arr) = data.as_array() {
+        if arr.len() == 2 {
+            let args = arr[0]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                        })
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let code = arr[1].as_str().map(str::trim).unwrap_or("").to_string();
+            if !args.is_empty() && !code.is_empty() {
+                return Some((args, code));
+            }
+        }
+    } else if let Some(obj) = data.as_object() {
+        let args = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                    })
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let code = obj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !args.is_empty() && !code.is_empty() {
+            return Some((args, code));
+        }
+    }
+    None
+}
+
+fn parse_ytdlp_ejs_json_script(raw: &str) -> Option<String> {
+    let json = serde_json::from_str::<Value>(raw).ok()?;
+    let data = json.get("data").unwrap_or(&json);
+    for key in ["code", "script", "preprocessed", "n", "solver"] {
+        if let Some(s) = data.get(key).and_then(|v| v.as_str()) {
+            if let Some(wrapped) = wrap_ejs_preprocessed_n_js(s) {
+                return Some(wrapped);
+            }
+        }
+    }
+    if let Some(s) = data.as_str() {
+        if let Some(wrapped) = wrap_ejs_preprocessed_n_js(s) {
+            return Some(wrapped);
+        }
+    }
+    None
+}
+
+fn load_ytdlp_nsig_cache_fn(player_hash: &str) -> Option<String> {
+    let hash_lower = sanitize_player_hash(player_hash)?;
+
+    // Fast path: direct `<cache_dir>/oneforall_ejs_n_<player_hash>.js` override
+    if let Some(override_path) = oneforall_ejs_n_override_path(&hash_lower) {
+        if override_path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&override_path) {
+                if let Some(wrapped) = wrap_ejs_preprocessed_n_js(&raw) {
+                    info!(
+                        "Loaded oneforall_ejs_n override for player={} from {:?}",
+                        hash_lower, override_path
+                    );
+                    return Some(wrapped);
+                }
+            }
+        }
+    }
+
+    // Recursively scan `<cache_dir>/ytdlp_cache/` (youtube-ejs, youtube-nsig, youtube-sigfuncs, ejs)
+    let mut matched_files: Vec<PathBuf> = Vec::new();
+    for dir in discover_ytdlp_nsig_cache_dirs() {
+        let mut visited = 0usize;
+        collect_matching_cache_files(&dir, &hash_lower, &mut matched_files, 0, &mut visited);
+    }
+    for path in matched_files {
+        let Some(name_lower) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > EJS_JS_MAX_BYTES as u64 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if name_lower.ends_with(".js") {
+            if let Some(wrapped) = wrap_ejs_preprocessed_n_js(&raw) {
+                info!(
+                    "Loaded yt-dlp ejs JS n-solver for player={} from {:?}",
+                    hash_lower, path
+                );
+                return Some(wrapped);
+            }
+            continue;
+        }
+        if let Some((args, code)) = parse_ytdlp_nsig_json(&raw) {
+            if code.len() <= N_FN_MAX_BYTES {
+                let joined_args = args.join(",");
+                info!(
+                    "Loaded yt-dlp youtube-nsig cached n-function for player={} from {:?} (args={})",
+                    hash_lower, path, joined_args
+                );
+                return Some(format!("var __ofa_n = function({joined_args}){{{code}}};\n"));
+            }
+        }
+        if let Some(wrapped) = parse_ytdlp_ejs_json_script(&raw) {
+            info!(
+                "Loaded yt-dlp ejs JSON n-solver for player={} from {:?}",
+                hash_lower, path
+            );
+            return Some(wrapped);
         }
     }
     None
@@ -3071,6 +3398,22 @@ fn locate_n_fn_near_sig_callsite(js: &str) -> Option<(String, String)> {
 }
 
 fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> String {
+    if let Some(alr_pos) = find_alr_anchor_pos(js) {
+        let mut s = alr_pos;
+        while s > 0 && !js.is_char_boundary(s) {
+            s -= 1;
+        }
+        let mut e = (alr_pos + 600).min(js.len());
+        while e > alr_pos && !js.is_char_boundary(e) {
+            e -= 1;
+        }
+        let snippet: String = js[s..e]
+            .chars()
+            .take(600)
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        return format!("post_alr_600='{snippet}'");
+    }
     if let Some(ee_pos) = js.find("enhanced_except_") {
         let mut s = ee_pos.saturating_sub(45);
         while s < ee_pos && !js.is_char_boundary(s) {
@@ -3117,15 +3460,26 @@ fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> St
     "no_enhanced_except_or_string_table".to_string()
 }
 
-fn extract_n_solver_js(js: &str) -> (Option<String>, Option<String>) {
+fn extract_n_solver_js(js: &str, player_hash: &str) -> (Option<String>, Option<String>) {
     let table = discover_n_string_table(js);
     let located = locate_n_fn_via_anchors(js, table.as_ref())
         .or_else(|| locate_n_fn_near_sig_callsite(js));
     let Some((real_fn_name, fn_def)) = located else {
-        warn!(
-            "player.js n-challenge miss diagnostic: {}",
-            format_n_miss_diagnostic(js, table.as_ref())
-        );
+        let hash_key = player_hash.trim().to_ascii_lowercase();
+        let should_log = {
+            let mut logged = n_miss_logged_hashes().write();
+            if logged.len() >= 32 {
+                logged.clear();
+            }
+            logged.insert(hash_key)
+        };
+        if should_log {
+            warn!(
+                "player.js n-challenge miss diagnostic (player={}): {}",
+                player_hash,
+                format_n_miss_diagnostic(js, table.as_ref())
+            );
+        }
         return (None, table.map(|t| t.declaration_js));
     };
     let core = format!("{fn_def}\nvar __ofa_n = {real_fn_name};\n");
@@ -3184,7 +3538,8 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
             Some(from_ytdlp)
         })
         .or_else(|| {
-            let (extracted_n, extracted_tbl) = extract_n_solver_js(&player_js.js_source);
+            let (extracted_n, extracted_tbl) =
+                extract_n_solver_js(&player_js.js_source, &player_js.hash);
             if let Some(ref tbl) = extracted_tbl {
                 if !tbl.is_empty() {
                     let _ = std::fs::write(&tbl_disk, tbl.as_bytes());
@@ -3229,7 +3584,7 @@ async fn solve_ciphers_with_qjs_batched(
     let solver = load_or_extract_solver_bundle(player_js);
     let mut script_parts: Vec<String> = Vec::with_capacity(6);
     script_parts.push(
-        "var window=globalThis,self=globalThis,document={},navigator={userAgent:\"\"},location={href:\"https://www.youtube.com/\"};".to_string(),
+        "var window=globalThis,self=globalThis,document={},navigator={userAgent:\"\"},location={href:\"https://www.youtube.com/\"},exports={},module={exports:exports},exportedRawValues=globalThis.exportedRawValues||{};".to_string(),
     );
     let mut has_sig_solver = false;
     let mut has_n_solver = false;
@@ -3302,7 +3657,8 @@ var n={{}};\
 var se=null;\
 var ne=null;\
 if(typeof __ofa_sig==='function'){{for(var i=0;i<si.length;i++){{try{{s[si[i]]=String(__ofa_sig(si[i]));}}catch(e){{se=String(e);}}}}}}\
-if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{var nv=String(__ofa_n(ni[j]));if(nv.length>0&&nv!==ni[j]&&nv.indexOf('enhanced_except_')!==0){{n[ni[j]]=nv;}}else{{ne='invalid_n_out:'+nv.slice(0,40);}}}}catch(e){{ne=String(e);}}}}}}\
+var __ofa_n_fn=(typeof __ofa_n==='function')?__ofa_n:(exportedRawValues&&typeof exportedRawValues.n==='function'?exportedRawValues.n:(globalThis.exportedRawValues&&typeof globalThis.exportedRawValues.n==='function'?globalThis.exportedRawValues.n:(module.exports&&typeof module.exports.n==='function'?module.exports.n:(exports&&typeof exports.n==='function'?exports.n:null))));\
+if(typeof __ofa_n_fn==='function'){{for(var j=0;j<ni.length;j++){{try{{var nv=String(__ofa_n_fn(ni[j]));if(nv.length>0&&nv!==ni[j]&&nv.indexOf('enhanced_except_')!==0){{n[ni[j]]=nv;}}else{{ne='invalid_n_out:'+nv.slice(0,40);}}}}catch(e){{ne=String(e);}}}}}}\
 var out=JSON.stringify({{sigs:s,ns:n,se:se,ne:ne}});\
 if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&std.out){{std.out.puts(out+'\\n');}}\
 }})();"
@@ -4071,6 +4427,8 @@ struct CandidateDiagnostics {
 struct QjsFinalizeStats {
     qjs_solved: usize,
     qjs_err: Option<String>,
+    player_hash: Option<String>,
+    n_unsolved_kept: usize,
 }
 
 fn parse_signature_cipher(cipher_str: &str) -> Option<(String, String, String)> {
@@ -4464,6 +4822,7 @@ async fn finalize_candidates_with_qjs_hint(
         if let Some(player_js) =
             ensure_player_js_with_hint(client, clean_vid, player_js_url_hint).await
         {
+            stats.player_hash = Some(player_js.hash.clone());
             let mut missing_sigs: Vec<String> = Vec::new();
             let mut seen_sigs: HashSet<String> = HashSet::new();
             let mut missing_ns: Vec<String> = Vec::new();
@@ -4559,6 +4918,7 @@ async fn finalize_candidates_with_qjs_hint(
         raw_formats.push(cand.format);
     }
 
+    stats.n_unsolved_kept = n_unsolved_kept;
     if n_unsolved_kept > 0 {
         warn!(
             "Rust InnerTube ({}) kept {} direct format(s) with n_unsolved for {} (qjs_err={:?})",
@@ -4795,8 +5155,37 @@ async fn resolve_single_client_profile(
         }
     };
 
+    // Fail-fast TTL gate: skip doomed 2.5s preflight probe on `n_unsolved` URLs when this
+    // `player_hash` previously returned HTTP 403 and no new `oneforall_ejs_n_<hash>.js` exists.
+    if qjs_stats.n_unsolved_kept > 0 {
+        if let Some(ref ph) = qjs_stats.player_hash {
+            if is_player_n_unsolved_fail_fast(ph) {
+                info!(
+                    "Rust InnerTube ({}) fast-failing preflight for {} (player={} cached n_unsolved+403); handing off to yt-dlp",
+                    profile.client_name, clean_vid, ph
+                );
+                return Err(InnerTubeError::PreflightRejected {
+                    client: profile.client_name,
+                    status: 403,
+                });
+            }
+        }
+    }
+
     // Hardened dual preflight gate: mid-file video (>= 4 MiB when clen > 8 MiB) + audio in parallel.
-    let used_pot_url = verify_dual_preflight(&client, profile, &raw_formats, &session).await?;
+    let used_pot_url = match verify_dual_preflight(&client, profile, &raw_formats, &session).await {
+        Ok(v) => v,
+        Err(err) => {
+            if qjs_stats.n_unsolved_kept > 0 {
+                if let InnerTubeError::PreflightRejected { status: 403, .. } = err {
+                    if let Some(ref ph) = qjs_stats.player_hash {
+                        record_player_n_unsolved_403(ph);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
     if used_pot_url {
         for fmt in &mut raw_formats {
             fmt.url = append_pot_param_if_missing(&fmt.url, session.po_token.as_deref());
@@ -4986,7 +5375,34 @@ pub async fn try_resolve_webview_direct(
         }
     };
 
-    let used_pot_url = verify_dual_preflight(client, &WEBVIEW_DIRECT_PROFILE, &raw_formats, &session).await?;
+    if qjs_stats.n_unsolved_kept > 0 {
+        if let Some(ref ph) = qjs_stats.player_hash {
+            if is_player_n_unsolved_fail_fast(ph) {
+                info!(
+                    "Rust WebView-Direct (libqjs) fast-failing preflight for {} (player={} cached n_unsolved+403); handing off to yt-dlp",
+                    clean_vid, ph
+                );
+                return Err(InnerTubeError::PreflightRejected {
+                    client: WEBVIEW_DIRECT_PROFILE.client_name,
+                    status: 403,
+                });
+            }
+        }
+    }
+
+    let used_pot_url = match verify_dual_preflight(client, &WEBVIEW_DIRECT_PROFILE, &raw_formats, &session).await {
+        Ok(v) => v,
+        Err(err) => {
+            if qjs_stats.n_unsolved_kept > 0 {
+                if let InnerTubeError::PreflightRejected { status: 403, .. } = err {
+                    if let Some(ref ph) = qjs_stats.player_hash {
+                        record_player_n_unsolved_403(ph);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
     if used_pot_url {
         for fmt in &mut raw_formats {
             fmt.url = append_pot_param_if_missing(&fmt.url, session.po_token.as_deref());

@@ -99,8 +99,10 @@ object YtDlpEngineBridge {
   private const val MAX_ERROR_SUMMARY_CHARS = 400
 
   private const val WARM_WORKER_SCRIPT = """import contextlib
+import hashlib
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -110,6 +112,22 @@ if len(sys.argv) < 2:
     sys.exit(2)
 
 _ytdlp_zip = sys.argv[1]
+_CACHE_DIR = sys.argv[2] if len(sys.argv) >= 3 and sys.argv[2] else (os.environ.get("XDG_CACHE_HOME") or os.environ.get("TMPDIR") or os.environ.get("HOME") or "")
+_APP_CACHE_DIR = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else (os.path.dirname(_CACHE_DIR) if _CACHE_DIR else "")
+
+if _CACHE_DIR:
+    try:
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        os.environ["TMPDIR"] = _CACHE_DIR
+        os.environ["TMP"] = _CACHE_DIR
+        os.environ["TEMP"] = _CACHE_DIR
+        os.environ["HOME"] = _CACHE_DIR
+        os.environ["XDG_CACHE_HOME"] = _CACHE_DIR
+        os.environ["XDG_CONFIG_HOME"] = _CACHE_DIR
+        os.chdir(_CACHE_DIR)
+    except OSError:
+        pass
+
 if _ytdlp_zip not in sys.path:
     sys.path.insert(0, _ytdlp_zip)
 
@@ -141,6 +159,261 @@ _SLIM_KEYS = (
     "formats",
 )
 _SILENT_LOGGER = _SilentLogger()
+_MEM_CACHE = {}
+_MEM_CACHE_MAX = 128
+_PREPROCESSED_CACHE = {}
+_PREPROCESSED_CACHE_MAX = 16
+_EJS_SOLVE_CACHE = {}
+_EJS_SOLVE_CACHE_MAX = 256
+_LOGGED_CACHE_EVENTS = set()
+_LAST_URL_PLAYER_HASH = ""
+_PLAYER_HASH_RE = re.compile(r"(?:player/|/)([0-9a-f]{8})(?:/|_|-|\.|\x22|'|$)", re.IGNORECASE)
+_HEX_HASH_RE = re.compile(r"\b([0-9a-f]{8})\b", re.IGNORECASE)
+
+
+def _log_cache_once(event_key, message):
+    if event_key in _LOGGED_CACHE_EVENTS:
+        return
+    if len(_LOGGED_CACHE_EVENTS) >= 256:
+        _LOGGED_CACHE_EVENTS.clear()
+    _LOGGED_CACHE_EVENTS.add(event_key)
+    try:
+        sys.stderr.write("__OFA_CACHE__:" + message + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _extract_player_hash(*candidates):
+    for item in candidates:
+        if not item:
+            continue
+        s = str(item)
+        m = _PLAYER_HASH_RE.search(s)
+        if m:
+            return m.group(1).lower()
+    for item in candidates:
+        if not item:
+            continue
+        s = str(item)
+        if "nsig" in s.lower() or "ejs" in s.lower() or "player" in s.lower():
+            m = _HEX_HASH_RE.search(s)
+            if m:
+                return m.group(1).lower()
+    return ""
+
+
+def _atomic_write_text(path, content):
+    if not path or not content:
+        return False
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = path + ".tmp." + str(os.getpid())
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+    return True
+
+
+def _build_rust_n_solver_js(data):
+    payload = data.get("data", data) if isinstance(data, dict) else data
+    if isinstance(payload, list) and len(payload) == 2:
+        args, code = payload[0], payload[1]
+        if isinstance(args, list) and isinstance(code, str) and code.strip():
+            clean_args = [str(a).strip() for a in args if str(a).strip()]
+            if clean_args:
+                return "var __ofa_n = function(" + ",".join(clean_args) + "){" + code.strip() + "};\n"
+    if isinstance(payload, dict):
+        args = payload.get("args")
+        code = payload.get("code")
+        if isinstance(args, list) and isinstance(code, str) and code.strip():
+            clean_args = [str(a).strip() for a in args if str(a).strip()]
+            if clean_args:
+                return "var __ofa_n = function(" + ",".join(clean_args) + "){" + code.strip() + "};\n"
+        for field in ("preprocessed", "script", "solver", "code", "n"):
+            val = payload.get(field)
+            if isinstance(val, str) and len(val) >= 64:
+                if any(tok in val for tok in ("exportedRawValues", "module.exports", "exports.n", "function n(", "__ofa_n")):
+                    return val.strip() + "\n"
+    if isinstance(payload, str) and len(payload) >= 64:
+        if any(tok in payload for tok in ("exportedRawValues", "module.exports", "exports.n", "function n(", "__ofa_n")):
+            return payload.strip() + "\n"
+    return ""
+
+
+def _maybe_export_ejs_n_solver(section, key, data):
+    global _LAST_URL_PLAYER_HASH
+    sec_l = str(section or "").lower()
+    if "ejs" not in sec_l and "nsig" not in sec_l and "sigfunc" not in sec_l:
+        return
+    player_hash = _extract_player_hash(key, data if isinstance(data, str) else "")
+    if player_hash:
+        _LAST_URL_PLAYER_HASH = player_hash
+    if not _APP_CACHE_DIR or not os.path.isdir(_APP_CACHE_DIR) or not player_hash:
+        return
+    solver_js = _build_rust_n_solver_js(data)
+    if not solver_js:
+        return
+    out_path = os.path.join(_APP_CACHE_DIR, "oneforall_ejs_n_" + player_hash + ".js")
+    try:
+        if os.path.isfile(out_path) and os.path.getsize(out_path) == len(solver_js.encode("utf-8")):
+            return
+        if _atomic_write_text(out_path, solver_js):
+            _log_cache_once(
+                ("export_rust", player_hash, len(solver_js)),
+                "export_rust player=" + player_hash + " file=oneforall_ejs_n_" + player_hash + ".js bytes=" + str(len(solver_js)),
+            )
+    except Exception:
+        pass
+
+
+def _install_cache_and_ejs_hooks():
+    try:
+        from yt_dlp.cache import Cache as _YtdlpCache
+        if not getattr(_YtdlpCache, "_ofa_hooked", False):
+            _orig_load = _YtdlpCache.load
+            _orig_store = _YtdlpCache.store
+
+            def _ofa_load(self, section, key, *args, **kwargs):
+                ckey = (str(section), str(key))
+                if ckey in _MEM_CACHE:
+                    val = _MEM_CACHE[ckey]
+                    if val is not None:
+                        _log_cache_once(
+                            ("mem_hit", ckey[0], ckey[1]),
+                            "mem_hit section=" + ckey[0] + " key=" + ckey[1][:64],
+                        )
+                        return val
+                val = _orig_load(self, section, key, *args, **kwargs)
+                if val is not None:
+                    if len(_MEM_CACHE) >= _MEM_CACHE_MAX:
+                        _MEM_CACHE.pop(next(iter(_MEM_CACHE)), None)
+                    _MEM_CACHE[ckey] = val
+                    _log_cache_once(
+                        ("disk_hit", ckey[0], ckey[1]),
+                        "disk_hit section=" + ckey[0] + " key=" + ckey[1][:64],
+                    )
+                    _maybe_export_ejs_n_solver(ckey[0], ckey[1], val)
+                else:
+                    _log_cache_once(
+                        ("miss", ckey[0], ckey[1]),
+                        "miss section=" + ckey[0] + " key=" + ckey[1][:64],
+                    )
+                return val
+
+            def _ofa_store(self, section, key, data, *args, **kwargs):
+                ckey = (str(section), str(key))
+                if len(_MEM_CACHE) >= _MEM_CACHE_MAX and ckey not in _MEM_CACHE:
+                    _MEM_CACHE.pop(next(iter(_MEM_CACHE)), None)
+                _MEM_CACHE[ckey] = data
+                res = _orig_store(self, section, key, data, *args, **kwargs)
+                _log_cache_once(
+                    ("store", ckey[0], ckey[1]),
+                    "store section=" + ckey[0] + " key=" + ckey[1][:64],
+                )
+                _maybe_export_ejs_n_solver(ckey[0], ckey[1], data)
+                return res
+
+            _YtdlpCache.load = _ofa_load
+            _YtdlpCache.store = _ofa_store
+            _YtdlpCache._ofa_hooked = True
+    except Exception as exc:
+        _log_cache_once(("cache_hook_err",), "cache_hook_err=" + str(exc)[:120])
+
+    # Hook EJS challenge provider base if present in this yt-dlp release to cache preprocessed player
+    # AST outputs across YoutubeDL instances and avoid repeated ~20s meriyah QuickJS parses.
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin import ejs as _ejs_mod
+        _cls = getattr(_ejs_mod, "_EJSBaseJCP", None)
+        if _cls is not None and not getattr(_cls, "_ofa_ejs_hooked", False):
+            if hasattr(_cls, "_run_js_runtime"):
+                _orig_run_js = _cls._run_js_runtime
+
+                def _ofa_run_js(self, stdin, *args, **kwargs):
+                    raw_in = str(stdin or "")
+                    player_hash = ""
+                    req_key = ""
+                    try:
+                        parsed = json.loads(raw_in) if raw_in.startswith("{") else None
+                        if isinstance(parsed, dict):
+                            p_src = parsed.get("player")
+                            if isinstance(p_src, str) and len(p_src) > 1024:
+                                player_hash = hashlib.sha1(p_src.encode("utf-8", "ignore")).hexdigest()[:8]
+                            reqs = parsed.get("requests")
+                            if isinstance(reqs, list) and player_hash:
+                                req_key = player_hash + ":" + json.dumps(reqs, sort_keys=True, separators=(",", ":"))
+                                if req_key in _EJS_SOLVE_CACHE:
+                                    _log_cache_once(
+                                        ("ejs_mem_hit", player_hash),
+                                        "ejs_mem_hit player=" + player_hash,
+                                    )
+                                    return _EJS_SOLVE_CACHE[req_key]
+                            if isinstance(p_src, str) and len(p_src) > 1024 and player_hash:
+                                disk_pre = os.path.join(_CACHE_DIR, "oneforall_ejs_preprocessed_" + player_hash + ".js")
+                                pre_js = _PREPROCESSED_CACHE.get(player_hash)
+                                if not pre_js and os.path.isfile(disk_pre):
+                                    try:
+                                        with open(disk_pre, "r", encoding="utf-8") as fh:
+                                            pre_js = fh.read()
+                                        if pre_js:
+                                            _PREPROCESSED_CACHE[player_hash] = pre_js
+                                            _log_cache_once(
+                                                ("ejs_pre_disk_hit", player_hash),
+                                                "ejs_pre_disk_hit player=" + player_hash + " bytes=" + str(len(pre_js)),
+                                            )
+                                    except Exception:
+                                        pre_js = None
+                                if pre_js:
+                                    parsed["preprocessed_player"] = pre_js
+                                    parsed.pop("player", None)
+                                    stdin = json.dumps(parsed, separators=(",", ":"))
+                    except Exception:
+                        pass
+
+                    out = _orig_run_js(self, stdin, *args, **kwargs)
+                    try:
+                        out_str = str(out or "")
+                        if out_str.startswith("{"):
+                            out_obj = json.loads(out_str)
+                            if isinstance(out_obj, dict):
+                                pre_out = out_obj.get("preprocessed_player")
+                                if isinstance(pre_out, str) and len(pre_out) >= 64 and player_hash:
+                                    if len(_PREPROCESSED_CACHE) >= _PREPROCESSED_CACHE_MAX:
+                                        _PREPROCESSED_CACHE.pop(next(iter(_PREPROCESSED_CACHE)), None)
+                                    _PREPROCESSED_CACHE[player_hash] = pre_out
+                                    if _CACHE_DIR:
+                                        _atomic_write_text(
+                                            os.path.join(_CACHE_DIR, "oneforall_ejs_preprocessed_" + player_hash + ".js"),
+                                            pre_out,
+                                        )
+                                    export_hash = _LAST_URL_PLAYER_HASH or player_hash
+                                    if _APP_CACHE_DIR:
+                                        _atomic_write_text(
+                                            os.path.join(_APP_CACHE_DIR, "oneforall_ejs_n_" + export_hash + ".js"),
+                                            pre_out + "\n",
+                                        )
+                                    _log_cache_once(
+                                        ("ejs_pre_store", export_hash),
+                                        "ejs_pre_store player=" + export_hash + " bytes=" + str(len(pre_out)),
+                                    )
+                                if req_key and out_obj.get("type") == "result":
+                                    if len(_EJS_SOLVE_CACHE) >= _EJS_SOLVE_CACHE_MAX:
+                                        _EJS_SOLVE_CACHE.pop(next(iter(_EJS_SOLVE_CACHE)), None)
+                                    _EJS_SOLVE_CACHE[req_key] = out_str
+                    except Exception:
+                        pass
+                    return out
+
+                _cls._run_js_runtime = _ofa_run_js
+            _cls._ofa_ejs_hooked = True
+    except Exception:
+        pass
+
+
+_install_cache_and_ejs_hooks()
 
 
 def _write_line(line):
@@ -163,7 +436,7 @@ def _handle_request(req):
 
     strategy = int(req.get("strategy") or 0)
     cookie_file = req.get("cookie_file")
-    cache_dir = req.get("cache_dir")
+    cache_dir = req.get("cache_dir") or _CACHE_DIR
     qjs_path = req.get("qjs_path")
     use_rc = bool(req.get("use_remote_components", True))
     proxy = req.get("proxy")
@@ -173,8 +446,9 @@ def _handle_request(req):
         "no_warnings": True,
         "nocheckcertificate": True,
         "noplaylist": True,
+        "extract_flat": False,
         "ignore_no_formats_error": True,
-        "check_formats": False,
+        "check_formats": None,
         "writesubtitles": False,
         "writeautomaticsub": False,
         "writethumbnail": False,
@@ -206,8 +480,6 @@ def _handle_request(req):
         ydl_opts["extractor_args"] = {"youtube": yt_args}
     if cache_dir:
         ydl_opts["cachedir"] = str(cache_dir)
-    else:
-        ydl_opts["cachedir"] = False
     if cookie_file and os.path.isfile(str(cookie_file)):
         ydl_opts["cookiefile"] = str(cookie_file)
     if qjs_path and os.path.isfile(str(qjs_path)):
@@ -231,6 +503,12 @@ def _handle_request(req):
                     else:
                         slim[k] = info.get(k)
                 sanitized = ydl.sanitize_info(slim)
+        if cache_dir and os.path.isdir(str(cache_dir)):
+            try:
+                subdirs = sorted([d for d in os.listdir(str(cache_dir)) if os.path.isdir(os.path.join(str(cache_dir), d))])
+                _log_cache_once(("subdirs", tuple(subdirs)), "subdirs=" + ",".join(subdirs))
+            except Exception:
+                pass
         payload = json.dumps(
             sanitized,
             ensure_ascii=False,
@@ -247,17 +525,6 @@ def _handle_request(req):
 
 
 def _main():
-    _tmp_dir = os.environ.get("TMPDIR") or ""
-    if not _tmp_dir or not os.path.isdir(_tmp_dir):
-        _tmp_dir = os.environ.get("HOME") or ""
-    if _tmp_dir and os.path.isdir(_tmp_dir):
-        os.environ["TMPDIR"] = _tmp_dir
-        os.environ["HOME"] = os.environ.get("HOME") or _tmp_dir
-        os.environ["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME") or _tmp_dir
-        try:
-            os.chdir(_tmp_dir)
-        except OSError:
-            pass
     ver = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
     _write_line("__OFA_READY__:" + str(ver))
     for raw_line in sys.stdin:
@@ -553,6 +820,8 @@ if __name__ == "__main__":
       val scriptFile = ensureWarmWorkerScript(ctx) ?: return false
       synchronized(stderrLock) { stderrTail.clear() }
 
+      val appCacheDir = ctx.cacheDir.apply { if (!exists()) mkdirs() }
+      val ytdlpCacheDir = resolveYtDlpCacheDir(ctx)
       val startMs = SystemClock.elapsedRealtime()
       val pb =
         ProcessBuilder(
@@ -560,20 +829,21 @@ if __name__ == "__main__":
           "-u",
           scriptFile.absolutePath,
           paths.ytdlpZip.absolutePath,
+          ytdlpCacheDir.absolutePath,
+          appCacheDir.absolutePath,
         ).apply {
-          val appCacheDir = ctx.cacheDir.apply { if (!exists()) mkdirs() }
-          directory(appCacheDir)
+          directory(ytdlpCacheDir)
           redirectErrorStream(false)
           environment().apply {
             put("PYTHONHOME", paths.pythonHome)
-            put("HOME", appCacheDir.absolutePath)
-            put("XDG_CACHE_HOME", appCacheDir.absolutePath)
-            put("XDG_CONFIG_HOME", appCacheDir.absolutePath)
+            put("HOME", ytdlpCacheDir.absolutePath)
+            put("XDG_CACHE_HOME", ytdlpCacheDir.absolutePath)
+            put("XDG_CONFIG_HOME", ytdlpCacheDir.absolutePath)
             put("LD_LIBRARY_PATH", paths.ldLibraryPath)
             put("SSL_CERT_FILE", paths.sslCertFile)
-            put("TMPDIR", appCacheDir.absolutePath)
-            put("TMP", appCacheDir.absolutePath)
-            put("TEMP", appCacheDir.absolutePath)
+            put("TMPDIR", ytdlpCacheDir.absolutePath)
+            put("TMP", ytdlpCacheDir.absolutePath)
+            put("TEMP", ytdlpCacheDir.absolutePath)
             val existingPath = System.getenv("PATH").orEmpty()
             put(
               "PATH",
@@ -637,6 +907,10 @@ if __name__ == "__main__":
                   val line = errReader.readLine() ?: break
                   val clean = line.trim()
                   if (clean.isEmpty()) continue
+                  if (clean.startsWith("__OFA_CACHE__:")) {
+                    Log.i(TAG, "warm-worker slot=$slotId ${clean.removePrefix("__OFA_CACHE__:")}")
+                    continue
+                  }
                   synchronized(stderrLock) {
                     if (stderrTail.size >= WARM_WORKER_STDERR_RING_MAX) {
                       stderrTail.removeFirst()
@@ -2242,7 +2516,9 @@ if __name__ == "__main__":
         TAG,
         "Starting yt-dlp track fallback attempt=1 (task=$cleanTaskId, proc=$attempt1ProcId, " +
           "format=$cleanFormat, playlist=$isDirectPlaylist, proxy=${initialProxy ?: "direct"}, " +
-          "cookies=${fullCookiesFile != null && fullCookiesFile.isFile})",
+          "cookies=${fullCookiesFile != null && fullCookiesFile.isFile}, " +
+          "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}, " +
+          "origin=${!sanitizedHeaders["Origin"].isNullOrBlank()})",
       )
       var lastAttempt =
         executeDownloadTrackAttempt(

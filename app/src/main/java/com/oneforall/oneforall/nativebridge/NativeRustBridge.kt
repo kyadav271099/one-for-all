@@ -594,14 +594,36 @@ object NativeRustBridge {
     formatId: String,
     outputPartPath: String,
     isAudio: Boolean,
+    headersJson: String,
   ): Boolean {
+    val parsedHeaders = parseHeaderMapFromJson(headersJson)
     return YtDlpEngineBridge.downloadTrackFallback(
       taskId = taskId,
       webpageUrl = webpageUrl,
       formatId = formatId,
       outputPartPath = outputPartPath,
       isAudio = isAudio,
+      headers = parsedHeaders,
     )
+  }
+
+  private fun parseHeaderMapFromJson(headersJson: String): Map<String, String> {
+    val trimmed = headersJson.trim()
+    if (trimmed.isEmpty() || trimmed == "{}") return emptyMap()
+    return runCatching {
+      val obj = JSONObject(trimmed)
+      val out = LinkedHashMap<String, String>(obj.length())
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val rawKey = keys.next()?.trim().orEmpty()
+        if (rawKey.isEmpty() || rawKey.contains('\r') || rawKey.contains('\n')) continue
+        if (rawKey.equals("x-oneforall-top-url", ignoreCase = true)) continue
+        val rawVal = obj.optString(rawKey, "").trim()
+        if (rawVal.isEmpty() || rawVal.contains('\r') || rawVal.contains('\n')) continue
+        out[rawKey] = rawVal
+      }
+      out
+    }.getOrDefault(emptyMap())
   }
 
   /**

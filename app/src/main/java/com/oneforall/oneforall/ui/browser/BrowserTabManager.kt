@@ -245,9 +245,11 @@ class BrowserTabManager {
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
   private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
   private val lastDispatchedSessionRef = AtomicReference<SessionDispatchKey?>(null)
+  private val lastPushedSessionRef = AtomicReference<SessionDispatchKey?>(null)
   private val inFlightSessionKeyRef = AtomicReference<SessionDispatchKey?>(null)
   private val lastDispatchedSessionByVid = ConcurrentHashMap<String, SessionDispatchKey>()
   private val sessionDispatchLock = Any()
+  private val sessionJniLock = Any()
   private val loggedVideoPlaybackDiagByVid = ConcurrentHashMap<String, Int>()
   private val lastJsPoTokenByVid = ConcurrentHashMap<String, String>()
   private val lastIngestedLiveStreamByKey = ConcurrentHashMap<String, String>()
@@ -890,6 +892,7 @@ class BrowserTabManager {
       lastDispatchedYtSession.clear()
       lastDispatchedSessionRef.set(null)
       inFlightSessionKeyRef.set(null)
+      lastPushedSessionRef.set(null)
       lastDispatchedSessionByVid.clear()
       loggedVideoPlaybackDiagByVid.clear()
       lastJsPoTokenByVid.clear()
@@ -1127,16 +1130,31 @@ class BrowserTabManager {
           parseContentDispositionFilename(contentDisposition)
             ?: URLUtil.guessFileName(url, contentDisposition, mimetype)
         val cleanMime = mimetype?.trim()?.takeIf { it.isNotEmpty() }
+        val sniffedMatch =
+          synchronized(sniffedLock) {
+            sniffedEntriesByTab[tabId]?.get(canonUrl)
+          }
         val referer =
-          lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
+          sniffedMatch?.referer?.takeIf { it.isNotBlank() }
+            ?: lastPageUrlByTab[tabId]?.takeIf { it.isNotBlank() }
             ?: activeTabUrl.takeIf { it.isNotBlank() }
         val resolvedUa =
           userAgent?.takeIf { it.isNotBlank() }
+            ?: sniffedMatch?.userAgent?.takeIf { it.isNotBlank() }
             ?: lastUserAgentByTab[tabId]?.takeIf { it.isNotBlank() }
             ?: activeTabUserAgent.takeIf { it.isNotBlank() }
         ioScope.launch {
-          val cookie = getCookiesForUrl(url)
-          val origin = extractOrigin(referer)
+          val cookie =
+            mergeCookieHeaders(
+              mergeCookieHeaders(
+                sniffedMatch?.cookie.orEmpty(),
+                getCookiesForUrl(url),
+              ),
+              referer?.let(::getCookiesForUrl).orEmpty(),
+            )
+          val origin =
+            sniffedMatch?.origin?.takeIf { it.isNotBlank() }
+              ?: extractOrigin(referer)
           val rawHeaders = buildMap {
             if (cookie.isNotBlank()) put("Cookie", cookie)
             if (!resolvedUa.isNullOrBlank()) put("User-Agent", resolvedUa)
@@ -2721,17 +2739,30 @@ class BrowserTabManager {
         val shouldDispatch =
           synchronized(sessionDispatchLock) {
             val prevForVid = lastDispatchedSessionByVid[cleanVid]
+            val lastPushed = lastPushedSessionRef.get()
+            val inFlight = inFlightSessionKeyRef.get()
             val skipDuplicate =
               prevForVid == fullKey ||
                 lastDispatchedSessionRef.get() == fullKey ||
-                inFlightSessionKeyRef.get() == fullKey
+                lastPushed == fullKey ||
+                inFlight == fullKey ||
+                (inFlight != null &&
+                  inFlight.videoId == cleanVid &&
+                  inFlight.poToken == effectivePot &&
+                  (effectiveVisitor.isEmpty() || inFlight.visitorData == effectiveVisitor))
             val skipPotDowngrade =
               effectivePot.isEmpty() &&
                 prevForVid != null &&
                 prevForVid.poToken.isNotEmpty() &&
                 prevForVid.visitorData == effectiveVisitor &&
                 prevForVid.cookiesHash == cookiesHash
-            if (skipDuplicate || skipPotDowngrade) {
+            val skipUnchangedPlayerResp =
+              source == "js_player_resp" &&
+                prevForVid != null &&
+                prevForVid.poToken == effectivePot &&
+                (effectiveVisitor.isEmpty() || prevForVid.visitorData == effectiveVisitor) &&
+                prevForVid.cookiesHash == cookiesHash
+            if (skipDuplicate || skipPotDowngrade || skipUnchangedPlayerResp) {
               false
             } else {
               inFlightSessionKeyRef.set(fullKey)
@@ -2748,12 +2779,16 @@ class BrowserTabManager {
           }
         if (!shouldDispatch) return@launch
         try {
-          NativeRustBridge.safeUpdateYoutubeSession(
-            videoId = cleanVid,
-            visitorData = effectiveVisitor,
-            poToken = effectivePot,
-            cookies = cookies,
-          )
+          synchronized(sessionJniLock) {
+            if (lastPushedSessionRef.get() == fullKey) return@synchronized
+            NativeRustBridge.safeUpdateYoutubeSession(
+              videoId = cleanVid,
+              visitorData = effectiveVisitor,
+              poToken = effectivePot,
+              cookies = cookies,
+            )
+            lastPushedSessionRef.set(fullKey)
+          }
         } finally {
           inFlightSessionKeyRef.compareAndSet(fullKey, null)
         }
@@ -4544,7 +4579,8 @@ class BrowserTabManager {
       val lower = rawMessage.lowercase(Locale.US)
       return lower.contains("static.cloudflareinsights.com") ||
         (lower.contains("permissions policy violation") && lower.contains("accelerometer")) ||
-        ((lower.contains("touchmove") || lower.contains("touchend")) && lower.contains("cancelable=false"))
+        ((lower.contains("touchmove") || lower.contains("touchend")) && lower.contains("cancelable=false")) ||
+        lower.contains("cannot read properties of undefined (reading 'ph')")
     }
 
     private fun isLegitimateMediaOrHlsRequest(

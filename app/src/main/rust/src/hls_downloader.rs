@@ -903,10 +903,10 @@ fn build_hls_request_headers(
             .or_else(|| origin_string_from_url(url_str));
         let own_origin = origin_string_from_url(url_str);
         // HTTP 403 header matrix for strict CDN anti-hotlink / CORS policies:
-        //   0 -> exact captured frame Origin + Referer (default)
-        //   1 -> frame Referer WITHOUT Origin (some CDNs reject cross-origin Origin headers)
-        //   2 -> top-level tab URL Referer + Origin (from X-OneForAll-Top-Url when present)
-        //   3+ -> segment own-origin Referer + Origin + Connection: close
+        //   0 -> full browser headers (User-Agent, exact Referer, Origin, Cookie)
+        //   1 -> User-Agent + exact Referer + Cookie, NO Origin
+        //   2 -> User-Agent + stripped top-level Referer (https://<host>/), NO Origin
+        //   3+ -> bare User-Agent only (NO Referer, NO Origin)
         match retry_profile {
             0 => {
                 if !hm.contains_key(reqwest::header::REFERER) {
@@ -940,44 +940,27 @@ fn build_hls_request_headers(
                 hm.remove(reqwest::header::ORIGIN);
             }
             2 => {
-                if let Some(ref top_url) = top_tab_url {
-                    if let Ok(ref_val) = HeaderValue::from_str(top_url) {
-                        hm.insert(reqwest::header::REFERER, ref_val);
-                    }
-                    if let Some(top_orig) = origin_string_from_url(top_url) {
-                        if let Ok(org_val) = HeaderValue::from_str(&top_orig) {
-                            hm.insert(reqwest::header::ORIGIN, org_val);
-                        }
-                    }
-                } else {
-                    if !hm.contains_key(reqwest::header::REFERER) {
-                        if let Some(ref orig) = fallback_origin {
-                            if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
-                                hm.insert(reqwest::header::REFERER, ref_val);
-                            }
-                        }
-                    }
-                    if let Some(orig) = hm
-                        .get(reqwest::header::REFERER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(origin_string_from_url)
-                        .or(fallback_origin)
-                    {
-                        if let Ok(org_val) = HeaderValue::from_str(&orig) {
-                            hm.insert(reqwest::header::ORIGIN, org_val);
-                        }
-                    }
-                }
-            }
-            _ => {
-                if let Some(ref orig) = own_origin {
+                let top_origin = top_tab_url
+                    .as_deref()
+                    .and_then(origin_string_from_url)
+                    .or_else(|| {
+                        hm.get(reqwest::header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(origin_string_from_url)
+                    })
+                    .or(fallback_origin);
+                if let Some(orig) = top_origin {
                     if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
                         hm.insert(reqwest::header::REFERER, ref_val);
                     }
-                    if let Ok(org_val) = HeaderValue::from_str(orig) {
-                        hm.insert(reqwest::header::ORIGIN, org_val);
-                    }
+                } else {
+                    hm.remove(reqwest::header::REFERER);
                 }
+                hm.remove(reqwest::header::ORIGIN);
+            }
+            _ => {
+                hm.remove(reqwest::header::REFERER);
+                hm.remove(reqwest::header::ORIGIN);
             }
         }
         if !hm.contains_key(reqwest::header::ACCEPT) {
@@ -989,32 +972,40 @@ fn build_hls_request_headers(
                 HeaderValue::from_static("en-US,en;q=0.9"),
             );
         }
-        if let (Ok(m_name), Ok(s_name), Ok(d_name)) = (
-            reqwest::header::HeaderName::from_bytes(b"sec-fetch-mode"),
-            reqwest::header::HeaderName::from_bytes(b"sec-fetch-site"),
-            reqwest::header::HeaderName::from_bytes(b"sec-fetch-dest"),
-        ) {
-            if !hm.contains_key(&m_name) {
-                hm.insert(m_name, HeaderValue::from_static("cors"));
+        if retry_profile < 3 {
+            if let (Ok(m_name), Ok(s_name), Ok(d_name)) = (
+                reqwest::header::HeaderName::from_bytes(b"sec-fetch-mode"),
+                reqwest::header::HeaderName::from_bytes(b"sec-fetch-site"),
+                reqwest::header::HeaderName::from_bytes(b"sec-fetch-dest"),
+            ) {
+                if !hm.contains_key(&m_name) {
+                    hm.insert(m_name, HeaderValue::from_static("cors"));
+                }
+                if !hm.contains_key(&s_name) {
+                    let same_site = hm
+                        .get(reqwest::header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(origin_string_from_url)
+                        .zip(own_origin.as_deref())
+                        .is_some_and(|(r_orig, o_orig)| r_orig.eq_ignore_ascii_case(o_orig));
+                    hm.insert(
+                        s_name,
+                        HeaderValue::from_static(if same_site {
+                            "same-origin"
+                        } else {
+                            "cross-site"
+                        }),
+                    );
+                }
+                if !hm.contains_key(&d_name) {
+                    hm.insert(d_name, HeaderValue::from_static("empty"));
+                }
             }
-            if !hm.contains_key(&s_name) {
-                let same_site = hm
-                    .get(reqwest::header::REFERER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(origin_string_from_url)
-                    .zip(own_origin.as_deref())
-                    .is_some_and(|(r_orig, o_orig)| r_orig.eq_ignore_ascii_case(o_orig));
-                hm.insert(
-                    s_name,
-                    HeaderValue::from_static(if same_site {
-                        "same-origin"
-                    } else {
-                        "cross-site"
-                    }),
-                );
-            }
-            if !hm.contains_key(&d_name) {
-                hm.insert(d_name, HeaderValue::from_static("empty"));
+        } else {
+            for hdr in [b"sec-fetch-mode".as_slice(), b"sec-fetch-site".as_slice(), b"sec-fetch-dest".as_slice()] {
+                if let Ok(name) = reqwest::header::HeaderName::from_bytes(hdr) {
+                    hm.remove(name);
+                }
             }
         }
         if force_connection_close || retry_profile >= 3 {
@@ -1267,86 +1258,101 @@ async fn fetch_playlist_text(
     if !status.is_success() {
         if status.as_u16() == 403 {
             if !is_googlevideo && !is_tor {
-                let fb_hdr_map = build_hls_request_headers(
-                    network,
-                    parsed_req_url.as_str(),
-                    settings,
-                    custom_headers,
-                    Some(parsed_req_url.as_str()),
-                    None,
-                    false,
-                    0,
-                    false,
-                );
-                let mut fb_headers: HashMap<String, String> = HashMap::new();
-                for (k, v) in fb_hdr_map.iter() {
-                    if let Ok(val_str) = v.to_str() {
-                        fb_headers.insert(k.as_str().to_string(), val_str.to_string());
+                // Attempt 1: Referer + Cookie without Origin (profile=1).
+                // Attempt 2 (only if Attempt 1 returns HTTP 403): bare User-Agent without Referer/Origin (profile=3).
+                for (attempt_idx, fb_profile) in [1u32, 3u32].into_iter().enumerate() {
+                    let fb_hdr_map = build_hls_request_headers(
+                        network,
+                        parsed_req_url.as_str(),
+                        settings,
+                        custom_headers,
+                        Some(parsed_req_url.as_str()),
+                        None,
+                        false,
+                        fb_profile,
+                        false,
+                    );
+                    let mut fb_headers: HashMap<String, String> = HashMap::new();
+                    for (k, v) in fb_hdr_map.iter() {
+                        if let Ok(val_str) = v.to_str() {
+                            fb_headers.insert(k.as_str().to_string(), val_str.to_string());
+                        }
                     }
-                }
-                let ref_hdr = fb_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or("<none>")
-                    .to_string();
-                let orig_hdr = fb_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or("<none>")
-                    .to_string();
-                let fb_url = parsed_req_url.as_str().to_string();
-                let fb_res = tokio::task::spawn_blocking(move || {
-                    crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_headers, true)
-                })
-                .await;
-                match fb_res {
-                    Ok(Ok(fb)) if fb.ok && fb.status == 200 && looks_like_m3u8_body(&fb.body) => {
-                        let resolved = if !fb.final_url.trim().is_empty() {
-                            Url::parse(fb.final_url.trim())
-                                .unwrap_or_else(|_| parsed_req_url.clone())
-                        } else {
-                            parsed_req_url.clone()
-                        };
-                        info!(
-                            "HLS playlist Android Conscrypt fallback succeeded (HTTP 200, {}B) for '{}' -> '{}'",
-                            fb.body.len(),
-                            parsed_req_url.as_str(),
-                            resolved.as_str()
-                        );
-                        return Ok((resolved, fb.body));
-                    }
-                    Ok(Ok(fb)) => {
-                        warn!(
-                            "HLS playlist Android Conscrypt fallback rejected for '{}': ok={} status={} err='{}' content_type='{}' Referer='{}' Origin='{}' body_len={}",
-                            parsed_req_url.as_str(),
-                            fb.ok,
-                            fb.status,
-                            fb.error,
-                            fb.content_type,
-                            ref_hdr,
-                            orig_hdr,
-                            fb.body.len()
-                        );
-                    }
-                    Ok(Err(err)) => {
-                        warn!(
-                            "HLS playlist Android Conscrypt fallback failed for '{}': {} (Referer='{}' Origin='{}')",
-                            parsed_req_url.as_str(),
-                            err,
-                            ref_hdr,
-                            orig_hdr
-                        );
-                    }
-                    Err(join_err) => {
-                        warn!(
-                            "HLS playlist Android Conscrypt fallback task aborted for '{}': {} (Referer='{}' Origin='{}')",
-                            parsed_req_url.as_str(),
-                            join_err,
-                            ref_hdr,
-                            orig_hdr
-                        );
+                    let ref_hdr = fb_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("<none>")
+                        .to_string();
+                    let orig_hdr = fb_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("<none>")
+                        .to_string();
+                    let fb_url = parsed_req_url.as_str().to_string();
+                    let fb_res = tokio::task::spawn_blocking(move || {
+                        crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_headers, true)
+                    })
+                    .await;
+                    match fb_res {
+                        Ok(Ok(fb)) if fb.ok && fb.status == 200 && looks_like_m3u8_body(&fb.body) => {
+                            let resolved = if !fb.final_url.trim().is_empty() {
+                                Url::parse(fb.final_url.trim())
+                                    .unwrap_or_else(|_| parsed_req_url.clone())
+                            } else {
+                                parsed_req_url.clone()
+                            };
+                            info!(
+                                "HLS playlist Android Conscrypt fallback succeeded (profile={}, HTTP 200, {}B) for '{}' -> '{}'",
+                                fb_profile,
+                                fb.body.len(),
+                                parsed_req_url.as_str(),
+                                resolved.as_str()
+                            );
+                            return Ok((resolved, fb.body));
+                        }
+                        Ok(Ok(fb)) => {
+                            let retry_bare = attempt_idx == 0 && fb.status == 403;
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback rejected (profile={}) for '{}': ok={} status={} err='{}' content_type='{}' Referer='{}' Origin='{}' body_len={}{}",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                fb.ok,
+                                fb.status,
+                                fb.error,
+                                fb.content_type,
+                                ref_hdr,
+                                orig_hdr,
+                                fb.body.len(),
+                                if retry_bare { "; retrying bare without Referer/Origin" } else { "" }
+                            );
+                            if !retry_bare {
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback failed (profile={}) for '{}': {} (Referer='{}' Origin='{}')",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                err,
+                                ref_hdr,
+                                orig_hdr
+                            );
+                            break;
+                        }
+                        Err(join_err) => {
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback task aborted (profile={}) for '{}': {} (Referer='{}' Origin='{}')",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                join_err,
+                                ref_hdr,
+                                orig_hdr
+                            );
+                            break;
+                        }
                     }
                 }
             }
