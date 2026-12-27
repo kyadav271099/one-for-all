@@ -1852,10 +1852,14 @@ class BrowserTabManager {
         val embeddedPot = parsedMeta?.second.orEmpty()
         val playerJsUrl = parsedMeta?.third?.first.orEmpty()
         val adaptiveCount = parsedMeta?.third?.second ?: 0
-        if (embeddedPot.length >= MIN_PO_TOKEN_LENGTH) {
+        // A token captured before the URL named a video belongs to this one.
+        val sessionPot =
+          embeddedPot.takeIf { it.length >= MIN_PO_TOKEN_LENGTH }
+            ?: pendingGlobalPoToken.getAndSet("")
+        if (sessionPot.length >= MIN_PO_TOKEN_LENGTH) {
           recordCapturedPoToken(
             videoId = cleanVid,
-            poToken = embeddedPot,
+            poToken = sessionPot,
             visitorData = visitorData,
             source = "js_player_resp",
           )
@@ -2421,11 +2425,10 @@ class BrowserTabManager {
             poToken = effectivePot,
             cookiesHash = cookies.hashCode(),
           )
-        if (lastDispatchedSessionRef.get() == fullKey || lastDispatchedSessionByVid[cleanVid] == fullKey) {
+        if (lastDispatchedSessionByVid.put(cleanVid, fullKey) == fullKey) {
           return@launch
         }
         lastDispatchedSessionRef.set(fullKey)
-        lastDispatchedSessionByVid[cleanVid] = fullKey
         if (lastDispatchedSessionByVid.size > 64) {
           lastDispatchedSessionByVid.clear()
           lastDispatchedSessionByVid[cleanVid] = fullKey

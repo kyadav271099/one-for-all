@@ -133,6 +133,12 @@ const WORKER_HEADER_TIMEOUT_TOR: Duration = Duration::from_secs(40);
 const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(25);
 const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(45);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
+/// Generic HTTP downloads open this many sockets first, then double once those deliver bytes.
+const HTTP_INITIAL_CONNECTIONS: u8 = 4;
+const HTTP_RAMP_POLL: Duration = Duration::from_millis(50);
+/// A slow sibling must not hold the remaining ranges back forever.
+const HTTP_RAMP_MAX_WAIT: Duration = Duration::from_secs(10);
+
 const YT_HLS_VIDEO_CONNECTIONS: u8 = 16;
 const YT_HLS_AUDIO_CONNECTIONS: u8 = 4;
 
@@ -712,6 +718,10 @@ struct TaskState {
     /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
     target_concurrency: AtomicUsize,
     throttle_stepdown_at: Mutex<Option<Instant>>,
+    /// Set on the first refusal or throttle of a run; stops the HTTP connection ramp.
+    server_pushback: AtomicBool,
+    /// Bit `n` is set once worker `n` has received body bytes in this run.
+    delivered_workers: AtomicU32,
     /// Set to true on the first non-empty payload chunk received during the active run.
     first_bytes_received: AtomicBool,
     /// Monotonic start instant for diagnostic elapsed-ms logs (`first_bytes_received`, completion).
@@ -831,6 +841,8 @@ impl TaskState {
             onion_handoff_http200_resp: Mutex::new(None),
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
+            server_pushback: AtomicBool::new(false),
+            delivered_workers: AtomicU32::new(0),
             first_bytes_received: AtomicBool::new(false),
             launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
@@ -3969,6 +3981,8 @@ impl SegmentEngine {
             .target_concurrency
             .store(usize::from(target_connections), Ordering::Release);
         *state.throttle_stepdown_at.lock() = None;
+        state.server_pushback.store(false, Ordering::Release);
+        state.delivered_workers.store(0, Ordering::Release);
         state.first_bytes_received.store(false, Ordering::Release);
         *state.launch_instant.write() = Instant::now();
         if is_onion_task {
@@ -5128,6 +5142,9 @@ impl SegmentEngine {
         let jni_webpage = webpage_url.clone();
         let jni_format = format_id.clone();
         let jni_out = output_part_path.to_string();
+        // The captured Referer, Origin, User-Agent and Cookie of this task.
+        let jni_headers =
+            serde_json::to_string(&state.task.read().custom_headers).unwrap_or_default();
         // Keep `running_task_ids` locked until the blocking `yt-dlp` subprocess actually exits,
         // even if `pause_task` aborts the async future mid-flight (prevents `Process ID already exists`).
         let blocking_run_hold = state
@@ -5148,6 +5165,7 @@ impl SegmentEngine {
                 &jni_format,
                 &jni_out,
                 is_audio,
+                &jni_headers,
             )
         })
         .await
@@ -7090,6 +7108,17 @@ impl SegmentEngine {
             }
         }
 
+        if !is_onion_task
+            && !is_gvs_task
+            && supports_range
+            && initial_response.is_none()
+            && slot.connection_index >= HTTP_INITIAL_CONNECTIONS
+            && state.task.read().protocol == DownloadProtocol::Http
+            && !self.await_http_ramp(&state, &slot, &mut cancel_rx).await
+        {
+            return Ok(());
+        }
+
         loop {
             if self.is_task_cancelled_or_terminal(&state, &cancel_rx)
                 || state.onion_restart_single_stream.load(Ordering::Acquire)
@@ -8072,6 +8101,10 @@ impl SegmentEngine {
                     slot.set_status(SegmentStatus::Active);
                     crate::bump_state_version();
                 }
+                state.delivered_workers.fetch_or(
+                    1u32 << (slot.connection_index % MAX_CONNECTIONS),
+                    Ordering::AcqRel,
+                );
                 let is_first = !state.first_bytes_received.swap(true, Ordering::AcqRel);
                 if let Err(err) = writer.push(write_slice) {
                     writer.commit_span();
@@ -8107,6 +8140,58 @@ impl SegmentEngine {
         }
     }
 
+    /// Holds workers 4..8 until the first 4 have delivered bytes, and 8.. until the first 8 have.
+    /// Returns `false` when the worker must not start; its range is then left to the others.
+    async fn await_http_ramp(
+        &self,
+        state: &TaskState,
+        slot: &WorkerSlot,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let started = Instant::now();
+        let needed: u8 = if slot.connection_index < HTTP_INITIAL_CONNECTIONS * 2 {
+            HTTP_INITIAL_CONNECTIONS
+        } else {
+            HTTP_INITIAL_CONNECTIONS * 2
+        };
+        loop {
+            if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+                slot.set_status(SegmentStatus::Idle);
+                return false;
+            }
+            if state.server_pushback.load(Ordering::Acquire)
+                || usize::from(slot.connection_index)
+                    >= state.target_concurrency.load(Ordering::Acquire)
+            {
+                if let Some((cur, end)) = slot.drain_remaining_range() {
+                    state.repair_queue.lock().push_back(RepairOrder {
+                        start_byte: cur,
+                        end_byte: end,
+                        reason: format!(
+                            "Range of worker {} not started (server pushback)",
+                            slot.connection_index
+                        ),
+                        override_mirror_url: None,
+                    });
+                }
+                slot.set_status(SegmentStatus::Idle);
+                return false;
+            }
+            let mask = (1u32 << needed) - 1;
+            let healthy = (state.delivered_workers.load(Ordering::Acquire) & mask).count_ones();
+            if healthy >= u32::from(needed) || started.elapsed() >= HTTP_RAMP_MAX_WAIT {
+                return true;
+            }
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    slot.set_status(SegmentStatus::Idle);
+                    return false;
+                }
+                _ = tokio::time::sleep(HTTP_RAMP_POLL) => {}
+            }
+        }
+    }
+
     /// Gracefully halves `target_concurrency` (`16 -> 8 -> 4 -> 2 -> 1`) when a server responds
     /// with `429`/`503`/`509` or repeated rapid connection resets while at least 1 sibling worker
     /// is healthy. Re-queues this worker's unfinished byte range into `repair_queue` so surviving
@@ -8118,6 +8203,7 @@ impl SegmentEngine {
         supports_range: bool,
         reason: &str,
     ) -> bool {
+        state.server_pushback.store(true, Ordering::Release);
         let cur_target = state.target_concurrency.load(Ordering::Acquire);
         if cur_target <= 1 {
             return false;
@@ -8184,7 +8270,7 @@ impl SegmentEngine {
                 });
             }
             warn!(
-                "Worker #{} retired after concurrency step-down {cur_target} -> {next_target} ({reason}); chunk requeued",
+                "Worker #{} retired (active_cap={next_target}, {reason}); chunk requeued",
                 slot.connection_index
             );
             slot.pending_bytes.store(0, Ordering::Release);

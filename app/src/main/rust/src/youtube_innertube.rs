@@ -1618,9 +1618,10 @@ fn load_player_js_from_disk() -> Option<CachedPlayerJs> {
     if js_source.len() < 10_000 || js_source.len() > PLAYER_JS_MAX_BYTES {
         return None;
     }
+    let sts = sts.or_else(|| extract_sts_from_js(&js_source))?;
     Some(CachedPlayerJs {
         hash,
-        sts: sts.or_else(|| extract_sts_from_js(&js_source)),
+        sts: Some(sts),
         js_source,
         fetched_at_epoch,
     })
@@ -1691,6 +1692,9 @@ async fn fetch_player_hash(client: &Client, video_id: &str) -> Option<String> {
 
     None
 }
+
+/// The WebView's hinted bundle can be a partial mobile build that must not replace `base.js`.
+const MIN_HINT_PLAYER_JS_BYTES: usize = 2_200_000;
 
 /// Ensures `base.js` is cached, preferring a WebView-supplied `playerJsUrl` when provided so
 /// direct WebView deciphering skips scraping `iframe_api` completely.
@@ -1765,7 +1769,23 @@ async fn ensure_player_js_with_hint(
         let Ok(js_source) = String::from_utf8(bytes.to_vec()) else {
             continue;
         };
+        // Never cache a bundle without a timestamp, or a short one from the hinted URL:
+        // the canonical `player_ias` URL later in the list is tried instead.
         let sts = extract_sts_from_js(&js_source);
+        let from_hint = hint_url.as_deref() == Some(url.as_str());
+        let is_canonical = url.ends_with("/player_ias.vflset/en_US/base.js");
+        if sts.is_none()
+            || (from_hint && !is_canonical && js_source.len() < MIN_HINT_PLAYER_JS_BYTES)
+        {
+            warn!(
+                "Skipping incomplete player JS (hash={}, sts={:?}, bytes={}, from_hint={})",
+                resolved_hash,
+                sts,
+                js_source.len(),
+                from_hint
+            );
+            continue;
+        }
         let entry = CachedPlayerJs {
             hash: resolved_hash.clone(),
             sts,
@@ -1779,7 +1799,7 @@ async fn ensure_player_js_with_hint(
             entry.hash,
             entry.sts,
             entry.js_source.len(),
-            hint_url.is_some(),
+            from_hint,
             started.elapsed().as_millis()
         );
         return Some(entry);
@@ -3303,6 +3323,14 @@ async fn resolve_single_client_profile(
     } else {
         None
     };
+
+    if profile.send_sts && sts.is_none() {
+        // YouTube answers such a request with "The page needs to be reloaded".
+        return Err(InnerTubeError::Parse {
+            client: profile.client_name,
+            detail: "player signatureTimestamp unavailable; request not sent".to_string(),
+        });
+    }
 
     let body = build_request_body(&clean_vid, profile, &session, sts);
     let mut req = client
