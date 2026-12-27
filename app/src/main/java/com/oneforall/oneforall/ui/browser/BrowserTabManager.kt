@@ -245,6 +245,7 @@ class BrowserTabManager {
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
   private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
   private val lastDispatchedSessionRef = AtomicReference<SessionDispatchKey?>(null)
+  private val inFlightSessionKeyRef = AtomicReference<SessionDispatchKey?>(null)
   private val lastDispatchedSessionByVid = ConcurrentHashMap<String, SessionDispatchKey>()
   private val sessionDispatchLock = Any()
   private val loggedVideoPlaybackDiagByVid = ConcurrentHashMap<String, Int>()
@@ -888,6 +889,7 @@ class BrowserTabManager {
       latestYtVisitorData.clear()
       lastDispatchedYtSession.clear()
       lastDispatchedSessionRef.set(null)
+      inFlightSessionKeyRef.set(null)
       lastDispatchedSessionByVid.clear()
       loggedVideoPlaybackDiagByVid.clear()
       lastJsPoTokenByVid.clear()
@@ -2326,6 +2328,18 @@ class BrowserTabManager {
           }
         }
       }
+      if (cleanVid != "unknown") {
+        val pendingPot = pendingGlobalPoToken.getAndSet("")
+        if (pendingPot.length >= MIN_PO_TOKEN_LENGTH) {
+          val pendingSrc =
+            pendingGlobalPoTokenSource.getAndSet("").ifBlank { sabrSource }.ifBlank { "pending_early" }
+          emitYoutubePoTokenOnce(
+            vid = cleanVid,
+            pot = pendingPot,
+            source = pendingSrc,
+          )
+        }
+      }
       logVideoPlaybackDiagnosticOnce(
         videoId = cleanVid,
         source = source?.trim().orEmpty().ifEmpty { "js" },
@@ -2456,6 +2470,8 @@ class BrowserTabManager {
     val rawVid = videoId.trim()
     val resolvedVid =
       rawVid.takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+        ?: extractYouTubeVideoId(activeTabUrl)
+        ?: extractYouTubeVideoId(_state.value.activeTab?.url.orEmpty())
         ?: trimmedEi.takeIf { it.isNotEmpty() }?.let { vidByEi[it] }
         ?: cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
         ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
@@ -2706,7 +2722,9 @@ class BrowserTabManager {
           synchronized(sessionDispatchLock) {
             val prevForVid = lastDispatchedSessionByVid[cleanVid]
             val skipDuplicate =
-              prevForVid == fullKey || lastDispatchedSessionRef.get() == fullKey
+              prevForVid == fullKey ||
+                lastDispatchedSessionRef.get() == fullKey ||
+                inFlightSessionKeyRef.get() == fullKey
             val skipPotDowngrade =
               effectivePot.isEmpty() &&
                 prevForVid != null &&
@@ -2716,6 +2734,7 @@ class BrowserTabManager {
             if (skipDuplicate || skipPotDowngrade) {
               false
             } else {
+              inFlightSessionKeyRef.set(fullKey)
               lastDispatchedSessionRef.set(fullKey)
               lastDispatchedSessionByVid[cleanVid] = fullKey
               lastDispatchedYtSession[cleanVid] =
@@ -2728,12 +2747,16 @@ class BrowserTabManager {
             }
           }
         if (!shouldDispatch) return@launch
-        NativeRustBridge.safeUpdateYoutubeSession(
-          videoId = cleanVid,
-          visitorData = effectiveVisitor,
-          poToken = effectivePot,
-          cookies = cookies,
-        )
+        try {
+          NativeRustBridge.safeUpdateYoutubeSession(
+            videoId = cleanVid,
+            visitorData = effectiveVisitor,
+            poToken = effectivePot,
+            cookies = cookies,
+          )
+        } finally {
+          inFlightSessionKeyRef.compareAndSet(fullKey, null)
+        }
       }.onFailure { err ->
         Log.w(TAG, "YouTube session token bridge failed for $cleanVid ($source): ${err.message}")
       }
@@ -4521,7 +4544,7 @@ class BrowserTabManager {
       val lower = rawMessage.lowercase(Locale.US)
       return lower.contains("static.cloudflareinsights.com") ||
         (lower.contains("permissions policy violation") && lower.contains("accelerometer")) ||
-        (lower.contains("touchmove") && lower.contains("cancelable=false"))
+        ((lower.contains("touchmove") || lower.contains("touchend")) && lower.contains("cancelable=false"))
     }
 
     private fun isLegitimateMediaOrHlsRequest(

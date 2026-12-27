@@ -115,7 +115,7 @@ const TOR_ONION_MAX_TRANSIENT_RETRIES: u32 = 15;
 /// Maximum slice handoffs from exhausted `.onion` workers to healthy sibling workers per task.
 const TOR_ONION_MAX_SLICE_HANDOFFS: u32 = 24;
 /// Cooldown between dynamic concurrency halving steps (16 -> 8 -> 4 -> 2 -> 1) on reactive 429/503 bursts.
-const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_millis(1200);
+const THROTTLE_STEPDOWN_COOLDOWN: Duration = Duration::from_secs(2);
 /// Number of `.onion` workers launched immediately at `0ms` for fast TTFB.
 const TOR_ONION_IMMEDIATE_WORKERS: u8 = 4;
 /// Per-worker launch stagger (`60ms`) on Tor `.onion` for workers `4..N`.
@@ -820,6 +820,8 @@ struct TaskState {
     target_concurrency: AtomicUsize,
     throttle_stepdown_at: Mutex<Option<Instant>>,
     recent_burst_errors: Mutex<VecDeque<Instant>>,
+    /// Set to true on any ECONNREFUSED / 429 / 503 / stepdown to halt clearnet ramp-up immediately.
+    ramp_halted: AtomicBool,
     /// Set to true on the first non-empty payload chunk received during the active run.
     first_bytes_received: AtomicBool,
     /// Monotonic start instant for diagnostic elapsed-ms logs (`first_bytes_received`, completion).
@@ -943,6 +945,7 @@ impl TaskState {
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
             recent_burst_errors: Mutex::new(VecDeque::with_capacity(16)),
+            ramp_halted: AtomicBool::new(false),
             first_bytes_received: AtomicBool::new(false),
             launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
@@ -1885,10 +1888,12 @@ impl SegmentEngine {
                 let v_len = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
                 let a_len = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
                 if v_len > 0 && a_len > 0 {
+                    let non_colliding_out =
+                        resolve_non_colliding_public_path(&parent_snap.final_path);
                     let pending = PendingMux {
                         video_path: v_path.clone(),
                         audio_path: a_path.clone(),
-                        output_path: parent_snap.final_path.clone(),
+                        output_path: non_colliding_out,
                         video_task_id: parent_id.clone(),
                         audio_task_id: child_id.clone(),
                         status: PendingMuxStatus::Pending,
@@ -3032,7 +3037,7 @@ impl SegmentEngine {
     pub fn set_pending_mux(
         &self,
         task_id: &str,
-        pending_mux: PendingMux,
+        mut pending_mux: PendingMux,
     ) -> Result<(), EngineError> {
         let entry = self
             .tasks
@@ -3040,8 +3045,58 @@ impl SegmentEngine {
             .ok_or_else(|| EngineError::TaskNotFound(task_id.to_string()))?;
         let state = Arc::clone(entry.value());
         let mut task = state.task.write();
-        if task.pending_mux.is_some() {
+        if let Some(ref mut existing) = task.pending_mux {
+            // Never overwrite an in-flight/completed mux, but keep task.final_path synced
+            // to the authoritative non-colliding output path.
+            if existing.status == PendingMuxStatus::Pending
+                && !pending_mux.output_path.trim().is_empty()
+                && existing.output_path != pending_mux.output_path
+                && Path::new(&existing.output_path).exists()
+                && !Path::new(&pending_mux.output_path).exists()
+            {
+                existing.output_path = pending_mux.output_path.clone();
+            }
+            let auth_out = existing.output_path.clone();
+            if !auth_out.trim().is_empty() && task.final_path != auth_out {
+                task.final_path = auth_out.clone();
+                if let Some(file_name) =
+                    Path::new(&auth_out).file_name().and_then(|n| n.to_str())
+                {
+                    if !file_name.is_empty() {
+                        task.name = file_name.to_string();
+                        if let Some(first_file) = task.files.first_mut() {
+                            first_file.relative_path = file_name.to_string();
+                        }
+                    }
+                }
+                self.storage.upsert_task(&task)?;
+                crate::bump_state_version();
+            }
             return Ok(());
+        }
+        // Guarantee non-colliding output path is written into BOTH task.final_path AND pending_mux
+        // in memory and SQLite BEFORE Kotlin reads the snapshot for AndroidMediaMuxerBridge.
+        let auth_out = if !pending_mux.output_path.trim().is_empty() {
+            let resolved = if Path::new(&pending_mux.output_path).exists() {
+                resolve_non_colliding_public_path(&pending_mux.output_path)
+            } else {
+                pending_mux.output_path.clone()
+            };
+            pending_mux.output_path = resolved.clone();
+            resolved
+        } else {
+            let resolved = resolve_non_colliding_public_path(&task.final_path);
+            pending_mux.output_path = resolved.clone();
+            resolved
+        };
+        task.final_path = auth_out.clone();
+        if let Some(file_name) = Path::new(&auth_out).file_name().and_then(|n| n.to_str()) {
+            if !file_name.is_empty() {
+                task.name = file_name.to_string();
+                if let Some(first_file) = task.files.first_mut() {
+                    first_file.relative_path = file_name.to_string();
+                }
+            }
         }
         task.pending_mux = Some(pending_mux);
         self.storage.upsert_task(&task)?;
@@ -4088,7 +4143,7 @@ impl SegmentEngine {
                 // stagger in the same millisecond. On 200 OK we stream Connection #0 to EOF (1/1).
                 let task_use_tor =
                     is_onion_url(&active_url) || state.pinned_use_tor.load(Ordering::Acquire);
-                let resp = self
+                let resp = match self
                     .send_initial_probe(
                         &active_url,
                         &settings,
@@ -4096,7 +4151,98 @@ impl SegmentEngine {
                         false,
                         task_use_tor,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(probe_err) => {
+                        let err_text = format_engine_error(&probe_err);
+                        let err_lower = err_text.to_ascii_lowercase();
+                        if !task_use_tor && is_tls_close_notify_or_handshake_error(&err_lower) {
+                            warn!(
+                                "Task {} hit TLS CloseNotify/handshake alert on '{}' ({}); trying Android Conscrypt/BoringSSL redirect fallback",
+                                initial_task.id,
+                                truncate_url_for_log(&active_url),
+                                err_text
+                            );
+                            let fb_url = active_url.clone();
+                            let fb_hdrs = active_headers.clone();
+                            let fb_res = tokio::task::spawn_blocking(move || {
+                                crate::jni_bridge::invoke_android_http_fallback(
+                                    &fb_url, &fb_hdrs, true,
+                                )
+                            })
+                            .await;
+                            match fb_res {
+                                Ok(Ok(fb))
+                                    if !fb.final_url.trim().is_empty()
+                                        && fb.final_url.trim() != active_url
+                                        && (fb.final_url.starts_with("https://")
+                                            || fb.final_url.starts_with("http://")) =>
+                                {
+                                    let resolved = fb.final_url.trim().to_string();
+                                    info!(
+                                        "Task {} Android BoringSSL resolved redirect (status={}): '{}' -> '{}'",
+                                        initial_task.id,
+                                        fb.status,
+                                        truncate_url_for_log(&active_url),
+                                        truncate_url_for_log(&resolved)
+                                    );
+                                    active_url = resolved.clone();
+                                    {
+                                        let mut task = state.task.write();
+                                        task.url = resolved;
+                                        let _ = self.storage.upsert_task(&task);
+                                    }
+                                    crate::bump_state_version();
+                                    self.send_initial_probe(
+                                        &active_url,
+                                        &settings,
+                                        &active_headers,
+                                        false,
+                                        false,
+                                    )
+                                    .await
+                                    .map_err(|retry_err| {
+                                        let retry_msg = format_engine_error(&retry_err);
+                                        if is_tls_close_notify_or_handshake_error(
+                                            &retry_msg.to_ascii_lowercase(),
+                                        ) {
+                                            EngineError::InvalidState(format!(
+                                                "Origin CDN rejected TLS even after Android BoringSSL redirect (status={}): {}",
+                                                fb.status, retry_msg
+                                            ))
+                                        } else {
+                                            retry_err
+                                        }
+                                    })?
+                                }
+                                Ok(Ok(fb)) => {
+                                    warn!(
+                                        "Task {} Android BoringSSL fallback did not yield new redirect URL (status={}, err='{}', ct='{}')",
+                                        initial_task.id, fb.status, fb.error, fb.content_type
+                                    );
+                                    return Err(probe_err);
+                                }
+                                Ok(Err(cb_err)) => {
+                                    warn!(
+                                        "Task {} Android BoringSSL fallback unavailable: {}",
+                                        initial_task.id, cb_err
+                                    );
+                                    return Err(probe_err);
+                                }
+                                Err(join_err) => {
+                                    warn!(
+                                        "Task {} Android BoringSSL fallback join failed: {}",
+                                        initial_task.id, join_err
+                                    );
+                                    return Err(probe_err);
+                                }
+                            }
+                        } else {
+                            return Err(probe_err);
+                        }
+                    }
+                };
 
                 let status = resp.status();
                 info!(
@@ -4455,6 +4601,42 @@ impl SegmentEngine {
 
                 join_handles.push(tokio::spawn(async move {
                     if launch_delay_ms > 0 {
+                        // Healthy-aware clearnet ramp-up: wait until an initial worker (0..4)
+                        // receives actual HTTP 206 bytes, stopping immediately on ECONNREFUSED/429/503.
+                        let wait_deadline = Instant::now() + Duration::from_secs(4);
+                        while !worker_state.first_bytes_received.load(Ordering::Acquire) {
+                            if worker_state.ramp_halted.load(Ordering::Acquire)
+                                || worker_engine
+                                    .is_task_cancelled_or_terminal(&worker_state, &worker_cancel)
+                                || idx >= worker_state.target_concurrency.load(Ordering::Acquire)
+                            {
+                                if let Some((cur, end)) = worker_slot.drain_remaining_range() {
+                                    worker_state.repair_queue.lock().push_back(RepairOrder {
+                                        start_byte: cur,
+                                        end_byte: end,
+                                        reason: format!(
+                                            "Halted ramp-up worker #{idx} before launch"
+                                        ),
+                                        override_mirror_url: None,
+                                    });
+                                }
+                                worker_slot.pending_bytes.store(0, Ordering::Release);
+                                worker_slot.speed_bps.store(0, Ordering::Release);
+                                worker_slot.set_status(SegmentStatus::Idle);
+                                crate::bump_state_version();
+                                return Ok(());
+                            }
+                            if Instant::now() >= wait_deadline {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = worker_cancel.changed() => {
+                                    worker_slot.set_status(SegmentStatus::Idle);
+                                    return Ok(());
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                        }
                         tokio::select! {
                             _ = worker_cancel.changed() => {
                                 worker_slot.set_status(SegmentStatus::Idle);
@@ -4467,13 +4649,13 @@ impl SegmentEngine {
                             return Ok(());
                         }
                         let allowed = worker_state.target_concurrency.load(Ordering::Acquire);
-                        if idx >= allowed {
+                        if worker_state.ramp_halted.load(Ordering::Acquire) || idx >= allowed {
                             if let Some((cur, end)) = worker_slot.drain_remaining_range() {
                                 worker_state.repair_queue.lock().push_back(RepairOrder {
                                     start_byte: cur,
                                     end_byte: end,
                                     reason: format!(
-                                        "Skipped ramp-up worker #{idx} after stepdown to {allowed}"
+                                        "Skipped ramp-up worker #{idx} after stepdown/halt (allowed={allowed})"
                                     ),
                                     override_mirror_url: None,
                                 });
@@ -5114,7 +5296,7 @@ impl SegmentEngine {
         let mut magic_renamed: Option<(String, String)> = None;
         if can_magic_rename {
             if let Some(magic_ext) = detect_extension_from_file_magic(&staging_disk_path) {
-                let renamed_base = enforce_preserved_extension(&magic_task_name, magic_ext);
+                let renamed_base = replace_placeholder_or_set_extension(&magic_task_name, magic_ext);
                 if !renamed_base.is_empty() && renamed_base != magic_task_name {
                     if let Some(parent_dir) = Path::new(&resolved_publish_target).parent() {
                         let new_unique = self.resolve_unique_task_output_path(
@@ -7730,6 +7912,27 @@ impl SegmentEngine {
                     slot.set_status(SegmentStatus::Idle);
                     return Ok(());
                 }
+                if !is_gvs_task && !is_onion_task && supports_range {
+                    let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                    if usize::from(slot.connection_index) >= active_cap {
+                        if let Some((cur, end)) = slot.drain_remaining_range() {
+                            state.repair_queue.lock().push_back(RepairOrder {
+                                start_byte: cur,
+                                end_byte: end,
+                                reason: format!(
+                                    "Retired excess worker #{} (active_cap={active_cap})",
+                                    slot.connection_index
+                                ),
+                                override_mirror_url: None,
+                            });
+                        }
+                        slot.pending_bytes.store(0, Ordering::Release);
+                        slot.speed_bps.store(0, Ordering::Release);
+                        slot.set_status(SegmentStatus::Idle);
+                        crate::bump_state_version();
+                        return Ok(());
+                    }
+                }
 
                 let active_url = slot
                     .override_url
@@ -8204,17 +8407,16 @@ impl SegmentEngine {
                                         );
                                     }
                                 }
-                                if !is_onion_req
-                                    && attempt >= 1
-                                    && is_rapid_reset_or_refusal(&msg_lower)
-                                    && self.maybe_step_down_concurrency(
+                                if !is_onion_req && is_rapid_reset_or_refusal(&msg_lower) {
+                                    state.ramp_halted.store(true, Ordering::Release);
+                                    if self.maybe_step_down_concurrency(
                                         &state,
                                         &slot,
                                         supports_range,
                                         "connection reset/refusal",
-                                    )
-                                {
-                                    return Ok(());
+                                    ) {
+                                        return Ok(());
+                                    }
                                 }
                                 if !is_gvs
                                     && !tor_active
@@ -8368,6 +8570,47 @@ impl SegmentEngine {
                                     MAX_SEGMENT_RETRIES
                                 };
                                 let retry_task_id = state.task.read().id.clone();
+                                if attempt > max_retries {
+                                    warn!(
+                                        "Worker retries exhausted task_id={} worker={} ({}/{}) range={}..={} onion={} err='{}'",
+                                        retry_task_id,
+                                        slot.connection_index,
+                                        max_retries,
+                                        max_retries,
+                                        flaky_start,
+                                        flaky_end,
+                                        is_onion_active,
+                                        err_text
+                                    );
+                                    if is_onion_active
+                                        && supports_range
+                                        && self.try_handoff_onion_slice(&state, &slot, &err)
+                                    {
+                                        return Ok(());
+                                    }
+                                    return Err(err);
+                                }
+                                if !is_gvs && !is_onion_active && supports_range {
+                                    let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                                    if usize::from(slot.connection_index) >= active_cap {
+                                        if let Some((cur, end)) = slot.drain_remaining_range() {
+                                            state.repair_queue.lock().push_back(RepairOrder {
+                                                start_byte: cur,
+                                                end_byte: end,
+                                                reason: format!(
+                                                    "Retired excess worker #{} before retry (active_cap={active_cap})",
+                                                    slot.connection_index
+                                                ),
+                                                override_mirror_url: None,
+                                            });
+                                        }
+                                        slot.pending_bytes.store(0, Ordering::Release);
+                                        slot.speed_bps.store(0, Ordering::Release);
+                                        slot.set_status(SegmentStatus::Idle);
+                                        crate::bump_state_version();
+                                        return Ok(());
+                                    }
+                                }
                                 warn!(
                                     "Worker retry task_id={} worker={} attempt={}/{} range={}..={} onion={} err='{}'",
                                     retry_task_id,
@@ -8379,15 +8622,6 @@ impl SegmentEngine {
                                     is_onion_active,
                                     err_text
                                 );
-                                if attempt > max_retries {
-                                    if is_onion_active
-                                        && supports_range
-                                        && self.try_handoff_onion_slice(&state, &slot, &err)
-                                    {
-                                        return Ok(());
-                                    }
-                                    return Err(err);
-                                }
                                 let backoff_ms = if is_onion_active {
                                     let idx = attempt
                                         .saturating_sub(1)
@@ -8417,6 +8651,27 @@ impl SegmentEngine {
                                         slot.risk_profile.record_quic_migration();
                                     }
                                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                                }
+                                if !is_gvs && !is_onion_active && supports_range {
+                                    let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                                    if usize::from(slot.connection_index) >= active_cap {
+                                        if let Some((cur, end)) = slot.drain_remaining_range() {
+                                            state.repair_queue.lock().push_back(RepairOrder {
+                                                start_byte: cur,
+                                                end_byte: end,
+                                                reason: format!(
+                                                    "Retired excess worker #{} after backoff (active_cap={active_cap})",
+                                                    slot.connection_index
+                                                ),
+                                                override_mirror_url: None,
+                                            });
+                                        }
+                                        slot.pending_bytes.store(0, Ordering::Release);
+                                        slot.speed_bps.store(0, Ordering::Release);
+                                        slot.set_status(SegmentStatus::Idle);
+                                        crate::bump_state_version();
+                                        return Ok(());
+                                    }
                                 }
                             }
                         }
@@ -8465,6 +8720,47 @@ impl SegmentEngine {
                             MAX_SEGMENT_RETRIES
                         };
                         let retry_task_id = state.task.read().id.clone();
+                        if attempt > max_retries {
+                            warn!(
+                                "Worker retries exhausted task_id={} worker={} ({}/{}) range={}..={} onion={} err='{}'",
+                                retry_task_id,
+                                slot.connection_index,
+                                max_retries,
+                                max_retries,
+                                flaky_start,
+                                flaky_end,
+                                is_onion_active,
+                                err_text
+                            );
+                            if is_onion_active
+                                && supports_range
+                                && self.try_handoff_onion_slice(&state, &slot, &err)
+                            {
+                                return Ok(());
+                            }
+                            return Err(err);
+                        }
+                        if !is_gvs && !is_onion_active && supports_range {
+                            let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                            if usize::from(slot.connection_index) >= active_cap {
+                                if let Some((cur, end)) = slot.drain_remaining_range() {
+                                    state.repair_queue.lock().push_back(RepairOrder {
+                                        start_byte: cur,
+                                        end_byte: end,
+                                        reason: format!(
+                                            "Retired excess worker #{} before retry (active_cap={active_cap})",
+                                            slot.connection_index
+                                        ),
+                                        override_mirror_url: None,
+                                    });
+                                }
+                                slot.pending_bytes.store(0, Ordering::Release);
+                                slot.speed_bps.store(0, Ordering::Release);
+                                slot.set_status(SegmentStatus::Idle);
+                                crate::bump_state_version();
+                                return Ok(());
+                            }
+                        }
                         warn!(
                             "Worker retry task_id={} worker={} attempt={}/{} range={}..={} onion={} err='{}'",
                             retry_task_id,
@@ -8476,15 +8772,6 @@ impl SegmentEngine {
                             is_onion_active,
                             err_text
                         );
-                        if attempt > max_retries {
-                            if is_onion_active
-                                && supports_range
-                                && self.try_handoff_onion_slice(&state, &slot, &err)
-                            {
-                                return Ok(());
-                            }
-                            return Err(err);
-                        }
                         let backoff_ms = if is_onion_active {
                             let idx = attempt
                                 .saturating_sub(1)
@@ -8514,6 +8801,27 @@ impl SegmentEngine {
                                 slot.risk_profile.record_quic_migration();
                             }
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        if !is_gvs && !is_onion_active && supports_range {
+                            let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                            if usize::from(slot.connection_index) >= active_cap {
+                                if let Some((cur, end)) = slot.drain_remaining_range() {
+                                    state.repair_queue.lock().push_back(RepairOrder {
+                                        start_byte: cur,
+                                        end_byte: end,
+                                        reason: format!(
+                                            "Retired excess worker #{} after backoff (active_cap={active_cap})",
+                                            slot.connection_index
+                                        ),
+                                        override_mirror_url: None,
+                                    });
+                                }
+                                slot.pending_bytes.store(0, Ordering::Release);
+                                slot.speed_bps.store(0, Ordering::Release);
+                                slot.set_status(SegmentStatus::Idle);
+                                crate::bump_state_version();
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -8741,19 +9049,24 @@ impl SegmentEngine {
             errs.len()
         };
 
+        if is_hard_throttle {
+            state.ramp_halted.store(true, Ordering::Release);
+        }
         let next_target = {
             let mut last_at = state.throttle_stepdown_at.lock();
-            let can_step = (is_hard_throttle && burst_count >= 2)
-                || match *last_at {
-                    Some(prev) => prev.elapsed() >= THROTTLE_STEPDOWN_COOLDOWN,
-                    None => true,
-                };
+            // Strictly debounce to at most 1 stepdown per 2s so a burst of ECONNREFUSED from
+            // excess workers never cascades 16 -> 8 -> 4 -> 2 -> 1 in a single 180ms window.
+            let can_step = match *last_at {
+                Some(prev) => prev.elapsed() >= THROTTLE_STEPDOWN_COOLDOWN,
+                None => true,
+            };
             if can_step {
-                let desired = if (is_hard_throttle && burst_count >= 2)
-                    && healthy_worker_count > 0
-                    && healthy_worker_count < cur_target
-                {
-                    healthy_worker_count.max(1)
+                let desired = if healthy_worker_count > 0 && healthy_worker_count < cur_target {
+                    if is_hard_throttle && burst_count >= 2 {
+                        healthy_worker_count.max(1)
+                    } else {
+                        (cur_target / 2).max(healthy_worker_count).max(1)
+                    }
                 } else {
                     (cur_target / 2).max(1)
                 };
@@ -9701,9 +10014,42 @@ fn is_generic_or_extensionless_filename(name: &str) -> bool {
                 || ext.eq_ignore_ascii_case("bin")
                 || ext.eq_ignore_ascii_case("octet-stream")
                 || ext.eq_ignore_ascii_case("tmp")
+                || ext.eq_ignore_ascii_case("part")
+                || ext.eq_ignore_ascii_case("dat")
         }
         None => true,
     }
+}
+
+/// Replaces placeholder suffixes (`.bin`, `.tmp`, `.part`, `.octet-stream`, `.dat`) in-place
+/// via `Path::with_extension` semantics so corrected files become `video.mp4` (never `video.bin.mp4`).
+fn replace_placeholder_or_set_extension(name: &str, new_ext: &str) -> String {
+    let clean_ext = new_ext.trim().trim_start_matches('.');
+    if clean_ext.is_empty() {
+        return name.to_string();
+    }
+    let trimmed = name.trim();
+    let is_placeholder_ext = trimmed
+        .rsplit_once('.')
+        .map(|(stem, ext)| {
+            !stem.trim().is_empty()
+                && (ext.eq_ignore_ascii_case("bin")
+                    || ext.eq_ignore_ascii_case("tmp")
+                    || ext.eq_ignore_ascii_case("part")
+                    || ext.eq_ignore_ascii_case("octet-stream")
+                    || ext.eq_ignore_ascii_case("dat"))
+        })
+        .unwrap_or(false);
+    if is_placeholder_ext {
+        let replaced = Path::new(trimmed)
+            .with_extension(clean_ext)
+            .to_string_lossy()
+            .into_owned();
+        if !replaced.trim().is_empty() {
+            return replaced;
+        }
+    }
+    enforce_preserved_extension(trimmed, new_ext)
 }
 
 fn resolve_filename_from_headers(
@@ -9723,7 +10069,7 @@ fn resolve_filename_from_headers(
         .and_then(parse_content_disposition_filename)
     {
         let resolved = if !mime_ext.is_empty() && is_generic_or_extensionless_filename(&cd_name) {
-            enforce_preserved_extension(&cd_name, mime_ext)
+            replace_placeholder_or_set_extension(&cd_name, mime_ext)
         } else {
             cd_name
         };
@@ -9733,7 +10079,7 @@ fn resolve_filename_from_headers(
     }
 
     if is_generic_or_extensionless_filename(current_name) && !mime_ext.is_empty() {
-        let with_ext = enforce_preserved_extension(current_name, mime_ext);
+        let with_ext = replace_placeholder_or_set_extension(current_name, mime_ext);
         if !with_ext.trim().is_empty() && with_ext != current_name {
             return Some(sanitize_filename(&with_ext));
         }

@@ -2860,6 +2860,216 @@ fn locate_n_fn_via_anchors(
     None
 }
 
+fn discover_ytdlp_nsig_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(app_cache) = discover_player_js_cache_dir().parent() {
+        let base = app_cache.join("ytdlp_cache");
+        dirs.push(base.join("youtube-nsig"));
+        dirs.push(base.join("yt_cache_slot_0").join("youtube-nsig"));
+        dirs.push(base.join("yt_cache_slot_1").join("youtube-nsig"));
+    }
+    dirs
+}
+
+fn load_ytdlp_nsig_cache_fn(player_hash: &str) -> Option<String> {
+    let clean_hash = player_hash.trim();
+    if clean_hash.len() < 6
+        || !clean_hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let hash_lower = clean_hash.to_ascii_lowercase();
+    for dir in discover_ytdlp_nsig_cache_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            if !name_lower.ends_with(".json") || !name_lower.contains(&hash_lower) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if raw.len() > N_FN_MAX_BYTES.saturating_mul(2) {
+                continue;
+            }
+            let Ok(json) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let data = json.get("data").unwrap_or(&json);
+            let parsed_pair: Option<(Vec<String>, String)> =
+                if let Some(arr) = data.as_array() {
+                    if arr.len() == 2 {
+                        let args = arr[0]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim))
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && s.bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                                    })
+                                    .map(str::to_string)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let code = arr[1].as_str().map(str::trim).unwrap_or("").to_string();
+                        if !args.is_empty() && !code.is_empty() {
+                            Some((args, code))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(obj) = data.as_object() {
+                    let args = obj
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::trim))
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.bytes()
+                                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                                })
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let code = obj
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    if !args.is_empty() && !code.is_empty() {
+                        Some((args, code))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            if let Some((args, code)) = parsed_pair {
+                if code.len() <= N_FN_MAX_BYTES {
+                    let joined_args = args.join(",");
+                    info!(
+                        "Loaded yt-dlp youtube-nsig cached n-function for player={} from {:?} (args={})",
+                        clean_hash, path, joined_args
+                    );
+                    return Some(format!("var __ofa_n = function({joined_args}){{{code}}};\n"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_sig_callsite_pos(js: &str) -> Option<usize> {
+    if let Some(pos) = js.find("\"alr\",\"yes\"").or_else(|| js.find("'alr','yes'")) {
+        return Some(pos);
+    }
+    if let Some(m) = re_sig_func_name().and_then(|re| re.find(js)) {
+        return Some(m.start());
+    }
+    if let Some(m) = re_sig_global_array_call().and_then(|re| re.find(js)) {
+        return Some(m.start());
+    }
+    None
+}
+
+fn locate_n_fn_near_sig_callsite(js: &str) -> Option<(String, String)> {
+    let sig_pos = find_sig_callsite_pos(js)?;
+    let mut win_start = sig_pos.saturating_sub(2500);
+    while win_start < sig_pos && !js.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let mut win_end = (sig_pos + 2500).min(js.len());
+    while win_end > sig_pos && !js.is_char_boundary(win_end) {
+        win_end -= 1;
+    }
+    let window = &js[win_start..win_end];
+
+    let mut candidate_names: Vec<String> = Vec::with_capacity(8);
+
+    // Pattern 1: single-element array indirection near `sig` callsite: `var X=[fn];...X[0](...)`
+    if let Ok(re_arr_call) = Regex::new(
+        r"(?:\.get\([^)]*\)|\[[A-Za-z0-9_$]+\(\d+\)\])\s*[,;\)].{0,220}?\b([A-Za-z_$][A-Za-z0-9_$]{0,20})\[\s*0\s*\]\(",
+    ) {
+        for caps in re_arr_call.captures_iter(window) {
+            if let Some(arr_name) = caps.get(1).map(|m| m.as_str()) {
+                if let Some(resolved) = resolve_array_entry_fn_name(js, arr_name, 0) {
+                    if !is_js_reserved_or_builtin(&resolved)
+                        && !candidate_names.contains(&resolved)
+                    {
+                        candidate_names.push(resolved);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2: `.set("n", fn(...))` or `.set(key, fn(...))` near `.get("n")` / `[...]`
+    if let Ok(re_n_set) = Regex::new(
+        r#"(?:\.set\(|\[[A-Za-z0-9_$]+\(\d+\)\]\()\s*(?:"n"|'n'|[A-Za-z_$][A-Za-z0-9_$]{0,16}(?:\[\d+\])?)\s*,\s*([A-Za-z_$][A-Za-z0-9_$]{1,24})(?:\[\s*0\s*\])?\("#,
+    ) {
+        for caps in re_n_set.captures_iter(window) {
+            if let Some(name) = caps.get(1).map(|m| m.as_str()) {
+                if let Some(resolved) = resolve_array_entry_fn_name(js, name, 0) {
+                    if !is_js_reserved_or_builtin(&resolved)
+                        && !candidate_names.contains(&resolved)
+                    {
+                        candidate_names.push(resolved);
+                    }
+                }
+                if !is_js_reserved_or_builtin(name) && !candidate_names.iter().any(|c| c == name) {
+                    candidate_names.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    // Pattern 3: `prototype.call` style transform invocation inside the same query-builder block
+    if let Ok(re_call) =
+        Regex::new(r"\b([A-Za-z_$][A-Za-z0-9_$]{1,24})\.call\([^,]+,\s*[A-Za-z_$][A-Za-z0-9_$]*\)")
+    {
+        for caps in re_call.captures_iter(window) {
+            if let Some(name) = caps.get(1).map(|m| m.as_str()) {
+                if !is_js_reserved_or_builtin(name) && !candidate_names.iter().any(|c| c == name) {
+                    candidate_names.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    for fn_name in candidate_names {
+        let Some(fn_def) = extract_js_function_by_name(js, &fn_name) else {
+            continue;
+        };
+        if !(500..=N_FN_MAX_BYTES).contains(&fn_def.len()) {
+            continue;
+        }
+        let looks_like_n_fn = (fn_def.contains("try{") || fn_def.contains("try {"))
+            && fn_def.contains("catch(")
+            && fn_def.contains('[');
+        if looks_like_n_fn {
+            return Some((fn_name, fn_def));
+        }
+    }
+    None
+}
+
 fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> String {
     if let Some(ee_pos) = js.find("enhanced_except_") {
         let mut s = ee_pos.saturating_sub(45);
@@ -2888,12 +3098,30 @@ fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> St
             tbl.idx_split
         );
     }
+    if let Some(sig_pos) = find_sig_callsite_pos(js) {
+        let mut s = sig_pos.saturating_sub(120);
+        while s < sig_pos && !js.is_char_boundary(s) {
+            s += 1;
+        }
+        let mut e = (sig_pos + 120).min(js.len());
+        while e > sig_pos && !js.is_char_boundary(e) {
+            e -= 1;
+        }
+        let snippet: String = js[s..e]
+            .chars()
+            .take(240)
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        return format!("no_enhanced_except_or_string_table; sig_ctx='{snippet}'");
+    }
     "no_enhanced_except_or_string_table".to_string()
 }
 
 fn extract_n_solver_js(js: &str) -> (Option<String>, Option<String>) {
     let table = discover_n_string_table(js);
-    let Some((real_fn_name, fn_def)) = locate_n_fn_via_anchors(js, table.as_ref()) else {
+    let located = locate_n_fn_via_anchors(js, table.as_ref())
+        .or_else(|| locate_n_fn_near_sig_callsite(js));
+    let Some((real_fn_name, fn_def)) = located else {
         warn!(
             "player.js n-challenge miss diagnostic: {}",
             format_n_miss_diagnostic(js, table.as_ref())
@@ -2910,16 +3138,32 @@ fn extract_n_solver_js(js: &str) -> (Option<String>, Option<String>) {
 }
 
 fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBundle {
-    {
-        let cache = solver_bundle_cache().read();
-        if let Some(bundle) = cache.get(&player_js.hash) {
-            return bundle.clone();
-        }
-    }
     let dir = discover_player_js_cache_dir();
     let sig_disk = dir.join(format!("{}.sig.v2.solver.js", player_js.hash));
     let n_disk = dir.join(format!("{}.n.v2.solver.js", player_js.hash));
     let tbl_disk = dir.join(format!("{}.tbl.v2.solver.js", player_js.hash));
+
+    {
+        let cache = solver_bundle_cache().read();
+        if let Some(bundle) = cache.get(&player_js.hash) {
+            if bundle.n_js.is_some() {
+                return bundle.clone();
+            }
+            // Upgrade in-memory bundle immediately if yt-dlp populated youtube-nsig since last video.
+            if let Some(nsig_js) = load_ytdlp_nsig_cache_fn(&player_js.hash) {
+                let mut upgraded = bundle.clone();
+                upgraded.n_js = Some(nsig_js.clone());
+                let _ = std::fs::write(&n_disk, nsig_js.as_bytes());
+                drop(cache);
+                solver_bundle_cache()
+                    .write()
+                    .insert(player_js.hash.clone(), upgraded.clone());
+                return upgraded;
+            }
+            return bundle.clone();
+        }
+    }
+
     let sig_js = std::fs::read_to_string(&sig_disk)
         .ok()
         .filter(|s| !s.is_empty())
@@ -2934,6 +3178,11 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
     let n_js = std::fs::read_to_string(&n_disk)
         .ok()
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let from_ytdlp = load_ytdlp_nsig_cache_fn(&player_js.hash)?;
+            let _ = std::fs::write(&n_disk, from_ytdlp.as_bytes());
+            Some(from_ytdlp)
+        })
         .or_else(|| {
             let (extracted_n, extracted_tbl) = extract_n_solver_js(&player_js.js_source);
             if let Some(ref tbl) = extracted_tbl {
@@ -3075,6 +3324,7 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
     let started = Instant::now();
     // Explicitly set cwd/HOME/TMPDIR to our writable app cache directory so QuickJS never
     // inherits `/` or shell paths that trigger SELinux `avc: denied { search }` faults.
+    let _ = std::fs::create_dir_all(&cache_dir);
     let output_res = tokio::time::timeout(
         QJS_EXEC_TIMEOUT,
         Command::new(&qjs_path)
@@ -3082,6 +3332,7 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
             .current_dir(&cache_dir)
             .env("HOME", &cache_dir)
             .env("TMPDIR", &cache_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

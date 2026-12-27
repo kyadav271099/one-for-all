@@ -271,15 +271,15 @@ object AndroidMediaMuxerBridge {
           if (nativeRc == 0 && candidateDirectTmp.isFile && candidateDirectTmp.length() > 0L) {
             usedCppMuxer = true
             val renameStartMs = SystemClock.elapsedRealtime()
-            val renamedOk = commitDirectTempToFinal(candidateDirectTmp, finalOutputFile)
+            val committedFile = commitDirectTempToFinal(candidateDirectTmp, finalOutputFile)
             copyElapsedMs = (SystemClock.elapsedRealtime() - renameStartMs).coerceAtLeast(0L)
-            if (renamedOk) {
+            if (committedFile != null) {
               directMuxOut = null
               usedDirectZeroCopy = true
               modeLabel = "direct-zero-copy"
               muxCommittedSuccessfully = true
-              committedOutputPath = finalOutputFile.absolutePath
-              committedBytes = finalOutputFile.length()
+              committedOutputPath = committedFile.absolutePath
+              committedBytes = committedFile.length()
             } else {
               Log.w(
                 TAG,
@@ -397,21 +397,19 @@ object AndroidMediaMuxerBridge {
         muxElapsedMs = (SystemClock.elapsedRealtime() - stagedStartMs).coerceAtLeast(0L)
         val copyStartMs = SystemClock.elapsedRealtime()
 
+        val safeFinalTarget = ensureNonCollidingFile(finalOutputFile)
         val directCopyResult =
           runCatching {
-            finalOutputFile.parentFile?.mkdirs()
-            if (finalOutputFile.exists()) {
-              finalOutputFile.delete()
-            }
-            copiedFinalTarget = finalOutputFile
-            copySequentiallyWithFsync(stagedTmp, finalOutputFile)
+            safeFinalTarget.parentFile?.mkdirs()
+            copiedFinalTarget = safeFinalTarget
+            copySequentiallyWithFsync(stagedTmp, safeFinalTarget)
             copiedFinalTarget = null
           }
 
         if (directCopyResult.isSuccess) {
           modeLabel = "staged-copy"
-          committedOutputPath = finalOutputFile.absolutePath
-          committedBytes = finalOutputFile.length()
+          committedOutputPath = safeFinalTarget.absolutePath
+          committedBytes = safeFinalTarget.length()
           needsMediaScan = true
         } else {
           val directErr = directCopyResult.exceptionOrNull()
@@ -524,18 +522,12 @@ object AndroidMediaMuxerBridge {
     }.getOrNull()
   }
 
-  private fun commitDirectTempToFinal(tempFile: File, finalFile: File): Boolean {
-    if (tempFile.renameTo(finalFile)) {
-      return true
+  private fun commitDirectTempToFinal(tempFile: File, finalFile: File): File? {
+    val safeTarget = ensureNonCollidingFile(finalFile)
+    if (tempFile.renameTo(safeTarget)) {
+      return safeTarget
     }
-    // On some FUSE layers, replacing an existing target requires removing the prior entry first.
-    if (finalFile.exists()) {
-      runCatching { finalFile.delete() }
-      if (tempFile.renameTo(finalFile)) {
-        return true
-      }
-    }
-    return false
+    return null
   }
 
   private fun copySequentiallyWithFsync(source: File, destination: File) {
@@ -709,26 +701,38 @@ object AndroidMediaMuxerBridge {
     }
   }
 
+  private fun ensureNonCollidingFile(target: File): File {
+    if (!target.exists()) {
+      return target
+    }
+    val parent = target.parentFile
+    val ext = target.extension
+    val stem =
+      if (ext.isNotEmpty()) {
+        target.name.removeSuffix(".$ext").ifBlank { "video" }
+      } else {
+        target.name.ifBlank { "video" }
+      }
+    val suffix = if (ext.isNotEmpty()) ".$ext" else ""
+    for (idx in 1..999) {
+      val candidate = File(parent, "$stem ($idx)$suffix")
+      if (!candidate.exists()) {
+        return candidate
+      }
+    }
+    return File(parent, "${stem}_${System.currentTimeMillis()}$suffix")
+  }
+
   private fun resolveNormalizedOutputFile(requestedFile: File, targetExt: String): File {
     val suffix = ".$targetExt"
     if (requestedFile.name.endsWith(suffix, ignoreCase = true)) {
-      return requestedFile
+      return ensureNonCollidingFile(requestedFile)
     }
     val parent = requestedFile.parentFile
     val baseStem =
       requestedFile.name.substringBeforeLast('.', missingDelimiterValue = requestedFile.name)
         .ifBlank { "video" }
-    val primary = File(parent, "$baseStem$suffix")
-    if (!primary.exists()) {
-      return primary
-    }
-    for (idx in 1..999) {
-      val candidate = File(parent, "$baseStem ($idx)$suffix")
-      if (!candidate.exists()) {
-        return candidate
-      }
-    }
-    return File(parent, "${baseStem}_${System.currentTimeMillis()}$suffix")
+    return ensureNonCollidingFile(File(parent, "$baseStem$suffix"))
   }
 
   private fun copyTrackSamples(

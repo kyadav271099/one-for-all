@@ -44,6 +44,7 @@ struct CachedJavaCallbacks {
     run_ytdlp_track_download: JStaticMethodID,
     cancel_ytdlp_process: JStaticMethodID,
     set_ytdlp_video_pinned: JStaticMethodID,
+    fetch_url_via_android_http: Option<JStaticMethodID>,
 }
 
 unsafe impl Send for CachedJavaCallbacks {}
@@ -106,12 +107,26 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         "setYtDlpVideoPinnedFromNative",
         "(Ljava/lang/String;Z)V",
     )?;
+    let fetch_url_via_android_http = env
+        .get_static_method_id(
+            bridge_class,
+            "fetchUrlViaAndroidHttpFromNative",
+            "(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+        )
+        .ok();
+    if fetch_url_via_android_http.is_none() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        warn!("Optional NativeRustBridge.fetchUrlViaAndroidHttpFromNative callback unavailable");
+    }
 
     let _ = CACHED_CALLBACKS.set(CachedJavaCallbacks {
         fetch_ytdlp_info_json,
         run_ytdlp_track_download,
         cancel_ytdlp_process,
         set_ytdlp_video_pinned,
+        fetch_url_via_android_http,
     });
     Ok(())
 }
@@ -848,6 +863,109 @@ pub fn set_ytdlp_video_pinned_from_native(video_id: &str, pinned: bool) {
 
     if outcome.is_err() && env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+    }
+}
+
+/// Deserialized response returned by `NativeRustBridge.fetchUrlViaAndroidHttpFromNative`
+/// (Android Conscrypt/BoringSSL `HttpURLConnection` fallback).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidHttpFallbackResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub final_url: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Panic-safe reverse-JNI bridge into Android's Conscrypt/BoringSSL `HttpURLConnection`
+/// (`NativeRustBridge.fetchUrlViaAndroidHttpFromNative(url, headersJson, followRedirects)`).
+/// Uses the cached `JavaVM`, RAII `AttachGuard`, and `with_local_frame(16, ...)` with zero
+/// `.unwrap()`/`.expect()` on FFI paths.
+pub fn invoke_android_http_fallback(
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    follow_redirects: bool,
+) -> Result<AndroidHttpFallbackResponse, String> {
+    let clean_url = url.trim();
+    if clean_url.is_empty() {
+        return Err("empty_url".to_string());
+    }
+    let headers_json = serde_json::to_string(headers).unwrap_or_else(|_| "{}".to_string());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut env, bridge_ref, callbacks) = get_cached_env_and_callbacks()?;
+        let Some(method_id) = callbacks.fetch_url_via_android_http else {
+            return Err("android_http_callback_unavailable".to_string());
+        };
+
+        let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
+            let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+            let bridge_class = JClass::from(local_obj);
+            let j_url = env.new_string(clean_url)?;
+            let j_headers = env.new_string(&headers_json)?;
+            let j_follow: jboolean = if follow_redirects { JNI_TRUE } else { JNI_FALSE };
+            let args = [
+                jvalue { l: j_url.as_raw() },
+                jvalue { l: j_headers.as_raw() },
+                jvalue { z: j_follow },
+            ];
+            let call_res = unsafe {
+                env.call_static_method_unchecked(
+                    &bridge_class,
+                    method_id,
+                    ReturnType::Object,
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return Ok(Err("java_exception_in_android_http_fallback".to_string()));
+            }
+            let val = match call_res {
+                Ok(v) => v,
+                Err(err) => return Ok(Err(format!("jni_static_call_failed:{err}"))),
+            };
+            let obj: JObject = match val.l() {
+                Ok(o) => o,
+                Err(err) => return Ok(Err(format!("jni_result_cast_failed:{err}"))),
+            };
+            if obj.is_null() {
+                return Ok(Err("android_http_fallback_returned_null".to_string()));
+            }
+            let jstr = JString::from(obj);
+            let out: String = env.get_string(&jstr).map(|s| s.into()).unwrap_or_default();
+            if out.trim().is_empty() {
+                return Ok(Err("android_http_fallback_returned_empty".to_string()));
+            }
+            Ok(Ok(out))
+        });
+
+        match outcome {
+            Ok(Ok(raw_json)) => serde_json::from_str::<AndroidHttpFallbackResponse>(&raw_json)
+                .map_err(|e| format!("android_http_json_parse:{e}")),
+            Ok(Err(e)) => Err(e),
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Err(format!("jni_local_frame_failed:{err}"))
+            }
+        }
+    }));
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err("panic_in_android_http_fallback".to_string()),
     }
 }
 

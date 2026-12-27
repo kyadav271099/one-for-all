@@ -79,7 +79,7 @@ object YtDlpEngineBridge {
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val FAST_YOUTUBE_EXTRACTOR_ARGS =
-    "youtube:player_client=tv_simply;skip=translated_subs,hls,dash"
+    "youtube:skip=translated_subs,hls"
   private const val AUDIO_RETRY_FORMAT_SELECTOR =
     "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
   private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
@@ -190,8 +190,7 @@ def _handle_request(req):
     visitor_data = str(req.get("visitor_data") or "").strip()
     if strategy == 0 and is_yt:
         yt_args = {
-            "player_client": ["tv_simply"],
-            "skip": ["translated_subs", "hls", "dash"],
+            "skip": ["translated_subs", "hls"],
         }
         if visitor_data:
             yt_args["visitor_data"] = [visitor_data]
@@ -725,8 +724,8 @@ if __name__ == "__main__":
   }
 
   /**
-   * Lazily pre-warms Slot 0 in the background on the user's first YouTube visit so Python 3.12 +
-   * `yt_dlp` are already hot before Download is tapped. Never blocks cold startup or the UI thread.
+   * Lazily pre-warms both Slot 0 and Slot 1 asynchronously in the background so concurrent
+   * downloads never pay a ~2.8s cold Python import penalty. Never blocks cold startup or UI.
    */
   fun prewarmWarmWorkerAsync(context: Context? = appContext) {
     if (!prewarmTriggered.compareAndSet(false, true)) return
@@ -737,7 +736,12 @@ if __name__ == "__main__":
     bgScope.launch {
       runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
       if (!ensureInitialized(ctx)) return@launch
-      slots[0].warmWorker.prewarm(ctx)
+      slots.forEach { slot ->
+        bgScope.launch {
+          runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+          slot.warmWorker.prewarm(ctx)
+        }
+      }
     }
   }
 
@@ -839,28 +843,27 @@ if __name__ == "__main__":
   }
 
   private fun resolveYtDlpCacheDir(ctx: Context): File =
-    File(ctx.noBackupFilesDir, YTDLP_CACHE_DIR_NAME).apply {
+    File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME).apply {
       if (!exists()) {
         mkdirs()
       }
     }
 
-  private fun resolveSlotCacheDir(ctx: Context, slotId: Int): File =
-    File(resolveYtDlpCacheDir(ctx), "$SLOT_CACHE_PREFIX$slotId").apply {
-      if (!exists()) {
-        mkdirs()
-      }
-    }
+  private fun resolveSlotCacheDir(ctx: Context, @Suppress("UNUSED_PARAMETER") slotId: Int): File =
+    resolveYtDlpCacheDir(ctx)
 
   private fun clearSlotCacheDir(ctx: Context, slotId: Int) {
     runCatching {
-      val dir = File(resolveYtDlpCacheDir(ctx), "$SLOT_CACHE_PREFIX$slotId")
-      if (dir.exists()) {
-        dir.listFiles()?.forEach { child -> child.deleteRecursively() }
-      } else {
-        dir.mkdirs()
+      val sharedDir = resolveYtDlpCacheDir(ctx)
+      val slotDir = File(sharedDir, "$SLOT_CACHE_PREFIX$slotId")
+      if (slotDir.exists()) {
+        slotDir.listFiles()?.forEach { child -> child.deleteRecursively() }
       }
-      Log.i(TAG, "Cleared yt-dlp slot=$slotId cache dir (${dir.absolutePath})")
+      val nsigDir = File(sharedDir, "youtube-nsig")
+      if (nsigDir.exists()) {
+        nsigDir.deleteRecursively()
+      }
+      Log.i(TAG, "Cleared yt-dlp solver cache for slot=$slotId (${sharedDir.absolutePath})")
     }.onFailure { err ->
       Log.w(TAG, "Failed to clear yt-dlp slot=$slotId cache dir: ${err.message}")
     }
@@ -868,7 +871,7 @@ if __name__ == "__main__":
 
   private fun clearYtDlpCacheDir(ctx: Context) {
     runCatching {
-      val dir = File(ctx.noBackupFilesDir, YTDLP_CACHE_DIR_NAME)
+      val dir = File(ctx.cacheDir, YTDLP_CACHE_DIR_NAME)
       if (dir.exists()) {
         dir.listFiles()?.forEach { child -> child.deleteRecursively() }
       } else {
@@ -924,6 +927,7 @@ if __name__ == "__main__":
           } else {
             scheduleBackgroundUpdate(ctx)
           }
+          prewarmWarmWorkerAsync(ctx)
         }
         ok
       }
@@ -1256,8 +1260,21 @@ if __name__ == "__main__":
             .orEmpty()
         val parts = host.split('.').filter { it.isNotEmpty() }
         if (parts.size >= 3) {
-          val parentUrl = "https://${parts.takeLast(2).joinToString(".")}/"
+          val multiPartSuffix =
+            setOf("co.uk", "org.uk", "ac.uk", "com.au", "net.au", "co.jp", "co.in", "com.br", "co.nz")
+          val lastTwo = parts.takeLast(2).joinToString(".")
+          val registrable =
+            if (lastTwo in multiPartSuffix && parts.size >= 4) {
+              parts.takeLast(3).joinToString(".")
+            } else {
+              lastTwo
+            }
+          val parentUrl = "https://$registrable/"
           mergeCookieString(parentUrl, runCatching { cm.getCookie(parentUrl) }.getOrNull())
+          if (parts.size >= 4 && registrable != lastTwo) {
+            val topUrl = "https://$lastTwo/"
+            mergeCookieString(topUrl, runCatching { cm.getCookie(topUrl) }.getOrNull())
+          }
         }
       }
 
@@ -1629,7 +1646,7 @@ if __name__ == "__main__":
       val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
       val cookiesFile =
         when (strategy) {
-          0, 1 -> if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
+          0 -> if (isYouTubeTarget) exportYouTubeCookies(ctx) else null
           else -> null
         }
       val hasCookies = cookiesFile != null && cookiesFile.isFile
@@ -1648,9 +1665,9 @@ if __name__ == "__main__":
               if (poToken.isNotEmpty()) append(",pot")
               if (visitorData.isNotEmpty()) append(",vd")
             }
-          s0Args to "tv_simply(fast$tokenTag)"
+          s0Args to "default(fast$tokenTag)"
         } else if (strategy == 1) {
-          null to if (hasCookies) "default(cookies)" else "default"
+          null to "default(cookieless_fallback)"
         } else {
           null to "default(reset_cache,cookieless)"
         }
@@ -2218,8 +2235,15 @@ if __name__ == "__main__":
     val fullCookiesFile =
       if (isYouTubeTarget) exportYouTubeCookies(ctx) else tempGenericCookieJar
 
+    val isDirectPlaylist = !isYouTubeTarget && isDirectPlaylistUrl(effectiveUrl)
     try {
       val attempt1ProcId = allocateDownloadProcessId(taskKey)
+      Log.i(
+        TAG,
+        "Starting yt-dlp track fallback attempt=1 (task=$cleanTaskId, proc=$attempt1ProcId, " +
+          "format=$cleanFormat, playlist=$isDirectPlaylist, proxy=${initialProxy ?: "direct"}, " +
+          "cookies=${fullCookiesFile != null && fullCookiesFile.isFile})",
+      )
       var lastAttempt =
         executeDownloadTrackAttempt(
           cleanTaskId = cleanTaskId,
@@ -2247,6 +2271,15 @@ if __name__ == "__main__":
         Log.w(
           TAG,
           "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): ${lastAttempt.errorText}",
+        )
+        return false
+      }
+      if (isDirectPlaylist && isHttp403Error(lastAttempt.errorText)) {
+        Log.w(
+          TAG,
+          "Aborting generic playlist fallback immediately after attempt=1 HTTP 403 " +
+            "(task=$cleanTaskId, cookies=${fullCookiesFile != null && fullCookiesFile.isFile}, " +
+            "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}): ${lastAttempt.errorText}",
         )
         return false
       }
@@ -2487,8 +2520,19 @@ if __name__ == "__main__":
               }
               addOption("--newline")
               addOption("--concurrent-fragments", "4")
+              headers["Referer"]?.takeIf { it.isNotBlank() }?.let { ref ->
+                addOption("--referer", ref)
+              }
+              headers["User-Agent"]?.takeIf { it.isNotBlank() }?.let { ua ->
+                addOption("--user-agent", ua)
+              }
               headers.forEach { (name, value) ->
-                addOption("--add-header", "$name:$value")
+                if (
+                  !name.equals("Referer", ignoreCase = true) &&
+                    !name.equals("User-Agent", ignoreCase = true)
+                ) {
+                  addOption("--add-header", "$name:$value")
+                }
               }
               if (qjsFile != null) {
                 addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
@@ -2676,6 +2720,20 @@ if __name__ == "__main__":
       lower.contains("signature extraction failed") ||
       lower.contains("nsig extraction failed") ||
       lower.contains("page needs to be reloaded")
+  }
+
+  private fun isDirectPlaylistUrl(rawUrl: String): Boolean {
+    val lower = rawUrl.lowercase(Locale.US)
+    val path = lower.substringBefore('#').substringBefore('?')
+    return path.endsWith(".m3u8") ||
+      path.endsWith(".mpd") ||
+      lower.contains(".m3u8?") ||
+      lower.contains(".mpd?")
+  }
+
+  private fun isHttp403Error(errorText: String): Boolean {
+    val lower = errorText.lowercase(Locale.US)
+    return lower.contains("403") || lower.contains("forbidden")
   }
 
   private fun isProxyOrBotBlockError(errorText: String): Boolean {

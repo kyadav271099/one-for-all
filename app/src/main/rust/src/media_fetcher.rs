@@ -140,6 +140,8 @@ pub struct MediaStreamFormat {
     pub is_capped_fallback: bool,
     #[serde(default)]
     pub needs_ytdlp_url_resolve: bool,
+    #[serde(default)]
+    pub is_preview: bool,
 }
 
 fn default_stream_protocol() -> String {
@@ -1020,6 +1022,7 @@ impl MediaFetcher {
             webpage_url: Some(canonical_url.to_string()),
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
+            is_preview: false,
         }
     }
 
@@ -3361,6 +3364,7 @@ impl MediaFetcher {
                 webpage_url: Some(page_url.to_string()),
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
+                is_preview: false,
             });
         }
 
@@ -3420,6 +3424,7 @@ impl MediaFetcher {
                 webpage_url: Some(page_url.to_string()),
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
+                is_preview: false,
             };
             if is_audio {
                 adaptive_audio.push(fmt);
@@ -3516,6 +3521,7 @@ impl MediaFetcher {
                 webpage_url: Some(page_url.to_string()),
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
+                is_preview: false,
             };
             return MediaFetchResult {
                 source_url: page_url.to_string(),
@@ -3554,8 +3560,8 @@ impl MediaFetcher {
         filter_or_deprioritize_tiny_preview_clips(&mut progressive);
 
         progressive.sort_by(|a, b| {
-            let a_preview = a.quality_label.starts_with("Preview clip");
-            let b_preview = b.quality_label.starts_with("Preview clip");
+            let a_preview = a.is_preview || a.quality_label.starts_with("Preview clip");
+            let b_preview = b.is_preview || b.quality_label.starts_with("Preview clip");
             a_preview
                 .cmp(&b_preview)
                 .then_with(|| b.is_hls.cmp(&a.is_hls))
@@ -5979,6 +5985,7 @@ pub(crate) fn build_youtube_media_result(
             webpage_url: Some(webpage_url.clone()),
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: chosen.needs_ytdlp_url_resolve,
+            is_preview: false,
         };
 
         if needs_mux {
@@ -6532,6 +6539,7 @@ fn build_audio_only_format(
         webpage_url: Some(webpage_url.to_string()),
         is_capped_fallback: false,
         needs_ytdlp_url_resolve: raw.needs_ytdlp_url_resolve,
+        is_preview: false,
     }
 }
 
@@ -7276,23 +7284,16 @@ fn is_tiny_preview_mp4(fmt: &MediaStreamFormat) -> bool {
 }
 
 fn filter_or_deprioritize_tiny_preview_clips(progressive: &mut Vec<MediaStreamFormat>) {
-    let has_real_video = progressive.iter().any(|f| {
-        f.is_hls
-            || (f.has_video && !is_tiny_preview_mp4(f))
-    });
-    if has_real_video {
-        progressive.retain(|f| !is_tiny_preview_mp4(f));
-    } else {
-        for fmt in progressive.iter_mut() {
-            if is_tiny_preview_mp4(fmt) {
-                let bytes = if fmt.total_bytes > 0 {
-                    fmt.total_bytes
-                } else {
-                    fmt.content_length_bytes
-                };
-                let kb = bytes.div_ceil(1024);
-                fmt.quality_label = format!("Preview clip · {kb} KB");
-            }
+    for fmt in progressive.iter_mut() {
+        if is_tiny_preview_mp4(fmt) {
+            let bytes = if fmt.total_bytes > 0 {
+                fmt.total_bytes
+            } else {
+                fmt.content_length_bytes
+            };
+            let kb = bytes.div_ceil(1024);
+            fmt.is_preview = true;
+            fmt.quality_label = format!("Preview clip · {kb} KB");
         }
     }
 }
@@ -7542,6 +7543,7 @@ fn build_direct_stream_format(
         webpage_url: Some(webpage_url.to_string()),
         is_capped_fallback: false,
         needs_ytdlp_url_resolve: false,
+        is_preview: false,
     }
 }
 
@@ -7855,6 +7857,7 @@ fn parse_hls_master_formats(
                         webpage_url: Some(page_url.to_string()),
                         is_capped_fallback: false,
                         needs_ytdlp_url_resolve: false,
+                        is_preview: false,
                     });
                 }
             }
@@ -7902,6 +7905,7 @@ fn parse_hls_master_formats(
             webpage_url: Some(page_url.to_string()),
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
+            is_preview: false,
         });
     }
     out
@@ -8029,6 +8033,7 @@ fn parse_dash_mpd_formats(
             webpage_url: Some(page_url.to_string()),
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
+            is_preview: false,
         });
     }
 
@@ -8067,6 +8072,7 @@ fn parse_dash_mpd_formats(
             webpage_url: Some(page_url.to_string()),
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
+            is_preview: false,
         });
     }
     out

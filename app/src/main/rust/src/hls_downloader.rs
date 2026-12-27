@@ -1266,6 +1266,90 @@ async fn fetch_playlist_text(
     let status = resp.status();
     if !status.is_success() {
         if status.as_u16() == 403 {
+            if !is_googlevideo && !is_tor {
+                let fb_hdr_map = build_hls_request_headers(
+                    network,
+                    parsed_req_url.as_str(),
+                    settings,
+                    custom_headers,
+                    Some(parsed_req_url.as_str()),
+                    None,
+                    false,
+                    0,
+                    false,
+                );
+                let mut fb_headers: HashMap<String, String> = HashMap::new();
+                for (k, v) in fb_hdr_map.iter() {
+                    if let Ok(val_str) = v.to_str() {
+                        fb_headers.insert(k.as_str().to_string(), val_str.to_string());
+                    }
+                }
+                let ref_hdr = fb_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("<none>")
+                    .to_string();
+                let orig_hdr = fb_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("<none>")
+                    .to_string();
+                let fb_url = parsed_req_url.as_str().to_string();
+                let fb_res = tokio::task::spawn_blocking(move || {
+                    crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_headers, true)
+                })
+                .await;
+                match fb_res {
+                    Ok(Ok(fb)) if fb.ok && fb.status == 200 && looks_like_m3u8_body(&fb.body) => {
+                        let resolved = if !fb.final_url.trim().is_empty() {
+                            Url::parse(fb.final_url.trim())
+                                .unwrap_or_else(|_| parsed_req_url.clone())
+                        } else {
+                            parsed_req_url.clone()
+                        };
+                        info!(
+                            "HLS playlist Android Conscrypt fallback succeeded (HTTP 200, {}B) for '{}' -> '{}'",
+                            fb.body.len(),
+                            parsed_req_url.as_str(),
+                            resolved.as_str()
+                        );
+                        return Ok((resolved, fb.body));
+                    }
+                    Ok(Ok(fb)) => {
+                        warn!(
+                            "HLS playlist Android Conscrypt fallback rejected for '{}': ok={} status={} err='{}' content_type='{}' Referer='{}' Origin='{}' body_len={}",
+                            parsed_req_url.as_str(),
+                            fb.ok,
+                            fb.status,
+                            fb.error,
+                            fb.content_type,
+                            ref_hdr,
+                            orig_hdr,
+                            fb.body.len()
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            "HLS playlist Android Conscrypt fallback failed for '{}': {} (Referer='{}' Origin='{}')",
+                            parsed_req_url.as_str(),
+                            err,
+                            ref_hdr,
+                            orig_hdr
+                        );
+                    }
+                    Err(join_err) => {
+                        warn!(
+                            "HLS playlist Android Conscrypt fallback task aborted for '{}': {} (Referer='{}' Origin='{}')",
+                            parsed_req_url.as_str(),
+                            join_err,
+                            ref_hdr,
+                            orig_hdr
+                        );
+                    }
+                }
+            }
             record_hls_403(parsed_req_url.as_str());
         }
         return Err(HlsError::HttpStatus(status.as_u16()));

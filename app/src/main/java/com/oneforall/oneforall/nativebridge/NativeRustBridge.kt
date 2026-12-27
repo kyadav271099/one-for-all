@@ -656,7 +656,7 @@ object NativeRustBridge {
     }
     val parsedHeaders = parseSanitizedHeadersJson(headersJson)
     val startHost = runCatching { Uri.parse(startUrl).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull().orEmpty()
-    val maxRedirects = if (followRedirects) 6 else 0
+    val maxRedirects = if (followRedirects) 10 else 0
     val maxBodyBytes = 2 * 1024 * 1024
     var currentUrl = startUrl
     var redirectCount = 0
@@ -673,6 +673,7 @@ object NativeRustBridge {
             status = 0,
             finalUrl = currentUrl,
             contentType = "",
+            contentLength = -1L,
             location = "",
             body = "",
             error = "not_http_connection",
@@ -709,8 +710,17 @@ object NativeRustBridge {
         val status = conn.responseCode
         val location = conn.getHeaderField("Location").orEmpty().trim()
         val contentType = conn.contentType.orEmpty().trim()
+        val contentLength = runCatching { conn.contentLengthLong }.getOrDefault(-1L)
 
-        if (status in 300..399 && location.isNotEmpty() && redirectCount < maxRedirects) {
+        if (
+          (status == HttpURLConnection.HTTP_MOVED_PERM ||
+            status == HttpURLConnection.HTTP_MOVED_TEMP ||
+            status == HttpURLConnection.HTTP_SEE_OTHER ||
+            status == 307 ||
+            status == 308) &&
+          location.isNotEmpty() &&
+          redirectCount < maxRedirects
+        ) {
           val nextUrl =
             runCatching { URL(parsed, location).toString() }
               .getOrNull()
@@ -722,6 +732,7 @@ object NativeRustBridge {
               status = status,
               finalUrl = currentUrl,
               contentType = contentType,
+              contentLength = contentLength,
               location = location,
               body = "",
               error = "unsafe_redirect_target",
@@ -732,33 +743,50 @@ object NativeRustBridge {
           continue
         }
 
-        val stream =
-          if (status in 200..299) {
-            conn.inputStream
+        // On direct binary media responses (200/206), return immediately with 0 body bytes read
+        // so Rust's multi-segment engine downloads the resolved CDN URL at full speed.
+        val ctLower = contentType.substringBefore(';').trim().lowercase(Locale.US)
+        val isBinaryMedia =
+          ctLower.startsWith("video/") ||
+            ctLower.startsWith("audio/") ||
+            ctLower.startsWith("image/") ||
+            ctLower == "application/octet-stream" ||
+            contentLength > maxBodyBytes.toLong()
+        val skipBodyRead = (status == HttpURLConnection.HTTP_OK || status == 206) && isBinaryMedia
+
+        val bodyText =
+          if (skipBodyRead) {
+            ""
           } else {
-            conn.errorStream ?: conn.inputStream
-          }
-        val bodyBytes =
-          if (stream != null) {
-            stream.use { input ->
-              val out = ByteArrayOutputStream(8192)
-              val buf = ByteArray(8192)
-              while (out.size() < maxBodyBytes) {
-                val read = input.read(buf, 0, minOf(buf.size, maxBodyBytes - out.size()))
-                if (read <= 0) break
-                out.write(buf, 0, read)
+            val stream =
+              if (status in 200..299) {
+                conn.inputStream
+              } else {
+                conn.errorStream ?: conn.inputStream
               }
-              out.toByteArray()
-            }
-          } else {
-            ByteArray(0)
+            val bodyBytes =
+              if (stream != null) {
+                stream.use { input ->
+                  val out = ByteArrayOutputStream(8192)
+                  val buf = ByteArray(8192)
+                  while (out.size() < maxBodyBytes) {
+                    val read = input.read(buf, 0, minOf(buf.size, maxBodyBytes - out.size()))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                  }
+                  out.toByteArray()
+                }
+              } else {
+                ByteArray(0)
+              }
+            bodyBytes.toString(Charsets.UTF_8)
           }
-        val bodyText = bodyBytes.toString(Charsets.UTF_8)
         return buildHttpFallbackJson(
           ok = status in 200..299,
           status = status,
           finalUrl = currentUrl,
           contentType = contentType,
+          contentLength = contentLength,
           location = location,
           body = bodyText,
           error = if (status in 200..299) "" else "http_$status",
@@ -769,6 +797,7 @@ object NativeRustBridge {
           status = 0,
           finalUrl = currentUrl,
           contentType = "",
+          contentLength = -1L,
           location = "",
           body = "",
           error = err.message?.take(240).orEmpty().ifEmpty { err.javaClass.simpleName },
@@ -827,6 +856,7 @@ object NativeRustBridge {
     status: Int,
     finalUrl: String,
     contentType: String,
+    contentLength: Long = -1L,
     location: String,
     body: String,
     error: String,
@@ -836,6 +866,7 @@ object NativeRustBridge {
       .put("status", status)
       .put("finalUrl", finalUrl)
       .put("contentType", contentType)
+      .put("contentLength", contentLength)
       .put("location", location)
       .put("body", body)
       .put("error", error)
