@@ -1,0 +1,304 @@
+=== app/proguard-rules.pro
+40c
+    public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean, java.lang.String);
+.
+=== app/src/main/java/com/oneforall/oneforall/bridge/YtDlpEngineBridge.kt
+1519a
+          "cookie" -> "Cookie"
+.
+1510c
+          cleanVal.length > (if (keyLower == "cookie") 16_384 else 2048) ||
+.
+1503c
+    val out = LinkedHashMap<String, String>(4)
+.
+1242c
+              when (name) {
+                "Referer" -> addOption("--referer", value)
+                "User-Agent" -> addOption("--user-agent", value)
+                else -> addOption("--add-header", "$name:$value")
+              }
+.
+1143a
+        (isDirectPlaylist && result.errorText.contains("403")) ||
+.
+1138a
+      siteCookies?.delete()
+      return outcome
+.
+1137c
+        headers = siteHeaders - "Cookie",
+.
+1115c
+      val outcome = executeDownloadTrackAttempt(
+.
+1113c
+          "clients=${if (isYouTubeTarget) clients else "non_yt"}, proxy=${proxy ?: "direct"}, " +
+          "cookies=${cookiesFile != null}, referer=${referer != null})",
+.
+1109c
+      val siteCookies =
+        if (isYouTubeTarget) {
+          null
+        } else {
+          writeSiteCookieFile(ctx, effectiveUrl, referer, siteHeaders["Cookie"])
+        }
+      val cookiesFile =
+        if (isYouTubeTarget) exportYouTubeCookiesIfLoggedIn(ctx) else siteCookies
+.
+1096a
+    // YouTube keeps yt-dlp's own per-client headers; other sites get the captured ones.
+    val siteHeaders = if (isYouTubeTarget) emptyMap() else capturedHeaders
+    val referer = siteHeaders["Referer"]
+    val playlistPath = effectiveUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+    val isDirectPlaylist =
+      !isYouTubeTarget && (playlistPath.endsWith(".m3u8") || playlistPath.endsWith(".mpd"))
+
+.
+1092c
+    val capturedHeaders = sanitizeForwardHeaders(headers)
+.
+477a
+  /**
+   * A private Netscape jar with host-only cookies for the media URL and its Referer. The captured
+   * `Cookie` header belongs to the media host. The caller deletes the file after the attempt.
+   */
+  private fun writeSiteCookieFile(
+    context: Context,
+    mediaUrl: String,
+    referer: String?,
+    capturedCookie: String?,
+  ): File? =
+    runCatching {
+        val jar = LinkedHashMap<String, LinkedHashMap<String, String>>()
+        fun collect(url: String, captured: String?) {
+          val host = Uri.parse(url).host?.lowercase(Locale.US) ?: return
+          val cookies = jar.getOrPut(host) { LinkedHashMap() }
+          runCatching {
+            parseCookieHeader(CookieManager.getInstance().getCookie(url).orEmpty(), cookies)
+          }
+          captured?.let { parseCookieHeader(it, cookies) }
+        }
+        referer?.let { collect(it, null) }
+        collect(mediaUrl, capturedCookie)
+        if (jar.values.all { it.isEmpty() }) return@runCatching null
+
+        val expiresEpoch = (System.currentTimeMillis() / 1000L) + 24L * 60L * 60L
+        val text = StringBuilder("# Netscape HTTP Cookie File\n")
+        jar.forEach { (host, cookies) ->
+          cookies.forEach { (name, value) ->
+            val secure =
+              if (name.startsWith("__Secure-") || name.startsWith("__Host-")) "TRUE" else "FALSE"
+            text.append("$host\tFALSE\t/\t$secure\t$expiresEpoch\t$name\t$value\n")
+          }
+        }
+        val file = File.createTempFile("site_cookies", ".txt", context.cacheDir)
+        Os.chmod(file.absolutePath, 384) // 0600
+        file.writeText(text.toString())
+        file
+      }
+      .onFailure { Log.w(TAG, "site cookie jar skipped: ${it.javaClass.simpleName}") }
+      .getOrNull()
+
+.
+63c
+  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin", "cookie")
+.
+=== app/src/main/java/com/oneforall/oneforall/nativebridge/NativeRustBridge.kt
+596a
+      headers = headers,
+.
+590a
+    val headers =
+      runCatching { json.decodeFromString<Map<String, String>>(headersJson) }
+        .getOrDefault(emptyMap())
+.
+589a
+    headersJson: String,
+.
+6a
+import kotlinx.serialization.decodeFromString
+.
+=== app/src/main/java/com/oneforall/oneforall/ui/browser/BrowserTabManager.kt
+2428d
+2424c
+        if (lastDispatchedSessionByVid.put(cleanVid, fullKey) == fullKey) {
+.
+1858c
+            poToken = sessionPot,
+.
+1855c
+        // A token captured before the URL named a video belongs to this one.
+        val sessionPot =
+          embeddedPot.takeIf { it.length >= MIN_PO_TOKEN_LENGTH }
+            ?: pendingGlobalPoToken.getAndSet("")
+        if (sessionPot.length >= MIN_PO_TOKEN_LENGTH) {
+.
+=== app/src/main/rust/src/jni_bridge.rs
+732a
+            jvalue { l: j_headers.as_raw() },
+.
+726a
+        let j_headers = env.new_string(headers_json)?;
+.
+715a
+    headers_json: &str,
+.
+97c
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z",
+.
+=== app/src/main/rust/src/segment_engine.rs
+8187c
+                "Worker #{} retired (active_cap={next_target}, {reason}); chunk requeued",
+.
+8120a
+        state.server_pushback.store(true, Ordering::Release);
+.
+8109a
+    /// Holds workers 4..8 until the first 4 have delivered bytes, and 8.. until the first 8 have.
+    /// Returns `false` when the worker must not start; its range is then left to the others.
+    async fn await_http_ramp(
+        &self,
+        state: &TaskState,
+        slot: &WorkerSlot,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let started = Instant::now();
+        let needed: u8 = if slot.connection_index < HTTP_INITIAL_CONNECTIONS * 2 {
+            HTTP_INITIAL_CONNECTIONS
+        } else {
+            HTTP_INITIAL_CONNECTIONS * 2
+        };
+        loop {
+            if self.is_task_cancelled_or_terminal(state, cancel_rx) {
+                slot.set_status(SegmentStatus::Idle);
+                return false;
+            }
+            if state.server_pushback.load(Ordering::Acquire)
+                || usize::from(slot.connection_index)
+                    >= state.target_concurrency.load(Ordering::Acquire)
+            {
+                if let Some((cur, end)) = slot.drain_remaining_range() {
+                    state.repair_queue.lock().push_back(RepairOrder {
+                        start_byte: cur,
+                        end_byte: end,
+                        reason: format!(
+                            "Range of worker {} not started (server pushback)",
+                            slot.connection_index
+                        ),
+                        override_mirror_url: None,
+                    });
+                }
+                slot.set_status(SegmentStatus::Idle);
+                return false;
+            }
+            let mask = (1u32 << needed) - 1;
+            let healthy = (state.delivered_workers.load(Ordering::Acquire) & mask).count_ones();
+            if healthy >= u32::from(needed) || started.elapsed() >= HTTP_RAMP_MAX_WAIT {
+                return true;
+            }
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    slot.set_status(SegmentStatus::Idle);
+                    return false;
+                }
+                _ = tokio::time::sleep(HTTP_RAMP_POLL) => {}
+            }
+        }
+    }
+
+.
+8074a
+                state.delivered_workers.fetch_or(
+                    1u32 << (slot.connection_index % MAX_CONNECTIONS),
+                    Ordering::AcqRel,
+                );
+.
+7092a
+        if !is_onion_task
+            && !is_gvs_task
+            && supports_range
+            && initial_response.is_none()
+            && slot.connection_index >= HTTP_INITIAL_CONNECTIONS
+            && state.task.read().protocol == DownloadProtocol::Http
+            && !self.await_http_ramp(&state, &slot, &mut cancel_rx).await
+        {
+            return Ok(());
+        }
+
+.
+5150a
+                &jni_headers,
+.
+5130a
+        // The captured Referer, Origin, User-Agent and Cookie of this task.
+        let jni_headers =
+            serde_json::to_string(&state.task.read().custom_headers).unwrap_or_default();
+.
+3971a
+        state.server_pushback.store(false, Ordering::Release);
+        state.delivered_workers.store(0, Ordering::Release);
+.
+833a
+            server_pushback: AtomicBool::new(false),
+            delivered_workers: AtomicU32::new(0),
+.
+714a
+    /// Set on the first refusal or throttle of a run; stops the HTTP connection ramp.
+    server_pushback: AtomicBool,
+    /// Bit `n` is set once worker `n` has received body bytes in this run.
+    delivered_workers: AtomicU32,
+.
+135a
+/// Generic HTTP downloads open this many sockets first, then double once those deliver bytes.
+const HTTP_INITIAL_CONNECTIONS: u8 = 4;
+const HTTP_RAMP_POLL: Duration = Duration::from_millis(50);
+/// A slow sibling must not hold the remaining ranges back forever.
+const HTTP_RAMP_MAX_WAIT: Duration = Duration::from_secs(10);
+
+.
+=== app/src/main/rust/src/youtube_innertube.rs
+3305a
+
+    if profile.send_sts && sts.is_none() {
+        // YouTube answers such a request with "The page needs to be reloaded".
+        return Err(InnerTubeError::Parse {
+            client: profile.client_name,
+            detail: "player signatureTimestamp unavailable; request not sent".to_string(),
+        });
+    }
+.
+1782c
+            from_hint,
+.
+1768a
+        let from_hint = hint_url.as_deref() == Some(url.as_str());
+        let is_canonical = url.ends_with("/player_ias.vflset/en_US/base.js");
+        if sts.is_none()
+            || (from_hint && !is_canonical && js_source.len() < MIN_HINT_PLAYER_JS_BYTES)
+        {
+            warn!(
+                "Skipping incomplete player JS (hash={}, sts={:?}, bytes={}, from_hint={})",
+                resolved_hash,
+                sts,
+                js_source.len(),
+                from_hint
+            );
+            continue;
+        }
+.
+1767a
+        // Never cache a bundle without a timestamp, or a short one from the hinted URL:
+        // the canonical `player_ias` URL later in the list is tried instead.
+.
+1694a
+/// The WebView's hinted bundle can be a partial mobile build that must not replace `base.js`.
+const MIN_HINT_PLAYER_JS_BYTES: usize = 2_200_000;
+
+.
+1623c
+        sts: Some(sts),
+.
+1620a
+    let sts = sts.or_else(|| extract_sts_from_js(&js_source))?;
+.
