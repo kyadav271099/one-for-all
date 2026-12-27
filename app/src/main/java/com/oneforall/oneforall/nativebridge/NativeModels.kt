@@ -70,6 +70,8 @@ data class SniffedMediaInputDto(
   @SerialName("client_version") val clientVersion: String? = null,
   @SerialName("hls_manifest_url") val hlsManifestUrl: String? = null,
   @SerialName("player_js_url") val playerJsUrl: String? = null,
+  @SerialName("page_title") val pageTitle: String? = null,
+  @SerialName("parent_page_url") val parentPageUrl: String? = null,
 )
 
 @Keep

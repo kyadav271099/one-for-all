@@ -240,6 +240,7 @@ class BrowserTabManager {
     ConcurrentHashMap<String, CopyOnWriteArrayList<SniffedBrowserAsset>>()
   private val lastDownloadStartMsByKey = ConcurrentHashMap<String, Long>()
   private val lastPageUrlByTab = ConcurrentHashMap<String, String>()
+  private val lastPageTitleByTab = ConcurrentHashMap<String, String>()
   private val lastUserAgentByTab = ConcurrentHashMap<String, String>()
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
   private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
@@ -585,6 +586,7 @@ class BrowserTabManager {
     }
     sniffedAssetsByTab.remove(tabId)
     lastPageUrlByTab.remove(tabId)
+    lastPageTitleByTab.remove(tabId)
     lastUserAgentByTab.remove(tabId)
     mediaTeardownTabs.remove(tabId)
 
@@ -881,6 +883,7 @@ class BrowserTabManager {
       sniffedTotalBytesByTab.clear()
       sniffedAssetsByTab.clear()
       lastPageUrlByTab.clear()
+      lastPageTitleByTab.clear()
       lastUserAgentByTab.clear()
       latestYtVisitorData.clear()
       lastDispatchedYtSession.clear()
@@ -1226,6 +1229,7 @@ class BrowserTabManager {
           val changedLogicalPage = safeUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, safeUrl)
           if (changedLogicalPage) {
             clearTabSniffedMedia(tabId)
+            lastPageTitleByTab.remove(tabId)
             (view as? OneForAllWebView)?.resetScrollTopState()
           }
           lastPageUrlByTab[tabId] = safeUrl
@@ -1407,6 +1411,30 @@ class BrowserTabManager {
           }
 
           val reqHeaders = request.requestHeaders ?: emptyMap()
+          val isYtPage = isYouTubeUrl(pageUrl)
+
+          // Legitimate HLS/DASH playlists, segments (.ts/.m4s), and direct media XHRs MUST NEVER
+          // be blocked or wrapped by shouldInterceptRequest so Chromium handles CORS natively
+          // (fixes JW Player Error 232011). Sniff headers passively and immediately return null.
+          val isLegitMediaOrHls = isLegitimateMediaOrHlsRequest(reqUrl, reqHeaders)
+          if (isLegitMediaOrHls) {
+            if (!isYtPage && isSniffableAssetRequest(reqUrl, reqHeaders)) {
+              recordSniffedBrowserAsset(
+                tabId = tabId,
+                reqUrl = reqUrl,
+                pageUrl = pageUrl,
+                reqHeaders = reqHeaders,
+              )
+              if (isSniffableGenericMediaUrl(reqUrl)) {
+                recordSniffedGenericMedia(
+                  tabId = tabId,
+                  reqUrl = reqUrl,
+                  reqHeaders = reqHeaders,
+                )
+              }
+            }
+            return null
+          }
 
           // Brave AdBlock (brave/adblock-rust) zero-allocation stack-buffered fast path + per-site whitelist
           // Protect legitimate JW Player / first-party video.* player scripts so embedded players never crash.
@@ -1420,8 +1448,7 @@ class BrowserTabManager {
             }
           }
 
-          // Passive media/file sniffing strictly AFTER AdBlock checks (zero WebView/CookieManager calls on Chrome_IOThread)
-          val isYtPage = isYouTubeUrl(pageUrl)
+          // Passive non-media file sniffing strictly AFTER AdBlock checks (zero WebView/CookieManager calls on Chrome_IOThread)
           if (!isYtPage && isSniffableAssetRequest(reqUrl, reqHeaders)) {
             recordSniffedBrowserAsset(
               tabId = tabId,
@@ -1456,8 +1483,10 @@ class BrowserTabManager {
         }
 
         override fun onReceivedTitle(view: WebView, title: String?) {
-          if (!title.isNullOrBlank()) {
-            updateTab(tabId) { it.copy(title = title) }
+          val cleanTitle = title?.trim().orEmpty()
+          if (cleanTitle.isNotEmpty()) {
+            lastPageTitleByTab[tabId] = cleanTitle
+            updateTab(tabId) { it.copy(title = cleanTitle) }
           }
         }
 
@@ -1507,8 +1536,12 @@ class BrowserTabManager {
         }
 
         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+          val msg = consoleMessage?.message().orEmpty()
+          if (msg.isNotEmpty() && isNoisyThirdPartyConsoleMessage(msg)) {
+            return true
+          }
           if (BuildConfig.DEBUG && consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-            Log.w(TAG, "WebView console error: ${consoleMessage.message()}")
+            Log.w(TAG, "WebView console error: $msg")
           }
           return true
         }
@@ -1749,6 +1782,8 @@ class BrowserTabManager {
       cookieLookupReferer = referer
       needsAsyncCookieLookup = cookie.isNullOrBlank()
 
+      val pageTitle = lastPageTitleByTab[tabId]?.takeIf { it.isNotBlank() } ?: prev?.pageTitle
+      val parentPageUrl = pageUrl.takeIf { it.isNotBlank() } ?: prev?.parentPageUrl
       val entry =
         SniffedMediaInputDto(
           url = dedupKey,
@@ -1757,6 +1792,8 @@ class BrowserTabManager {
           origin = origin,
           cookie = cookie,
           userAgent = userAgent,
+          pageTitle = pageTitle,
+          parentPageUrl = parentPageUrl,
         )
       map[dedupKey] = entry
       isNewEntry = prev == null
@@ -2254,10 +2291,18 @@ class BrowserTabManager {
     ) {
       val activeTabUrl =
         lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      val trimmedEi = ei?.trim().orEmpty()
+      val tabStateUrl =
+        _state.value.tabs.firstOrNull { it.id == tabId }?.url
+          ?: _state.value.activeTab?.url.orEmpty()
       val cleanVid =
-        videoId?.trim()?.takeIf { it.length in 6..20 }
+        videoId?.trim()?.takeIf { it.length in 6..20 && !it.equals("unknown", ignoreCase = true) }
           ?: extractYouTubeVideoId(activeTabUrl)
+          ?: extractYouTubeVideoId(tabStateUrl)
+          ?: trimmedEi.takeIf { it.isNotEmpty() }?.let { vidByEi[it] }
           ?: cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
+          ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
+          ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
           ?: "unknown"
       val cleanNote = note?.trim().orEmpty()
       val sabrSource =
@@ -2324,11 +2369,22 @@ class BrowserTabManager {
     val refererVid =
       findRequestHeaderIgnoreCase(request.requestHeaders, "Referer")?.let(::extractYouTubeVideoId)
     val eiParam = runCatching { request.url?.getQueryParameter("ei") }.getOrNull().orEmpty().trim()
+    val queryVid =
+      runCatching {
+        request.url?.getQueryParameter("docid")?.takeIf { it.length in 6..20 }
+          ?: request.url?.getQueryParameter("v")?.takeIf { it.length in 6..20 }
+      }.getOrNull()
+    val tabUrlFallback =
+      lastPageUrlByTab[tabId].orEmpty()
+        .ifBlank { _state.value.tabs.firstOrNull { it.id == tabId }?.url.orEmpty() }
+        .ifBlank { _state.value.activeTab?.url.orEmpty() }
     val ytVid =
       cachedActiveYoutubeVideoId.get().takeIf { it.isNotBlank() }
         ?: activeTabYoutubeVideoId.takeIf { it.isNotBlank() }
         ?: extractYouTubeVideoId(pageUrl)
+        ?: extractYouTubeVideoId(tabUrlFallback)
         ?: refererVid
+        ?: queryVid
         ?: eiParam.takeIf { it.isNotEmpty() }?.let { vidByEi[it] }
         ?: _currentYouTubeVideoId.value?.takeIf { it.isNotBlank() }
     if (ytVid == null) {
@@ -2620,6 +2676,19 @@ class BrowserTabManager {
         .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
     val effectivePot = cleanPot.ifEmpty { lastJsPoTokenByVid[cleanVid].orEmpty() }
     if (effectiveVisitor.isEmpty() && effectivePot.isEmpty()) return
+    // Fast pre-check under sessionDispatchLock before launching a coroutine / reading CookieManager
+    // so identical back-to-back pot_new=false emissions are dropped with zero extra JNI calls.
+    synchronized(sessionDispatchLock) {
+      val prevForVid = lastDispatchedSessionByVid[cleanVid]
+      if (
+        prevForVid != null &&
+          prevForVid.visitorData == effectiveVisitor &&
+          (prevForVid.poToken == effectivePot ||
+            (effectivePot.isEmpty() && prevForVid.poToken.isNotEmpty()))
+      ) {
+        return
+      }
+    }
     // Lock strictly around dedupe + JNI handoff so concurrent playerResponse/poToken coroutines
     // never emit duplicate or empty-poToken downgrade updates back-to-back.
     ioScope.launch {
@@ -4446,6 +4515,51 @@ class BrowserTabManager {
         }
       }
       return false
+    }
+
+    private fun isNoisyThirdPartyConsoleMessage(rawMessage: String): Boolean {
+      val lower = rawMessage.lowercase(Locale.US)
+      return lower.contains("static.cloudflareinsights.com") ||
+        (lower.contains("permissions policy violation") && lower.contains("accelerometer")) ||
+        (lower.contains("touchmove") && lower.contains("cancelable=false"))
+    }
+
+    private fun isLegitimateMediaOrHlsRequest(
+      reqUrl: String,
+      reqHeaders: Map<String, String>,
+    ): Boolean {
+      val lower = reqUrl.lowercase(Locale.US)
+      if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+      if (isAdBannerMediaUrl(lower) || isBlockedYouTubeAdTelemetryUrl(reqUrl)) return false
+      val path = lower.substringBefore('#').substringBefore('?')
+      if (
+        path.endsWith(".m3u8") ||
+          path.endsWith(".ts") ||
+          path.endsWith(".m4s") ||
+          path.endsWith(".mpd") ||
+          path.endsWith(".mp4") ||
+          path.endsWith(".m4v") ||
+          path.endsWith(".webm") ||
+          path.endsWith(".mkv") ||
+          path.endsWith(".mov") ||
+          path.endsWith(".m4a") ||
+          path.endsWith(".mp3") ||
+          path.endsWith(".aac") ||
+          path.endsWith(".ogg") ||
+          path.endsWith(".flac") ||
+          path.endsWith(".opus") ||
+          lower.contains(".m3u8?") ||
+          lower.contains(".mpd?") ||
+          isHlsPlaylistPathHint(lower)
+      ) {
+        return true
+      }
+      val accept = findHeaderIgnoreCase(reqHeaders, "Accept").orEmpty().lowercase(Locale.US)
+      return accept.contains("application/vnd.apple.mpegurl") ||
+        accept.contains("application/x-mpegurl") ||
+        accept.contains("application/dash+xml") ||
+        accept.contains("video/") ||
+        accept.contains("audio/")
     }
 
     private fun isHlsPlaylistPathHint(lower: String): Boolean {

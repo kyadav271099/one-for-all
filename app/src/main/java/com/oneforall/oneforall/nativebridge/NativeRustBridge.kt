@@ -1,11 +1,18 @@
 package com.oneforall.oneforall.nativebridge
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
+import android.webkit.CookieManager
 import androidx.annotation.Keep
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.json.JSONObject
 
 /**
  * Thin JNI bridge for `liboneforall_rust.so`.
@@ -617,5 +624,221 @@ object NativeRustBridge {
   @JvmStatic
   fun setYtDlpVideoPinnedFromNative(videoId: String, pinned: Boolean) {
     YtDlpEngineBridge.setVideoPinned(videoId, pinned)
+  }
+
+  /**
+   * Native -> Kotlin BoringSSL/Conscrypt `HttpURLConnection` fetch/redirect fallback helper.
+   * Uses Android's platform TLS stack plus `CookieManager` and exact frame
+   * `Referer`/`Origin`/`User-Agent` headers for TLS-strict hosts (e.g. `streamtape.com`
+   * `CloseNotify` and HTTP-403 HLS playlists). Does not alter any of the 45 Kotlin -> Rust
+   * `external fun` JNI signatures.
+   *
+   * Matches exact JNI signature `(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;`.
+   */
+  @Keep
+  @JvmStatic
+  fun fetchUrlViaAndroidHttpFromNative(
+    url: String,
+    headersJson: String,
+    followRedirects: Boolean,
+  ): String {
+    val startUrl = url.trim()
+    if (!isSafeHttpUrlForBridge(startUrl)) {
+      return buildHttpFallbackJson(
+        ok = false,
+        status = 0,
+        finalUrl = startUrl,
+        contentType = "",
+        location = "",
+        body = "",
+        error = "unsupported_url",
+      )
+    }
+    val parsedHeaders = parseSanitizedHeadersJson(headersJson)
+    val startHost = runCatching { Uri.parse(startUrl).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull().orEmpty()
+    val maxRedirects = if (followRedirects) 6 else 0
+    val maxBodyBytes = 2 * 1024 * 1024
+    var currentUrl = startUrl
+    var redirectCount = 0
+
+    while (true) {
+      var conn: HttpURLConnection? = null
+      try {
+        val parsed = URL(currentUrl)
+        val currentHost = parsed.host?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+        val sameHostAsStart = startHost.isNotEmpty() && currentHost == startHost
+        conn = (parsed.openConnection() as? HttpURLConnection)
+          ?: return buildHttpFallbackJson(
+            ok = false,
+            status = 0,
+            finalUrl = currentUrl,
+            contentType = "",
+            location = "",
+            body = "",
+            error = "not_http_connection",
+          )
+        conn.instanceFollowRedirects = false
+        conn.requestMethod = "GET"
+        conn.connectTimeout = 12_000
+        conn.readTimeout = 15_000
+        conn.useCaches = false
+        conn.setRequestProperty("Accept-Encoding", "identity")
+
+        var hasCookieHeader = false
+        parsedHeaders.forEach { (k, v) ->
+          if (k.equals("Cookie", ignoreCase = true)) {
+            if (sameHostAsStart) {
+              hasCookieHeader = true
+              conn.setRequestProperty(k, v)
+            }
+          } else {
+            conn.setRequestProperty(k, v)
+          }
+        }
+        if (!hasCookieHeader) {
+          val liveCookie =
+            runCatching { CookieManager.getInstance().getCookie(currentUrl) }
+              .getOrNull()
+              ?.trim()
+              ?.takeIf { it.isNotEmpty() && it.none { ch -> ch == '\r' || ch == '\n' || ch.isISOControl() } }
+          if (liveCookie != null) {
+            conn.setRequestProperty("Cookie", liveCookie)
+          }
+        }
+
+        val status = conn.responseCode
+        val location = conn.getHeaderField("Location").orEmpty().trim()
+        val contentType = conn.contentType.orEmpty().trim()
+
+        if (status in 300..399 && location.isNotEmpty() && redirectCount < maxRedirects) {
+          val nextUrl =
+            runCatching { URL(parsed, location).toString() }
+              .getOrNull()
+              ?.trim()
+              .orEmpty()
+          if (!isSafeHttpUrlForBridge(nextUrl)) {
+            return buildHttpFallbackJson(
+              ok = false,
+              status = status,
+              finalUrl = currentUrl,
+              contentType = contentType,
+              location = location,
+              body = "",
+              error = "unsafe_redirect_target",
+            )
+          }
+          currentUrl = nextUrl
+          redirectCount += 1
+          continue
+        }
+
+        val stream =
+          if (status in 200..299) {
+            conn.inputStream
+          } else {
+            conn.errorStream ?: conn.inputStream
+          }
+        val bodyBytes =
+          if (stream != null) {
+            stream.use { input ->
+              val out = ByteArrayOutputStream(8192)
+              val buf = ByteArray(8192)
+              while (out.size() < maxBodyBytes) {
+                val read = input.read(buf, 0, minOf(buf.size, maxBodyBytes - out.size()))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+              }
+              out.toByteArray()
+            }
+          } else {
+            ByteArray(0)
+          }
+        val bodyText = bodyBytes.toString(Charsets.UTF_8)
+        return buildHttpFallbackJson(
+          ok = status in 200..299,
+          status = status,
+          finalUrl = currentUrl,
+          contentType = contentType,
+          location = location,
+          body = bodyText,
+          error = if (status in 200..299) "" else "http_$status",
+        )
+      } catch (err: Throwable) {
+        return buildHttpFallbackJson(
+          ok = false,
+          status = 0,
+          finalUrl = currentUrl,
+          contentType = "",
+          location = "",
+          body = "",
+          error = err.message?.take(240).orEmpty().ifEmpty { err.javaClass.simpleName },
+        )
+      } finally {
+        runCatching { conn?.disconnect() }
+      }
+    }
+  }
+
+  private fun isSafeHttpUrlForBridge(raw: String): Boolean {
+    if (raw.isEmpty() || raw.any { it.isISOControl() || it.isWhitespace() }) return false
+    val lower = raw.lowercase(Locale.US)
+    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+    return runCatching { !Uri.parse(raw).host.isNullOrBlank() }.getOrDefault(false)
+  }
+
+  private fun parseSanitizedHeadersJson(headersJson: String): Map<String, String> {
+    if (headersJson.isBlank()) return emptyMap()
+    val allowed =
+      setOf("referer", "origin", "user-agent", "accept", "accept-language", "cookie")
+    return runCatching {
+      val obj = JSONObject(headersJson)
+      val out = LinkedHashMap<String, String>(6)
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val rawKey = keys.next().trim()
+        val keyLower = rawKey.lowercase(Locale.US)
+        if (keyLower !in allowed) continue
+        val rawVal = obj.optString(rawKey, "").trim()
+        if (
+          rawVal.isEmpty() ||
+            rawVal.length > 4096 ||
+            rawVal.any { it == '\r' || it == '\n' || it.isISOControl() }
+        ) {
+          continue
+        }
+        val canonical =
+          when (keyLower) {
+            "referer" -> "Referer"
+            "origin" -> "Origin"
+            "user-agent" -> "User-Agent"
+            "accept" -> "Accept"
+            "accept-language" -> "Accept-Language"
+            "cookie" -> "Cookie"
+            else -> continue
+          }
+        out[canonical] = rawVal
+      }
+      out
+    }.getOrDefault(emptyMap())
+  }
+
+  private fun buildHttpFallbackJson(
+    ok: Boolean,
+    status: Int,
+    finalUrl: String,
+    contentType: String,
+    location: String,
+    body: String,
+    error: String,
+  ): String {
+    return JSONObject()
+      .put("ok", ok)
+      .put("status", status)
+      .put("finalUrl", finalUrl)
+      .put("contentType", contentType)
+      .put("location", location)
+      .put("body", body)
+      .put("error", error)
+      .toString()
   }
 }

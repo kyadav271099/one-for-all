@@ -1556,7 +1556,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         } else if (browserBanner == null) {
           publishToast("Download started: $displayName")
         }
-        DownloadForegroundService.startOrSync(getApplication<Application>())
+        DownloadForegroundService.ensureRunning(getApplication<Application>())
       } else {
         if (optimisticBannerId != null) {
           dismissBrowserDownloadBanner(optimisticBannerId)
@@ -1580,9 +1580,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         retryFailedTaskInternal(task)
       } else {
         NativeRustBridge.safePauseResume(taskId)
-        if (task == null || !task.isActive) {
-          DownloadForegroundService.ensureRunning(getApplication<Application>())
-        }
+        DownloadForegroundService.ensureRunning(getApplication<Application>())
       }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)
     }
@@ -1627,13 +1625,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       NativeRustBridge.safeDeleteTasks(listOf(task.id), deleteFiles = true)
       val response = NativeRustBridge.safeEnqueueDownload(freshReq)
       if (response.ok) {
-        DownloadForegroundService.startOrSync(getApplication<Application>())
+        DownloadForegroundService.ensureRunning(getApplication<Application>())
       } else {
         publishToast(response.error?.takeIf { it.isNotBlank() } ?: "Unable to restart download")
       }
     } else {
       NativeRustBridge.safePauseResume(task.id)
-      DownloadForegroundService.startOrSync(getApplication<Application>())
+      DownloadForegroundService.ensureRunning(getApplication<Application>())
     }
   }
 
@@ -1642,19 +1640,17 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
       val tasksById = _snapshot.value.tasks.associateBy { it.id }
-      var resumedAny = false
+      var touchedPauseResume = false
       taskIds.forEach { id ->
         val task = tasksById[id]
         if (task != null && task.isFailed) {
           retryFailedTaskInternal(task)
         } else {
           NativeRustBridge.safePauseResume(id)
-          if (task == null || !task.isActive) {
-            resumedAny = true
-          }
+          touchedPauseResume = true
         }
       }
-      if (resumedAny) {
+      if (touchedPauseResume) {
         DownloadForegroundService.ensureRunning(getApplication<Application>())
       }
       fetchAndPublishSnapshot(syncService = true, checkMux = true)

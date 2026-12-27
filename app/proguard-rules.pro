@@ -41,6 +41,9 @@
     public static void cancelYtDlpProcessFromNative(java.lang.String);
     public static void setYtDlpVideoPinnedFromNative(java.lang.String, boolean);
 }
+-keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
+    public static java.lang.String fetchUrlViaAndroidHttpFromNative(java.lang.String, java.lang.String, boolean);
+}
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
     public static native int nativeMuxAdaptiveFiles(java.lang.String, java.lang.String, java.lang.String, boolean);

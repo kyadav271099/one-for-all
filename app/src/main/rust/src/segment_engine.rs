@@ -103,6 +103,10 @@ const YT_AUDIO_PARALLEL_MAX_CONNS: u8 = 12;
 const YT_AUDIO_PARALLEL_MIN_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB threshold for parallel audio
 const YT_AUDIO_MEDIUM_MIN_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB threshold -> min(6, requested) conns
 const YT_AUDIO_LARGE_MIN_BYTES: u64 = 15 * 1024 * 1024; // 15 MiB threshold -> min(12, requested) conns
+const CLEARNET_INITIAL_BURST_WORKERS: usize = 4;
+const CLEARNET_WORKER_STAGGER_MS: u64 = 60;
+const BURST_ERROR_WINDOW: Duration = Duration::from_secs(2);
+const MAX_JSON_I64: u64 = (i64::MAX as u64).saturating_sub(1);
 const GVS_SERIALIZED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// Minimum initial byte span per worker (256 KiB) so any ranged file >= 4 MiB gets full 16/16.
 const MIN_INITIAL_SEGMENT_BYTES: u64 = 256 * 1024;
@@ -345,6 +349,123 @@ fn is_rapid_reset_or_refusal(msg_lower: &str) -> bool {
         || msg_lower.contains("broken pipe")
         || msg_lower.contains("connection closed")
         || msg_lower.contains("unexpected eof")
+        || msg_lower.contains("429")
+        || msg_lower.contains("503")
+        || msg_lower.contains("509")
+}
+
+fn is_tls_close_notify_or_handshake_error(msg_lower: &str) -> bool {
+    msg_lower.contains("closenotify")
+        || msg_lower.contains("close notify")
+        || msg_lower.contains("close_notify")
+        || msg_lower.contains("unexpected eof")
+        || msg_lower.contains("handshake")
+        || msg_lower.contains("tls")
+        || msg_lower.contains("alert")
+}
+
+/// Clamps all `u64` telemetry/range fields inside `DownloadTask` into signed 64-bit JSON range
+/// (`<= i64::MAX - 1`) so Kotlin `kotlinx.serialization` `Long` decoding never fails on sentinel
+/// values like `u64::MAX` for unknown-length connecting slots.
+pub fn sanitize_task_for_json(task: &mut DownloadTask) {
+    task.total_bytes = task.total_bytes.min(MAX_JSON_I64);
+    task.downloaded_bytes = task.downloaded_bytes.min(MAX_JSON_I64);
+    task.speed_bps = task.speed_bps.min(MAX_JSON_I64);
+    task.avg_speed_bps = task.avg_speed_bps.min(MAX_JSON_I64);
+    task.duration_secs = task.duration_secs.min(MAX_JSON_I64);
+    task.created_at_epoch = task.created_at_epoch.min(MAX_JSON_I64);
+    task.completed_at_epoch = task.completed_at_epoch.map(|v| v.min(MAX_JSON_I64));
+    task.eta_seconds = match task.eta_seconds {
+        Some(v) if v == u64::MAX || v > MAX_JSON_I64 => None,
+        other => other,
+    };
+    for v in &mut task.speed_history_bps {
+        *v = (*v).min(MAX_JSON_I64);
+    }
+    task.integrity.repair_unit_bytes = task.integrity.repair_unit_bytes.min(MAX_JSON_I64);
+    task.integrity.verified_blocks = task.integrity.verified_blocks.min(MAX_JSON_I64);
+    task.integrity.repaired_blocks = task.integrity.repaired_blocks.min(MAX_JSON_I64);
+    task.integrity.bytes_saved_by_pinpoint_repair = task
+        .integrity
+        .bytes_saved_by_pinpoint_repair
+        .min(MAX_JSON_I64);
+    for f in &mut task.files {
+        f.size_bytes = f.size_bytes.min(MAX_JSON_I64);
+        f.downloaded_bytes = f.downloaded_bytes.min(MAX_JSON_I64);
+    }
+    for s in &mut task.segments {
+        s.start_byte = s.start_byte.min(MAX_JSON_I64);
+        s.downloaded_bytes = s.downloaded_bytes.min(MAX_JSON_I64);
+        s.cumulative_downloaded_bytes = s.cumulative_downloaded_bytes.min(MAX_JSON_I64);
+        s.current_byte = s.current_byte.min(MAX_JSON_I64);
+        s.speed_bps = s.speed_bps.min(MAX_JSON_I64);
+        if s.end_byte == u64::MAX {
+            s.end_byte = s.current_byte.max(s.start_byte);
+        } else {
+            s.end_byte = s.end_byte.min(MAX_JSON_I64);
+        }
+    }
+}
+
+fn detect_extension_from_magic_bytes(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let brand = &head[8..12];
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some(".m4a");
+        }
+        if brand == b"qt  " {
+            return Some(".mov");
+        }
+        return Some(".mp4");
+    }
+    if head.len() >= 4 && &head[0..4] == b"\x1A\x45\xDF\xA3" {
+        if head.windows(4).any(|w| w.eq_ignore_ascii_case(b"webm")) {
+            return Some(".webm");
+        }
+        return Some(".mkv");
+    }
+    if head.len() >= 3 && &head[0..3] == b"ID3" {
+        return Some(".mp3");
+    }
+    if head.len() >= 4 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 && (head[1] & 0x06) != 0 {
+        return Some(".mp3");
+    }
+    if head.len() >= 4 && &head[0..4] == b"OggS" {
+        return Some(".ogg");
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        return Some(".flac");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
+        return Some(".avi");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Some(".wav");
+    }
+    if head.len() >= 4 && &head[0..4] == b"FLV\x01" {
+        return Some(".flv");
+    }
+    if head.len() >= 4 && &head[0..4] == b"%PDF" {
+        return Some(".pdf");
+    }
+    if head.len() >= 4 && &head[0..4] == b"\x89PNG" {
+        return Some(".png");
+    }
+    if head.len() >= 4 && &head[0..4] == b"PK\x03\x04" {
+        return Some(".zip");
+    }
+    None
+}
+
+fn detect_extension_from_file_magic(path: &str) -> Option<&'static str> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).ok()?;
+    if n < 4 {
+        return None;
+    }
+    detect_extension_from_magic_bytes(&buf[..n])
 }
 
 #[derive(Debug, Clone)]
@@ -698,6 +819,7 @@ struct TaskState {
     /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
     target_concurrency: AtomicUsize,
     throttle_stepdown_at: Mutex<Option<Instant>>,
+    recent_burst_errors: Mutex<VecDeque<Instant>>,
     /// Set to true on the first non-empty payload chunk received during the active run.
     first_bytes_received: AtomicBool,
     /// Monotonic start instant for diagnostic elapsed-ms logs (`first_bytes_received`, completion).
@@ -820,6 +942,7 @@ impl TaskState {
             onion_handoff_http200_resp: Mutex::new(None),
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
+            recent_burst_errors: Mutex::new(VecDeque::with_capacity(16)),
             first_bytes_received: AtomicBool::new(false),
             launch_instant: RwLock::new(Instant::now()),
             written_intervals: Mutex::new(Vec::new()),
@@ -2676,10 +2799,18 @@ impl SegmentEngine {
             }
             let (id, is_hidden, child_id, status_active, mux_active) = {
                 let t = s.task.read();
+                let is_terminal_or_paused = matches!(
+                    t.status,
+                    DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Paused
+                );
+                let slot_in_flight = !is_terminal_or_paused
+                    && t.segments
+                        .iter()
+                        .any(|seg| is_connection_in_flight(seg.status));
                 let s_active = matches!(
                     t.status,
                     DownloadStatus::Downloading | DownloadStatus::Verifying
-                );
+                ) || slot_in_flight;
                 let m_active = t.status != DownloadStatus::Failed
                     && matches!(
                         t.pending_mux.as_ref().map(|m| m.status),
@@ -4198,6 +4329,7 @@ impl SegmentEngine {
             .target_concurrency
             .store(usize::from(target_connections), Ordering::Release);
         *state.throttle_stepdown_at.lock() = None;
+        state.recent_burst_errors.lock().clear();
         state.first_bytes_received.store(false, Ordering::Release);
         *state.launch_instant.write() = Instant::now();
         if is_onion_task {
@@ -4298,6 +4430,11 @@ impl SegmentEngine {
 
             let mut join_handles = Vec::with_capacity(slots.len());
             let mut seg0_response = initial_response_for_seg0;
+            let is_gvs_launch = is_googlevideo_url(&active_url);
+            let stagger_clearnet = !is_gvs_launch
+                && !is_onion_task
+                && supports_range
+                && slots.len() > CLEARNET_INITIAL_BURST_WORKERS;
 
             for (idx, slot) in slots.iter().enumerate() {
                 let worker_engine = Arc::clone(&self);
@@ -4305,12 +4442,49 @@ impl SegmentEngine {
                 let worker_file = Arc::clone(&file_handle);
                 let worker_slot = Arc::clone(slot);
                 let worker_integrity = Arc::clone(&integrity_engine);
-                let worker_cancel = phase_cancel_rx.clone();
+                let mut worker_cancel = phase_cancel_rx.clone();
                 let worker_403_hook =
                     Some((Arc::clone(&gvs_403_triggered), phase_cancel_tx.clone()));
                 let initial_resp = if idx == 0 { seg0_response.take() } else { None };
+                let launch_delay_ms = if stagger_clearnet && idx >= CLEARNET_INITIAL_BURST_WORKERS {
+                    ((idx - CLEARNET_INITIAL_BURST_WORKERS + 1) as u64)
+                        .saturating_mul(CLEARNET_WORKER_STAGGER_MS)
+                } else {
+                    0
+                };
 
                 join_handles.push(tokio::spawn(async move {
+                    if launch_delay_ms > 0 {
+                        tokio::select! {
+                            _ = worker_cancel.changed() => {
+                                worker_slot.set_status(SegmentStatus::Idle);
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(launch_delay_ms)) => {}
+                        }
+                        if worker_engine.is_task_cancelled_or_terminal(&worker_state, &worker_cancel) {
+                            worker_slot.set_status(SegmentStatus::Idle);
+                            return Ok(());
+                        }
+                        let allowed = worker_state.target_concurrency.load(Ordering::Acquire);
+                        if idx >= allowed {
+                            if let Some((cur, end)) = worker_slot.drain_remaining_range() {
+                                worker_state.repair_queue.lock().push_back(RepairOrder {
+                                    start_byte: cur,
+                                    end_byte: end,
+                                    reason: format!(
+                                        "Skipped ramp-up worker #{idx} after stepdown to {allowed}"
+                                    ),
+                                    override_mirror_url: None,
+                                });
+                            }
+                            worker_slot.pending_bytes.store(0, Ordering::Release);
+                            worker_slot.speed_bps.store(0, Ordering::Release);
+                            worker_slot.set_status(SegmentStatus::Idle);
+                            crate::bump_state_version();
+                            return Ok(());
+                        }
+                    }
                     worker_engine
                         .run_worker(
                             worker_state,
@@ -4925,8 +5099,71 @@ impl SegmentEngine {
             return Ok(());
         }
 
+        // Auto-correct `.bin` / extensionless output filenames using first 64 magic bytes on disk
+        // (covers CDNs serving MP4/MKV/WebM/MP3 as `application/octet-stream` without Content-Disposition).
+        let (magic_task_id, magic_task_name, can_magic_rename) = {
+            let can_rename = (task.storage_path.is_none() || is_hidden_onion_staging)
+                && task.child_task_id.is_none()
+                && !task.internal_hidden
+                && is_generic_or_extensionless_filename(&task.name);
+            (task.id.clone(), task.name.clone(), can_rename)
+        };
+        drop(task);
+
+        let mut resolved_publish_target = target_final_path.clone();
+        let mut magic_renamed: Option<(String, String)> = None;
+        if can_magic_rename {
+            if let Some(magic_ext) = detect_extension_from_file_magic(&staging_disk_path) {
+                let renamed_base = enforce_preserved_extension(&magic_task_name, magic_ext);
+                if !renamed_base.is_empty() && renamed_base != magic_task_name {
+                    if let Some(parent_dir) = Path::new(&resolved_publish_target).parent() {
+                        let new_unique = self.resolve_unique_task_output_path(
+                            &parent_dir.to_string_lossy(),
+                            &renamed_base,
+                            &magic_task_id,
+                        );
+                        if is_hidden_onion_staging {
+                            resolved_publish_target = new_unique;
+                        } else if new_unique != staging_disk_path {
+                            match std::fs::rename(&staging_disk_path, &new_unique) {
+                                Ok(()) => {
+                                    let new_name = Path::new(&new_unique)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| renamed_base.clone());
+                                    info!(
+                                        "Task {} auto-corrected output extension from magic bytes: '{}' -> '{}'",
+                                        magic_task_id, magic_task_name, new_name
+                                    );
+                                    resolved_publish_target = new_unique.clone();
+                                    magic_renamed = Some((new_unique, new_name));
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "Task {} failed renaming '{}' -> '{}': {}",
+                                        magic_task_id, staging_disk_path, new_unique, err
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut task = state.task.write();
+        if let Some((new_path, new_name)) = magic_renamed {
+            task.final_path = new_path;
+            task.name = new_name.clone();
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.relative_path = new_name;
+            }
+        }
+
         if is_hidden_onion_staging {
-            match publish_staged_file_atomically(&staging_disk_path, &target_final_path) {
+            match publish_staged_file_atomically(&staging_disk_path, &resolved_publish_target) {
                 Ok(published_path) => {
                     let published_name = Path::new(&published_path)
                         .file_name()
@@ -7283,6 +7520,47 @@ impl SegmentEngine {
             }
             Err(h1_err) => {
                 let h1_chain = format_error_chain(&h1_err);
+                let h1_lower = h1_chain.to_ascii_lowercase();
+                if is_tls_close_notify_or_handshake_error(&h1_lower) {
+                    let mut min_headers = reqwest::header::HeaderMap::new();
+                    if let Some(ua) = headers.get(USER_AGENT) {
+                        min_headers.insert(USER_AGENT, ua.clone());
+                    }
+                    if let Some(ref_hdr) = headers.get(reqwest::header::REFERER) {
+                        min_headers.insert(reqwest::header::REFERER, ref_hdr.clone());
+                    }
+                    min_headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
+                    min_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                    if let Some(r_hdr) = headers.get(reqwest::header::RANGE) {
+                        min_headers.insert(reqwest::header::RANGE, r_hdr.clone());
+                    }
+                    warn!(
+                        "Initial HTTP/1.1 GET hit TLS CloseNotify/handshake alert for {} ({h1_chain}); retrying HTTP/1.1-only with minimal headers",
+                        truncate_url_for_log(&target_url)
+                    );
+                    match h1_client
+                        .get(&target_url)
+                        .headers(min_headers.clone())
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => return Ok(resp),
+                        Err(min_err) => {
+                            let min_chain = format_error_chain(&min_err);
+                            warn!(
+                                "Minimal-header HTTP/1.1 retry failed for {} ({min_chain}); retrying over HTTP/2+HTTP/3 client",
+                                truncate_url_for_log(&target_url)
+                            );
+                            let h2_client = self.network.clearnet_client();
+                            let fallback_resp = h2_client
+                                .get(&target_url)
+                                .headers(min_headers)
+                                .send()
+                                .await?;
+                            return Ok(fallback_resp);
+                        }
+                    }
+                }
                 warn!(
                     "Initial HTTP/1.1 GET failed for {} ({h1_chain}); retrying over HTTP/2+HTTP/3 client",
                     truncate_url_for_log(&target_url)
@@ -8429,25 +8707,72 @@ impl SegmentEngine {
             return false;
         }
 
+        let is_onion = is_onion_url(&state.task.read().url)
+            || state.pinned_use_tor.load(Ordering::Acquire);
+        let healthy_worker_count = {
+            let slots = state.slots.read();
+            slots
+                .iter()
+                .filter(|s| {
+                    s.connection_index != slot.connection_index
+                        && (matches!(s.status(), SegmentStatus::Active | SegmentStatus::Stolen)
+                            || (s.status() == SegmentStatus::Completed
+                                && s.downloaded_bytes.load(Ordering::Acquire) > 0))
+                })
+                .count()
+        };
+        let reason_lower = reason.to_ascii_lowercase();
+        let is_hard_throttle = reason_lower.contains("connection refused")
+            || reason_lower.contains("connection reset")
+            || reason_lower.contains("429")
+            || reason_lower.contains("503")
+            || reason_lower.contains("509");
+        let burst_count = {
+            let now = Instant::now();
+            let mut errs = state.recent_burst_errors.lock();
+            errs.push_back(now);
+            while let Some(&front) = errs.front() {
+                if now.saturating_duration_since(front) > BURST_ERROR_WINDOW {
+                    errs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            errs.len()
+        };
+
         let next_target = {
             let mut last_at = state.throttle_stepdown_at.lock();
-            let can_step = match *last_at {
-                Some(prev) => prev.elapsed() >= THROTTLE_STEPDOWN_COOLDOWN,
-                None => true,
-            };
+            let can_step = (is_hard_throttle && burst_count >= 2)
+                || match *last_at {
+                    Some(prev) => prev.elapsed() >= THROTTLE_STEPDOWN_COOLDOWN,
+                    None => true,
+                };
             if can_step {
-                let halved = (cur_target / 2).max(1);
-                if halved < cur_target {
+                let desired = if (is_hard_throttle && burst_count >= 2)
+                    && healthy_worker_count > 0
+                    && healthy_worker_count < cur_target
+                {
+                    healthy_worker_count.max(1)
+                } else {
+                    (cur_target / 2).max(1)
+                };
+                if desired < cur_target {
                     *last_at = Some(Instant::now());
-                    state.target_concurrency.store(halved, Ordering::Release);
+                    state.target_concurrency.store(desired, Ordering::Release);
                     state
                         .onion_allowed_conns
-                        .store(halved.min(u8::MAX as usize) as u8, Ordering::Release);
+                        .store(desired.min(u8::MAX as usize) as u8, Ordering::Release);
                     let task_id_log = state.task.read().id.clone();
+                    let label = if is_onion {
+                        "Onion reactive stepdown"
+                    } else {
+                        "Reactive concurrency stepdown"
+                    };
                     warn!(
-                        "Onion reactive stepdown: cap {cur_target} -> {halved} for task {task_id_log} ({reason})"
+                        "{label}: cap {cur_target} -> {desired} for task {task_id_log} (burst={burst_count}/2s, healthy={healthy_worker_count}, {reason})"
                     );
-                    halved
+                    desired
                 } else {
                     cur_target
                 }
@@ -8692,6 +9017,9 @@ impl SegmentEngine {
         let has_task_collision = |candidate: &str| {
             let cand_lower = candidate.to_ascii_lowercase();
             self.tasks.iter().any(|entry| {
+                if entry.key() == exclude_task_id {
+                    return false;
+                }
                 let t = entry.value().task.read();
                 t.id != exclude_task_id
                     && t.final_path.to_ascii_lowercase() == cand_lower
@@ -9367,7 +9695,12 @@ fn is_generic_or_extensionless_filename(name: &str) -> bool {
     }
     match trimmed.rsplit_once('.') {
         Some((stem, ext)) => {
-            stem.trim().is_empty() || ext.trim().is_empty() || ext.len() > 10
+            stem.trim().is_empty()
+                || ext.trim().is_empty()
+                || ext.len() > 10
+                || ext.eq_ignore_ascii_case("bin")
+                || ext.eq_ignore_ascii_case("octet-stream")
+                || ext.eq_ignore_ascii_case("tmp")
         }
         None => true,
     }

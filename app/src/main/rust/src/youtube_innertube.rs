@@ -303,11 +303,12 @@ fn player_js_by_hash_cache() -> &'static RwLock<HashMap<String, CachedPlayerJs>>
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Extracted QuickJS solver JS cached per `player_hash` (in-memory + disk `<hash>.solver.js`).
+/// Extracted QuickJS solver JS cached per `player_hash` (in-memory + disk `<hash>.*.v2.solver.js`).
 #[derive(Debug, Clone)]
 struct CachedSolverBundle {
     sig_js: Option<String>,
     n_js: Option<String>,
+    string_table_js: Option<String>,
 }
 
 fn solver_bundle_cache() -> &'static RwLock<HashMap<String, CachedSolverBundle>> {
@@ -1423,7 +1424,7 @@ const TVHTML5_SIMPLY_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     strategy_id: -16,
     append_pot_to_url: false,
     send_cookies: true,
-    send_pot: false,
+    send_pot: true,
     send_sts: true,
     origin: "https://www.youtube.com",
     referer: "https://www.youtube.com/tv",
@@ -2247,45 +2248,665 @@ fn resolve_array_entry_fn_name(js: &str, arr_name: &str, idx: usize) -> Option<S
     None
 }
 
-fn extract_n_solver_js(js: &str) -> Option<String> {
-    let real_fn_name = if let Some(caps) = re_n_func_ref()
+const STRING_TABLE_MAX_BYTES: usize = 512 * 1024;
+const N_FN_MAX_BYTES: usize = 180_000;
+const N_FN_ANCHOR_MAX_BACK: usize = 16_000;
+
+#[derive(Debug, Clone)]
+struct ResolvedStringTable {
+    var_name: String,
+    declaration_js: String,
+    idx_n: Option<usize>,
+    idx_enhanced_except: Option<usize>,
+    idx_get: Option<usize>,
+    idx_set: Option<usize>,
+    idx_split: Option<usize>,
+}
+
+impl ResolvedStringTable {
+    fn match_score(&self) -> usize {
+        let mut score = 0usize;
+        if self.idx_enhanced_except.is_some() {
+            score += 4;
+        }
+        if self.idx_n.is_some() {
+            score += 1;
+        }
+        if self.idx_get.is_some() {
+            score += 2;
+        }
+        if self.idx_set.is_some() {
+            score += 2;
+        }
+        if self.idx_split.is_some() {
+            score += 2;
+        }
+        score
+    }
+}
+
+#[inline]
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'$' || b == b'_'
+}
+
+fn is_js_reserved_or_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "for"
+            | "while"
+            | "return"
+            | "typeof"
+            | "new"
+            | "var"
+            | "let"
+            | "const"
+            | "function"
+            | "String"
+            | "Number"
+            | "Array"
+            | "Object"
+            | "Boolean"
+            | "Date"
+            | "Math"
+            | "JSON"
+            | "Error"
+            | "parseInt"
+            | "parseFloat"
+            | "decodeURIComponent"
+            | "encodeURIComponent"
+            | "isNaN"
+    )
+}
+
+fn unescape_js_literal(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'x' if i + 3 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                        if let Ok(val) = u8::from_str_radix(hex, 16) {
+                            out.push(val as char);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    out.push('x');
+                    i += 2;
+                }
+                b'u' if i + 5 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                        if let Ok(val) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(val) {
+                                out.push(ch);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push('\\');
+                    out.push('u');
+                    i += 2;
+                }
+                other => {
+                    out.push(other as char);
+                    i += 2;
+                }
+            }
+        } else {
+            let rest = &raw[i..];
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn read_js_string_literal(js: &str, quote_idx: usize) -> Option<(String, usize)> {
+    let bytes = js.as_bytes();
+    let quote = *bytes.get(quote_idx)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut i = quote_idx + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            let raw = &js[quote_idx + 1..i];
+            return Some((unescape_js_literal(raw), i));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_js_string_table_rhs(js: &str, rhs: usize) -> Option<(usize, Vec<String>)> {
+    let bytes = js.as_bytes();
+    if rhs >= bytes.len() {
+        return None;
+    }
+    if bytes[rhs] == b'\'' || bytes[rhs] == b'"' {
+        // Match `'a}b}c'.split('}')` or `"a;b;c".split(";")`
+        let (joined, end_quote) = read_js_string_literal(js, rhs)?;
+        let after = js[end_quote + 1..].trim_start();
+        if !after.starts_with(".split(") {
+            return None;
+        }
+        let split_rel = js[end_quote + 1..].find(".split(")?;
+        let arg_start = end_quote + 1 + split_rel + ".split(".len();
+        let arg_trimmed_offset = js[arg_start..]
+            .bytes()
+            .position(|b| !b.is_ascii_whitespace())?;
+        let sep_quote_idx = arg_start + arg_trimmed_offset;
+        let (sep, sep_end_quote) = read_js_string_literal(js, sep_quote_idx)?;
+        if sep.is_empty() {
+            return None;
+        }
+        let close_paren_rel = js[sep_end_quote + 1..].find(')')?;
+        let end_idx = sep_end_quote + 1 + close_paren_rel;
+        if end_idx - rhs > STRING_TABLE_MAX_BYTES {
+            return None;
+        }
+        let entries: Vec<String> = joined.split(&sep).map(|s| s.to_string()).collect();
+        if entries.len() < 40 {
+            return None;
+        }
+        return Some((end_idx, entries));
+    }
+
+    if bytes[rhs] == b'[' {
+        let end_bracket = find_matching_delimiter(js, rhs, b'[', b']')?;
+        if end_bracket - rhs > STRING_TABLE_MAX_BYTES {
+            return None;
+        }
+        let mut entries: Vec<String> = Vec::new();
+        let mut i = rhs + 1;
+        while i < end_bracket {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || b == b',' {
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                let (val, end_q) = read_js_string_literal(js, i)?;
+                entries.push(val);
+                i = end_q + 1;
+            } else {
+                // Skip non-string elements safely to keep indices aligned
+                let start_tok = i;
+                while i < end_bracket && bytes[i] != b',' {
+                    if bytes[i] == b'(' {
+                        if let Some(c) = find_matching_delimiter(js, i, b'(', b')') {
+                            i = c + 1;
+                            continue;
+                        }
+                    } else if bytes[i] == b'[' {
+                        if let Some(c) = find_matching_delimiter(js, i, b'[', b']') {
+                            i = c + 1;
+                            continue;
+                        }
+                    } else if bytes[i] == b'{' {
+                        if let Some(c) = find_matching_delimiter(js, i, b'{', b'}') {
+                            i = c + 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                if i > start_tok {
+                    entries.push(String::new());
+                }
+            }
+        }
+        if entries.len() < 40 {
+            return None;
+        }
+        return Some((end_bracket, entries));
+    }
+    None
+}
+
+fn discover_n_string_table(js: &str) -> Option<ResolvedStringTable> {
+    static RE_TABLE_DECL: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE_TABLE_DECL
+        .get_or_init(|| Regex::new(r#"\b(?:var|let|const)\s+([a-zA-Z_$][a-zA-Z0-9_$]{0,4})\s*="#).ok())
+        .as_ref()?;
+
+    let mut best: Option<ResolvedStringTable> = None;
+    let mut scanned = 0usize;
+    for caps in re.captures_iter(js) {
+        if scanned >= 24 {
+            break;
+        }
+        let Some(full_match) = caps.get(0) else {
+            continue;
+        };
+        let Some(name_match) = caps.get(1) else {
+            continue;
+        };
+        let after_eq = full_match.end();
+        let Some(ws_len) = js[after_eq..].bytes().position(|b| !b.is_ascii_whitespace()) else {
+            continue;
+        };
+        let rhs = after_eq + ws_len;
+        let first_b = js.as_bytes()[rhs];
+        if first_b != b'\'' && first_b != b'"' && first_b != b'[' {
+            continue;
+        }
+        let Some((end_idx, entries)) = parse_js_string_table_rhs(js, rhs) else {
+            continue;
+        };
+        scanned += 1;
+        let idx_n = entries.iter().position(|e| e == "n");
+        let idx_enhanced_except = entries.iter().position(|e| e == "enhanced_except_");
+        let idx_get = entries.iter().position(|e| e == "get");
+        let idx_set = entries.iter().position(|e| e == "set");
+        let idx_split = entries.iter().position(|e| e == "split");
+        let mut decl = js[full_match.start()..=end_idx].to_string();
+        if !decl.ends_with(';') {
+            decl.push(';');
+        }
+        let candidate = ResolvedStringTable {
+            var_name: name_match.as_str().to_string(),
+            declaration_js: decl,
+            idx_n,
+            idx_enhanced_except,
+            idx_get,
+            idx_set,
+            idx_split,
+        };
+        let score = candidate.match_score();
+        if score == 0 {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(prev) => score > prev.match_score(),
+        };
+        if replace {
+            best = Some(candidate);
+            if best
+                .as_ref()
+                .is_some_and(|t| t.idx_enhanced_except.is_some() && t.idx_n.is_some() && t.idx_get.is_some() && t.idx_set.is_some())
+            {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Walks backward from `anchor_pos` to find the enclosing top-level named JS function
+/// whose closing brace strictly spans past `anchor_pos` (skipping inner closures).
+fn extract_enclosing_js_function(js: &str, anchor_pos: usize, max_back: usize) -> Option<(String, String)> {
+    let mut win_start = anchor_pos.saturating_sub(max_back);
+    while win_start < anchor_pos && !js.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    let mut cursor = anchor_pos;
+    let bytes = js.as_bytes();
+    while cursor > win_start {
+        let search_slice = &js[win_start..cursor];
+        let Some(rel_eq_fn) = search_slice.rfind("=function(") else {
+            break;
+        };
+        let fn_eq_pos = win_start + rel_eq_fn;
+        let name_end = fn_eq_pos;
+        let mut name_start = name_end;
+        while name_start > 0 && is_js_ident_char(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        let name = js[name_start..name_end].trim();
+        // Skip anonymous/property assignments like `.foo=function(`
+        let preceded_by_dot = name_start > 0 && bytes[name_start - 1] == b'.';
+        if !name.is_empty() && !preceded_by_dot && !is_js_reserved_or_builtin(name) {
+            if let Some(rel_brace) = js[fn_eq_pos..].find('{') {
+                let brace_idx = fn_eq_pos + rel_brace;
+                if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
+                    if end_brace >= anchor_pos && end_brace - name_start <= N_FN_MAX_BYTES {
+                        let def_start = if name_start >= 4 && &bytes[name_start - 4..name_start] == b"var " {
+                            name_start - 4
+                        } else {
+                            name_start
+                        };
+                        let snippet = &js[def_start..=end_brace];
+                        let normalized = if snippet.starts_with("var ") {
+                            format!("{snippet};")
+                        } else {
+                            format!("var {snippet};")
+                        };
+                        return Some((name.to_string(), normalized));
+                    }
+                }
+            }
+        }
+        cursor = fn_eq_pos;
+    }
+
+    // Also handle `function Fn(a){...}` declaration syntax
+    let mut fn_cursor = anchor_pos;
+    while fn_cursor > win_start {
+        let search_slice = &js[win_start..fn_cursor];
+        let Some(rel_fn) = search_slice.rfind("function ") else {
+            break;
+        };
+        let kw_pos = win_start + rel_fn;
+        let after_kw = kw_pos + "function ".len();
+        let mut name_end = after_kw;
+        while name_end < bytes.len() && is_js_ident_char(bytes[name_end]) {
+            name_end += 1;
+        }
+        let name = js[after_kw..name_end].trim();
+        if !name.is_empty() && !is_js_reserved_or_builtin(name) {
+            if let Some(rel_paren) = js[name_end..].find('(') {
+                if rel_paren <= 2 {
+                    if let Some(rel_brace) = js[name_end + rel_paren..].find('{') {
+                        let brace_idx = name_end + rel_paren + rel_brace;
+                        if let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') {
+                            if end_brace >= anchor_pos && end_brace - kw_pos <= N_FN_MAX_BYTES {
+                                return Some((name.to_string(), js[kw_pos..=end_brace].to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn_cursor = kw_pos;
+    }
+    None
+}
+
+fn find_table_index_positions(js: &str, var_name: &str, idx: usize) -> Vec<usize> {
+    let needle = format!("{var_name}[{idx}]");
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    let bytes = js.as_bytes();
+    while let Some(rel) = js[from..].find(&needle) {
+        let pos = from + rel;
+        let boundary_ok = pos == 0 || !is_js_ident_char(bytes[pos - 1]);
+        if boundary_ok {
+            out.push(pos);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+        from = pos + needle.len();
+    }
+    out
+}
+
+fn locate_n_fn_via_anchors(
+    js: &str,
+    table: Option<&ResolvedStringTable>,
+) -> Option<(String, String)> {
+    // Stage 0: Fast existing regex patterns
+    let direct_name = if let Some(caps) = re_n_func_ref()
         .and_then(|re| re.captures(js))
         .or_else(|| re_n_func_ref_2026().and_then(|re| re.captures(js)))
         .or_else(|| re_n_array_dispatch().and_then(|re| re.captures(js)))
     {
-        let arr_or_fn = caps.get(1)?.as_str();
-        let idx_opt = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
-        if let Some(idx) = idx_opt {
-            resolve_array_entry_fn_name(js, arr_or_fn, idx)?
-        } else {
-            arr_or_fn.to_string()
-        }
-    } else if let Some(caps) = re_n_enhanced_except().and_then(|re| re.captures(js)) {
-        caps.get(1)?.as_str().to_string()
-    } else if let Some(ee_pos) = js.find("enhanced_except_") {
-        let win_start = ee_pos.saturating_sub(2400);
-        let win_end = (ee_pos + 100).min(js.len());
-        let slice = &js[win_start..win_end];
-        let fn_marker = slice.rfind("=function(")?;
-        let name_end = fn_marker;
-        let name_start = slice[..name_end]
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '$' && c != '_')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let candidate = slice[name_start..name_end].trim();
-        if candidate.is_empty() {
-            return None;
-        }
-        candidate.to_string()
+        caps.get(1).and_then(|m| {
+            let arr_or_fn = m.as_str();
+            let idx_opt = caps.get(2).and_then(|im| im.as_str().parse::<usize>().ok());
+            if let Some(idx) = idx_opt {
+                resolve_array_entry_fn_name(js, arr_or_fn, idx)
+            } else {
+                Some(arr_or_fn.to_string())
+            }
+        })
     } else {
-        return None;
+        re_n_enhanced_except()
+            .and_then(|re| re.captures(js))
+            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
     };
 
-    let fn_def = extract_js_function_by_name(js, &real_fn_name)?;
+    if let Some(ref fn_name) = direct_name {
+        if let Some(fn_def) = extract_js_function_by_name(js, fn_name) {
+            if fn_def.len() >= 400 {
+                return Some((fn_name.clone(), fn_def));
+            }
+        }
+    }
+
+    // Anchor A: literal `"enhanced_except_"` OR global string table `G[idx_enhanced_except]`
+    if let Some(ee_pos) = js.find("enhanced_except_") {
+        if let Some(found) = extract_enclosing_js_function(js, ee_pos, N_FN_ANCHOR_MAX_BACK) {
+            if found.1.len() >= 400 {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(tbl) = table {
+        if let Some(ee_idx) = tbl.idx_enhanced_except {
+            for pos in find_table_index_positions(js, &tbl.var_name, ee_idx) {
+                if let Some(found) = extract_enclosing_js_function(js, pos, N_FN_ANCHOR_MAX_BACK) {
+                    if found.1.len() >= 400 {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    // Anchor B: callsite `a[G[idx_get]](G[idx_n])` -> `FN(b)` / `ARR[idx](b)` -> `a[G[idx_set]](...)`
+    static RE_CALLSITE_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re_call) = RE_CALLSITE_CALL
+        .get_or_init(|| {
+            Regex::new(r#"([a-zA-Z_$][a-zA-Z0-9_$]*)(?:\[(\d+)\])?\(\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*\)"#).ok()
+        })
+        .as_ref()
+    {
+        if let Some(tbl) = table {
+            if let (Some(get_idx), Some(n_idx)) = (tbl.idx_get, tbl.idx_n) {
+                let get_tok = format!("{}[{}]", tbl.var_name, get_idx);
+                let n_tok = format!("{}[{}]", tbl.var_name, n_idx);
+                let set_tok = tbl.idx_set.map(|si| format!("{}[{}]", tbl.var_name, si));
+                let mut search_from = 0usize;
+                while let Some(rel) = js[search_from..].find(&get_tok) {
+                    let pos = search_from + rel;
+                    let win_end = (pos + 400).min(js.len());
+                    let window = &js[pos..win_end];
+                    if let Some(n_rel) = window.find(&n_tok) {
+                        if n_rel <= 40 {
+                            let after_n = &window[n_rel + n_tok.len()..];
+                            let has_set_nearby = set_tok
+                                .as_deref()
+                                .map(|st| after_n.contains(st))
+                                .unwrap_or(true)
+                                || after_n.contains(".set(");
+                            if has_set_nearby {
+                                for caps in re_call.captures_iter(after_n) {
+                                    let Some(sym) = caps.get(1).map(|m| m.as_str()) else {
+                                        continue;
+                                    };
+                                    if sym == tbl.var_name || is_js_reserved_or_builtin(sym) {
+                                        continue;
+                                    }
+                                    let resolved = if let Some(idx) = caps
+                                        .get(2)
+                                        .and_then(|im| im.as_str().parse::<usize>().ok())
+                                    {
+                                        resolve_array_entry_fn_name(js, sym, idx)
+                                    } else {
+                                        Some(sym.to_string())
+                                    };
+                                    if let Some(cand_name) = resolved {
+                                        if let Some(fn_def) = extract_js_function_by_name(js, &cand_name) {
+                                            if fn_def.len() >= 400
+                                                && (fn_def.contains("try{") || fn_def.contains("try {"))
+                                                && fn_def.contains("catch(")
+                                            {
+                                                return Some((cand_name, fn_def));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    search_from = pos + get_tok.len();
+                }
+            }
+        }
+    }
+
+    // Anchor C: structural n-transform function (1 param, split into array, large closure array `c=[...]`, try/catch, join)
+    let split_tok = table
+        .and_then(|t| t.idx_split.map(|si| format!("{}[{}]", t.var_name, si)));
+    static RE_ONE_ARG_FN: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re_fn) = RE_ONE_ARG_FN
+        .get_or_init(|| {
+            Regex::new(r#"\b([a-zA-Z_$][a-zA-Z0-9_$]{1,8})=function\(([a-zA-Z_$][a-zA-Z0-9_$]{0,2})\)\{"#).ok()
+        })
+        .as_ref()
+    {
+        for caps in re_fn.captures_iter(js) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            let Some(fn_name) = caps.get(1).map(|c| c.as_str()) else {
+                continue;
+            };
+            if is_js_reserved_or_builtin(fn_name) {
+                continue;
+            }
+            let brace_idx = m.end() - 1;
+            let Some(end_brace) = find_matching_delimiter(js, brace_idx, b'{', b'}') else {
+                continue;
+            };
+            let body_len = end_brace - brace_idx;
+            if !(500..=N_FN_MAX_BYTES).contains(&body_len) {
+                continue;
+            }
+            let body = &js[brace_idx..=end_brace];
+            let has_split = body.contains(".split(\"\")")
+                || body.contains(".split('')")
+                || body.contains("String.prototype.split.call")
+                || split_tok.as_deref().is_some_and(|st| body.contains(st));
+            if !has_split {
+                continue;
+            }
+            let has_try_catch = (body.contains("try{") || body.contains("try {"))
+                && body.contains("catch(");
+            if !has_try_catch {
+                continue;
+            }
+            let has_join = body.contains(".join(")
+                || table.is_some_and(|t| body.contains(&format!("{}[", t.var_name)));
+            if !has_join {
+                continue;
+            }
+            // Must contain a substantial closure/mutator array literal `=[...]`
+            let has_big_array = body.find("=[").is_some_and(|rel| {
+                let b_idx = rel + 1;
+                find_matching_delimiter(body, b_idx, b'[', b']')
+                    .is_some_and(|end_b| end_b - b_idx >= 400)
+            });
+            if !has_big_array {
+                continue;
+            }
+            let def_start = if m.start() >= 4 && &js.as_bytes()[m.start() - 4..m.start()] == b"var " {
+                m.start() - 4
+            } else {
+                m.start()
+            };
+            let raw_def = &js[def_start..=end_brace];
+            let normalized = if raw_def.starts_with("var ") {
+                format!("{raw_def};")
+            } else {
+                format!("var {raw_def};")
+            };
+            return Some((fn_name.to_string(), normalized));
+        }
+    }
+
+    None
+}
+
+fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> String {
+    if let Some(ee_pos) = js.find("enhanced_except_") {
+        let mut s = ee_pos.saturating_sub(45);
+        while s < ee_pos && !js.is_char_boundary(s) {
+            s += 1;
+        }
+        let mut e = (ee_pos + 75).min(js.len());
+        while e > ee_pos && !js.is_char_boundary(e) {
+            e -= 1;
+        }
+        let snippet: String = js[s..e]
+            .chars()
+            .take(120)
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        return format!("enhanced_except_ctx='{snippet}'");
+    }
+    if let Some(tbl) = table {
+        return format!(
+            "table={} (n={:?}, ee={:?}, get={:?}, set={:?}, split={:?})",
+            tbl.var_name,
+            tbl.idx_n,
+            tbl.idx_enhanced_except,
+            tbl.idx_get,
+            tbl.idx_set,
+            tbl.idx_split
+        );
+    }
+    "no_enhanced_except_or_string_table".to_string()
+}
+
+fn extract_n_solver_js(js: &str) -> (Option<String>, Option<String>) {
+    let table = discover_n_string_table(js);
+    let Some((real_fn_name, fn_def)) = locate_n_fn_via_anchors(js, table.as_ref()) else {
+        warn!(
+            "player.js n-challenge miss diagnostic: {}",
+            format_n_miss_diagnostic(js, table.as_ref())
+        );
+        return (None, table.map(|t| t.declaration_js));
+    };
     let core = format!("{fn_def}\nvar __ofa_n = {real_fn_name};\n");
-    let table_preamble =
-        extract_global_string_table_for_snippet(js, &core).unwrap_or_default();
-    Some(format!("{table_preamble}\n{core}"))
+    let table_decl = table
+        .as_ref()
+        .filter(|t| core.contains(&format!("{}[", t.var_name)))
+        .map(|t| t.declaration_js.clone())
+        .or_else(|| extract_global_string_table_for_snippet(js, &core));
+    (Some(core), table_decl)
 }
 
 fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBundle {
@@ -2296,8 +2917,9 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
         }
     }
     let dir = discover_player_js_cache_dir();
-    let sig_disk = dir.join(format!("{}.sig.solver.js", player_js.hash));
-    let n_disk = dir.join(format!("{}.n.solver.js", player_js.hash));
+    let sig_disk = dir.join(format!("{}.sig.v2.solver.js", player_js.hash));
+    let n_disk = dir.join(format!("{}.n.v2.solver.js", player_js.hash));
+    let tbl_disk = dir.join(format!("{}.tbl.v2.solver.js", player_js.hash));
     let sig_js = std::fs::read_to_string(&sig_disk)
         .ok()
         .filter(|s| !s.is_empty())
@@ -2306,15 +2928,30 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
             let _ = std::fs::write(&sig_disk, extracted.as_bytes());
             Some(extracted)
         });
+    let mut string_table_js = std::fs::read_to_string(&tbl_disk)
+        .ok()
+        .filter(|s| !s.is_empty());
     let n_js = std::fs::read_to_string(&n_disk)
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let extracted = extract_n_solver_js(&player_js.js_source)?;
-            let _ = std::fs::write(&n_disk, extracted.as_bytes());
-            Some(extracted)
+            let (extracted_n, extracted_tbl) = extract_n_solver_js(&player_js.js_source);
+            if let Some(ref tbl) = extracted_tbl {
+                if !tbl.is_empty() {
+                    let _ = std::fs::write(&tbl_disk, tbl.as_bytes());
+                    string_table_js = Some(tbl.clone());
+                }
+            }
+            if let Some(ref n_code) = extracted_n {
+                let _ = std::fs::write(&n_disk, n_code.as_bytes());
+            }
+            extracted_n
         });
-    let bundle = CachedSolverBundle { sig_js, n_js };
+    let bundle = CachedSolverBundle {
+        sig_js,
+        n_js,
+        string_table_js,
+    };
     let mut cache = solver_bundle_cache().write();
     if cache.len() >= 8 && !cache.contains_key(&player_js.hash) {
         if let Some(evict) = cache.keys().next().cloned() {
@@ -2327,7 +2964,7 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
 
 /// Runs ONE single batched QuickJS (`libqjs.so`) invocation to decrypt all uncached `signatureCipher`
 /// values and transform all uncached `n=` challenge values for a video in ~15–200ms.
-/// Caches extracted solver JS slices per `player_hash` on disk.
+/// Caches extracted `(sig_js, n_js, string_table_js)` per `player_hash` on disk.
 async fn solve_ciphers_with_qjs_batched(
     player_js: &CachedPlayerJs,
     sig_inputs: &[String],
@@ -2341,16 +2978,33 @@ async fn solve_ciphers_with_qjs_batched(
     };
 
     let solver = load_or_extract_solver_bundle(player_js);
-    let mut script_parts: Vec<String> = Vec::with_capacity(5);
+    let mut script_parts: Vec<String> = Vec::with_capacity(6);
     script_parts.push(
         "var window=globalThis,self=globalThis,document={},navigator={userAgent:\"\"},location={href:\"https://www.youtube.com/\"};".to_string(),
     );
     let mut has_sig_solver = false;
     let mut has_n_solver = false;
+    let mut emitted_table = false;
+
+    if let Some(ref tbl) = solver.string_table_js {
+        if !tbl.is_empty() {
+            script_parts.push(tbl.clone());
+            emitted_table = true;
+        }
+    }
 
     if !sig_inputs.is_empty() {
         if let Some(ref sig_js) = solver.sig_js {
-            script_parts.push(sig_js.clone());
+            let trimmed_sig = if emitted_table {
+                if let Some(ref tbl) = solver.string_table_js {
+                    sig_js.strip_prefix(tbl.as_str()).unwrap_or(sig_js)
+                } else {
+                    sig_js
+                }
+            } else {
+                sig_js
+            };
+            script_parts.push(trimmed_sig.to_string());
             has_sig_solver = true;
         } else {
             warn!(
@@ -2388,7 +3042,8 @@ async fn solve_ciphers_with_qjs_batched(
     let n_json = serde_json::to_string(n_inputs)
         .map_err(|e| format!("n_json_encode:{e}"))?;
     // Isolate sig vs n execution inside separate try/catch blocks so an n-challenge runtime error
-    // never aborts signatureCipher decryption or the batch output JSON.
+    // never aborts signatureCipher decryption or the batch output JSON. Validate n outputs against
+    // identity pass-through and `enhanced_except_*` error sentinels.
     script_parts.push(format!(
         "(function(){{\
 var si={sig_json};\
@@ -2398,7 +3053,7 @@ var n={{}};\
 var se=null;\
 var ne=null;\
 if(typeof __ofa_sig==='function'){{for(var i=0;i<si.length;i++){{try{{s[si[i]]=String(__ofa_sig(si[i]));}}catch(e){{se=String(e);}}}}}}\
-if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{n[ni[j]]=String(__ofa_n(ni[j]));}}catch(e){{ne=String(e);}}}}}}\
+if(typeof __ofa_n==='function'){{for(var j=0;j<ni.length;j++){{try{{var nv=String(__ofa_n(ni[j]));if(nv.length>0&&nv!==ni[j]&&nv.indexOf('enhanced_except_')!==0){{n[ni[j]]=nv;}}else{{ne='invalid_n_out:'+nv.slice(0,40);}}}}catch(e){{ne=String(e);}}}}}}\
 var out=JSON.stringify({{sigs:s,ns:n,se:se,ne:ne}});\
 if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&std.out){{std.out.puts(out+'\\n');}}\
 }})();"
@@ -2502,7 +3157,10 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
     let mut ns_out = HashMap::new();
     if let Some(obj) = parsed.get("ns").and_then(|v| v.as_object()) {
         for (k, v) in obj {
-            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+            if let Some(s) = v
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != k.as_str() && !s.starts_with("enhanced_except_"))
+            {
                 ns_out.insert(k.clone(), s.to_string());
             }
         }
@@ -2884,8 +3542,9 @@ async fn send_single_preflight_probe(
     session: &YoutubeSessionTokens,
     range_start: u64,
     range_end: u64,
+    force_append_pot: bool,
 ) -> Result<(u64, u64, u16), (u64, u64, u16)> {
-    let probe_base_url = if profile.send_pot || profile.append_pot_to_url {
+    let probe_base_url = if force_append_pot {
         append_pot_param_if_missing(&sample.url, session.po_token.as_deref())
     } else {
         sample.url.clone()
@@ -2976,12 +3635,52 @@ async fn send_single_preflight_probe(
 /// 2) Probes best AUDIO (`itag=140`/`251`, fallback largest audio) at `1 MiB` (or `clen / 2`)
 ///    in parallel via `tokio::join!`.
 /// 3) Uses the exact same `User-Agent` and headers that `segment_engine.rs` will send.
+async fn send_single_preflight_probe_with_pot_retry(
+    client: &Client,
+    sample: &RawYtDlpFormat,
+    profile: &InnerTubeClientProfile,
+    session: &YoutubeSessionTokens,
+    range_start: u64,
+    range_end: u64,
+) -> (Result<(u64, u64, u16), (u64, u64, u16)>, bool) {
+    let initial_append_pot = profile.append_pot_to_url
+        || (profile.send_pot && profile.client_name != TVHTML5_SIMPLY_PROFILE.client_name);
+    let first = send_single_preflight_probe(
+        client,
+        sample,
+        profile,
+        session,
+        range_start,
+        range_end,
+        initial_append_pot,
+    )
+    .await;
+    if matches!(first, Err((_, _, 403)))
+        && !initial_append_pot
+        && session.po_token.is_some()
+        && !sample.url.contains("pot=")
+    {
+        let retry = send_single_preflight_probe(
+            client,
+            sample,
+            profile,
+            session,
+            range_start,
+            range_end,
+            true,
+        )
+        .await;
+        return (retry, true);
+    }
+    (first, initial_append_pot && session.po_token.is_some())
+}
+
 async fn verify_dual_preflight(
     client: &Client,
     profile: &InnerTubeClientProfile,
     raw_formats: &[RawYtDlpFormat],
     session: &YoutubeSessionTokens,
-) -> Result<(), InnerTubeError> {
+) -> Result<bool, InnerTubeError> {
     let video_sample = raw_formats
         .iter()
         .filter(|f| f.has_video && !f.has_audio)
@@ -3011,26 +3710,38 @@ async fn verify_dual_preflight(
     }
 
     let started = Instant::now();
-    let pot_used = profile.send_pot && session.po_token.is_some();
 
-    let (video_res, audio_res) = tokio::join!(
+    let (video_pair, audio_pair) = tokio::join!(
         async {
             if let Some(vs) = video_sample {
                 let (s, e) = compute_video_mid_probe_range(vs.total_bytes);
-                Some(send_single_preflight_probe(client, vs, profile, session, s, e).await)
+                let (r, p) = send_single_preflight_probe_with_pot_retry(
+                    client, vs, profile, session, s, e,
+                )
+                .await;
+                (Some(r), p)
             } else {
-                None
+                (None, false)
             }
         },
         async {
             if let Some(aus) = audio_sample {
                 let (s, e) = compute_audio_probe_range(aus.total_bytes);
-                Some(send_single_preflight_probe(client, aus, profile, session, s, e).await)
+                let (r, p) = send_single_preflight_probe_with_pot_retry(
+                    client, aus, profile, session, s, e,
+                )
+                .await;
+                (Some(r), p)
             } else {
-                None
+                (None, false)
             }
         },
     );
+
+    let (video_res, video_pot_url) = video_pair;
+    let (audio_res, audio_pot_url) = audio_pair;
+    let pot_url_appended = video_pot_url || audio_pot_url;
+    let pot_used = (profile.send_pot && session.po_token.is_some()) || pot_url_appended;
 
     let video_ok = video_res.as_ref().map_or(true, Result::is_ok);
     let audio_ok = audio_res.as_ref().map_or(true, Result::is_ok);
@@ -3054,7 +3765,7 @@ async fn verify_dual_preflight(
                 pot_used
             );
         }
-        Ok(())
+        Ok(pot_url_appended)
     } else {
         let reject_status = match (&video_res, &audio_res) {
             (Some(Err((_, _, code))), _) => *code,
@@ -3802,7 +4513,7 @@ async fn resolve_single_client_profile(
     }
 
     let mut qjs_stats = QjsFinalizeStats::default();
-    let (raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
+    let (mut raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
         &client,
         &clean_vid,
         profile,
@@ -3834,7 +4545,12 @@ async fn resolve_single_client_profile(
     };
 
     // Hardened dual preflight gate: mid-file video (>= 4 MiB when clen > 8 MiB) + audio in parallel.
-    verify_dual_preflight(&client, profile, &raw_formats, &session).await?;
+    let used_pot_url = verify_dual_preflight(&client, profile, &raw_formats, &session).await?;
+    if used_pot_url {
+        for fmt in &mut raw_formats {
+            fmt.url = append_pot_param_if_missing(&fmt.url, session.po_token.as_deref());
+        }
+    }
 
     let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
     match build_youtube_media_result(meta, raw_formats) {
@@ -3975,7 +4691,7 @@ pub async fn try_resolve_webview_direct(
     }
 
     let mut qjs_stats = QjsFinalizeStats::default();
-    let (raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
+    let (mut raw_formats, direct_count) = match finalize_candidates_with_qjs_hint(
         client,
         clean_vid,
         &WEBVIEW_DIRECT_PROFILE,
@@ -4019,7 +4735,12 @@ pub async fn try_resolve_webview_direct(
         }
     };
 
-    verify_dual_preflight(client, &WEBVIEW_DIRECT_PROFILE, &raw_formats, &session).await?;
+    let used_pot_url = verify_dual_preflight(client, &WEBVIEW_DIRECT_PROFILE, &raw_formats, &session).await?;
+    if used_pot_url {
+        for fmt in &mut raw_formats {
+            fmt.url = append_pot_param_if_missing(&fmt.url, session.po_token.as_deref());
+        }
+    }
 
     let expires_at_epoch_secs = compute_cache_expiry_epoch(&raw_formats);
     match build_youtube_media_result(meta, raw_formats) {

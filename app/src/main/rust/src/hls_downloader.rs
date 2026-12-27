@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -1088,6 +1088,27 @@ fn select_master_variant<'a>(
         .or_else(|| variants.first())
 }
 
+const HLS_403_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn recent_hls_403_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_hls_url_in_403_cooldown(url: &str) -> bool {
+    let mut map = recent_hls_403_cache().lock();
+    let now = Instant::now();
+    map.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+    map.get(url)
+        .is_some_and(|ts| now.saturating_duration_since(*ts) < HLS_403_COOLDOWN)
+}
+
+fn record_hls_403(url: &str) {
+    recent_hls_403_cache()
+        .lock()
+        .insert(url.to_string(), Instant::now());
+}
+
 /// Fetches an HLS playlist body using the multi-socket HTTP/1.1 client (falling back cleanly to
 /// the HTTP/2+HTTP/3 client if the origin rejects HTTP/1.1), cycling through the 4-profile HTTP 403
 /// header fallback matrix before returning `HlsError::HttpStatus(403)`.
@@ -1100,6 +1121,13 @@ async fn fetch_playlist_text(
     let parsed_req_url =
         Url::parse(url_str.trim()).map_err(|e| HlsError::InvalidUrl(e.to_string()))?;
     ensure_http_url(&parsed_req_url)?;
+    if is_hls_url_in_403_cooldown(parsed_req_url.as_str()) {
+        warn!(
+            "Skipping duplicate HLS playlist fetch in 15s HTTP 403 cooldown for '{}'",
+            parsed_req_url.as_str()
+        );
+        return Err(HlsError::HttpStatus(403));
+    }
 
     let is_googlevideo = parsed_req_url
         .host_str()
@@ -1237,6 +1265,9 @@ async fn fetch_playlist_text(
 
     let status = resp.status();
     if !status.is_success() {
+        if status.as_u16() == 403 {
+            record_hls_403(parsed_req_url.as_str());
+        }
         return Err(HlsError::HttpStatus(status.as_u16()));
     }
 
@@ -1292,6 +1323,7 @@ fn format_variant_label(variant: &HlsVariant) -> String {
 }
 
 /// Probes an HLS master or media playlist and expands all playable quality variants with size estimates.
+#[allow(dead_code)]
 pub async fn probe_hls_playlist(
     network: &NetworkManager,
     url_str: &str,

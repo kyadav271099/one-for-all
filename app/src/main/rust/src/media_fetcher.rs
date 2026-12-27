@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::mapref::entry::Entry as DashEntry;
 use dashmap::DashMap;
-use futures_util::future::join_all;
 use log::{info, warn};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{
@@ -19,7 +18,7 @@ use serde_json::Value;
 use tokio::sync::{watch, Notify};
 use url::Url;
 
-use crate::hls_downloader::{is_hls_mime, is_hls_url, probe_hls_playlist};
+use crate::hls_downloader::{is_hls_mime, is_hls_url};
 use crate::integrity_engine::is_strong_etag;
 use crate::models::{now_epoch_secs, AppSettings, DownloadProtocol};
 use crate::youtube_innertube::{self, INNERTUBE_EXTRACTOR_NAME, WEBVIEW_DIRECT_EXTRACTOR_NAME};
@@ -3315,75 +3314,54 @@ impl MediaFetcher {
             }
         }
 
-        // Probe up to 4 HLS playlists concurrently
-        let hls_futs = hls_candidates
-            .into_iter()
-            .take(4)
-            .map(|(url, hdrs)| async move {
-                let res = probe_hls_playlist(&self.network, &url, &hdrs, settings).await;
-                (url, hdrs, res)
-            });
-        let hls_results = join_all(hls_futs).await;
-
-        let mut duration_secs: u64 = 0;
-        for (_manifest_url, hdrs, res) in hls_results {
-            if let Ok(hls_probe) = res {
-                if hls_probe.total_duration_secs > 0.0 {
-                    duration_secs = duration_secs.max(hls_probe.total_duration_secs.round() as u64);
-                }
-                let headers_json =
-                    serde_json::to_string(&hdrs).unwrap_or_else(|_| "{}".to_string());
-                for v in hls_probe.variants {
-                    let ext = if v.is_fmp4 { "mp4" } else { "ts" };
-                    let bytes = v.estimated_bytes;
-                    let label = if !v.label.trim().is_empty() {
-                        v.label.clone()
-                    } else if let Some(h) = v.height {
-                        format!("{h}p · HLS")
-                    } else {
-                        "HLS Stream".to_string()
-                    };
-                    progressive.push(MediaStreamFormat {
-                        itag: None,
-                        video_format_id: None,
-                        audio_format_id: None,
-                        url: v.url.clone(),
-                        video_url: Some(v.url),
-                        audio_url: v.audio_url.clone(),
-                        paired_audio_url: v.audio_url,
-                        paired_audio_mime: None,
-                        paired_audio_bytes: 0,
-                        mime_type: if v.is_fmp4 {
-                            "video/mp4".to_string()
-                        } else {
-                            "video/mp2t".to_string()
-                        },
-                        container: ext.to_string(),
-                        container_ext: ext.to_string(),
-                        extension: format!(".{ext}"),
-                        quality_label: label,
-                        width: v.width,
-                        height: v.height,
-                        fps: v.fps,
-                        bitrate_bps: v.bandwidth_bps,
-                        content_length_bytes: bytes,
-                        total_bytes: bytes,
-                        size_mb: bytes_to_mb(bytes),
-                        is_progressive: true,
-                        has_video: true,
-                        has_audio: true,
-                        needs_ffmpeg_mux: false,
-                        is_hls: true,
-                        protocol: "hls".to_string(),
-                        codec: v.codecs,
-                        required_headers: hdrs.clone(),
-                        http_headers_json: headers_json.clone(),
-                        webpage_url: Some(page_url.to_string()),
-                        is_capped_fallback: false,
-                        needs_ytdlp_url_resolve: false,
-                    });
-                }
+        // Do NOT probe `.m3u8` URLs in the background during page discovery (avoids triggering
+        // CDN HTTP 403 storms / JW Player Error 232011 before the user taps Download).
+        // Register sniffed HLS manifests immediately as downloadable candidates; the HLS engine
+        // fetches the playlist on-demand only when the user actually starts the download.
+        let duration_secs: u64 = 0;
+        let mut seen_hls_urls: HashSet<String> = HashSet::new();
+        for (manifest_url, hdrs) in hls_candidates.into_iter().take(6) {
+            let trimmed_m = manifest_url.trim();
+            if trimmed_m.is_empty() || !seen_hls_urls.insert(trimmed_m.to_string()) {
+                continue;
             }
+            let headers_json = serde_json::to_string(&hdrs).unwrap_or_else(|_| "{}".to_string());
+            let ext = "mp4";
+            progressive.push(MediaStreamFormat {
+                itag: None,
+                video_format_id: None,
+                audio_format_id: None,
+                url: trimmed_m.to_string(),
+                video_url: Some(trimmed_m.to_string()),
+                audio_url: None,
+                paired_audio_url: None,
+                paired_audio_mime: None,
+                paired_audio_bytes: 0,
+                mime_type: "application/vnd.apple.mpegurl".to_string(),
+                container: ext.to_string(),
+                container_ext: ext.to_string(),
+                extension: format!(".{ext}"),
+                quality_label: "HLS Stream".to_string(),
+                width: None,
+                height: None,
+                fps: None,
+                bitrate_bps: 0,
+                content_length_bytes: 0,
+                total_bytes: 0,
+                size_mb: 0.0,
+                is_progressive: true,
+                has_video: true,
+                has_audio: true,
+                needs_ffmpeg_mux: false,
+                is_hls: true,
+                protocol: "hls".to_string(),
+                codec: None,
+                required_headers: hdrs,
+                http_headers_json: headers_json,
+                webpage_url: Some(page_url.to_string()),
+                is_capped_fallback: false,
+                needs_ytdlp_url_resolve: false,
+            });
         }
 
         // Add direct sniffed video/audio streams
@@ -3572,15 +3550,27 @@ impl MediaFetcher {
             return outcome.into_media_fetch_result(page_url);
         }
 
+        // Filter or deprioritize tiny < 512 KiB non-audio video/mp4 preview clips.
+        filter_or_deprioritize_tiny_preview_clips(&mut progressive);
+
         progressive.sort_by(|a, b| {
-            b.height
-                .unwrap_or(0)
-                .cmp(&a.height.unwrap_or(0))
+            let a_preview = a.quality_label.starts_with("Preview clip");
+            let b_preview = b.quality_label.starts_with("Preview clip");
+            a_preview
+                .cmp(&b_preview)
+                .then_with(|| b.is_hls.cmp(&a.is_hls))
+                .then_with(|| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)))
                 .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
                 .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
         });
 
-        let title = extract_url_path_basename(page_url).unwrap_or_else(|| "media".to_string());
+        let title = extract_parent_title_slug(
+            page_url,
+            default_page_hdrs.get("Referer").map(String::as_str),
+        )
+        .or_else(|| extract_url_path_basename(page_url).filter(|s| !is_generic_media_stem(s)))
+        .unwrap_or_else(|| "video".to_string());
         let top_stream = progressive.first().or_else(|| adaptive_audio.first());
         let default_extension = top_stream
             .map(|s| s.extension.clone())
@@ -7207,6 +7197,104 @@ fn percent_decode_utf8(input: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+const TINY_PREVIEW_MP4_THRESHOLD_BYTES: u64 = 512 * 1024;
+
+fn is_generic_media_stem(stem: &str) -> bool {
+    let lower = stem
+        .trim()
+        .trim_end_matches(".m3u8")
+        .trim_end_matches(".m3u")
+        .trim_end_matches(".mp4")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".webm")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "media"
+            | "master"
+            | "index"
+            | "playlist"
+            | "stream"
+            | "video"
+            | "player"
+            | "embed"
+            | "chunklist"
+            | "manifest"
+    )
+}
+
+fn extract_slug_from_url_path(url_str: &str) -> Option<String> {
+    let parsed = Url::parse(url_str.trim()).ok()?;
+    let segments = parsed.path_segments()?;
+    for seg in segments.rev() {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = trimmed
+            .trim_end_matches(".html")
+            .trim_end_matches(".htm")
+            .trim_end_matches(".php")
+            .trim_end_matches(".aspx")
+            .trim_end_matches(".m3u8")
+            .trim_end_matches(".m3u")
+            .trim_end_matches(".mp4")
+            .trim_end_matches(".ts");
+        if is_generic_media_stem(stem) || stem.len() < 3 {
+            continue;
+        }
+        let cleaned = stem
+            .replace(['-', '_'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned.is_empty() && !is_generic_media_stem(&cleaned) {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn extract_parent_title_slug(page_url: &str, referer: Option<&str>) -> Option<String> {
+    extract_slug_from_url_path(page_url)
+        .or_else(|| referer.and_then(extract_slug_from_url_path))
+}
+
+fn is_tiny_preview_mp4(fmt: &MediaStreamFormat) -> bool {
+    let bytes = if fmt.total_bytes > 0 {
+        fmt.total_bytes
+    } else {
+        fmt.content_length_bytes
+    };
+    !fmt.is_hls
+        && fmt.has_video
+        && fmt.mime_type.to_ascii_lowercase().starts_with("video/mp4")
+        && bytes > 0
+        && bytes < TINY_PREVIEW_MP4_THRESHOLD_BYTES
+}
+
+fn filter_or_deprioritize_tiny_preview_clips(progressive: &mut Vec<MediaStreamFormat>) {
+    let has_real_video = progressive.iter().any(|f| {
+        f.is_hls
+            || (f.has_video && !is_tiny_preview_mp4(f))
+    });
+    if has_real_video {
+        progressive.retain(|f| !is_tiny_preview_mp4(f));
+    } else {
+        for fmt in progressive.iter_mut() {
+            if is_tiny_preview_mp4(fmt) {
+                let bytes = if fmt.total_bytes > 0 {
+                    fmt.total_bytes
+                } else {
+                    fmt.content_length_bytes
+                };
+                let kb = bytes.div_ceil(1024);
+                fmt.quality_label = format!("Preview clip · {kb} KB");
+            }
+        }
+    }
 }
 
 fn extract_url_path_basename(url_str: &str) -> Option<String> {

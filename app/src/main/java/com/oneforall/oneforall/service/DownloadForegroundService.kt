@@ -119,7 +119,7 @@ class DownloadForegroundService : Service() {
     val action = intent?.action
 
     if (action == ACTION_STOP) {
-      stopSelfCleanly()
+      stopSelfCleanly(fromIdleTimer = false)
       return START_NOT_STICKY
     }
 
@@ -135,9 +135,9 @@ class DownloadForegroundService : Service() {
           val snap = NativeRustBridge.safeGetSnapshot()
           pauseActiveTasks(snap)
           val updated = NativeRustBridge.safeGetSnapshot()
-          if (countActiveDownloads(updated) == 0) {
+          if (countActiveDownloads(updated) == 0 && AndroidMediaMuxerBridge.activeMuxCount() == 0) {
             lastActiveSeenMs.set(0L)
-            releaseLocks("user paused all")
+            releaseLocks("user paused all", force = true)
           }
           updateNotification(updated, force = true)
         }
@@ -187,7 +187,7 @@ class DownloadForegroundService : Service() {
         try {
           unregisterNetworkCallback()
         } finally {
-          releaseLocks("onDestroy")
+          releaseLocks("onDestroy", force = true)
         }
       }
     }
@@ -305,13 +305,21 @@ class DownloadForegroundService : Service() {
                 idleTicksCounter.set(0)
                 refreshWakeLockIfNeeded()
               } else {
-                releaseLocks("active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)")
-                if (hasPaused) {
+                val locksCleared =
+                  releaseLocks(
+                    reason = "active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)",
+                    force = false,
+                  )
+                if (!locksCleared) {
+                  idleTicksCounter.set(0)
+                  refreshWakeLockIfNeeded()
+                } else if (hasPaused) {
                   idleTicksCounter.set(0)
                   updateNotification(snapshot, force = true)
                 } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
-                  stopSelfCleanly()
-                  break
+                  if (stopSelfCleanly(fromIdleTimer = true)) {
+                    break
+                  }
                 }
               }
             }
@@ -327,12 +335,20 @@ class DownloadForegroundService : Service() {
               idleTicksCounter.set(0)
               refreshWakeLockIfNeeded()
             } else {
-              releaseLocks("active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)")
-              if (lastHasPaused) {
+              val locksCleared =
+                releaseLocks(
+                  reason = "active downloads & muxing = 0 (after ${LOCK_RELEASE_DEBOUNCE_MS}ms grace)",
+                  force = false,
+                )
+              if (!locksCleared) {
+                idleTicksCounter.set(0)
+                refreshWakeLockIfNeeded()
+              } else if (lastHasPaused) {
                 idleTicksCounter.set(0)
               } else if (idleTicksCounter.incrementAndGet() >= IDLE_SHUTDOWN_TICKS) {
-                stopSelfCleanly()
-                break
+                if (stopSelfCleanly(fromIdleTimer = true)) {
+                  break
+                }
               }
             }
           }
@@ -623,7 +639,22 @@ class DownloadForegroundService : Service() {
     }
   }
 
-  private fun releaseLocks(reason: String) {
+  private fun releaseLocks(reason: String, force: Boolean = false): Boolean {
+    if (!force) {
+      val latestSnapshot = NativeRustBridge.safeGetSnapshot()
+      val activeNow = countActiveDownloads(latestSnapshot)
+      val muxNow = AndroidMediaMuxerBridge.activeMuxCount()
+      if (activeNow > 0 || muxNow > 0) {
+        idleTicksCounter.set(0)
+        lastActiveSeenMs.set(SystemClock.elapsedRealtime())
+        acquireLocksIfNeeded("aborted lock release: active=$activeNow, muxing=$muxNow")
+        Log.i(
+          TAG,
+          "Skipped lock release ($reason) because active=$activeNow, muxing=$muxNow",
+        )
+        return false
+      }
+    }
     synchronized(lockGuard) {
       var releasedWake = false
       var releasedWifi = false
@@ -664,6 +695,7 @@ class DownloadForegroundService : Service() {
         )
       }
     }
+    return true
   }
 
   private fun detectNotificationMode(snapshot: EngineSnapshotDto): String {
@@ -724,7 +756,23 @@ class DownloadForegroundService : Service() {
     }
   }
 
-  private fun stopSelfCleanly() {
+  private fun stopSelfCleanly(fromIdleTimer: Boolean = false): Boolean {
+    if (fromIdleTimer) {
+      val latestSnapshot = NativeRustBridge.safeGetSnapshot()
+      val activeNow = countActiveDownloads(latestSnapshot)
+      val muxNow = AndroidMediaMuxerBridge.activeMuxCount()
+      if (activeNow > 0 || muxNow > 0) {
+        idleTicksCounter.set(0)
+        lastActiveSeenMs.set(SystemClock.elapsedRealtime())
+        acquireLocksIfNeeded("aborted idle stopForeground: active=$activeNow, muxing=$muxNow")
+        updateNotification(latestSnapshot, force = true)
+        Log.i(
+          TAG,
+          "Aborted idle foreground exit because Rust reports active=$activeNow, muxing=$muxNow",
+        )
+        return false
+      }
+    }
     isServiceRunning.set(false)
     activeInstance = null
     monitorJob?.cancel()
@@ -736,7 +784,7 @@ class DownloadForegroundService : Service() {
         unregisterNetworkCallback()
       } finally {
         try {
-          releaseLocks("stopping foreground service")
+          releaseLocks("stopping foreground service", force = true)
         } finally {
           if (isInForeground.compareAndSet(true, false)) {
             runCatching {
@@ -748,6 +796,7 @@ class DownloadForegroundService : Service() {
         }
       }
     }
+    return true
   }
 
   private fun buildNotification(snapshot: EngineSnapshotDto): Notification {

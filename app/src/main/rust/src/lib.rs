@@ -364,17 +364,21 @@ pub(crate) extern "system" fn native_get_snapshot_json_jni(
             let (active_downloads, total_speed_bps) = app.segment_engine.active_summary();
             let mut settings = app.settings.read().clone();
             settings.continue_downloads_screen_off = true;
+            let mut tasks = app.segment_engine.snapshot_tasks();
+            for task in &mut tasks {
+                crate::segment_engine::sanitize_task_for_json(task);
+            }
             EngineSnapshot {
                 engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 initialized: true,
                 active_downloads,
-                total_speed_bps,
+                total_speed_bps: total_speed_bps.min((i64::MAX as u64).saturating_sub(1)),
                 quic_enabled: app.network.is_quic_available(),
                 tor_socks5h_enabled: app.network.is_orbot_enabled(),
                 adblock_rules_loaded: app.adblock.rules_count(),
                 network_generation: app.network.network_generation(),
                 network_type: app.network.network_type(),
-                tasks: app.segment_engine.snapshot_tasks(),
+                tasks,
                 settings,
             }
         } else {
@@ -1898,6 +1902,7 @@ pub(crate) extern "system" fn native_pause_resume_jni(
             }
         };
         if rc.is_ok() {
+            bump_state_version();
             0
         } else {
             -4
@@ -1981,9 +1986,10 @@ pub(crate) extern "system" fn native_get_task_details_json_jni(
         let Some(id) = read_jstring(&mut env, &task_id) else {
             return std::ptr::null_mut();
         };
-        let Some(task) = app.segment_engine.snapshot_task(&id) else {
+        let Some(mut task) = app.segment_engine.snapshot_task(&id) else {
             return std::ptr::null_mut();
         };
+        crate::segment_engine::sanitize_task_for_json(&mut task);
         match serde_json::to_vec(&task) {
             Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
             Err(_) => std::ptr::null_mut(),
@@ -2087,10 +2093,13 @@ pub(crate) extern "system" fn native_get_downloads_json_jni(
     _class: JClass,
 ) -> jbyteArray {
     let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
-        let tasks = ENGINE
+        let mut tasks = ENGINE
             .get()
             .map(|app| app.segment_engine.snapshot_tasks())
             .unwrap_or_default();
+        for task in &mut tasks {
+            crate::segment_engine::sanitize_task_for_json(task);
+        }
         match serde_json::to_vec(&tasks) {
             Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
             Err(_) => std::ptr::null_mut(),

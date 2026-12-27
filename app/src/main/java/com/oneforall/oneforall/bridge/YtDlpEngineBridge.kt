@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Process
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import android.webkit.CookieManager
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
@@ -78,7 +79,7 @@ object YtDlpEngineBridge {
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val FAST_YOUTUBE_EXTRACTOR_ARGS =
-    "youtube:player_client=tv_simply,default;skip=translated_subs,hls,dash"
+    "youtube:player_client=tv_simply;skip=translated_subs,hls,dash"
   private const val AUDIO_RETRY_FORMAT_SELECTOR =
     "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
   private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
@@ -189,7 +190,7 @@ def _handle_request(req):
     visitor_data = str(req.get("visitor_data") or "").strip()
     if strategy == 0 and is_yt:
         yt_args = {
-            "player_client": ["tv_simply", "default"],
+            "player_client": ["tv_simply"],
             "skip": ["translated_subs", "hls", "dash"],
         }
         if visitor_data:
@@ -248,7 +249,12 @@ def _handle_request(req):
 
 def _main():
     _tmp_dir = os.environ.get("TMPDIR") or ""
+    if not _tmp_dir or not os.path.isdir(_tmp_dir):
+        _tmp_dir = os.environ.get("HOME") or ""
     if _tmp_dir and os.path.isdir(_tmp_dir):
+        os.environ["TMPDIR"] = _tmp_dir
+        os.environ["HOME"] = os.environ.get("HOME") or _tmp_dir
+        os.environ["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME") or _tmp_dir
         try:
             os.chdir(_tmp_dir)
         except OSError:
@@ -1180,7 +1186,9 @@ if __name__ == "__main__":
           .append('\n')
       }
       target.parentFile?.mkdirs()
-      val tmpFile = File(context.cacheDir, "$COOKIES_CACHE_FILE.tmp.${Thread.currentThread().id}.${System.nanoTime()}")
+      @Suppress("DEPRECATION")
+      val threadId = Thread.currentThread().id
+      val tmpFile = File(context.cacheDir, "$COOKIES_CACHE_FILE.tmp.$threadId.${System.nanoTime()}")
       tmpFile.writeText(sb.toString())
       runCatching {
         tmpFile.setReadable(false, false)
@@ -1208,17 +1216,18 @@ if __name__ == "__main__":
     context: Context,
     targetUrl: String,
     refererUrl: String?,
+    originUrl: String? = null,
     headerCookie: String?,
     taskKey: String,
   ): File? {
     return runCatching {
       val cm = CookieManager.getInstance()
       val hostCookies = LinkedHashMap<String, LinkedHashMap<String, String>>()
-      fun mergeCookieString(originUrl: String?, rawCookie: String?) {
+      fun mergeCookieString(origin: String?, rawCookie: String?) {
         val raw = rawCookie?.trim().orEmpty()
         if (raw.isEmpty()) return
         val host =
-          originUrl?.let { u ->
+          origin?.let { u ->
             runCatching { Uri.parse(u).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull()
           }?.takeIf { it.isNotEmpty() } ?: return
         val map = hostCookies.getOrPut(host) { LinkedHashMap() }
@@ -1238,14 +1247,37 @@ if __name__ == "__main__":
         }
       }
 
+      fun mergeParentDomainCookies(url: String?) {
+        val rawUrl = url?.trim().orEmpty()
+        if (rawUrl.isEmpty()) return
+        val host =
+          runCatching { Uri.parse(rawUrl).host?.lowercase(Locale.US)?.trimEnd('.') }
+            .getOrNull()
+            .orEmpty()
+        val parts = host.split('.').filter { it.isNotEmpty() }
+        if (parts.size >= 3) {
+          val parentUrl = "https://${parts.takeLast(2).joinToString(".")}/"
+          mergeCookieString(parentUrl, runCatching { cm.getCookie(parentUrl) }.getOrNull())
+        }
+      }
+
       mergeCookieString(targetUrl, runCatching { cm.getCookie(targetUrl) }.getOrNull())
+      mergeParentDomainCookies(targetUrl)
       if (!refererUrl.isNullOrBlank()) {
         mergeCookieString(refererUrl, runCatching { cm.getCookie(refererUrl) }.getOrNull())
+        mergeParentDomainCookies(refererUrl)
+      }
+      if (!originUrl.isNullOrBlank()) {
+        mergeCookieString(originUrl, runCatching { cm.getCookie(originUrl) }.getOrNull())
+        mergeParentDomainCookies(originUrl)
       }
       if (!headerCookie.isNullOrBlank()) {
         mergeCookieString(targetUrl, headerCookie)
         if (!refererUrl.isNullOrBlank()) {
           mergeCookieString(refererUrl, headerCookie)
+        }
+        if (!originUrl.isNullOrBlank()) {
+          mergeCookieString(originUrl, headerCookie)
         }
       }
       if (hostCookies.isEmpty() || hostCookies.values.all { it.isEmpty() }) {
@@ -1616,7 +1648,7 @@ if __name__ == "__main__":
               if (poToken.isNotEmpty()) append(",pot")
               if (visitorData.isNotEmpty()) append(",vd")
             }
-          s0Args to "tv_simply,default(fast$tokenTag)"
+          s0Args to "tv_simply(fast$tokenTag)"
         } else if (strategy == 1) {
           null to if (hasCookies) "default(cookies)" else "default"
         } else {
@@ -1760,8 +1792,13 @@ if __name__ == "__main__":
               addOption("--cookies", cookiesFile.absolutePath)
             }
           }
+        val ctx = appContext
+        val tmpDir = if (ctx != null) ensureSafeColdPythonEnv(ctx) else cacheDir
         if (fetchState.cancelled.get()) {
           return "__YTDLP_CANCELLED__" to false
+        }
+        if (tmpDir.isDirectory) {
+          request.addOption("--paths", "temp:${tmpDir.absolutePath}")
         }
         val response = YoutubeDL.getInstance().execute(request, processId)
         val rawOut = response.out.orEmpty()
@@ -2123,13 +2160,34 @@ if __name__ == "__main__":
     val baseHeaders = sanitizeForwardHeaders(headers)
     val sanitizedHeaders =
       if (!isYouTubeTarget && baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
-        val liveCookie =
-          runCatching { CookieManager.getInstance().getCookie(effectiveUrl) }
-            .getOrNull()
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() && it.length <= 2048 && it.none { ch -> ch == '\r' || ch == '\n' || ch.isISOControl() } }
-        if (liveCookie != null) {
-          LinkedHashMap(baseHeaders).apply { put("Cookie", liveCookie) }
+        val cm = CookieManager.getInstance()
+        val liveParts =
+          listOfNotNull(
+            runCatching { cm.getCookie(effectiveUrl) }.getOrNull(),
+            baseHeaders["Referer"]?.let { ref -> runCatching { cm.getCookie(ref) }.getOrNull() },
+            baseHeaders["Origin"]?.let { ori -> runCatching { cm.getCookie(ori) }.getOrNull() },
+          )
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.none { ch -> ch == '\r' || ch == '\n' || ch.isISOControl() } }
+        val mergedLiveCookie =
+          if (liveParts.isEmpty()) {
+            null
+          } else {
+            val dedup = LinkedHashMap<String, String>()
+            liveParts.forEach { raw ->
+              raw.split(';').forEach { pair ->
+                val idx = pair.indexOf('=')
+                if (idx > 0) {
+                  val k = pair.substring(0, idx).trim()
+                  val v = pair.substring(idx + 1).trim()
+                  if (k.isNotEmpty()) dedup[k] = v
+                }
+              }
+            }
+            dedup.entries.joinToString("; ") { "${it.key}=${it.value}" }.take(2048).takeIf { it.isNotEmpty() }
+          }
+        if (mergedLiveCookie != null) {
+          LinkedHashMap(baseHeaders).apply { put("Cookie", mergedLiveCookie) }
         } else {
           baseHeaders
         }
@@ -2150,6 +2208,7 @@ if __name__ == "__main__":
           context = ctx,
           targetUrl = effectiveUrl,
           refererUrl = sanitizedHeaders["Referer"],
+          originUrl = sanitizedHeaders["Origin"],
           headerCookie = sanitizedHeaders["Cookie"],
           taskKey = taskKey,
         )
@@ -2392,7 +2451,9 @@ if __name__ == "__main__":
     allowRemoteComponentsRetry: Boolean = true,
   ): TrackAttemptResult {
     val useRemoteComponents = remoteComponentsSupported.get()
-    val parentDir = outFile.parentFile ?: appContext?.cacheDir ?: File(".")
+    val ctx = appContext
+    val safeTmpDir = ctx?.let(::ensureSafeColdPythonEnv)
+    val parentDir = outFile.parentFile ?: safeTmpDir ?: cacheDir
     val tmpBase = File(parentDir, "${outFile.name}.ytdlp_$attemptIndex")
     val outputTemplate = "${tmpBase.absolutePath}.%(ext)s"
     val result =
@@ -2421,6 +2482,9 @@ if __name__ == "__main__":
               addOption("--retries", "3")
               addOption("--fragment-retries", "5")
               addOption("--cache-dir", cacheDir.absolutePath)
+              if (safeTmpDir != null && safeTmpDir.isDirectory) {
+                addOption("--paths", "temp:${safeTmpDir.absolutePath}")
+              }
               addOption("--newline")
               addOption("--concurrent-fragments", "4")
               headers.forEach { (name, value) ->
@@ -2753,6 +2817,47 @@ if __name__ == "__main__":
       out[canonicalName] = cleanVal
     }
     return out
+  }
+
+  /**
+   * Ensures cold `youtubedl-android` CPython subprocesses inherit app-private writable
+   * `HOME`/`TMPDIR`/`TMP`/`TEMP`/`XDG_CACHE_HOME`/`XDG_CONFIG_HOME` paths instead of
+   * `/data/local/tmp`, avoiding SELinux `shell_test_data_file` denials on `libpython.so`.
+   */
+  private fun ensureSafeColdPythonEnv(ctx: Context): File {
+    val appCache = ctx.cacheDir.apply { if (!exists()) mkdirs() }
+    val safeTmp = File(appCache, "ytdlp_tmp").apply {
+      if (!exists()) mkdirs()
+      runCatching {
+        setReadable(true, true)
+        setWritable(true, true)
+        setExecutable(true, true)
+      }
+    }
+    val dataRoot = ctx.applicationInfo?.dataDir.orEmpty()
+    val targets =
+      mapOf(
+        "HOME" to appCache.absolutePath,
+        "XDG_CACHE_HOME" to appCache.absolutePath,
+        "XDG_CONFIG_HOME" to appCache.absolutePath,
+        "TMPDIR" to safeTmp.absolutePath,
+        "TMP" to safeTmp.absolutePath,
+        "TEMP" to safeTmp.absolutePath,
+      )
+    targets.forEach { (key, desiredPath) ->
+      runCatching {
+        val current = Os.getenv(key).orEmpty()
+        val needsOverride =
+          current.isBlank() ||
+            current.startsWith("/data/local/tmp") ||
+            current == "/" ||
+            (dataRoot.isNotEmpty() && !current.startsWith(dataRoot))
+        if (needsOverride) {
+          Os.setenv(key, desiredPath, true)
+        }
+      }
+    }
+    return safeTmp
   }
 
   private fun isSafeHttpUrl(raw: String): Boolean {
