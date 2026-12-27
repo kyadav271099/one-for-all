@@ -23,9 +23,10 @@ use url::Url;
 
 use crate::media_fetcher::{
     build_youtube_media_result, is_googlevideo_url, is_sabr_or_youtube_hls_url,
-    is_valid_youtube_id, parse_fps_from_note, parse_height_from_text, parse_json_f64,
-    parse_json_u64, resolve_youtube_standard_tier, split_mime_and_codecs,
-    strip_gvs_transient_params, MediaFetchResult, ParsedYouTubeMeta, RawYtDlpFormat,
+    is_valid_youtube_id, merge_missing_av1_formats, parse_fps_from_note, parse_height_from_text,
+    parse_json_f64, parse_json_u64, resolve_youtube_standard_tier, result_has_av1,
+    split_mime_and_codecs, strip_gvs_transient_params, MediaFetchResult, ParsedYouTubeMeta,
+    RawYtDlpFormat,
 };
 use crate::models::{now_epoch_secs, DownloadProtocol};
 
@@ -47,7 +48,7 @@ const DEFAULT_LIVE_STREAM_UA: &str =
 
 /// Small initial-range preflight gate thresholds (avoids GVS 403 on deep offsets).
 const PREFLIGHT_INITIAL_RANGE_END: u64 = 1023;
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(5_000);
 const CLIENT_COOLDOWN_FAILURE_THRESHOLD: u32 = 2;
 const CLIENT_COOLDOWN_SECS: u64 = 15 * 60;
 const QJS_EXEC_TIMEOUT: Duration = Duration::from_millis(3_500);
@@ -2901,15 +2902,51 @@ fn player_sha256_prefix16(js_source: &str) -> Option<String> {
     encoded.get(..16).map(|s| s.to_ascii_lowercase())
 }
 
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.iter().any(|p| p == &candidate) {
+        paths.push(candidate);
+    }
+}
+
+fn sanitize_bundle_filename(raw_name: &str) -> Option<String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed.ends_with(".json")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn lookup_ejs_bundle_index_json_name(dir: &Path, clean_key: &str) -> Option<String> {
+    let idx_path = dir.join("ejs_bundle_index.json");
+    let raw = std::fs::read_to_string(&idx_path).ok()?;
+    let parsed = serde_json::from_str::<Value>(&raw).ok()?;
+    let name = parsed
+        .get("by_key")
+        .and_then(|m| m.get(clean_key))
+        .and_then(|e| e.get("json"))
+        .and_then(|v| v.as_str())?;
+    sanitize_bundle_filename(name)
+}
+
 fn oneforall_ejs_bundle_candidates(key: &str) -> Vec<PathBuf> {
     let Some(clean_key) = sanitize_player_hash(key) else {
         return Vec::new();
     };
-    let mut paths = Vec::with_capacity(2);
+    let mut paths = Vec::with_capacity(4);
     if let Some(app_cache) = discover_app_cache_dir() {
+        let ytdlp_cache = app_cache.join("ytdlp_cache");
         let file_name = format!("oneforall_ejs_bundle_{clean_key}.json");
-        paths.push(app_cache.join(&file_name));
-        paths.push(app_cache.join("ytdlp_cache").join(&file_name));
+        for dir in [&app_cache, &ytdlp_cache] {
+            if let Some(indexed_name) = lookup_ejs_bundle_index_json_name(dir, &clean_key) {
+                push_unique_path(&mut paths, dir.join(indexed_name));
+            }
+            push_unique_path(&mut paths, dir.join(&file_name));
+        }
     }
     paths
 }
@@ -2919,9 +2956,13 @@ fn has_oneforall_ejs_n_override(player_hash: &str) -> bool {
 }
 
 fn has_oneforall_ejs_bundle(player_hash: &str) -> bool {
-    oneforall_ejs_bundle_candidates(player_hash)
+    if oneforall_ejs_bundle_candidates(player_hash)
         .into_iter()
         .any(|p| p.is_file())
+    {
+        return true;
+    }
+    false
 }
 
 fn has_oneforall_ejs_bundle_for_player(player_js: &CachedPlayerJs) -> bool {
@@ -4654,7 +4695,7 @@ async fn send_single_preflight_probe_with_pot_retry(
 ) -> (Result<(u64, u64, u16), (u64, u64, u16)>, bool) {
     let initial_append_pot = profile.append_pot_to_url
         || (profile.send_pot && profile.client_name != TVHTML5_SIMPLY_PROFILE.client_name);
-    let first = send_single_preflight_probe(
+    let mut first = send_single_preflight_probe(
         client,
         sample,
         profile,
@@ -4664,6 +4705,21 @@ async fn send_single_preflight_probe_with_pot_retry(
         initial_append_pot,
     )
     .await;
+    // One fast retry on transient transport/timeout errors (`HTTP 0`) under download saturation;
+    // explicit HTTP 403/404 responses still fail fast without wasting time.
+    if matches!(first, Err((_, _, 0))) {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        first = send_single_preflight_probe(
+            client,
+            sample,
+            profile,
+            session,
+            range_start,
+            range_end,
+            initial_append_pot,
+        )
+        .await;
+    }
     if matches!(first, Err((_, _, 403)))
         && !initial_append_pot
         && session.po_token.is_some()
@@ -5945,13 +6001,48 @@ pub async fn resolve_youtube_formats(
 
     while let Some(join_res) = join_set.join_next().await {
         match join_res {
-            Ok(Ok(resolved)) => {
+            Ok(Ok(mut resolved)) => {
                 let winner = resolved.client_name;
+                // If the first winner omits AV1 (e.g. `VISIONOS`), give in-flight AV1-capable
+                // clients (`TV_SAMSUNG` / `TVHTML5_SIMPLY` / `WEBVIEW_DIRECT`) up to 350ms to
+                // supply direct signed AV1 formats before aborting the race.
+                if !result_has_av1(&resolved.result) && !join_set.is_empty() {
+                    let grace_deadline =
+                        tokio::time::Instant::now() + Duration::from_millis(350);
+                    loop {
+                        match tokio::time::timeout_at(grace_deadline, join_set.join_next()).await {
+                            Ok(Some(Ok(Ok(other)))) => {
+                                let merged =
+                                    merge_missing_av1_formats(&mut resolved.result, &other.result);
+                                if merged > 0 {
+                                    resolved.direct_format_count =
+                                        resolved.direct_format_count.saturating_add(merged);
+                                    info!(
+                                        "Rust InnerTube grace-window merged {merged} direct AV1 format(s) from {} into {} (vid='{}')",
+                                        other.client_name, winner, clean_vid
+                                    );
+                                }
+                                if result_has_av1(&resolved.result) {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Err(_)))) => {}
+                            Ok(Some(Err(_))) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
                 let total_ms = race_started.elapsed().as_millis() as u64;
                 join_set.abort_all();
                 info!(
-                    "Rust InnerTube race WON by {} in {}ms (vid='{}', formats={}, pot={}, sapisid_auth={})",
-                    winner, total_ms, clean_vid, resolved.direct_format_count, has_pot, has_sapisid_auth
+                    "Rust InnerTube race WON by {} in {}ms (vid='{}', formats={}, av1={}, pot={}, sapisid_auth={})",
+                    winner,
+                    total_ms,
+                    clean_vid,
+                    resolved.direct_format_count,
+                    result_has_av1(&resolved.result),
+                    has_pot,
+                    has_sapisid_auth
                 );
                 return Ok(resolved);
             }

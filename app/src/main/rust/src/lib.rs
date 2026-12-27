@@ -1442,8 +1442,11 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                                     return;
                                 }
 
-                                let actual_final_out =
-                                    resolve_non_colliding_public_path(&v.final_path);
+                                let actual_final_out = if std::path::Path::new(&v.final_path).exists() {
+                                    resolve_non_colliding_public_path(&v.final_path)
+                                } else {
+                                    v.final_path.clone()
+                                };
 
                                 if fetcher_ref.has_ffmpeg_binary() {
                                     let snap = settings_ref.read().clone();
@@ -2458,6 +2461,29 @@ pub(crate) extern "system" fn native_cancel_active_media_fetch_jni(
         let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
         app.media_fetcher.cancel_active_youtube_fetch();
         info!("nativeCancelActiveMediaFetch aborted active YouTube fetch (tab='{tab}')");
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
+pub(crate) extern "system" fn native_clear_tab_media_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    new_nav_generation: jlong,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return 0;
+        };
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let nav_gen = if new_nav_generation > 0 {
+            new_nav_generation as u64
+        } else {
+            0
+        };
+        app.media_fetcher.clear_tab_media(&tab, nav_gen);
         0
     }));
 

@@ -302,6 +302,11 @@ fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::
             crate::native_cancel_active_media_fetch_jni
         ),
         native_method!(
+            "nativeClearTabMedia",
+            "(Ljava/lang/String;J)I",
+            crate::native_clear_tab_media_jni
+        ),
+        native_method!(
             "nativeProbeDownloadUrl",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             crate::native_probe_download_url_jni

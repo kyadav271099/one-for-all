@@ -802,9 +802,29 @@ pub fn is_eacces_error(err: &StorageError) -> bool {
     }
 }
 
+/// Strips a trailing ` (N)` collision counter (1..=9999) from a filename stem so repeated
+/// non-colliding path resolution is strictly idempotent (`foo (2).mp4` -> `foo`, never `foo (2) (1)`).
+pub fn strip_trailing_collision_index(stem: &str) -> &str {
+    let trimmed = stem.trim_end();
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        if let Some(open_idx) = without_close.rfind(" (") {
+            let digits = &without_close[open_idx + 2..];
+            if !digits.is_empty()
+                && digits.len() <= 4
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && open_idx > 0
+            {
+                return without_close[..open_idx].trim_end();
+            }
+        }
+    }
+    trimmed
+}
+
 /// Builds a non-colliding filename variant `<stem> ({index})<ext>` inside the exact same parent
 /// directory, preserving compound suffixes such as `.mp4.video.part`, `.mp4.audio.part`,
 /// `.video.part`, `.audio.part`, `.tar.gz`, `.tar.xz`, and `.tar.bz2`.
+/// Always strips any existing trailing ` (N)` suffix first so repeated calls never produce ` (2) (1)`.
 pub fn deduplicate_filename_variant(path: &str, index: u32) -> String {
     let p = Path::new(path);
     let parent = p.parent();
@@ -814,8 +834,9 @@ pub fn deduplicate_filename_variant(path: &str, index: u32) -> String {
         .unwrap_or("download.bin");
 
     let (inner_name, part_suffix) = split_part_suffix(file_name);
-    let (stem, ext) = split_file_stem_ext(inner_name);
-    let candidate_name = format!("{stem} ({index}){ext}{part_suffix}");
+    let (raw_stem, ext) = split_file_stem_ext(inner_name);
+    let base_stem = strip_trailing_collision_index(raw_stem);
+    let candidate_name = format!("{base_stem} ({index}){ext}{part_suffix}");
 
     match parent {
         Some(dir) if !dir.as_os_str().is_empty() => {
@@ -1543,42 +1564,58 @@ pub fn enforce_preserved_extension(requested_name: &str, original_ext: &str) -> 
         .trim_matches(|c: char| c == '.' || c.is_whitespace())
         .to_string();
 
-    let safe_name = if trimmed.is_empty() {
-        "download".to_string()
-    } else {
-        // Cap filename length safely under Android 255-byte filesystem limit while keeping UTF-8 boundaries.
-        let max_bytes = 220usize.saturating_sub(norm_ext.len());
-        if trimmed.len() <= max_bytes {
-            trimmed
+    let has_norm_ext = !norm_ext.is_empty()
+        && trimmed.to_ascii_lowercase().ends_with(&norm_ext)
+        && trimmed.len() > norm_ext.len();
+    let stem_input = if has_norm_ext {
+        let cut = trimmed.len() - norm_ext.len();
+        if trimmed.is_char_boundary(cut) {
+            &trimmed[..cut]
         } else {
-            let mut end = max_bytes.min(trimmed.len());
-            while end > 0 && !trimmed.is_char_boundary(end) {
-                end -= 1;
-            }
-            let cut = trimmed[..end]
-                .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
-                .to_string();
-            if cut.is_empty() {
-                "download".to_string()
-            } else {
-                cut
-            }
+            trimmed.as_str()
         }
+    } else {
+        trimmed.as_str()
     };
 
-    if norm_ext.is_empty() {
-        return safe_name;
-    }
+    // Split `(base_title, quality_tag)` BEFORE UTF-8 byte truncation so multi-byte titles
+    // (e.g. Devanagari/CJK/Cyrillic) never slice off `_1080p` / `_2160p60` / `_direct`.
+    let (raw_base, quality_tag) = crate::models::split_trailing_quality_suffix(stem_input);
 
-    if safe_name.to_ascii_lowercase().ends_with(&norm_ext) && safe_name.len() > norm_ext.len() {
-        return safe_name;
-    }
-
-    let stem = safe_name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-    if stem.is_empty() {
-        format!("download{norm_ext}")
+    // Reserve 16 bytes inside Linux/Android NAME_MAX (255) for ` (99)` + `.mux.tmp`.
+    let max_base_bytes = 239usize
+        .saturating_sub(norm_ext.len())
+        .saturating_sub(quality_tag.len())
+        .max(16);
+    let truncated_base = if raw_base.len() <= max_base_bytes {
+        raw_base.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
     } else {
-        format!("{stem}{norm_ext}")
+        let mut end = max_base_bytes.min(raw_base.len());
+        while end > 0 && !raw_base.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw_base[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c == '-')
+    };
+
+    let mut safe_stem = String::with_capacity(truncated_base.len() + quality_tag.len());
+    if !truncated_base.is_empty() {
+        safe_stem.push_str(truncated_base);
+    }
+    if !quality_tag.is_empty() {
+        if safe_stem.is_empty() {
+            safe_stem.push_str(quality_tag.trim_start_matches('_'));
+        } else {
+            safe_stem.push_str(quality_tag);
+        }
+    }
+    if safe_stem.is_empty() {
+        safe_stem.push_str("download");
+    }
+
+    if norm_ext.is_empty() {
+        safe_stem
+    } else {
+        format!("{safe_stem}{norm_ext}")
     }
 }
 

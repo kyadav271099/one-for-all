@@ -99,7 +99,8 @@ pub fn sanitize_download_filename(raw: &str, max_stem_chars: usize) -> String {
     let max_base = max_stem_chars
         .saturating_sub(quality_suffix.chars().count())
         .max(12);
-    let max_base_bytes = 240usize
+    // Reserve 16 bytes inside Linux/Android NAME_MAX (255) for ` (99)` + `.mux.tmp`.
+    let max_base_bytes = 239usize
         .saturating_sub(ext_suffix.len())
         .saturating_sub(quality_suffix.len())
         .max(24);
@@ -154,9 +155,19 @@ fn split_filename_and_extension(name: &str) -> (&str, &str) {
     (name, "")
 }
 
-/// Detects a trailing quality tag like `_2160p`, `_1080p60`, `_720p`, `_480p`, `_128kbps`
-/// so balanced-parenthesis cleanup preserves the resolution suffix cleanly.
-fn split_trailing_quality_suffix(stem: &str) -> (&str, &str) {
+/// Detects a trailing quality or stream tag like `_2160p`, `_1080p60`, `_720p`, `_480p`,
+/// `_128kbps`, `_direct`, `_hls_stream`, `_hls`, `_dash`, `_source`, `_orig`, or `_original`
+/// so UTF-8 truncation and balanced-delimiter cleanup preserve the suffix intact.
+pub(crate) fn split_trailing_quality_suffix(stem: &str) -> (&str, &str) {
+    let lower = stem.to_ascii_lowercase();
+    for multi in ["_hls_stream", "_dash_stream"] {
+        if lower.ends_with(multi) && stem.len() > multi.len() {
+            let idx = stem.len() - multi.len();
+            if stem.is_char_boundary(idx) {
+                return (&stem[..idx], &stem[idx..]);
+            }
+        }
+    }
     if let Some(us_idx) = stem.rfind('_') {
         let tail = &stem[us_idx + 1..];
         if !tail.is_empty() && tail.len() <= 12 && looks_like_quality_token(tail) {
@@ -184,7 +195,10 @@ fn looks_like_quality_token(token: &str) -> bool {
             return true;
         }
     }
-    matches!(lower.as_str(), "4k" | "8k" | "hd" | "fhd" | "uhd" | "audio" | "hls")
+    matches!(
+        lower.as_str(),
+        "4k" | "8k" | "hd" | "fhd" | "uhd" | "audio" | "hls" | "dash" | "direct" | "source" | "orig" | "original"
+    )
 }
 
 fn truncate_utf8_clean(input: &str, max_chars: usize, max_bytes: usize) -> String {

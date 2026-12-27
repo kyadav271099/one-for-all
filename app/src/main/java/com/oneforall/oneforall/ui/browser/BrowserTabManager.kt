@@ -497,12 +497,26 @@ class BrowserTabManager {
     navGenerationByTab.getOrPut(tabId) { java.util.concurrent.atomic.AtomicLong(1L) }.incrementAndGet()
 
   private fun clearTabSniffedMedia(tabId: String) {
-    bumpNavGeneration(tabId)
+    val newGen = bumpNavGeneration(tabId)
     synchronized(sniffedLock) {
       sniffedEntriesByTab[tabId]?.clear()
       sniffedTotalBytesByTab[tabId]?.clear()
     }
     sniffedAssetsByTab[tabId]?.clear()
+    webViews[tabId]?.let { wv ->
+      if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        runCatching { wv.evaluateJavascript(CLEAR_SEEN_URLS_JS, null) }
+      } else {
+        mainHandler.post {
+          if (webViews[tabId] === wv) {
+            runCatching { wv.evaluateJavascript(CLEAR_SEEN_URLS_JS, null) }
+          }
+        }
+      }
+    }
+    if (NativeRustBridge.isLoaded) {
+      NativeRustBridge.safeClearTabMedia(tabId, newGen)
+    }
   }
 
   private fun getSniffedCount(tabId: String): Int =
@@ -566,6 +580,13 @@ class BrowserTabManager {
     if (prevId != null && prevId != tabId) {
       webViews[prevId]?.let { prev ->
         runCatching { prev.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+        // Wait one Choreographer frame so Chromium flushes the final frame before
+        // c2.qti.av1.decoder releases its ImageReader mailbox.
+        prev.postOnAnimation {
+          if (_state.value.activeTabId != prevId && webViews[prevId] === prev) {
+            runCatching { prev.visibility = View.INVISIBLE }
+          }
+        }
       }
     }
     _state.value = _state.value.copy(activeTabId = tabId)
@@ -1257,12 +1278,12 @@ class BrowserTabManager {
           val safeUrl = url.orEmpty()
           val prevUrl = lastPageUrlByTab[tabId].orEmpty()
           val changedLogicalPage = safeUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, safeUrl)
+          lastPageUrlByTab[tabId] = safeUrl
           if (changedLogicalPage) {
             clearTabSniffedMedia(tabId)
             lastPageTitleByTab.remove(tabId)
             (view as? OneForAllWebView)?.resetScrollTopState()
           }
-          lastPageUrlByTab[tabId] = safeUrl
           val retainedCount = getSniffedCount(tabId)
           val ytVid = extractYouTubeVideoId(safeUrl)
           if (tabId == _state.value.activeTabId) {
@@ -1299,10 +1320,10 @@ class BrowserTabManager {
           if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) {
             val prevUrl = lastPageUrlByTab[tabId].orEmpty()
             val changedLogicalPage = !isSameLogicalPage(prevUrl, safeUrl)
+            lastPageUrlByTab[tabId] = safeUrl
             if (changedLogicalPage) {
               clearTabSniffedMedia(tabId)
             }
-            lastPageUrlByTab[tabId] = safeUrl
             val retainedCount = getSniffedCount(tabId)
             val ytVid = extractYouTubeVideoId(safeUrl)
             if (tabId == _state.value.activeTabId) {
@@ -1340,9 +1361,9 @@ class BrowserTabManager {
             val prevUrl = lastPageUrlByTab[tabId].orEmpty()
             val changedLogicalPage = !isSameLogicalPage(prevUrl, safeUrl)
             if (changedLogicalPage) {
+              lastPageUrlByTab[tabId] = safeUrl
               clearTabSniffedMedia(tabId)
               lastPageTitleByTab.remove(tabId)
-              lastPageUrlByTab[tabId] = safeUrl
               val ytVid = extractYouTubeVideoId(safeUrl)
               if (tabId == _state.value.activeTabId) {
                 activeTabUrl = safeUrl
@@ -2048,6 +2069,7 @@ class BrowserTabManager {
       if (!cleanMediaUrl.startsWith("http://", true) && !cleanMediaUrl.startsWith("https://", true)) {
         return
       }
+      val expectedNavGen = currentNavGeneration(tabId)
       val pageUrl = lastPageUrlByTab[tabId].orEmpty()
       if (isYouTubeUrl(pageUrl)) return
 
@@ -2056,6 +2078,13 @@ class BrowserTabManager {
           it.length <= MAX_URL_CHARS &&
             (it.startsWith("http://", true) || it.startsWith("https://", true))
         }
+      if (cleanFrameUrl != null && pageUrl.isNotBlank()) {
+        val frameHost = runCatching { Uri.parse(cleanFrameUrl).host?.lowercase(Locale.US) }.getOrNull()
+        val pageHost = runCatching { Uri.parse(pageUrl).host?.lowercase(Locale.US) }.getOrNull()
+        if (!frameHost.isNullOrEmpty() && frameHost == pageHost && !isSameLogicalPage(cleanFrameUrl, pageUrl)) {
+          return
+        }
+      }
       val strippedMedia = stripUrlQueryAndTrailingSlash(cleanMediaUrl)
       if (strippedMedia.isEmpty()) return
       if (pageUrl.isNotBlank() && strippedMedia.equals(stripUrlQueryAndTrailingSlash(pageUrl), true)) {
@@ -2094,11 +2123,13 @@ class BrowserTabManager {
         reqUrl = cleanMediaUrl,
         pageUrl = referer ?: pageUrl,
         reqHeaders = headers,
+        expectedNavGen = expectedNavGen,
       )
       recordSniffedGenericMedia(
         tabId = tabId,
         reqUrl = cleanMediaUrl,
         reqHeaders = headers,
+        expectedNavGen = expectedNavGen,
       )
     }
   }
@@ -3011,6 +3042,8 @@ class BrowserTabManager {
 
     private const val PAUSE_MEDIA_JS =
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();"
+    private const val CLEAR_SEEN_URLS_JS =
+      "(function(){try{if(window.__oneforallSeenUrls&&typeof window.__oneforallSeenUrls.clear==='function'){window.__oneforallSeenUrls.clear();}}catch(_){}})();"
     private const val TEARDOWN_MEDIA_BEFORE_RELOAD_JS =
       "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.removeAttribute('src');m.load();}catch(_){}});}catch(_){}})();"
 
@@ -3145,6 +3178,7 @@ class BrowserTabManager {
         if (window.__ofaMediaObserverInstalled) return;
         window.__ofaMediaObserverInstalled = true;
         var seen = new Set();
+        window.__oneforallSeenUrls = seen;
         var MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|m4a|mp3)(?:$|[?#])/i;
         var EXCLUDE_RE = /\.(js|mjs|css|jpg|jpeg|png|webp|gif|svg|ico|woff2?|ttf|ts|m4s|vtt|srt)(?:$|[?#])/i;
         var HLS_PATH_RE = /\/hls(?:4)?\/[^/?#]+/i;

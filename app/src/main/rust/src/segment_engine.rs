@@ -1964,8 +1964,11 @@ impl SegmentEngine {
                 let v_len = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
                 let a_len = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
                 if v_len > 0 && a_len > 0 {
-                    let non_colliding_out =
-                        resolve_non_colliding_public_path(&parent_snap.final_path);
+                    let non_colliding_out = if Path::new(&parent_snap.final_path).exists() {
+                        resolve_non_colliding_public_path(&parent_snap.final_path)
+                    } else {
+                        parent_snap.final_path.clone()
+                    };
                     let pending = PendingMux {
                         video_path: v_path.clone(),
                         audio_path: a_path.clone(),
@@ -3161,7 +3164,11 @@ impl SegmentEngine {
             pending_mux.output_path = resolved.clone();
             resolved
         } else {
-            let resolved = resolve_non_colliding_public_path(&task.final_path);
+            let resolved = if Path::new(&task.final_path).exists() {
+                resolve_non_colliding_public_path(&task.final_path)
+            } else {
+                task.final_path.clone()
+            };
             pending_mux.output_path = resolved.clone();
             resolved
         };
@@ -4380,9 +4387,12 @@ impl SegmentEngine {
                 // Fast Path B HTTP 403 recovery for non-YouTube direct files:
                 //   (a) exact Referer + Origin (synthesized if missing) + UA + Cookie + Sec-Fetch-*
                 //   (b) Referer + UA + Cookie without Origin
-                //   (c) Android Conscrypt/BoringSSL redirect/TLS-fingerprint probe
-                //   (d) Single automatic retry over Orbot SOCKS5h if reachable (onion=true)
+                //   (c) bare minimal headers (no Referer / Origin / Sec-Fetch-*)
+                //   (d) Android Conscrypt/BoringSSL redirect/TLS-fingerprint probe
+                //   (e) Single automatic retry over Orbot SOCKS5h if reachable (onion=true)
                 let mut resp = resp;
+                let mut conscrypt_saw_success = false;
+                let mut orbot_attempted = false;
                 if resp.status() == StatusCode::FORBIDDEN
                     && !task_use_tor
                     && !is_googlevideo_url(&active_url)
@@ -4432,9 +4442,19 @@ impl SegmentEngine {
                     let mut hdrs_no_origin = active_headers.clone();
                     hdrs_no_origin.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
 
+                    // (c) Bare minimal headers (no Referer / Origin / Sec-Fetch-*)
+                    let mut hdrs_bare = active_headers.clone();
+                    hdrs_bare.retain(|k, _| {
+                        let lower = k.to_ascii_lowercase();
+                        lower != "referer"
+                            && lower != "origin"
+                            && !lower.starts_with("sec-fetch-")
+                    });
+
                     for (label, candidate_hdrs) in [
                         ("origin+sec-fetch", hdrs_with_origin.clone()),
                         ("referer-no-origin", hdrs_no_origin),
+                        ("bare-minimal", hdrs_bare),
                     ] {
                         if let Ok(r_retry) = self
                             .send_initial_probe(
@@ -4462,7 +4482,8 @@ impl SegmentEngine {
                         }
                     }
 
-                    // (c) Android Conscrypt/BoringSSL TLS-fingerprint redirect check
+                    // (d) Android Conscrypt/BoringSSL TLS-fingerprint & redirect check
+                    // (preserves captured Referer/Origin/Cookie/User-Agent headers).
                     if !recovered {
                         let fb_url = active_url.clone();
                         let mut fb_hdrs = hdrs_with_origin;
@@ -4507,12 +4528,29 @@ impl SegmentEngine {
                                         recovered = true;
                                     }
                                 }
+                            } else if fb.ok && (fb.status == 200 || fb.status == 206) {
+                                conscrypt_saw_success = true;
+                                info!(
+                                    "Task {} Conscrypt/BoringSSL accepted HTTP {} directly (TLS fingerprint mismatch on rustls) for {}",
+                                    initial_task.id,
+                                    fb.status,
+                                    truncate_url_for_log(&active_url)
+                                );
+                            } else {
+                                info!(
+                                    "Task {} Conscrypt 403 fallback returned HTTP {} (err='{}') for {}",
+                                    initial_task.id,
+                                    fb.status,
+                                    fb.error,
+                                    truncate_url_for_log(&active_url)
+                                );
                             }
                         }
                     }
 
-                    // (d) Single automatic retry over Orbot SOCKS5h if already running/reachable
+                    // (e) Single automatic retry over Orbot SOCKS5h if already running/reachable
                     if !recovered && self.network.is_orbot_reachable() {
+                        orbot_attempted = true;
                         warn!(
                             "Task {} HTTP 403 persisted on clearnet for '{}'; Orbot reachable — retrying once over SOCKS5h (onion=true)",
                             initial_task.id,
@@ -4563,7 +4601,22 @@ impl SegmentEngine {
                     );
                     let detail = match status {
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                            format!("Access denied (HTTP {})", status.as_u16())
+                            if conscrypt_saw_success {
+                                format!(
+                                    "Server blocked native TLS fingerprint (HTTP {}) — Android Conscrypt succeeded; try refreshing the link or enabling Orbot/Tor",
+                                    status.as_u16()
+                                )
+                            } else if orbot_attempted {
+                                format!(
+                                    "Mirror expired or rejected even over Orbot/Tor (HTTP {}) — refresh page and select another mirror",
+                                    status.as_u16()
+                                )
+                            } else {
+                                format!(
+                                    "Mirror expired or geo-blocked (HTTP {}) — refresh page, pick another mirror, or enable Orbot/Tor",
+                                    status.as_u16()
+                                )
+                            }
                         }
                         StatusCode::NOT_FOUND | StatusCode::GONE => {
                             format!("File not found on server (HTTP {})", status.as_u16())
@@ -9916,13 +9969,8 @@ impl SegmentEngine {
         if !has_task_collision(&initial_path) {
             return initial_path;
         }
-        let (stem, ext) = match file_name.rfind('.') {
-            Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
-            _ => (file_name, ""),
-        };
-        for idx in 1u32..=10_000 {
-            let numbered = format!("{stem} ({idx}){ext}");
-            let candidate = join_download_path(resolved_dir, &numbered);
+        for idx in 1u32..=999 {
+            let candidate = crate::storage::deduplicate_filename_variant(&initial_path, idx);
             if !Path::new(&candidate).exists() && !has_task_collision(&candidate) {
                 return candidate;
             }

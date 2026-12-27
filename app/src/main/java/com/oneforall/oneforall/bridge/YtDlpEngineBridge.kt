@@ -126,6 +126,10 @@ _NATIVE_LIB_DIR = sys.argv[4] if len(sys.argv) >= 5 and sys.argv[4] else ""
 
 _SAFE_MIN_PATH = ((_NATIVE_LIB_DIR + ":/system/bin") if _NATIVE_LIB_DIR else "/system/bin")
 os.environ["PATH"] = _SAFE_MIN_PATH
+os.environ.setdefault("COLUMNS", "120")
+os.environ.setdefault("LINES", "40")
+os.environ.setdefault("TERM", "dumb")
+os.environ.setdefault("NO_COLOR", "1")
 
 if _CACHE_DIR:
     try:
@@ -189,10 +193,12 @@ _LAST_URL_PLAYER_HASH = ""
 _REQ_EJS_STATE = {"cache": "none", "qjs_calls": 0, "qjs_ms": 0, "bundle_bytes": 0}
 _JSON_DECODER = json.JSONDecoder()
 _PLAYER_HASH_RE = re.compile(r"(?:player/|/)([0-9a-f]{8})(?:/|_|-|\.|\x22|'|$)", re.IGNORECASE)
+_SIGFUNC_KEY_HASH_RE = re.compile(r"^([0-9a-f]{8})(?:[-_].*)?$", re.IGNORECASE)
 _HEX_HASH_RE = re.compile(r"\b([0-9a-f]{8})\b", re.IGNORECASE)
 _EJS_TYPE_RE = re.compile(r'"type"\s*:\s*"(?:player|preprocessed)"')
 _QJS_BASENAMES = ("libqjs.so", "qjs")
 _EJS_MAX_SCRIPT_FILE_BYTES = 12 * 1024 * 1024
+_EJS_INDEX_FILENAME = "ejs_bundle_index.json"
 _EJS_LOCK_DIR = _CACHE_DIR or _APP_CACHE_DIR or tempfile.gettempdir()
 
 
@@ -213,18 +219,29 @@ def _extract_player_hash(*candidates):
     for item in candidates:
         if not item:
             continue
-        s = str(item)
+        s = str(item).strip()
+        if not s or len(s) > 512:
+            continue
         m = _PLAYER_HASH_RE.search(s)
         if m:
             return m.group(1).lower()
     for item in candidates:
         if not item:
             continue
-        s = str(item)
-        if "nsig" in s.lower() or "ejs" in s.lower() or "player" in s.lower():
-            m = _HEX_HASH_RE.search(s)
-            if m:
-                return m.group(1).lower()
+        s = str(item).strip()
+        if not s or len(s) > 128:
+            continue
+        # Never regex-scan JavaScript bodies for arbitrary 8-hex literals.
+        if any(tok in s for tok in ("\n", "\r", ";", "{", "}", "function", "var ")):
+            continue
+        m = _SIGFUNC_KEY_HASH_RE.match(s)
+        if m:
+            return m.group(1).lower()
+        low = s.lower()
+        if "nsig" in low or "ejs" in low or "sigfunc" in low or "player" in low:
+            m2 = _HEX_HASH_RE.search(s)
+            if m2:
+                return m2.group(1).lower()
     return ""
 
 
@@ -251,6 +268,45 @@ def _ejs_bundle_dirs():
     return dirs
 
 
+def _read_ejs_bundle_index(directory):
+    idx_path = os.path.join(directory, _EJS_INDEX_FILENAME)
+    if not os.path.isfile(idx_path):
+        return {"by_key": {}}
+    try:
+        with open(idx_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("by_key"), dict):
+            return data
+    except Exception:
+        pass
+    return {"by_key": {}}
+
+
+def _update_ejs_bundle_index(directory, aliases, primary_key, sha256_key, json_name, js_name):
+    idx = _read_ejs_bundle_index(directory)
+    by_key = idx.setdefault("by_key", {})
+    entry = {
+        "player_hash": primary_key,
+        "sha256": sha256_key or "",
+        "json": json_name,
+        "js": js_name,
+    }
+    for alias in aliases:
+        clean = str(alias or "").strip().lower()
+        if clean:
+            by_key[clean] = entry
+    # Keep index bounded.
+    if len(by_key) > 64:
+        for old_key in list(by_key.keys())[:-64]:
+            by_key.pop(old_key, None)
+    idx["latest"] = entry
+    idx_path = os.path.join(directory, _EJS_INDEX_FILENAME)
+    try:
+        _atomic_write_text(idx_path, json.dumps(idx, ensure_ascii=False, separators=(",", ":")))
+    except Exception:
+        pass
+
+
 def _load_ejs_bundle(*keys):
     for raw_key in keys:
         key = str(raw_key or "").strip().lower()
@@ -260,24 +316,32 @@ def _load_ejs_bundle(*keys):
         if isinstance(cached, dict) and cached.get("preprocessed_player"):
             return cached, key
         for d in _ejs_bundle_dirs():
-            path = os.path.join(d, "oneforall_ejs_bundle_" + key + ".json")
-            if not os.path.isfile(path):
-                continue
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    obj = json.load(fh)
-                pre = obj.get("preprocessed_player") if isinstance(obj, dict) else None
-                if isinstance(pre, str) and len(pre) >= 64:
-                    if len(_PREPROCESSED_CACHE) >= _PREPROCESSED_CACHE_MAX:
-                        _PREPROCESSED_CACHE.pop(next(iter(_PREPROCESSED_CACHE)), None)
-                    _PREPROCESSED_CACHE[key] = obj
-                    _log_cache_once(
-                        ("ejs_bundle_disk_hit", key),
-                        "ejs_bundle_disk_hit player=" + key + " bytes=" + str(len(pre)),
-                    )
-                    return obj, key
-            except Exception:
-                continue
+            candidate_names = ["oneforall_ejs_bundle_" + key + ".json"]
+            idx = _read_ejs_bundle_index(d)
+            mapped = idx.get("by_key", {}).get(key)
+            if isinstance(mapped, dict):
+                mapped_json = str(mapped.get("json") or "").strip()
+                if mapped_json and mapped_json not in candidate_names:
+                    candidate_names.insert(0, mapped_json)
+            for fname in candidate_names:
+                path = os.path.join(d, fname)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        obj = json.load(fh)
+                    pre = obj.get("preprocessed_player") if isinstance(obj, dict) else None
+                    if isinstance(pre, str) and len(pre) >= 64:
+                        if len(_PREPROCESSED_CACHE) >= _PREPROCESSED_CACHE_MAX:
+                            _PREPROCESSED_CACHE.pop(next(iter(_PREPROCESSED_CACHE)), None)
+                        _PREPROCESSED_CACHE[key] = obj
+                        _log_cache_once(
+                            ("ejs_bundle_disk_hit", key),
+                            "ejs_bundle_disk_hit player=" + key + " bytes=" + str(len(pre)),
+                        )
+                        return obj, key
+                except Exception:
+                    continue
     return None, ""
 
 
@@ -285,26 +349,30 @@ def _store_ejs_bundle(player_hash, sha256_key, pre_js, preamble, suffix):
     global _LAST_UNHASHED_BUNDLE_SHA256
     if not isinstance(pre_js, str) or len(pre_js) < 64:
         return 0
-    primary_key = (player_hash or sha256_key or "").strip().lower()
+    clean_hash = str(player_hash or "").strip().lower()
+    clean_sha = str(sha256_key or "").strip().lower()
+    primary_key = clean_hash or clean_sha
     if not primary_key:
         return 0
-    if player_hash and sha256_key:
-        _PLAYER_SHA256_TO_HASH[sha256_key] = player_hash
-        if _LAST_UNHASHED_BUNDLE_SHA256 == sha256_key:
+    if clean_hash and clean_sha:
+        _PLAYER_SHA256_TO_HASH[clean_sha] = clean_hash
+        if _LAST_UNHASHED_BUNDLE_SHA256 == clean_sha:
             _LAST_UNHASHED_BUNDLE_SHA256 = ""
-    elif sha256_key and not player_hash:
-        _LAST_UNHASHED_BUNDLE_SHA256 = sha256_key
+    elif clean_sha and not clean_hash:
+        _LAST_UNHASHED_BUNDLE_SHA256 = clean_sha
     bundle = {
         "player_hash": primary_key,
-        "player_sha256": sha256_key or "",
+        "player_sha256": clean_sha,
         "preprocessed_player": pre_js,
         "solver_preamble": preamble or "",
         "solver_call_template": suffix or "",
     }
     encoded = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
     aliases = [primary_key]
-    if sha256_key and sha256_key not in aliases:
-        aliases.append(sha256_key)
+    if clean_sha and clean_sha not in aliases:
+        aliases.append(clean_sha)
+    primary_json_name = "oneforall_ejs_bundle_" + primary_key + ".json"
+    primary_js_name = "ejs_bundle_" + primary_key + ".js"
     for alias in aliases:
         if len(_PREPROCESSED_CACHE) >= _PREPROCESSED_CACHE_MAX and alias not in _PREPROCESSED_CACHE:
             _PREPROCESSED_CACHE.pop(next(iter(_PREPROCESSED_CACHE)), None)
@@ -313,11 +381,17 @@ def _store_ejs_bundle(player_hash, sha256_key, pre_js, preamble, suffix):
         if not os.path.isdir(d):
             continue
         for alias in aliases:
-            out_path = os.path.join(d, "oneforall_ejs_bundle_" + alias + ".json")
+            out_json = os.path.join(d, "oneforall_ejs_bundle_" + alias + ".json")
+            out_js = os.path.join(d, "ejs_bundle_" + alias + ".js")
             try:
-                _atomic_write_text(out_path, encoded)
+                _atomic_write_text(out_json, encoded)
             except Exception:
                 pass
+            try:
+                _atomic_write_text(out_js, pre_js)
+            except Exception:
+                pass
+        _update_ejs_bundle_index(d, aliases, primary_key, clean_sha, primary_json_name, primary_js_name)
     _log_cache_once(
         ("ejs_bundle_store", primary_key),
         "ejs_bundle_store player=" + primary_key + " bytes=" + str(len(pre_js)) + " preamble=" + str(len(preamble or "")),
@@ -340,6 +414,8 @@ def _alias_bundle_to_player_hash(player_hash):
     if not target_sha:
         return
     bundle = _PREPROCESSED_CACHE.get(target_sha)
+    if not (isinstance(bundle, dict) and bundle.get("preprocessed_player")):
+        bundle, _ = _load_ejs_bundle(target_sha)
     if isinstance(bundle, dict) and bundle.get("preprocessed_player"):
         _LAST_UNHASHED_BUNDLE_SHA256 = ""
         _store_ejs_bundle(
@@ -603,7 +679,7 @@ def _rewrite_qjs_input(raw_input, cmd_args):
         pre_js = str(obj.get("preprocessed_player") or "")
         pre_len = len(pre_js)
         sha_key = hashlib.sha256(pre_js.encode("utf-8", "ignore")).hexdigest()[:16] if pre_len >= 64 else ""
-        p_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH, pre_js[:512])
+        p_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH)
         primary_key = p_hash or sha_key
         if _REQ_EJS_STATE["cache"] == "none":
             _REQ_EJS_STATE["cache"] = "hit"
@@ -633,7 +709,7 @@ def _rewrite_qjs_input(raw_input, cmd_args):
         return raw_input, None, None
 
     sha256_key = hashlib.sha256(raw_player.encode("utf-8", "ignore")).hexdigest()[:16]
-    player_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH, raw_player[:512])
+    player_hash = _extract_player_hash(obj.get("player_url"), _LAST_URL_PLAYER_HASH)
     primary_key = player_hash or sha256_key
     if player_hash:
         _PLAYER_SHA256_TO_HASH[sha256_key] = player_hash
@@ -844,6 +920,10 @@ def _install_cache_and_ejs_hooks():
                     env_arg = kwargs.get("env")
                     clean_env = dict(os.environ if env_arg is None else env_arg)
                     clean_env["PATH"] = _SAFE_MIN_PATH
+                    clean_env["COLUMNS"] = "120"
+                    clean_env["LINES"] = "40"
+                    clean_env["TERM"] = "dumb"
+                    clean_env["NO_COLOR"] = "1"
                     if _CACHE_DIR:
                         clean_env["HOME"] = _CACHE_DIR
                         clean_env["TMPDIR"] = _CACHE_DIR
@@ -1024,6 +1104,8 @@ def _handle_request(req):
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
+        "noprogress": True,
         "nocheckcertificate": True,
         "noplaylist": True,
         "extract_flat": False,
@@ -1490,6 +1572,10 @@ if __name__ == "__main__":
             put("TEMP", ytdlpCacheDir.absolutePath)
             put("PATH", buildMinimalSafePath(ctx.applicationInfo.nativeLibraryDir))
             put("PYTHONDONTWRITEBYTECODE", "1")
+            put("COLUMNS", "120")
+            put("LINES", "40")
+            put("TERM", "dumb")
+            put("NO_COLOR", "1")
           }
         }
 
@@ -3879,6 +3965,10 @@ if __name__ == "__main__":
         "TMPDIR" to cachePath,
         "TMP" to cachePath,
         "TEMP" to cachePath,
+        "COLUMNS" to "120",
+        "LINES" to "40",
+        "TERM" to "dumb",
+        "NO_COLOR" to "1",
       )
     targets.forEach { (key, desiredPath) ->
       runCatching {

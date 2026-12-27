@@ -3326,6 +3326,1485 @@ int32_t MuxChunkedExtractorFallback(AMediaExtractor* video_extractor, int32_t v_
   return (out_video_samples > 0u && out_audio_samples > 0u) ? 0 : kErrNoSamples;
 }
 
+// ============================================================================
+// Pure C++20 Direct Zero-Copy EBML / Matroska / WebM Remuxer (webm-direct-faststart)
+// ============================================================================
+
+constexpr uint32_t kEbmlIdHeader = 0x1A45DFA3u;
+constexpr uint32_t kEbmlIdVersion = 0x4286u;
+constexpr uint32_t kEbmlIdReadVersion = 0x42F7u;
+constexpr uint32_t kEbmlIdMaxIdLength = 0x42F2u;
+constexpr uint32_t kEbmlIdMaxSizeLength = 0x42F3u;
+constexpr uint32_t kEbmlIdDocType = 0x4282u;
+constexpr uint32_t kEbmlIdDocTypeVersion = 0x4287u;
+constexpr uint32_t kEbmlIdDocTypeReadVersion = 0x4285u;
+
+constexpr uint32_t kEbmlIdVoid = 0xECu;
+constexpr uint32_t kEbmlIdCrc32 = 0xBFu;
+
+constexpr uint32_t kEbmlIdSegment = 0x18538067u;
+constexpr uint32_t kEbmlIdSeekHead = 0x114D9B74u;
+constexpr uint32_t kEbmlIdSeek = 0x4DBBu;
+constexpr uint32_t kEbmlIdSeekId = 0x53ABu;
+constexpr uint32_t kEbmlIdSeekPosition = 0x53ACu;
+
+constexpr uint32_t kEbmlIdInfo = 0x1549A966u;
+constexpr uint32_t kEbmlIdTimestampScale = 0x2AD7B1u;
+constexpr uint32_t kEbmlIdMuxingApp = 0x4D80u;
+constexpr uint32_t kEbmlIdWritingApp = 0x5741u;
+constexpr uint32_t kEbmlIdDuration = 0x4489u;
+
+constexpr uint32_t kEbmlIdTracks = 0x1654AE6Bu;
+constexpr uint32_t kEbmlIdTrackEntry = 0xAEu;
+constexpr uint32_t kEbmlIdTrackNumber = 0xD7u;
+constexpr uint32_t kEbmlIdTrackUid = 0x73C5u;
+constexpr uint32_t kEbmlIdTrackType = 0x83u;
+constexpr uint32_t kEbmlIdFlagEnabled = 0xB9u;
+constexpr uint32_t kEbmlIdFlagDefault = 0x88u;
+constexpr uint32_t kEbmlIdFlagLacing = 0x9Cu;
+constexpr uint32_t kEbmlIdDefaultDuration = 0x23E383u;
+constexpr uint32_t kEbmlIdLanguage = 0x22B59Cu;
+constexpr uint32_t kEbmlIdCodecId = 0x86u;
+constexpr uint32_t kEbmlIdCodecPrivate = 0x63A2u;
+constexpr uint32_t kEbmlIdCodecDelay = 0x56AAu;
+constexpr uint32_t kEbmlIdSeekPreRoll = 0x56BBu;
+constexpr uint32_t kEbmlIdVideo = 0xE0u;
+constexpr uint32_t kEbmlIdAudio = 0xE1u;
+constexpr uint32_t kEbmlIdContentEncodings = 0x6D80u;
+
+constexpr uint32_t kEbmlIdCluster = 0x1F43B675u;
+constexpr uint32_t kEbmlIdTimestamp = 0xE7u;
+constexpr uint32_t kEbmlIdSimpleBlock = 0xA3u;
+constexpr uint32_t kEbmlIdBlockGroup = 0xA0u;
+constexpr uint32_t kEbmlIdBlock = 0xA1u;
+constexpr uint32_t kEbmlIdBlockDuration = 0x9Bu;
+constexpr uint32_t kEbmlIdReferenceBlock = 0xFBu;
+constexpr uint32_t kEbmlIdBlockAdditions = 0x75A1u;
+constexpr uint32_t kEbmlIdDiscardPadding = 0x75A2u;
+constexpr uint32_t kEbmlIdSlices = 0x8Eu;
+constexpr uint32_t kEbmlIdPosition = 0xA7u;
+constexpr uint32_t kEbmlIdPrevSize = 0xABu;
+
+constexpr uint32_t kEbmlIdCues = 0x1C53BB6Bu;
+constexpr uint32_t kEbmlIdCuePoint = 0xBBu;
+constexpr uint32_t kEbmlIdCueTime = 0xB3u;
+constexpr uint32_t kEbmlIdCueTrackPositions = 0xB7u;
+constexpr uint32_t kEbmlIdCueTrack = 0xF7u;
+constexpr uint32_t kEbmlIdCueClusterPosition = 0xF1u;
+
+constexpr uint32_t kEbmlIdAttachments = 0x1941A469u;
+constexpr uint32_t kEbmlIdChapters = 0x1043A770u;
+constexpr uint32_t kEbmlIdTags = 0x1254C367u;
+
+constexpr uint64_t kWebmOutTimestampScaleNs = 1'000'000ull;  // 1 ms
+constexpr int64_t kWebmMaxClusterDurationMs = 5'000;
+constexpr int64_t kWebmKeyframeSplitMinMs = 1'000;
+constexpr size_t kWebmSoftClusterBytes = 3u * 1024u * 1024u;
+constexpr size_t kWebmHardClusterBytes = 4u * 1024u * 1024u;
+constexpr size_t kEbmlMaxTrackPayloadBytes = 16u * 1024u * 1024u;
+constexpr size_t kEbmlMaxBlockGroupBytes = 64u * 1024u * 1024u;
+constexpr uint64_t kEbmlMaxKnownSize56 = 0x00FFFFFFFFFFFFFFull;
+constexpr size_t kEbmlMaxHeaderBytes = 12u;  // max 4-byte ID + 8-byte VINT size
+
+struct WebmMuxStats {
+  uint64_t video_samples = 0u;
+  uint64_t audio_samples = 0u;
+  uint64_t clusters = 0u;
+  uint64_t cues = 0u;
+  bool used_mmap = false;
+  int32_t error_code = 0;
+};
+
+int32_t PwriteExactFd(int fd, uint64_t offset, const uint8_t* src, size_t len) noexcept {
+  size_t done = 0u;
+  while (done < len) {
+    const ssize_t n =
+        ::pwrite64(fd, src + done, len - done, static_cast<off64_t>(offset + done));
+    if (n > 0) {
+      done += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return (errno != 0) ? -errno : -EIO;
+    }
+  }
+  return 0;
+}
+
+inline bool DecodeEbmlVint(const uint8_t* data, size_t avail, size_t max_width, bool strip_marker,
+                           uint64_t& out_val, size_t& out_len, bool& out_unknown) noexcept {
+  out_val = 0u;
+  out_len = 0u;
+  out_unknown = false;
+  if (data == nullptr || avail == 0u || max_width == 0u) {
+    return false;
+  }
+  const uint8_t first = data[0];
+  if (first == 0u) {
+    return false;
+  }
+  size_t width = 1u;
+  uint8_t mask = 0x80u;
+  while ((first & mask) == 0u) {
+    ++width;
+    mask >>= 1u;
+    if (width > max_width || width > 8u) {
+      return false;
+    }
+  }
+  if (width > avail) {
+    return false;
+  }
+  uint64_t val = strip_marker ? static_cast<uint64_t>(first & static_cast<uint8_t>(mask - 1u))
+                              : static_cast<uint64_t>(first);
+  for (size_t i = 1u; i < width; ++i) {
+    val = (val << 8u) | static_cast<uint64_t>(data[i]);
+  }
+  if (strip_marker) {
+    const uint64_t all_ones = (width == 8u) ? kEbmlMaxKnownSize56
+                                            : ((uint64_t{1} << (7u * width)) - 1u);
+    out_unknown = (val == all_ones);
+  }
+  out_val = val;
+  out_len = width;
+  return true;
+}
+
+inline bool ReadEbmlElementHeader(SequentialSampleReader& reader, uint64_t offset, uint64_t limit,
+                                  uint32_t& out_id, uint64_t& out_size, uint64_t& out_hdr_len,
+                                  bool& out_unknown_size) noexcept {
+  if (offset >= limit || limit > reader.file_size()) {
+    return false;
+  }
+  const size_t avail = static_cast<size_t>(std::min<uint64_t>(kEbmlMaxHeaderBytes, limit - offset));
+  uint8_t hdr_bytes[kEbmlMaxHeaderBytes]{};
+  bool ok = false;
+  const uint8_t* ptr = reader.ReadRange(offset, avail, ok);
+  if (!ok || ptr == nullptr) {
+    return false;
+  }
+  std::memcpy(hdr_bytes, ptr, avail);
+
+  uint64_t id_val = 0u;
+  size_t id_len = 0u;
+  bool dummy_unknown = false;
+  if (!DecodeEbmlVint(hdr_bytes, avail, 4u, false, id_val, id_len, dummy_unknown)) {
+    return false;
+  }
+  uint64_t size_val = 0u;
+  size_t size_len = 0u;
+  bool size_unknown = false;
+  if (!DecodeEbmlVint(hdr_bytes + id_len, avail - id_len, 8u, true, size_val, size_len,
+                      size_unknown)) {
+    return false;
+  }
+  out_id = static_cast<uint32_t>(id_val);
+  out_size = size_val;
+  out_hdr_len = static_cast<uint64_t>(id_len + size_len);
+  out_unknown_size = size_unknown;
+  return true;
+}
+
+inline bool DecodeEbmlHeaderFromMem(const uint8_t* data, size_t avail, uint32_t& out_id,
+                                    uint64_t& out_size, size_t& out_hdr_len,
+                                    bool& out_unknown_size) noexcept {
+  uint64_t id_val = 0u;
+  size_t id_len = 0u;
+  bool dummy_unknown = false;
+  if (!DecodeEbmlVint(data, avail, 4u, false, id_val, id_len, dummy_unknown)) {
+    return false;
+  }
+  uint64_t size_val = 0u;
+  size_t size_len = 0u;
+  bool size_unknown = false;
+  if (!DecodeEbmlVint(data + id_len, avail - id_len, 8u, true, size_val, size_len,
+                      size_unknown)) {
+    return false;
+  }
+  out_id = static_cast<uint32_t>(id_val);
+  out_size = size_val;
+  out_hdr_len = id_len + size_len;
+  out_unknown_size = size_unknown;
+  return true;
+}
+
+inline bool IsEbmlLevel1Id(uint32_t id) noexcept {
+  switch (id) {
+    case kEbmlIdSegment:
+    case kEbmlIdSeekHead:
+    case kEbmlIdInfo:
+    case kEbmlIdTracks:
+    case kEbmlIdCluster:
+    case kEbmlIdCues:
+    case kEbmlIdAttachments:
+    case kEbmlIdChapters:
+    case kEbmlIdTags:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline uint64_t ReadEbmlUIntPayload(const uint8_t* data, size_t len) noexcept {
+  uint64_t val = 0u;
+  const size_t n = std::min<size_t>(len, 8u);
+  for (size_t i = 0u; i < n; ++i) {
+    val = (val << 8u) | static_cast<uint64_t>(data[i]);
+  }
+  return val;
+}
+
+inline void AppendEbmlId(std::vector<uint8_t>& out, uint32_t id) {
+  if (id > 0xFFFFFFu) {
+    out.push_back(static_cast<uint8_t>((id >> 24u) & 0xFFu));
+  }
+  if (id > 0xFFFFu) {
+    out.push_back(static_cast<uint8_t>((id >> 16u) & 0xFFu));
+  }
+  if (id > 0xFFu) {
+    out.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+  }
+  out.push_back(static_cast<uint8_t>(id & 0xFFu));
+}
+
+inline size_t EncodeEbmlSizeMinimal(uint64_t val, uint8_t out[8]) noexcept {
+  size_t width = 1u;
+  while (width < 8u) {
+    const uint64_t max_val = (uint64_t{1} << (7u * width)) - 1u;
+    if (val < max_val) {
+      break;
+    }
+    ++width;
+  }
+  const uint8_t marker = static_cast<uint8_t>(1u << (8u - width));
+  for (size_t i = width; i > 0u; --i) {
+    out[i - 1u] = static_cast<uint8_t>(val & 0xFFu);
+    val >>= 8u;
+  }
+  out[0] = static_cast<uint8_t>(out[0] | marker);
+  return width;
+}
+
+inline void EncodeEbmlSize8(uint64_t val, uint8_t out[8]) noexcept {
+  out[0] = 0x01u;
+  for (size_t i = 7u; i >= 1u; --i) {
+    out[i] = static_cast<uint8_t>(val & 0xFFu);
+    val >>= 8u;
+  }
+}
+
+inline void AppendEbmlSize(std::vector<uint8_t>& out, uint64_t val) {
+  uint8_t enc[8]{};
+  const size_t n = EncodeEbmlSizeMinimal(val, enc);
+  out.insert(out.end(), enc, enc + n);
+}
+
+inline void AppendEbmlUInt(std::vector<uint8_t>& out, uint32_t id, uint64_t val) {
+  AppendEbmlId(out, id);
+  uint8_t buf[8]{};
+  size_t n = 1u;
+  uint64_t tmp = val;
+  while (tmp > 0xFFu) {
+    tmp >>= 8u;
+    ++n;
+  }
+  for (size_t i = n; i > 0u; --i) {
+    buf[i - 1u] = static_cast<uint8_t>(val & 0xFFu);
+    val >>= 8u;
+  }
+  AppendEbmlSize(out, n);
+  out.insert(out.end(), buf, buf + n);
+}
+
+inline void AppendEbmlUIntFixed8(std::vector<uint8_t>& out, uint32_t id, uint64_t val,
+                                 size_t* out_val_offset = nullptr) {
+  AppendEbmlId(out, id);
+  AppendEbmlSize(out, 8u);
+  if (out_val_offset != nullptr) {
+    *out_val_offset = out.size();
+  }
+  uint8_t buf[8]{};
+  WriteU64BEAt(buf, val);
+  out.insert(out.end(), buf, buf + 8u);
+}
+
+inline void AppendEbmlFloat64(std::vector<uint8_t>& out, uint32_t id, double val,
+                              size_t* out_val_offset = nullptr) {
+  AppendEbmlId(out, id);
+  AppendEbmlSize(out, 8u);
+  if (out_val_offset != nullptr) {
+    *out_val_offset = out.size();
+  }
+  uint64_t bits = 0u;
+  std::memcpy(&bits, &val, sizeof(bits));
+  uint8_t buf[8]{};
+  WriteU64BEAt(buf, bits);
+  out.insert(out.end(), buf, buf + 8u);
+}
+
+inline void AppendEbmlBytes(std::vector<uint8_t>& out, uint32_t id, const uint8_t* data,
+                            size_t len) {
+  AppendEbmlId(out, id);
+  AppendEbmlSize(out, len);
+  if (len > 0u) {
+    out.insert(out.end(), data, data + len);
+  }
+}
+
+inline void AppendEbmlString(std::vector<uint8_t>& out, uint32_t id, const char* str) {
+  const size_t len = (str != nullptr) ? std::strlen(str) : 0u;
+  AppendEbmlBytes(out, id, reinterpret_cast<const uint8_t*>(str), len);
+}
+
+inline bool IsSupportedWebmVideoCodec(const std::string& codec_id) noexcept {
+  return codec_id == "V_VP9" || codec_id == "V_VP8" || codec_id == "V_AV1";
+}
+
+inline bool IsSupportedWebmAudioCodec(const std::string& codec_id) noexcept {
+  return codec_id == "A_OPUS" || codec_id == "A_VORBIS";
+}
+
+inline int64_t ScaleWebmTicksToMs(int64_t raw_ticks, uint64_t timestamp_scale_ns) noexcept {
+  if (timestamp_scale_ns == kWebmOutTimestampScaleNs) {
+    return raw_ticks;
+  }
+  if (raw_ticks == 0 || timestamp_scale_ns == 0u) {
+    return 0;
+  }
+  const bool neg = raw_ticks < 0;
+  const uint64_t abs_ticks =
+      neg ? (static_cast<uint64_t>(-(raw_ticks + 1)) + 1u) : static_cast<uint64_t>(raw_ticks);
+  const uint64_t q = abs_ticks / kWebmOutTimestampScaleNs;
+  const uint64_t r = abs_ticks % kWebmOutTimestampScaleNs;
+  uint64_t ms = 0u;
+  if (timestamp_scale_ns > std::numeric_limits<uint64_t>::max() / std::max<uint64_t>(q, 1u)) {
+    ms = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  } else {
+    const uint64_t whole = q * timestamp_scale_ns;
+    const uint64_t frac = static_cast<uint64_t>(
+        (static_cast<long double>(r) * static_cast<long double>(timestamp_scale_ns) +
+         static_cast<long double>(kWebmOutTimestampScaleNs / 2u)) /
+        static_cast<long double>(kWebmOutTimestampScaleNs));
+    uint64_t sum = 0u;
+    ms = CheckedAdd(whole, frac, sum)
+             ? std::min<uint64_t>(sum, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+             : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  }
+  return neg ? -static_cast<int64_t>(ms) : static_cast<int64_t>(ms);
+}
+
+struct WebmTrackMeta {
+  bool valid = false;
+  uint64_t src_track_number = 0u;
+  uint64_t track_type = 0u;  // 1 = video, 2 = audio
+  bool has_flag_enabled = false;
+  uint64_t flag_enabled = 1u;
+  bool has_flag_default = false;
+  uint64_t flag_default = 1u;
+  bool has_default_duration = false;
+  uint64_t default_duration_ns = 0u;
+  bool has_codec_delay = false;
+  uint64_t codec_delay_ns = 0u;
+  bool has_seek_pre_roll = false;
+  uint64_t seek_pre_roll_ns = 0u;
+  std::string language;
+  std::string codec_id;
+  std::vector<uint8_t> codec_private;
+  std::vector<uint8_t> raw_media_sub_payload;  // Video (0xE0) or Audio (0xE1) verbatim payload
+};
+
+struct WebmInputHeader {
+  uint64_t segment_payload_start = 0u;
+  uint64_t segment_end = 0u;
+  bool segment_unknown_size = false;
+  uint64_t first_cluster_offset = 0u;
+  uint64_t timestamp_scale_ns = kWebmOutTimestampScaleNs;
+  double duration_ticks = 0.0;
+  WebmTrackMeta track{};
+};
+
+bool ParseWebmTrackEntry(const uint8_t* data, size_t len, uint64_t desired_track_type,
+                         WebmTrackMeta& out, bool& out_rejected_encoding) noexcept {
+  out_rejected_encoding = false;
+  WebmTrackMeta candidate{};
+  size_t pos = 0u;
+  while (pos < len) {
+    uint32_t id = 0u;
+    uint64_t sz = 0u;
+    size_t hdr_len = 0u;
+    bool unknown = false;
+    if (!DecodeEbmlHeaderFromMem(data + pos, len - pos, id, sz, hdr_len, unknown) || unknown) {
+      return false;
+    }
+    if (sz > len - pos - hdr_len) {
+      return false;
+    }
+    const uint8_t* payload = data + pos + hdr_len;
+    const size_t psz = static_cast<size_t>(sz);
+    switch (id) {
+      case kEbmlIdTrackNumber:
+        candidate.src_track_number = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdTrackType:
+        candidate.track_type = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdFlagEnabled:
+        candidate.has_flag_enabled = true;
+        candidate.flag_enabled = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdFlagDefault:
+        candidate.has_flag_default = true;
+        candidate.flag_default = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdDefaultDuration:
+        candidate.has_default_duration = true;
+        candidate.default_duration_ns = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdCodecDelay:
+        candidate.has_codec_delay = true;
+        candidate.codec_delay_ns = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdSeekPreRoll:
+        candidate.has_seek_pre_roll = true;
+        candidate.seek_pre_roll_ns = ReadEbmlUIntPayload(payload, psz);
+        break;
+      case kEbmlIdLanguage:
+        if (psz <= 64u) {
+          candidate.language.assign(reinterpret_cast<const char*>(payload), psz);
+        }
+        break;
+      case kEbmlIdCodecId:
+        if (psz > 0u && psz <= 128u) {
+          candidate.codec_id.assign(reinterpret_cast<const char*>(payload), psz);
+        }
+        break;
+      case kEbmlIdCodecPrivate:
+        if (psz > kEbmlMaxTrackPayloadBytes) {
+          return false;
+        }
+        candidate.codec_private.assign(payload, payload + psz);
+        break;
+      case kEbmlIdVideo:
+        if (desired_track_type == 1u) {
+          if (psz > kEbmlMaxTrackPayloadBytes) {
+            return false;
+          }
+          candidate.raw_media_sub_payload.assign(payload, payload + psz);
+        }
+        break;
+      case kEbmlIdAudio:
+        if (desired_track_type == 2u) {
+          if (psz > kEbmlMaxTrackPayloadBytes) {
+            return false;
+          }
+          candidate.raw_media_sub_payload.assign(payload, payload + psz);
+        }
+        break;
+      case kEbmlIdContentEncodings:
+        // Encrypted or compressed Matroska tracks must fall back to AMediaExtractor.
+        out_rejected_encoding = true;
+        return false;
+      default:
+        break;
+    }
+    pos += hdr_len + psz;
+  }
+
+  if (candidate.track_type != desired_track_type || candidate.src_track_number == 0u ||
+      candidate.codec_id.empty()) {
+    return false;
+  }
+  candidate.valid = true;
+  out = std::move(candidate);
+  return true;
+}
+
+bool ParseWebmInputHeader(SequentialSampleReader& reader, uint64_t desired_track_type,
+                          WebmInputHeader& out) noexcept {
+  const uint64_t file_size = reader.file_size();
+  if (file_size < 16u) {
+    return false;
+  }
+
+  // 1. Validate EBML header element and DocType.
+  uint32_t ebml_id = 0u;
+  uint64_t ebml_size = 0u;
+  uint64_t ebml_hdr_len = 0u;
+  bool ebml_unknown = false;
+  if (!ReadEbmlElementHeader(reader, 0u, file_size, ebml_id, ebml_size, ebml_hdr_len,
+                             ebml_unknown) ||
+      ebml_id != kEbmlIdHeader || ebml_unknown || ebml_size > kEbmlMaxTrackPayloadBytes) {
+    return false;
+  }
+  uint64_t ebml_end = 0u;
+  if (!CheckedAdd(ebml_hdr_len, ebml_size, ebml_end) || ebml_end > file_size) {
+    return false;
+  }
+  {
+    bool ok = false;
+    const uint8_t* ptr = reader.ReadRange(ebml_hdr_len, static_cast<size_t>(ebml_size), ok);
+    if (!ok || ptr == nullptr) {
+      return false;
+    }
+    std::string doc_type;
+    size_t pos = 0u;
+    const size_t sz_total = static_cast<size_t>(ebml_size);
+    while (pos < sz_total) {
+      uint32_t cid = 0u;
+      uint64_t csz = 0u;
+      size_t chdr = 0u;
+      bool cunk = false;
+      if (!DecodeEbmlHeaderFromMem(ptr + pos, sz_total - pos, cid, csz, chdr, cunk) || cunk ||
+          csz > sz_total - pos - chdr) {
+        return false;
+      }
+      if (cid == kEbmlIdDocType && csz <= 32u) {
+        doc_type.assign(reinterpret_cast<const char*>(ptr + pos + chdr), static_cast<size_t>(csz));
+      }
+      pos += chdr + static_cast<size_t>(csz);
+    }
+    if (doc_type != "webm" && doc_type != "matroska") {
+      return false;
+    }
+  }
+
+  // 2. Locate Segment element.
+  uint64_t seg_pos = ebml_end;
+  bool found_segment = false;
+  while (seg_pos < file_size) {
+    uint32_t id = 0u;
+    uint64_t sz = 0u;
+    uint64_t hdr = 0u;
+    bool unk = false;
+    if (!ReadEbmlElementHeader(reader, seg_pos, file_size, id, sz, hdr, unk)) {
+      return false;
+    }
+    if (id == kEbmlIdSegment) {
+      out.segment_payload_start = seg_pos + hdr;
+      out.segment_unknown_size = unk;
+      if (unk) {
+        out.segment_end = file_size;
+      } else {
+        uint64_t end = 0u;
+        if (!CheckedAdd(out.segment_payload_start, sz, end)) {
+          return false;
+        }
+        out.segment_end = std::min<uint64_t>(end, file_size);
+      }
+      found_segment = true;
+      break;
+    }
+    if (id == kEbmlIdVoid || id == kEbmlIdCrc32) {
+      uint64_t next = 0u;
+      if (unk || !CheckedAdd(seg_pos + hdr, sz, next) || next > file_size) {
+        return false;
+      }
+      seg_pos = next;
+      continue;
+    }
+    return false;
+  }
+  if (!found_segment) {
+    return false;
+  }
+
+  // 3. Parse Info, Tracks, and record the first Cluster offset.
+  bool got_info = false;
+  bool got_tracks = false;
+  uint64_t cursor = out.segment_payload_start;
+  while (cursor < out.segment_end) {
+    uint32_t id = 0u;
+    uint64_t sz = 0u;
+    uint64_t hdr = 0u;
+    bool unk = false;
+    if (!ReadEbmlElementHeader(reader, cursor, out.segment_end, id, sz, hdr, unk)) {
+      break;
+    }
+    const uint64_t payload_off = cursor + hdr;
+    if (id == kEbmlIdCluster) {
+      if (out.first_cluster_offset == 0u) {
+        out.first_cluster_offset = cursor;
+      }
+      if (got_info && got_tracks) {
+        break;
+      }
+      // If Info/Tracks have not yet appeared before a Cluster, skip known-size clusters only.
+      if (unk) {
+        return false;
+      }
+    } else if (id == kEbmlIdInfo) {
+      if (unk || sz > kEbmlMaxTrackPayloadBytes || sz > out.segment_end - payload_off) {
+        return false;
+      }
+      bool ok = false;
+      const uint8_t* ptr = reader.ReadRange(payload_off, static_cast<size_t>(sz), ok);
+      if (!ok || ptr == nullptr) {
+        return false;
+      }
+      size_t p = 0u;
+      const size_t total = static_cast<size_t>(sz);
+      while (p < total) {
+        uint32_t cid = 0u;
+        uint64_t csz = 0u;
+        size_t chdr = 0u;
+        bool cunk = false;
+        if (!DecodeEbmlHeaderFromMem(ptr + p, total - p, cid, csz, chdr, cunk) || cunk ||
+            csz > total - p - chdr) {
+          return false;
+        }
+        const uint8_t* cp = ptr + p + chdr;
+        if (cid == kEbmlIdTimestampScale && csz >= 1u && csz <= 8u) {
+          const uint64_t ts = ReadEbmlUIntPayload(cp, static_cast<size_t>(csz));
+          if (ts > 0u) {
+            out.timestamp_scale_ns = ts;
+          }
+        } else if (cid == kEbmlIdDuration) {
+          if (csz == 4u) {
+            const uint32_t bits = ReadU32BE(cp);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(f));
+            out.duration_ticks = static_cast<double>(f);
+          } else if (csz == 8u) {
+            const uint64_t bits = ReadU64BE(cp);
+            double d = 0.0;
+            std::memcpy(&d, &bits, sizeof(d));
+            out.duration_ticks = d;
+          }
+        }
+        p += chdr + static_cast<size_t>(csz);
+      }
+      got_info = true;
+    } else if (id == kEbmlIdTracks) {
+      if (unk || sz > kEbmlMaxTrackPayloadBytes || sz > out.segment_end - payload_off) {
+        return false;
+      }
+      bool ok = false;
+      const uint8_t* ptr = reader.ReadRange(payload_off, static_cast<size_t>(sz), ok);
+      if (!ok || ptr == nullptr) {
+        return false;
+      }
+      size_t p = 0u;
+      const size_t total = static_cast<size_t>(sz);
+      while (p < total) {
+        uint32_t cid = 0u;
+        uint64_t csz = 0u;
+        size_t chdr = 0u;
+        bool cunk = false;
+        if (!DecodeEbmlHeaderFromMem(ptr + p, total - p, cid, csz, chdr, cunk) || cunk ||
+            csz > total - p - chdr) {
+          return false;
+        }
+        if (cid == kEbmlIdTrackEntry && !out.track.valid) {
+          bool rejected_enc = false;
+          if (!ParseWebmTrackEntry(ptr + p + chdr, static_cast<size_t>(csz), desired_track_type,
+                                   out.track, rejected_enc)) {
+            if (rejected_enc) {
+              return false;
+            }
+          }
+        }
+        p += chdr + static_cast<size_t>(csz);
+      }
+      got_tracks = out.track.valid;
+    }
+
+    if (unk) {
+      return false;
+    }
+    uint64_t next = 0u;
+    if (!CheckedAdd(payload_off, sz, next) || next > out.segment_end) {
+      return false;
+    }
+    cursor = next;
+  }
+
+  if (!got_info || !got_tracks || out.first_cluster_offset == 0u) {
+    return false;
+  }
+  if (desired_track_type == 1u) {
+    return IsSupportedWebmVideoCodec(out.track.codec_id);
+  }
+  if (desired_track_type == 2u) {
+    return IsSupportedWebmAudioCodec(out.track.codec_id);
+  }
+  return false;
+}
+
+struct WebmBlockGroupSlice {
+  uint32_t id = 0u;
+  uint64_t offset = 0u;
+  size_t total_len = 0u;
+};
+
+struct WebmCurrentBlock {
+  bool valid = false;
+  bool is_simple_block = true;
+  bool is_keyframe = false;
+  int64_t abs_ts_ms = 0;
+  uint8_t flags = 0u;
+  uint64_t payload_offset = 0u;
+  size_t payload_len = 0u;
+  // Raw BlockGroup child element ranges (zero heap allocations per block).
+  static constexpr size_t kMaxExtraChildren = 6u;
+  size_t extra_count = 0u;
+  WebmBlockGroupSlice extras[kMaxExtraChildren]{};
+};
+
+// Streaming single-pass EBML block cursor over a SequentialSampleReader (zero per-block allocs).
+class WebmBlockCursor {
+ public:
+  WebmBlockCursor(SequentialSampleReader& reader, const WebmInputHeader& hdr,
+                  uint8_t dst_track_num) noexcept
+      : reader_(reader),
+        seg_end_(hdr.segment_end),
+        ts_scale_ns_(hdr.timestamp_scale_ns),
+        src_track_num_(hdr.track.src_track_number),
+        dst_track_num_(dst_track_num),
+        is_audio_(hdr.track.track_type == 2u),
+        next_level1_off_(hdr.first_cluster_offset) {}
+
+  bool Advance() noexcept {
+    current_ = {};
+    if (fatal_fallback_) {
+      return false;
+    }
+
+    while (true) {
+      if (!in_cluster_) {
+        if (!EnterNextCluster()) {
+          return false;
+        }
+      }
+
+      while (cluster_pos_ < cluster_end_) {
+        uint32_t id = 0u;
+        uint64_t sz = 0u;
+        uint64_t hdr = 0u;
+        bool unk = false;
+        if (!ReadEbmlElementHeader(reader_, cluster_pos_, cluster_end_, id, sz, hdr, unk)) {
+          if (cluster_unknown_size_) {
+            in_cluster_ = false;
+            next_level1_off_ = seg_end_;
+            break;
+          }
+          fatal_fallback_ = true;
+          return false;
+        }
+        if (cluster_unknown_size_ && IsEbmlLevel1Id(id)) {
+          next_level1_off_ = cluster_pos_;
+          in_cluster_ = false;
+          break;
+        }
+        if (unk) {
+          fatal_fallback_ = true;
+          return false;
+        }
+        const uint64_t payload_off = cluster_pos_ + hdr;
+        uint64_t elem_end = 0u;
+        if (!CheckedAdd(payload_off, sz, elem_end) || elem_end > cluster_end_) {
+          fatal_fallback_ = true;
+          return false;
+        }
+        cluster_pos_ = elem_end;
+
+        if (id == kEbmlIdTimestamp) {
+          if (sz == 0u || sz > 8u) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          bool ok = false;
+          const uint8_t* ptr = reader_.ReadRange(payload_off, static_cast<size_t>(sz), ok);
+          if (!ok || ptr == nullptr) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          cluster_ts_ticks_ = static_cast<int64_t>(ReadEbmlUIntPayload(ptr, static_cast<size_t>(sz)));
+          continue;
+        }
+
+        if (id == kEbmlIdSimpleBlock) {
+          if (sz < 4u || sz > kEbmlMaxBlockGroupBytes) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          const size_t inspect = static_cast<size_t>(std::min<uint64_t>(sz, 12u));
+          uint8_t blk_hdr[12]{};
+          bool ok = false;
+          const uint8_t* ptr = reader_.ReadRange(payload_off, inspect, ok);
+          if (!ok || ptr == nullptr) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          std::memcpy(blk_hdr, ptr, inspect);
+
+          uint64_t trk = 0u;
+          size_t trk_len = 0u;
+          bool trk_unk = false;
+          if (!DecodeEbmlVint(blk_hdr, inspect, 8u, true, trk, trk_len, trk_unk) || trk_unk ||
+              trk_len + 3u > sz) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          if (trk != src_track_num_) {
+            continue;
+          }
+          const int16_t rel_ts =
+              static_cast<int16_t>((static_cast<uint16_t>(blk_hdr[trk_len]) << 8u) |
+                                   static_cast<uint16_t>(blk_hdr[trk_len + 1u]));
+          const uint8_t flags = blk_hdr[trk_len + 2u];
+          const uint8_t lacing = static_cast<uint8_t>((flags >> 1u) & 0x03u);
+          if (lacing != 0u) {
+            // Unsupported Matroska lacing -> clean fallback to AMediaExtractor.
+            fatal_fallback_ = true;
+            return false;
+          }
+          const size_t src_hdr_len = trk_len + 3u;
+          const int64_t abs_ms = ScaleWebmTicksToMs(cluster_ts_ticks_ + rel_ts, ts_scale_ns_);
+          current_.valid = true;
+          current_.is_simple_block = true;
+          current_.is_keyframe = is_audio_ || ((flags & 0x80u) != 0u);
+          current_.abs_ts_ms = std::max<int64_t>(0, abs_ms);
+          current_.flags = flags;
+          current_.payload_offset = payload_off + src_hdr_len;
+          current_.payload_len = static_cast<size_t>(sz) - src_hdr_len;
+          return true;
+        }
+
+        if (id == kEbmlIdBlockGroup) {
+          if (sz < 4u || sz > kEbmlMaxBlockGroupBytes) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          bool ok = false;
+          const uint8_t* bg_ptr = reader_.ReadRange(payload_off, static_cast<size_t>(sz), ok);
+          if (!ok || bg_ptr == nullptr) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          size_t bp = 0u;
+          const size_t bg_sz = static_cast<size_t>(sz);
+          bool has_block = false;
+          bool has_ref = false;
+          uint64_t blk_trk = 0u;
+          int16_t blk_rel = 0;
+          uint8_t blk_flags = 0u;
+          uint64_t blk_payload_off = 0u;
+          size_t blk_payload_len = 0u;
+          WebmBlockGroupSlice extras[WebmCurrentBlock::kMaxExtraChildren]{};
+          size_t extra_count = 0u;
+
+          while (bp < bg_sz) {
+            uint32_t cid = 0u;
+            uint64_t csz = 0u;
+            size_t chdr = 0u;
+            bool cunk = false;
+            if (!DecodeEbmlHeaderFromMem(bg_ptr + bp, bg_sz - bp, cid, csz, chdr, cunk) || cunk ||
+                csz > bg_sz - bp - chdr) {
+              fatal_fallback_ = true;
+              return false;
+            }
+            const size_t child_total = chdr + static_cast<size_t>(csz);
+            if (cid == kEbmlIdSlices) {
+              fatal_fallback_ = true;
+              return false;
+            }
+            if (cid == kEbmlIdBlock) {
+              if (csz < 4u) {
+                fatal_fallback_ = true;
+                return false;
+              }
+              const uint8_t* b = bg_ptr + bp + chdr;
+              size_t trk_len = 0u;
+              bool trk_unk = false;
+              if (!DecodeEbmlVint(b, static_cast<size_t>(csz), 8u, true, blk_trk, trk_len,
+                                  trk_unk) ||
+                  trk_unk || trk_len + 3u > csz) {
+                fatal_fallback_ = true;
+                return false;
+              }
+              blk_rel = static_cast<int16_t>((static_cast<uint16_t>(b[trk_len]) << 8u) |
+                                             static_cast<uint16_t>(b[trk_len + 1u]));
+              blk_flags = b[trk_len + 2u];
+              if (((blk_flags >> 1u) & 0x03u) != 0u) {
+                fatal_fallback_ = true;
+                return false;
+              }
+              const size_t src_hdr_len = trk_len + 3u;
+              blk_payload_off = payload_off + bp + chdr + src_hdr_len;
+              blk_payload_len = static_cast<size_t>(csz) - src_hdr_len;
+              has_block = true;
+            } else if (cid == kEbmlIdReferenceBlock) {
+              has_ref = true;
+              if (extra_count < WebmCurrentBlock::kMaxExtraChildren) {
+                extras[extra_count++] = WebmBlockGroupSlice{cid, payload_off + bp, child_total};
+              }
+            } else if (cid == kEbmlIdBlockDuration || cid == kEbmlIdDiscardPadding ||
+                       cid == kEbmlIdBlockAdditions) {
+              if (extra_count < WebmCurrentBlock::kMaxExtraChildren) {
+                extras[extra_count++] = WebmBlockGroupSlice{cid, payload_off + bp, child_total};
+              }
+            }
+            bp += child_total;
+          }
+
+          if (!has_block || blk_trk != src_track_num_) {
+            continue;
+          }
+          const int64_t abs_ms = ScaleWebmTicksToMs(cluster_ts_ticks_ + blk_rel, ts_scale_ns_);
+          current_.valid = true;
+          current_.is_simple_block = false;
+          current_.is_keyframe = is_audio_ || !has_ref;
+          current_.abs_ts_ms = std::max<int64_t>(0, abs_ms);
+          current_.flags = blk_flags;
+          current_.payload_offset = blk_payload_off;
+          current_.payload_len = blk_payload_len;
+          current_.extra_count = extra_count;
+          for (size_t i = 0u; i < extra_count; ++i) {
+            current_.extras[i] = extras[i];
+          }
+          return true;
+        }
+      }
+
+      if (in_cluster_) {
+        next_level1_off_ = cluster_end_;
+        in_cluster_ = false;
+      }
+    }
+  }
+
+  bool has_block() const noexcept { return current_.valid; }
+  bool fatal_fallback() const noexcept { return fatal_fallback_; }
+  const WebmCurrentBlock& current() const noexcept { return current_; }
+  uint8_t dst_track_num() const noexcept { return dst_track_num_; }
+  bool is_audio() const noexcept { return is_audio_; }
+  SequentialSampleReader& reader() noexcept { return reader_; }
+
+ private:
+  bool EnterNextCluster() noexcept {
+    while (next_level1_off_ < seg_end_) {
+      uint32_t id = 0u;
+      uint64_t sz = 0u;
+      uint64_t hdr = 0u;
+      bool unk = false;
+      if (!ReadEbmlElementHeader(reader_, next_level1_off_, seg_end_, id, sz, hdr, unk)) {
+        return false;
+      }
+      const uint64_t payload_off = next_level1_off_ + hdr;
+      if (id == kEbmlIdCluster) {
+        cluster_pos_ = payload_off;
+        cluster_unknown_size_ = unk;
+        if (unk) {
+          cluster_end_ = seg_end_;
+        } else {
+          uint64_t end = 0u;
+          if (!CheckedAdd(payload_off, sz, end)) {
+            fatal_fallback_ = true;
+            return false;
+          }
+          cluster_end_ = std::min<uint64_t>(end, seg_end_);
+        }
+        cluster_ts_ticks_ = 0;
+        in_cluster_ = true;
+        return true;
+      }
+      // Trailing Cues / Tags / SeekHead / Void -> done scanning clusters.
+      if (unk) {
+        return false;
+      }
+      uint64_t next = 0u;
+      if (!CheckedAdd(payload_off, sz, next) || next > seg_end_) {
+        return false;
+      }
+      next_level1_off_ = next;
+    }
+    return false;
+  }
+
+  SequentialSampleReader& reader_;
+  uint64_t seg_end_ = 0u;
+  uint64_t ts_scale_ns_ = kWebmOutTimestampScaleNs;
+  uint64_t src_track_num_ = 0u;
+  uint8_t dst_track_num_ = 1u;
+  bool is_audio_ = false;
+  uint64_t next_level1_off_ = 0u;
+  uint64_t cluster_pos_ = 0u;
+  uint64_t cluster_end_ = 0u;
+  bool cluster_unknown_size_ = false;
+  bool in_cluster_ = false;
+  int64_t cluster_ts_ticks_ = 0;
+  bool fatal_fallback_ = false;
+  WebmCurrentBlock current_{};
+};
+
+void BuildWebmTrackEntry(std::vector<uint8_t>& out_tracks_body, const WebmTrackMeta& meta,
+                         uint8_t dst_track_number) {
+  std::vector<uint8_t> entry;
+  entry.reserve(128u + meta.codec_private.size() + meta.raw_media_sub_payload.size());
+
+  AppendEbmlUInt(entry, kEbmlIdTrackNumber, dst_track_number);
+  AppendEbmlUInt(entry, kEbmlIdTrackUid, dst_track_number);
+  AppendEbmlUInt(entry, kEbmlIdTrackType, meta.track_type);
+  if (meta.has_flag_enabled) {
+    AppendEbmlUInt(entry, kEbmlIdFlagEnabled, meta.flag_enabled);
+  }
+  AppendEbmlUInt(entry, kEbmlIdFlagDefault, meta.has_flag_default ? meta.flag_default : 1u);
+  AppendEbmlUInt(entry, kEbmlIdFlagLacing, 0u);
+  AppendEbmlString(entry, kEbmlIdLanguage, meta.language.empty() ? "und" : meta.language.c_str());
+  AppendEbmlString(entry, kEbmlIdCodecId, meta.codec_id.c_str());
+  if (!meta.codec_private.empty()) {
+    AppendEbmlBytes(entry, kEbmlIdCodecPrivate, meta.codec_private.data(),
+                    meta.codec_private.size());
+  }
+  if (meta.has_codec_delay) {
+    AppendEbmlUInt(entry, kEbmlIdCodecDelay, meta.codec_delay_ns);
+  }
+  if (meta.has_seek_pre_roll) {
+    AppendEbmlUInt(entry, kEbmlIdSeekPreRoll, meta.seek_pre_roll_ns);
+  }
+  if (meta.has_default_duration && meta.default_duration_ns > 0u) {
+    AppendEbmlUInt(entry, kEbmlIdDefaultDuration, meta.default_duration_ns);
+  }
+  if (!meta.raw_media_sub_payload.empty()) {
+    AppendEbmlBytes(entry, meta.track_type == 1u ? kEbmlIdVideo : kEbmlIdAudio,
+                    meta.raw_media_sub_payload.data(), meta.raw_media_sub_payload.size());
+  }
+
+  AppendEbmlId(out_tracks_body, kEbmlIdTrackEntry);
+  AppendEbmlSize(out_tracks_body, entry.size());
+  out_tracks_body.insert(out_tracks_body.end(), entry.begin(), entry.end());
+}
+
+void AppendSeekEntry(std::vector<uint8_t>& seek_head_body, uint32_t target_id,
+                     size_t& out_pos_offset) {
+  std::vector<uint8_t> seek_entry;
+  seek_entry.reserve(24u);
+  uint8_t id_bytes[4]{};
+  id_bytes[0] = static_cast<uint8_t>((target_id >> 24u) & 0xFFu);
+  id_bytes[1] = static_cast<uint8_t>((target_id >> 16u) & 0xFFu);
+  id_bytes[2] = static_cast<uint8_t>((target_id >> 8u) & 0xFFu);
+  id_bytes[3] = static_cast<uint8_t>(target_id & 0xFFu);
+  AppendEbmlBytes(seek_entry, kEbmlIdSeekId, id_bytes, 4u);
+  size_t rel_pos_off = 0u;
+  AppendEbmlUIntFixed8(seek_entry, kEbmlIdSeekPosition, 0u, &rel_pos_off);
+
+  AppendEbmlId(seek_head_body, kEbmlIdSeek);
+  AppendEbmlSize(seek_head_body, seek_entry.size());
+  out_pos_offset = seek_head_body.size() + rel_pos_off;
+  seek_head_body.insert(seek_head_body.end(), seek_entry.begin(), seek_entry.end());
+}
+
+struct WebmCueEntry {
+  uint64_t time_ms = 0u;
+  uint64_t cluster_rel_offset = 0u;
+};
+
+DirectMuxStatus EmitWebmBlockIntoCluster(std::vector<uint8_t>& cluster_buf,
+                                         WebmBlockCursor& cursor, int64_t cluster_ts_ms,
+                                         std::vector<uint8_t>& bg_scratch) noexcept {
+  try {
+    const WebmCurrentBlock& blk = cursor.current();
+    int64_t rel = blk.abs_ts_ms - cluster_ts_ms;
+    rel = std::clamp<int64_t>(rel, -32768, 32767);
+    const uint16_t rel_u16 = static_cast<uint16_t>(static_cast<int16_t>(rel));
+
+    const uint8_t track_vint = static_cast<uint8_t>(0x80u | cursor.dst_track_num());
+    uint8_t block_hdr[4]{
+        track_vint,
+        static_cast<uint8_t>((rel_u16 >> 8u) & 0xFFu),
+        static_cast<uint8_t>(rel_u16 & 0xFFu),
+        blk.flags,
+    };
+
+    if (blk.is_simple_block) {
+      bool ok = false;
+      const uint8_t* payload =
+          (blk.payload_len > 0u) ? cursor.reader().ReadRange(blk.payload_offset, blk.payload_len, ok)
+                                 : nullptr;
+      if (blk.payload_len > 0u && (!ok || payload == nullptr)) {
+        return DirectMuxStatus::kFallback;
+      }
+      const uint64_t sb_size = 4u + static_cast<uint64_t>(blk.payload_len);
+      AppendEbmlId(cluster_buf, kEbmlIdSimpleBlock);
+      AppendEbmlSize(cluster_buf, sb_size);
+      cluster_buf.insert(cluster_buf.end(), block_hdr, block_hdr + 4u);
+      if (blk.payload_len > 0u) {
+        cluster_buf.insert(cluster_buf.end(), payload, payload + blk.payload_len);
+      }
+      return DirectMuxStatus::kOk;
+    }
+
+    // BlockGroup: preserve BlockAdditions / BlockDuration / ReferenceBlock / DiscardPadding verbatim.
+    bg_scratch.clear();
+    const uint64_t inner_block_size = 4u + static_cast<uint64_t>(blk.payload_len);
+    AppendEbmlId(bg_scratch, kEbmlIdBlock);
+    AppendEbmlSize(bg_scratch, inner_block_size);
+    bg_scratch.insert(bg_scratch.end(), block_hdr, block_hdr + 4u);
+    if (blk.payload_len > 0u) {
+      bool ok = false;
+      const uint8_t* payload = cursor.reader().ReadRange(blk.payload_offset, blk.payload_len, ok);
+      if (!ok || payload == nullptr) {
+        return DirectMuxStatus::kFallback;
+      }
+      bg_scratch.insert(bg_scratch.end(), payload, payload + blk.payload_len);
+    }
+    for (size_t i = 0u; i < blk.extra_count; ++i) {
+      const WebmBlockGroupSlice& sl = blk.extras[i];
+      if (sl.total_len == 0u) {
+        continue;
+      }
+      bool ok = false;
+      const uint8_t* extra_ptr = cursor.reader().ReadRange(sl.offset, sl.total_len, ok);
+      if (!ok || extra_ptr == nullptr) {
+        return DirectMuxStatus::kFallback;
+      }
+      bg_scratch.insert(bg_scratch.end(), extra_ptr, extra_ptr + sl.total_len);
+    }
+
+    AppendEbmlId(cluster_buf, kEbmlIdBlockGroup);
+    AppendEbmlSize(cluster_buf, bg_scratch.size());
+    cluster_buf.insert(cluster_buf.end(), bg_scratch.begin(), bg_scratch.end());
+    return DirectMuxStatus::kOk;
+  } catch (const std::bad_alloc&) {
+    return DirectMuxStatus::kFatalIoError;
+  }
+}
+
+DirectMuxStatus FlushWebmCluster(BufferedFileWriter& writer, const std::vector<uint8_t>& cluster_buf,
+                                 int32_t& out_err) noexcept {
+  if (cluster_buf.empty()) {
+    return DirectMuxStatus::kOk;
+  }
+  uint8_t hdr[12]{};
+  hdr[0] = 0x1Fu;
+  hdr[1] = 0x43u;
+  hdr[2] = 0xB6u;
+  hdr[3] = 0x75u;
+  const size_t sz_len = EncodeEbmlSizeMinimal(cluster_buf.size(), hdr + 4u);
+  int32_t rc = writer.WriteAll(hdr, 4u + sz_len);
+  if (rc != 0) {
+    out_err = rc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+  rc = writer.WriteAll(cluster_buf.data(), cluster_buf.size());
+  if (rc != 0) {
+    out_err = rc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+  return DirectMuxStatus::kOk;
+}
+
+DirectMuxStatus MuxDirectFastStartWebm(SequentialSampleReader& video_reader,
+                                       SequentialSampleReader& audio_reader, int out_fd,
+                                       size_t page_size, WebmMuxStats& out_stats) noexcept {
+  out_stats = {};
+  if (!video_reader.Init() || !audio_reader.Init()) {
+    out_stats.error_code = -EIO;
+    return DirectMuxStatus::kFallback;
+  }
+
+  WebmInputHeader video_hdr{};
+  WebmInputHeader audio_hdr{};
+  if (!ParseWebmInputHeader(video_reader, 1u, video_hdr) ||
+      !ParseWebmInputHeader(audio_reader, 2u, audio_hdr)) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  BufferedFileWriter writer(out_fd, page_size);
+  if (!writer.Init()) {
+    out_stats.error_code = -ENOMEM;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // 1. Build EBML Header (DocType="webm").
+  std::vector<uint8_t> ebml_body;
+  ebml_body.reserve(64u);
+  AppendEbmlUInt(ebml_body, kEbmlIdVersion, 1u);
+  AppendEbmlUInt(ebml_body, kEbmlIdReadVersion, 1u);
+  AppendEbmlUInt(ebml_body, kEbmlIdMaxIdLength, 4u);
+  AppendEbmlUInt(ebml_body, kEbmlIdMaxSizeLength, 8u);
+  AppendEbmlString(ebml_body, kEbmlIdDocType, "webm");
+  AppendEbmlUInt(ebml_body, kEbmlIdDocTypeVersion, 4u);
+  AppendEbmlUInt(ebml_body, kEbmlIdDocTypeReadVersion, 2u);
+
+  std::vector<uint8_t> prefix;
+  prefix.reserve(4096u);
+  AppendEbmlId(prefix, kEbmlIdHeader);
+  AppendEbmlSize(prefix, ebml_body.size());
+  prefix.insert(prefix.end(), ebml_body.begin(), ebml_body.end());
+
+  // 2. Write Segment ID + reserved 8-byte size VINT (patched at end via pwrite64).
+  const uint64_t segment_size_file_off = prefix.size() + 4u;
+  AppendEbmlId(prefix, kEbmlIdSegment);
+  uint8_t seg_size_placeholder[8]{};
+  EncodeEbmlSize8(kEbmlMaxKnownSize56, seg_size_placeholder);
+  prefix.insert(prefix.end(), seg_size_placeholder, seg_size_placeholder + 8u);
+  const uint64_t segment_payload_start = prefix.size();
+
+  // 3. Build SeekHead (Info, Tracks, Cues) with fixed 8-byte SeekPosition slots.
+  std::vector<uint8_t> seek_head_body;
+  size_t seek_info_off_in_body = 0u;
+  size_t seek_tracks_off_in_body = 0u;
+  size_t seek_cues_off_in_body = 0u;
+  AppendSeekEntry(seek_head_body, kEbmlIdInfo, seek_info_off_in_body);
+  AppendSeekEntry(seek_head_body, kEbmlIdTracks, seek_tracks_off_in_body);
+  AppendSeekEntry(seek_head_body, kEbmlIdCues, seek_cues_off_in_body);
+
+  AppendEbmlId(prefix, kEbmlIdSeekHead);
+  AppendEbmlSize(prefix, seek_head_body.size());
+  const uint64_t seek_head_body_file_off = prefix.size();
+  prefix.insert(prefix.end(), seek_head_body.begin(), seek_head_body.end());
+
+  const uint64_t seek_info_file_off = seek_head_body_file_off + seek_info_off_in_body;
+  const uint64_t seek_tracks_file_off = seek_head_body_file_off + seek_tracks_off_in_body;
+  const uint64_t seek_cues_file_off = seek_head_body_file_off + seek_cues_off_in_body;
+
+  // 4. Build Info with TimestampScale=1ms and fixed 8-byte double Duration slot.
+  const uint64_t info_rel_off = prefix.size() - segment_payload_start;
+  std::vector<uint8_t> info_body;
+  info_body.reserve(128u);
+  AppendEbmlUInt(info_body, kEbmlIdTimestampScale, kWebmOutTimestampScaleNs);
+  AppendEbmlString(info_body, kEbmlIdMuxingApp, "OneForAll");
+  AppendEbmlString(info_body, kEbmlIdWritingApp, "OneForAll WebM FastStart");
+  size_t duration_off_in_info = 0u;
+  AppendEbmlFloat64(info_body, kEbmlIdDuration, 0.0, &duration_off_in_info);
+
+  AppendEbmlId(prefix, kEbmlIdInfo);
+  AppendEbmlSize(prefix, info_body.size());
+  const uint64_t duration_file_off = prefix.size() + duration_off_in_info;
+  prefix.insert(prefix.end(), info_body.begin(), info_body.end());
+
+  // 5. Build Tracks (TrackNumber 1 = video, TrackNumber 2 = audio).
+  const uint64_t tracks_rel_off = prefix.size() - segment_payload_start;
+  std::vector<uint8_t> tracks_body;
+  tracks_body.reserve(512u + video_hdr.track.codec_private.size() +
+                      audio_hdr.track.codec_private.size() +
+                      video_hdr.track.raw_media_sub_payload.size() +
+                      audio_hdr.track.raw_media_sub_payload.size());
+  BuildWebmTrackEntry(tracks_body, video_hdr.track, 1u);
+  BuildWebmTrackEntry(tracks_body, audio_hdr.track, 2u);
+  AppendEbmlId(prefix, kEbmlIdTracks);
+  AppendEbmlSize(prefix, tracks_body.size());
+  prefix.insert(prefix.end(), tracks_body.begin(), tracks_body.end());
+
+  int32_t wrc = writer.WriteAll(prefix.data(), prefix.size());
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // 6. Single-pass monotonic timestamp merge directly from sliding mmap64 windows.
+  WebmBlockCursor v_cur(video_reader, video_hdr, 1u);
+  WebmBlockCursor a_cur(audio_reader, audio_hdr, 2u);
+  (void)v_cur.Advance();
+  (void)a_cur.Advance();
+  if (v_cur.fatal_fallback() || a_cur.fatal_fallback() || !v_cur.has_block() ||
+      !a_cur.has_block()) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  std::vector<uint8_t> cluster_buf;
+  cluster_buf.reserve(kWebmHardClusterBytes);
+  std::vector<uint8_t> bg_scratch;
+  bg_scratch.reserve(256u * 1024u);
+  std::vector<WebmCueEntry> cues;
+  cues.reserve(1024u);
+
+  bool cluster_open = false;
+  int64_t cluster_ts_ms = 0;
+  int64_t last_cluster_ts_ms = 0;
+  uint64_t current_cluster_rel_off = 0u;
+  int64_t max_ts_ms = 0;
+
+  while (v_cur.has_block() || a_cur.has_block()) {
+    bool pick_video = false;
+    if (v_cur.has_block() && a_cur.has_block()) {
+      const auto& vb = v_cur.current();
+      const auto& ab = a_cur.current();
+      if (vb.abs_ts_ms < ab.abs_ts_ms) {
+        pick_video = true;
+      } else if (vb.abs_ts_ms == ab.abs_ts_ms) {
+        // Tie-break in favor of video keyframes first so new Clusters start on IDR/keyframe.
+        pick_video = vb.is_keyframe || !ab.is_keyframe;
+      } else {
+        pick_video = false;
+      }
+    } else {
+      pick_video = v_cur.has_block();
+    }
+
+    WebmBlockCursor& active = pick_video ? v_cur : a_cur;
+    const WebmCurrentBlock& blk = active.current();
+    const bool is_video_kf = pick_video && blk.is_keyframe;
+
+    const int64_t rel_if_same = blk.abs_ts_ms - cluster_ts_ms;
+    const bool rel_out_of_range = rel_if_same < -32768 || rel_if_same > 32767;
+    const bool dur_limit = cluster_open && (rel_if_same >= kWebmMaxClusterDurationMs);
+    const bool size_soft =
+        cluster_open && is_video_kf && cluster_buf.size() >= kWebmSoftClusterBytes;
+    const bool size_hard = cluster_open && cluster_buf.size() >= kWebmHardClusterBytes;
+    const bool keyframe_split =
+        cluster_open && is_video_kf && (rel_if_same >= kWebmKeyframeSplitMinMs);
+
+    if (cluster_open &&
+        (rel_out_of_range || dur_limit || size_soft || size_hard || keyframe_split)) {
+      const DirectMuxStatus fl = FlushWebmCluster(writer, cluster_buf, out_stats.error_code);
+      if (fl != DirectMuxStatus::kOk) {
+        return fl;
+      }
+      ++out_stats.clusters;
+      cluster_buf.clear();
+      cluster_open = false;
+    }
+
+    if (!cluster_open) {
+      current_cluster_rel_off = writer.total_written() - segment_payload_start;
+      cluster_ts_ms = std::max<int64_t>(blk.abs_ts_ms, last_cluster_ts_ms);
+      last_cluster_ts_ms = cluster_ts_ms;
+      AppendEbmlUInt(cluster_buf, kEbmlIdTimestamp, static_cast<uint64_t>(cluster_ts_ms));
+      cluster_open = true;
+      if (is_video_kf || cues.empty()) {
+        cues.push_back(WebmCueEntry{
+            static_cast<uint64_t>(cluster_ts_ms),
+            current_cluster_rel_off,
+        });
+      }
+    }
+
+    const DirectMuxStatus em = EmitWebmBlockIntoCluster(cluster_buf, active, cluster_ts_ms, bg_scratch);
+    if (em != DirectMuxStatus::kOk) {
+      return em;
+    }
+    if (blk.abs_ts_ms > max_ts_ms) {
+      max_ts_ms = blk.abs_ts_ms;
+    }
+    if (pick_video) {
+      ++out_stats.video_samples;
+    } else {
+      ++out_stats.audio_samples;
+    }
+
+    (void)active.Advance();
+    if (active.fatal_fallback()) {
+      return DirectMuxStatus::kFallback;
+    }
+  }
+
+  if (cluster_open && !cluster_buf.empty()) {
+    const DirectMuxStatus fl = FlushWebmCluster(writer, cluster_buf, out_stats.error_code);
+    if (fl != DirectMuxStatus::kOk) {
+      return fl;
+    }
+    ++out_stats.clusters;
+    cluster_buf.clear();
+  }
+
+  if (out_stats.video_samples == 0u || out_stats.audio_samples == 0u || out_stats.clusters == 0u) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  // 7. Write trailing Cues seek index for instant scrubbing.
+  const uint64_t cues_rel_off = writer.total_written() - segment_payload_start;
+  std::vector<uint8_t> cues_body;
+  cues_body.reserve(cues.size() * 24u);
+  for (const WebmCueEntry& cue : cues) {
+    std::vector<uint8_t> track_pos;
+    track_pos.reserve(16u);
+    AppendEbmlUInt(track_pos, kEbmlIdCueTrack, 1u);
+    AppendEbmlUInt(track_pos, kEbmlIdCueClusterPosition, cue.cluster_rel_offset);
+
+    std::vector<uint8_t> cue_point;
+    cue_point.reserve(28u);
+    AppendEbmlUInt(cue_point, kEbmlIdCueTime, cue.time_ms);
+    AppendEbmlId(cue_point, kEbmlIdCueTrackPositions);
+    AppendEbmlSize(cue_point, track_pos.size());
+    cue_point.insert(cue_point.end(), track_pos.begin(), track_pos.end());
+
+    AppendEbmlId(cues_body, kEbmlIdCuePoint);
+    AppendEbmlSize(cues_body, cue_point.size());
+    cues_body.insert(cues_body.end(), cue_point.begin(), cue_point.end());
+  }
+  out_stats.cues = cues.size();
+
+  std::vector<uint8_t> cues_hdr;
+  cues_hdr.reserve(12u);
+  AppendEbmlId(cues_hdr, kEbmlIdCues);
+  AppendEbmlSize(cues_hdr, cues_body.size());
+  wrc = writer.WriteAll(cues_hdr.data(), cues_hdr.size());
+  if (wrc == 0) {
+    wrc = writer.WriteAll(cues_body.data(), cues_body.size());
+  }
+  if (wrc == 0) {
+    wrc = writer.Flush();
+  }
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // 8. Patch Segment size, SeekHead offsets, and Info.Duration via pwrite64.
+  const uint64_t final_file_size = writer.total_written();
+  const uint64_t segment_payload_size = final_file_size - segment_payload_start;
+  if (segment_payload_size >= kEbmlMaxKnownSize56) {
+    return DirectMuxStatus::kFallback;
+  }
+
+  uint8_t seg_sz_enc[8]{};
+  EncodeEbmlSize8(segment_payload_size, seg_sz_enc);
+  wrc = PwriteExactFd(out_fd, segment_size_file_off, seg_sz_enc, 8u);
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  uint8_t u64_buf[8]{};
+  WriteU64BEAt(u64_buf, info_rel_off);
+  wrc = PwriteExactFd(out_fd, seek_info_file_off, u64_buf, 8u);
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+  WriteU64BEAt(u64_buf, tracks_rel_off);
+  wrc = PwriteExactFd(out_fd, seek_tracks_file_off, u64_buf, 8u);
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+  WriteU64BEAt(u64_buf, cues_rel_off);
+  wrc = PwriteExactFd(out_fd, seek_cues_file_off, u64_buf, 8u);
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  // Prefer the greater of measured max block timestamp + one frame or input Info.Duration.
+  double duration_ms = static_cast<double>(max_ts_ms);
+  if (video_hdr.track.has_default_duration && video_hdr.track.default_duration_ns > 0u) {
+    duration_ms += static_cast<double>(video_hdr.track.default_duration_ns) / 1'000'000.0;
+  }
+  const double v_in_dur_ms =
+      video_hdr.duration_ticks * (static_cast<double>(video_hdr.timestamp_scale_ns) / 1'000'000.0);
+  const double a_in_dur_ms =
+      audio_hdr.duration_ticks * (static_cast<double>(audio_hdr.timestamp_scale_ns) / 1'000'000.0);
+  if (v_in_dur_ms > duration_ms && v_in_dur_ms < 1e12) {
+    duration_ms = v_in_dur_ms;
+  }
+  if (a_in_dur_ms > duration_ms && a_in_dur_ms < 1e12) {
+    duration_ms = a_in_dur_ms;
+  }
+  uint64_t dur_bits = 0u;
+  std::memcpy(&dur_bits, &duration_ms, sizeof(dur_bits));
+  WriteU64BEAt(u64_buf, dur_bits);
+  wrc = PwriteExactFd(out_fd, duration_file_off, u64_buf, 8u);
+  if (wrc != 0) {
+    out_stats.error_code = wrc;
+    return DirectMuxStatus::kFatalIoError;
+  }
+
+  out_stats.used_mmap = video_reader.using_mmap() && audio_reader.using_mmap();
+  return DirectMuxStatus::kOk;
+}
+
 }  // namespace
 
 int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
@@ -3451,9 +4930,55 @@ int32_t MediaMuxerEngine::MuxAdaptiveFiles(const std::string& video_path,
             "ISO-BMFF sample index unavailable (vOk=%d/%zu, aOk=%d/%zu); falling back to chunked AMediaExtractor",
             v_ok ? 1 : 0, video_idx.samples.size(), a_ok ? 1 : 0, audio_idx.samples.size());
       }
+    } else {
+      // Fast Path 2: pure C++20 direct zero-copy EBML/Matroska/WebM remuxer (webm-direct-faststart).
+      // Completely bypasses AMediaExtractor and AMediaMuxer/WebmWriter for VP8/VP9/AV1 + Opus/Vorbis.
+      WebmMuxStats webm_stats{};
+      const DirectMuxStatus webm_status = MuxDirectFastStartWebm(
+          video_reader, audio_reader, out_fd.get(), page_size, webm_stats);
+      if (webm_status == DirectMuxStatus::kOk) {
+        video_fd.Reset();
+        audio_fd.Reset();
+        const int sync_rc = RetryFsync(out_fd.get());
+        if (sync_rc != 0) {
+          __android_log_print(ANDROID_LOG_ERROR, kTag, "fsync failed on '%s' (err=%d)",
+                              output_path.c_str(), sync_rc);
+          cleanup_partial_output();
+          return sync_rc;
+        }
+        out_fd.Reset();
+
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - start_tp)
+                                    .count();
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "Native C++20 mux complete (path=webm-direct-faststart, io=%s, format=webm, vSamples=%llu, aSamples=%llu, clusters=%llu, cues=%llu, page=%zu, elapsed=%lldms)",
+            webm_stats.used_mmap ? "mmap8m" : "ring4m",
+            static_cast<unsigned long long>(webm_stats.video_samples),
+            static_cast<unsigned long long>(webm_stats.audio_samples),
+            static_cast<unsigned long long>(webm_stats.clusters),
+            static_cast<unsigned long long>(webm_stats.cues),
+            page_size, static_cast<long long>(elapsed_ms));
+        return 0;
+      }
+      if (webm_status == DirectMuxStatus::kFatalIoError) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag,
+                            "Direct fast-start WebM mux failed with I/O error (err=%d)",
+                            webm_stats.error_code);
+        cleanup_partial_output();
+        return (webm_stats.error_code != 0) ? webm_stats.error_code : -EIO;
+      }
+
+      // Reset output cleanly before falling back to AMediaExtractor / AMediaMuxer.
+      (void)::ftruncate64(out_fd.get(), 0);
+      (void)::lseek64(out_fd.get(), 0, SEEK_SET);
+      __android_log_print(
+          ANDROID_LOG_WARN, kTag,
+          "Direct fast-start WebM precondition rejected; falling back to chunked AMediaExtractor/AMediaMuxer");
     }
 
-    // Fallback Path: AMediaExtractor + AMediaMuxer (used for .webm and non-standard MP4 inputs).
+    // Fallback Path: AMediaExtractor + AMediaMuxer (only for unsupported/malformed inputs).
     UniqueExtractor video_extractor(AMediaExtractor_new());
     UniqueExtractor audio_extractor(AMediaExtractor_new());
     if (!video_extractor || !audio_extractor) {

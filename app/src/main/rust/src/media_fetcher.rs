@@ -146,6 +146,8 @@ pub struct MediaStreamFormat {
     pub needs_ytdlp_url_resolve: bool,
     #[serde(default)]
     pub is_preview: bool,
+    #[serde(default)]
+    pub probe_rejected_403: bool,
 }
 
 fn default_stream_protocol() -> String {
@@ -538,6 +540,12 @@ pub struct MediaFetcher {
     /// Rust-side concurrency semaphore matching the 2-slot warm `yt-dlp` worker pool so pinned
     /// downloads are prioritized and speculative fetches never trigger slot-busy thrashing.
     ytdlp_slot_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Latest monotonic browser navigation generation reported per tab ID so stale in-flight
+    /// sniffed media callbacks from older navigations are never merged into the current page.
+    tab_nav_generation: DashMap<String, u64>,
+    /// Short TTL map (60s) of URLs that returned HTTP 403 during Universal Probe so working
+    /// 200/206 and fresh unprobed mirrors always rank strictly above rejected 403 mirrors.
+    recent_probe_403_urls: DashMap<String, Instant>,
 }
 
 impl MediaFetcher {
@@ -564,7 +572,64 @@ impl MediaFetcher {
             pinned_download_vids: Mutex::new(HashMap::new()),
             active_fetch_gen: AtomicU64::new(1),
             ytdlp_slot_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            tab_nav_generation: DashMap::new(),
+            recent_probe_403_urls: DashMap::new(),
         })
+    }
+
+    pub fn clear_tab_media(&self, tab_id: &str, new_nav_generation: u64) {
+        let key = tab_id.trim();
+        if !key.is_empty() {
+            if self.tab_nav_generation.len() >= 128 {
+                self.tab_nav_generation.clear();
+            }
+            self.tab_nav_generation
+                .entry(key.to_string())
+                .and_modify(|g| {
+                    if new_nav_generation > *g {
+                        *g = new_nav_generation;
+                    }
+                })
+                .or_insert(new_nav_generation);
+        }
+        let now = Instant::now();
+        self.recent_probe_403_urls
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+    }
+
+    fn record_probe_403(&self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self.recent_probe_403_urls.len() >= 256 {
+            self.recent_probe_403_urls
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+        }
+        self.recent_probe_403_urls.insert(trimmed.to_string(), now);
+    }
+
+    fn clear_probe_403(&self, url: &str) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            self.recent_probe_403_urls.remove(trimmed);
+        }
+    }
+
+    fn is_url_recently_probe_403(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(ts) = self.recent_probe_403_urls.get(trimmed) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return true;
+            }
+            drop(ts);
+            self.recent_probe_403_urls.remove(trimmed);
+        }
+        false
     }
 
     pub fn has_ffmpeg_binary(&self) -> bool {
@@ -1027,6 +1092,7 @@ impl MediaFetcher {
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
             is_preview: false,
+            probe_rejected_403: false,
         }
     }
 
@@ -1083,7 +1149,44 @@ impl MediaFetcher {
                 self.innertube_cache.clear();
             }
         }
-        let final_res = resolved.result;
+        let mut final_res = resolved.result;
+        // Preserve AV1 formats from cached `youtube-instant` (or any richer cached entry for the
+        // same video) when a winning InnerTube client like `VISIONOS` omits `av01`.
+        let fallback_cached = {
+            let vid_key = format!("yt:{clean_vid}");
+            self.probed_metadata_cache
+                .get(&vid_key)
+                .map(|e| e.result.clone())
+                .or_else(|| {
+                    let norm_canon = normalize_cache_key(canonical_url);
+                    (!norm_canon.is_empty())
+                        .then(|| {
+                            self.probed_metadata_cache
+                                .get(&norm_canon)
+                                .map(|e| e.result.clone())
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    let norm_alt = normalize_cache_key(alt_url);
+                    (!norm_alt.is_empty())
+                        .then(|| {
+                            self.probed_metadata_cache
+                                .get(&norm_alt)
+                                .map(|e| e.result.clone())
+                        })
+                        .flatten()
+                })
+        };
+        if let Some(ref cached_res) = fallback_cached {
+            let merged_av1 = merge_missing_av1_formats(&mut final_res, cached_res);
+            if merged_av1 > 0 {
+                info!(
+                    "Merged {merged_av1} missing AV1 format(s) from '{}' into '{}' for vid='{clean_vid}'",
+                    cached_res.extractor, resolved.client_name
+                );
+            }
+        }
         self.innertube_cache.insert(
             flight_key,
             CachedInnerTube {
@@ -3391,11 +3494,14 @@ impl MediaFetcher {
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
                 is_preview: false,
+                probe_rejected_403: crate::hls_downloader::is_hls_url_in_403_cooldown(trimmed_m)
+                    || self.is_url_recently_probe_403(trimmed_m),
             });
         }
 
         // Add direct sniffed video/audio streams
         for (url, mime_opt, hdrs, known_bytes) in direct_candidates.into_iter().take(12) {
+            let rejected_403 = self.is_url_recently_probe_403(&url);
             let mime = mime_opt
                 .unwrap_or_else(|| guess_mime_from_url(&url).to_string())
                 .to_ascii_lowercase();
@@ -3451,6 +3557,7 @@ impl MediaFetcher {
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
                 is_preview: false,
+                probe_rejected_403: rejected_403,
             };
             if is_audio {
                 adaptive_audio.push(fmt);
@@ -3548,6 +3655,7 @@ impl MediaFetcher {
                 is_capped_fallback: false,
                 needs_ytdlp_url_resolve: false,
                 is_preview: false,
+                probe_rejected_403: false,
             };
             return MediaFetchResult {
                 source_url: page_url.to_string(),
@@ -3586,13 +3694,26 @@ impl MediaFetcher {
         filter_or_deprioritize_tiny_preview_clips(&mut progressive);
 
         progressive.sort_by(|a, b| {
+            let a_403 = a.probe_rejected_403
+                || (a.is_hls && crate::hls_downloader::is_hls_url_in_403_cooldown(&a.url));
+            let b_403 = b.probe_rejected_403
+                || (b.is_hls && crate::hls_downloader::is_hls_url_in_403_cooldown(&b.url));
             let a_preview = a.is_preview || a.quality_label.starts_with("Preview clip");
             let b_preview = b.is_preview || b.quality_label.starts_with("Preview clip");
-            a_preview
-                .cmp(&b_preview)
+            // Always rank verified 200/206 streams and unprobed fresh mirrors strictly above
+            // HTTP 403 / 15s-cooldown mirrors, and keep tiny preview clips below real streams.
+            a_403
+                .cmp(&b_403)
+                .then_with(|| a_preview.cmp(&b_preview))
                 .then_with(|| b.is_hls.cmp(&a.is_hls))
                 .then_with(|| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)))
                 .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+                .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+        });
+        adaptive_audio.sort_by(|a, b| {
+            a.probe_rejected_403
+                .cmp(&b.probe_rejected_403)
                 .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
                 .then_with(|| b.total_bytes.cmp(&a.total_bytes))
         });
@@ -4429,25 +4550,40 @@ impl MediaFetcher {
             let status = resp.status();
             let final_url = resp.url().to_string();
             if !(status.is_success() || status == StatusCode::PARTIAL_CONTENT) {
+                let is_403 = status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED;
+                if is_403 {
+                    self.record_probe_403(initial_url);
+                    self.record_probe_403(&final_url);
+                }
                 warn!(
-                    "Universal probe received HTTP {} for '{}'; returning fallback candidate",
+                    "Universal probe received HTTP {} for '{}'; returning fallback candidate (rejected_403={})",
                     status.as_u16(),
-                    truncate_url_for_log(&final_url)
+                    truncate_url_for_log(&final_url),
+                    is_403
                 );
                 drop(resp);
-                if is_hls_url(&final_url) || is_dash_url(&final_url) {
-                    return build_manifest_fallback_outcome(
+                let mut outcome = if is_hls_url(&final_url) || is_dash_url(&final_url) {
+                    build_manifest_fallback_outcome(
                         &final_url,
                         &effective_hdrs,
                         is_hls_url(&final_url),
-                    );
+                    )
+                } else {
+                    build_auto_detect_outcome(
+                        &final_url,
+                        &effective_hdrs,
+                        "Auto-detect on download",
+                    )
+                };
+                if is_403 {
+                    for f in &mut outcome.formats {
+                        f.probe_rejected_403 = true;
+                    }
                 }
-                return build_auto_detect_outcome(
-                    &final_url,
-                    &effective_hdrs,
-                    "Auto-detect on download",
-                );
+                return outcome;
             }
+            self.clear_probe_403(initial_url);
+            self.clear_probe_403(&final_url);
 
             let mime_type = resp
                 .headers()
@@ -6012,6 +6148,7 @@ pub(crate) fn build_youtube_media_result(
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: chosen.needs_ytdlp_url_resolve,
             is_preview: false,
+            probe_rejected_403: false,
         };
 
         if needs_mux {
@@ -6566,6 +6703,7 @@ fn build_audio_only_format(
         is_capped_fallback: false,
         needs_ytdlp_url_resolve: raw.needs_ytdlp_url_resolve,
         is_preview: false,
+        probe_rejected_403: false,
     }
 }
 
@@ -6607,6 +6745,129 @@ impl VideoCodecFamily {
             Self::Av1 => "AV1 MP4",
         }
     }
+}
+
+pub(crate) fn is_av1_stream_format(fmt: &MediaStreamFormat) -> bool {
+    if let Some(itag) = fmt.itag {
+        if matches!(
+            itag,
+            394..=401 | 571 | 694..=701
+        ) {
+            return true;
+        }
+    }
+    if let Some(ref codec) = fmt.codec {
+        let vc = codec.to_ascii_lowercase();
+        if vc.starts_with("av01") || vc.starts_with("av1") {
+            return true;
+        }
+    }
+    let label = fmt.quality_label.to_ascii_lowercase();
+    label.contains("av1 ") || label.ends_with("av1")
+}
+
+pub(crate) fn result_has_av1(res: &MediaFetchResult) -> bool {
+    res.adaptive_video_streams
+        .iter()
+        .chain(res.progressive_streams.iter())
+        .any(is_av1_stream_format)
+}
+
+fn sort_media_video_streams(streams: &mut Vec<MediaStreamFormat>) {
+    streams.sort_by(|a, b| {
+        let a_fam = VideoCodecFamily::from_raw(
+            a.codec.as_deref().unwrap_or(""),
+            &a.container_ext,
+        );
+        let b_fam = VideoCodecFamily::from_raw(
+            b.codec.as_deref().unwrap_or(""),
+            &b.container_ext,
+        );
+        b.height
+            .unwrap_or(0)
+            .cmp(&a.height.unwrap_or(0))
+            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| b_fam.rank().cmp(&a_fam.rank()))
+            .then_with(|| u8::from(!b.is_hls).cmp(&u8::from(!a.is_hls)))
+            .then_with(|| b.bitrate_bps.cmp(&a.bitrate_bps))
+    });
+}
+
+/// Merges AV1 (`av01`) video formats from `source` into `target` when missing or when `source`
+/// supplies a direct signed URL replacing a deferred `ytdlp://resolve/...` entry for the same
+/// `(height, is_high_fps)` tier. Returns the number of AV1 formats added or upgraded.
+pub(crate) fn merge_missing_av1_formats(
+    target: &mut MediaFetchResult,
+    source: &MediaFetchResult,
+) -> usize {
+    if let (Some(t_vid), Some(s_vid)) = (target.video_id.as_deref(), source.video_id.as_deref()) {
+        if !t_vid.is_empty() && !s_vid.is_empty() && t_vid != s_vid {
+            return 0;
+        }
+    }
+    let mut existing_av1_adaptive: HashMap<(u32, bool), (usize, bool)> = HashMap::new();
+    for (idx, fmt) in target.adaptive_video_streams.iter().enumerate() {
+        if is_av1_stream_format(fmt) {
+            let key = (fmt.height.unwrap_or(0), fmt.fps.unwrap_or(0) >= 48);
+            existing_av1_adaptive.insert(key, (idx, fmt.needs_ytdlp_url_resolve));
+        }
+    }
+    let mut existing_av1_prog: HashMap<(u32, bool), (usize, bool)> = HashMap::new();
+    for (idx, fmt) in target.progressive_streams.iter().enumerate() {
+        if is_av1_stream_format(fmt) {
+            let key = (fmt.height.unwrap_or(0), fmt.fps.unwrap_or(0) >= 48);
+            existing_av1_prog.insert(key, (idx, fmt.needs_ytdlp_url_resolve));
+        }
+    }
+    let mut changed = 0usize;
+    let source_formats = source
+        .adaptive_video_streams
+        .iter()
+        .map(|f| (f, true))
+        .chain(source.progressive_streams.iter().map(|f| (f, false)));
+    for (fmt, from_adaptive) in source_formats {
+        if !is_av1_stream_format(fmt) {
+            continue;
+        }
+        let tier_p = fmt.height.unwrap_or(0);
+        if tier_p == 0 {
+            continue;
+        }
+        let key = (tier_p, fmt.fps.unwrap_or(0) >= 48);
+        let is_direct = !fmt.needs_ytdlp_url_resolve;
+        if let Some((idx, existing_needs_resolve)) = existing_av1_adaptive.get(&key).copied() {
+            if is_direct && existing_needs_resolve {
+                target.adaptive_video_streams[idx] = fmt.clone();
+                existing_av1_adaptive.insert(key, (idx, false));
+                changed += 1;
+            }
+            continue;
+        }
+        if let Some((idx, existing_needs_resolve)) = existing_av1_prog.get(&key).copied() {
+            if is_direct && existing_needs_resolve {
+                target.progressive_streams[idx] = fmt.clone();
+                existing_av1_prog.insert(key, (idx, false));
+                changed += 1;
+            }
+            continue;
+        }
+        let cloned = fmt.clone();
+        if from_adaptive && cloned.needs_ffmpeg_mux {
+            let idx = target.adaptive_video_streams.len();
+            target.adaptive_video_streams.push(cloned);
+            existing_av1_adaptive.insert(key, (idx, !is_direct));
+        } else {
+            let idx = target.progressive_streams.len();
+            target.progressive_streams.push(cloned);
+            existing_av1_prog.insert(key, (idx, !is_direct));
+        }
+        changed += 1;
+    }
+    if changed > 0 {
+        sort_media_video_streams(&mut target.adaptive_video_streams);
+        sort_media_video_streams(&mut target.progressive_streams);
+    }
+    changed
 }
 
 fn youtube_total_format_count(res: &MediaFetchResult) -> usize {
@@ -7578,6 +7839,7 @@ fn build_direct_stream_format(
         is_capped_fallback: false,
         needs_ytdlp_url_resolve: false,
         is_preview: false,
+        probe_rejected_403: false,
     }
 }
 
@@ -7892,6 +8154,7 @@ fn parse_hls_master_formats(
                         is_capped_fallback: false,
                         needs_ytdlp_url_resolve: false,
                         is_preview: false,
+                        probe_rejected_403: false,
                     });
                 }
             }
@@ -7940,6 +8203,7 @@ fn parse_hls_master_formats(
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
             is_preview: false,
+            probe_rejected_403: false,
         });
     }
     out
@@ -8068,6 +8332,7 @@ fn parse_dash_mpd_formats(
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
             is_preview: false,
+            probe_rejected_403: false,
         });
     }
 
@@ -8107,6 +8372,7 @@ fn parse_dash_mpd_formats(
             is_capped_fallback: false,
             needs_ytdlp_url_resolve: false,
             is_preview: false,
+            probe_rejected_403: false,
         });
     }
     out

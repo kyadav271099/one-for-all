@@ -1088,7 +1088,7 @@ fn recent_hls_403_cache() -> &'static Mutex<HashMap<String, Instant>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn is_hls_url_in_403_cooldown(url: &str) -> bool {
+pub fn is_hls_url_in_403_cooldown(url: &str) -> bool {
     let mut map = recent_hls_403_cache().lock();
     let now = Instant::now();
     map.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));

@@ -199,6 +199,9 @@ object NativeRustBridge {
   external fun nativeCancelActiveMediaFetch(tabId: String): Int
 
   @JvmStatic
+  external fun nativeClearTabMedia(tabId: String, newNavGeneration: Long): Int
+
+  @JvmStatic
   external fun nativeProbeDownloadUrl(url: String, headersJson: String): String
 
   @JvmStatic
@@ -489,6 +492,11 @@ object NativeRustBridge {
   fun safeCancelActiveMediaFetch(tabId: String): Int {
     if (!isLoaded) return 0
     return runCatching { nativeCancelActiveMediaFetch(tabId) }.getOrDefault(-101)
+  }
+
+  fun safeClearTabMedia(tabId: String, newNavGeneration: Long): Int {
+    if (!isLoaded) return 0
+    return runCatching { nativeClearTabMedia(tabId, newNavGeneration) }.getOrDefault(-101)
   }
 
   fun safeProbeDownloadUrl(

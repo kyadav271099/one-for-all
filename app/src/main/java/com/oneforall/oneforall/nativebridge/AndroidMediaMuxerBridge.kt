@@ -208,31 +208,10 @@ object AndroidMediaMuxerBridge {
             mimeType = "video/mp4",
           )
         }
-      var containerSpec = initialSpec
-      var effectiveContainer = ".${containerSpec.extension}"
+      val containerSpec = initialSpec
+      val effectiveContainer = ".${containerSpec.extension}"
       var finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
-
-      // Fast (< 5ms) pre-check before invoking C++20 muxer on `.webm` targets: WebmWriter rejects
-      // anything outside VP8/VP9/Opus/Vorbis with -1007, so route AVC/HEVC/AV1/AAC directly to
-      // `.mp4` so C++20 `isobmff-direct-faststart` succeeds on the first try.
-      if (requestedOutputFile.name.endsWith(".webm", ignoreCase = true)) {
-        val vMime = probeTrackMime(videoFile, "video/")
-        val aMime = probeTrackMime(audioFile, "audio/")
-        if (isWebmIncompatibleCodec(vMime, aMime)) {
-          effectiveContainer = ".mp4"
-          containerSpec =
-            MuxContainerSpec(
-              outputFormat = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
-              extension = "mp4",
-              mimeType = "video/mp4",
-            )
-          finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
-          Log.i(
-            TAG,
-            "Adjusted container .webm -> .mp4 for codecs (v=$vMime, a=$aMime) to use C++20 faststart muxer",
-          )
-        }
-      }
+      var activeContainerSpec = containerSpec
 
       val safeTaskId =
         taskId.trim().replace(unsafeFileCharsRegex, "_").take(80).ifBlank {
@@ -242,6 +221,7 @@ object AndroidMediaMuxerBridge {
       val cppLoaded = NativeCppBridge.ensureLoaded()
       var usedCppMuxer = false
       var usedDirectZeroCopy = false
+      var directNativeAttempted = false
       var modeLabel = "staged-copy"
       var nativeRc = -1
       var muxElapsedMs = 0L
@@ -251,14 +231,16 @@ object AndroidMediaMuxerBridge {
       var needsMediaScan = true
 
       // Fast path: mux via C++20 directly into `<finalParentDir>/.oneforall_<taskId>.mux.tmp`
-      // and atomically rename on completion (`copy=0ms`, eliminating double flash writes).
+      // (`isobmff-direct-faststart` for `.mp4`, `webm-direct-faststart` for `.webm`) and atomically
+      // rename on completion (`copy=0ms`, zero double flash writes, zero redundant Kotlin extractors).
       if (cppLoaded) {
         val candidateDirectTmp = tryPrepareDirectMuxTemp(finalOutputFile.parentFile, safeTaskId)
         if (candidateDirectTmp != null) {
           directMuxOut = candidateDirectTmp
+          directNativeAttempted = true
           Log.i(
             TAG,
-            "Muxing adaptive tracks via C++20 libmediandk direct-zero-copy (container=$effectiveContainer) -> ${candidateDirectTmp.absolutePath}",
+            "Muxing adaptive tracks via C++20 direct-zero-copy (container=$effectiveContainer) -> ${candidateDirectTmp.absolutePath}",
           )
           nativeRc =
             NativeCppBridge.safeMuxAdaptiveFiles(
@@ -286,6 +268,7 @@ object AndroidMediaMuxerBridge {
                 "Atomic renameTo failed (${candidateDirectTmp.name} -> ${finalOutputFile.name}); falling back to internal staging",
               )
               usedCppMuxer = false
+              directNativeAttempted = false
               runCatching { candidateDirectTmp.delete() }
               directMuxOut = null
             }
@@ -310,10 +293,14 @@ object AndroidMediaMuxerBridge {
         }
         internalMuxOut = stagedTmp
 
-        if (cppLoaded) {
+        // Only re-invoke C++20 on internal storage if direct-zero-copy was unavailable or hit a
+        // filesystem/permission error (avoids double-running AMediaExtractor on codec fallbacks).
+        val retryNativeOnInternal =
+          !directNativeAttempted || nativeRc == -13 || nativeRc == -1 || nativeRc == -30 || nativeRc == -28
+        if (cppLoaded && retryNativeOnInternal) {
           Log.i(
             TAG,
-            "Muxing adaptive tracks via C++20 libmediandk on internal storage (container=$effectiveContainer) -> ${stagedTmp.name}",
+            "Muxing adaptive tracks via C++20 on internal storage (container=$effectiveContainer) -> ${stagedTmp.name}",
           )
           nativeRc =
             NativeCppBridge.safeMuxAdaptiveFiles(
@@ -364,14 +351,14 @@ object AndroidMediaMuxerBridge {
 
           val vMime = fbVideoFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
           val aMime = fbAudioFormat.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-          containerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
-          finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, containerSpec.extension)
+          activeContainerSpec = resolveMuxContainerSpec(requestedOutputFile.name, vMime, aMime)
+          finalOutputFile = resolveNormalizedOutputFile(requestedOutputFile, activeContainerSpec.extension)
           Log.i(
             TAG,
-            "Fallback Kotlin MediaMuxer (vMime=$vMime, aMime=$aMime, container=.${containerSpec.extension}) -> ${stagedTmp.name}",
+            "Fallback Kotlin MediaMuxer (vMime=$vMime, aMime=$aMime, container=.${activeContainerSpec.extension}) -> ${stagedTmp.name}",
           )
 
-          val activeMuxer = MediaMuxer(stagedTmp.absolutePath, containerSpec.outputFormat)
+          val activeMuxer = MediaMuxer(stagedTmp.absolutePath, activeContainerSpec.outputFormat)
           muxer = activeMuxer
 
           val muxVideoTrack = activeMuxer.addTrack(fbVideoFormat)
@@ -425,7 +412,7 @@ object AndroidMediaMuxerBridge {
                 context = context,
                 source = stagedTmp,
                 finalFile = finalOutputFile,
-                mimeType = containerSpec.mimeType,
+                mimeType = activeContainerSpec.mimeType,
               )
             modeLabel = "mediastore-copy"
             committedOutputPath = mediaStoreUriString
@@ -445,7 +432,7 @@ object AndroidMediaMuxerBridge {
           MediaScannerConnection.scanFile(
             context.applicationContext,
             arrayOf(committedOutputPath),
-            arrayOf(containerSpec.mimeType),
+            arrayOf(activeContainerSpec.mimeType),
             null,
           )
         }.onFailure { scanErr ->
@@ -496,9 +483,10 @@ object AndroidMediaMuxerBridge {
 
   /**
    * Probes whether [parentDir] permits direct POSIX creation of `.oneforall_<safeTaskId>.mux.tmp`
-   * so C++20 `isobmff-direct-faststart` can write directly into the destination directory without
-   * an extra staging copy. Using [File.createNewFile] verifies real Scoped Storage writability
-   * rather than relying solely on `canWrite()`, which can misreport on Android FUSE.
+   * so C++20 `isobmff-direct-faststart` / `webm-direct-faststart` can write directly into the
+   * destination directory without an extra staging copy. Using [File.createNewFile] verifies real
+   * Scoped Storage writability rather than relying solely on `canWrite()`, which can misreport on
+   * Android FUSE.
    */
   private fun tryPrepareDirectMuxTemp(parentDir: File?, safeTaskId: String): File? {
     if (parentDir == null) return null
@@ -591,51 +579,6 @@ object AndroidMediaMuxerBridge {
       runCatching { resolver.delete(uri, null, null) }
       throw err
     }
-  }
-
-  /**
-   * Fast (< 5ms) [MediaExtractor] MIME probe for selecting a compatible container before invoking
-   * the C++20 muxer. Always releases the extractor and closes the PFD deterministically.
-   */
-  private fun probeTrackMime(file: File, mimePrefix: String): String {
-    var extractor: MediaExtractor? = null
-    return try {
-      val ext = MediaExtractor()
-      extractor = ext
-      ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-        ext.setDataSource(pfd.fileDescriptor)
-      }
-      for (i in 0 until ext.trackCount) {
-        val mime = ext.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.US).orEmpty()
-        if (mime.startsWith(mimePrefix)) {
-          return mime
-        }
-      }
-      ""
-    } catch (err: Throwable) {
-      Log.w(TAG, "Fast codec MIME probe failed for ${file.name} ($mimePrefix): ${err.message}")
-      ""
-    } finally {
-      runCatching { extractor?.release() }
-    }
-  }
-
-  /**
-   * Returns true when detected track MIME types are unsupported by Android's `WebmWriter`
-   * (which strictly accepts only VP8/VP9 video and Opus/Vorbis audio).
-   */
-  private fun isWebmIncompatibleCodec(vMime: String, aMime: String): Boolean {
-    val incompatibleVideo =
-      vMime.isNotEmpty() &&
-        (vMime == "video/avc" ||
-          vMime == "video/hevc" ||
-          vMime == "video/av01" ||
-          (vMime != "video/x-vnd.on2.vp8" && vMime != "video/x-vnd.on2.vp9"))
-    val incompatibleAudio =
-      aMime.isNotEmpty() &&
-        (aMime == "audio/mp4a-latm" ||
-          (aMime != "audio/opus" && aMime != "audio/vorbis"))
-    return incompatibleVideo || incompatibleAudio
   }
 
   private fun selectFirstTrack(
