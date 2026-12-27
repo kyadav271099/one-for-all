@@ -1725,6 +1725,17 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             Some(compute_yt_audio_conns_for_size(
                 known_total_bytes.unwrap_or(0),
             ))
+        } else if single_protocol == DownloadProtocol::Http
+            && !is_googlevideo_url(&effective_single_url)
+            && !single_needs_resolve
+            && !is_onion_single
+        {
+            let clamped = match known_total_bytes {
+                Some(b) if b > 0 && b < 1_048_576 => 1,
+                Some(b) if b >= 1_048_576 && b < 4 * 1_048_576 => single_user_conns.min(2).max(1),
+                _ => single_user_conns,
+            };
+            Some(clamped)
         } else {
             Some(single_user_conns)
         };

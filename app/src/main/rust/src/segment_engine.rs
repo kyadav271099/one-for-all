@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, DashSet};
@@ -18,7 +18,8 @@ use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use url::Url;
 
 use crate::hls_downloader::{
-    is_hls_mime, is_hls_url, run_hls_download_with_context, HlsProgressSink,
+    clear_hls_403_cooldown, is_hls_mime, is_hls_url, run_hls_download_with_context, HlsError,
+    HlsProgressSink,
 };
 use crate::integrity_engine::{
     is_strong_etag, parse_metalink4_xml, parse_probe_integrity_headers, verify_container_outcome,
@@ -165,20 +166,76 @@ fn truncate_url_for_log(url: &str) -> String {
     format!("{prefix}...")
 }
 
+const SMALL_FILE_SINGLE_CONN_THRESHOLD: u64 = 1_048_576; // 1 MiB
+const SMALL_FILE_DUAL_CONN_THRESHOLD: u64 = 4 * 1_048_576; // 4 MiB
+const HOST_CAP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const HLS_FORBIDDEN_USER_ERROR: &str = "HLS mirror returned HTTP 403 Forbidden (geo-blocked or expired token) — switch video mirror or enable Orbot/Tor";
+
+fn learned_host_concurrency_cache() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (usize, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn extract_normalized_host(url: &str) -> Option<String> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn get_cached_host_concurrency_cap(url: &str) -> Option<usize> {
+    let host = extract_normalized_host(url)?;
+    let now = Instant::now();
+    let mut cache = learned_host_concurrency_cache().lock();
+    cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
+    cache.get(&host).map(|(cap, _)| (*cap).max(1))
+}
+
+fn record_host_concurrency_cap(url: &str, cap: usize) {
+    let Some(host) = extract_normalized_host(url) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut cache = learned_host_concurrency_cache().lock();
+    if cache.len() >= 128 && !cache.contains_key(&host) {
+        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
+        if cache.len() >= 128 {
+            if let Some(evict) = cache.keys().next().cloned() {
+                cache.remove(&evict);
+            }
+        }
+    }
+    cache.insert(host, (cap.max(1), now));
+}
+
 /// Computes the effective parallel connection count for HTTP/HTTPS/`.onion` downloads.
 /// Honors the exact user-requested connection count (`1..=32`) for BOTH clearnet and `.onion`
-/// downloads, bounded only by `total_bytes / 256 KiB`. Returns `1` only when
-/// `!supports_range || total_bytes == 0`.
+/// downloads, bounded by `total_bytes / 256 KiB` and clamping small generic HTTP files
+/// (`< 1 MiB -> 1`, `1..4 MiB -> min(2)`). Returns `1` when `!supports_range || total_bytes == 0`.
 pub fn resolve_effective_connections(
     requested: u8,
     total_bytes: u64,
     supports_range: bool,
-    _is_onion: bool,
+    is_onion: bool,
 ) -> u8 {
     if !supports_range || total_bytes == 0 {
         return 1;
     }
     let configured = requested.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+    if !is_onion {
+        if total_bytes < SMALL_FILE_SINGLE_CONN_THRESHOLD {
+            return 1;
+        }
+        if total_bytes < SMALL_FILE_DUAL_CONN_THRESHOLD {
+            return configured.min(2).max(1);
+        }
+    }
     let max_by_size = (total_bytes / MIN_INITIAL_SEGMENT_BYTES).max(1);
     configured
         .min(max_by_size.min(u64::from(MAX_CONNECTIONS)) as u8)
@@ -815,9 +872,11 @@ struct TaskState {
     onion_park_notify: Arc<Notify>,
     /// Live byte-0 HTTP 200 response captured when a ranged `.onion` origin ignored `Range:`.
     onion_handoff_http200_resp: Mutex<Option<Response>>,
-    /// Dynamic runtime concurrency target initialized to the user's selected count (e.g., 16)
-    /// and automatically halved (16 -> 8 -> 4 -> 2 -> 1) only if the server throttles requests.
+    /// Dynamic runtime concurrency target (`active_cap`): starts at 4 during staged clearnet
+    /// ramp-up (`4 -> 8 -> 16`), or at `max_target_concurrency` when ramping is disabled.
     target_concurrency: AtomicUsize,
+    /// Upper concurrency ceiling allowed for this task (user/file-size/learned-host capped).
+    max_target_concurrency: AtomicUsize,
     throttle_stepdown_at: Mutex<Option<Instant>>,
     recent_burst_errors: Mutex<VecDeque<Instant>>,
     /// Set to true on any ECONNREFUSED / 429 / 503 / stepdown to halt clearnet ramp-up immediately.
@@ -945,6 +1004,7 @@ impl TaskState {
             onion_park_notify: Arc::new(Notify::new()),
             onion_handoff_http200_resp: Mutex::new(None),
             target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
+            max_target_concurrency: AtomicUsize::new(usize::from(initial_conns)),
             throttle_stepdown_at: Mutex::new(None),
             recent_burst_errors: Mutex::new(VecDeque::with_capacity(16)),
             ramp_halted: AtomicBool::new(false),
@@ -1409,6 +1469,19 @@ impl SegmentEngine {
             }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
             max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
+        } else if effective_protocol == DownloadProtocol::Http && !is_onion {
+            if preknown_total_bytes > 0 {
+                if preknown_total_bytes < SMALL_FILE_SINGLE_CONN_THRESHOLD {
+                    max_conns = 1;
+                } else if preknown_total_bytes < SMALL_FILE_DUAL_CONN_THRESHOLD {
+                    max_conns = max_conns.min(2).max(1);
+                }
+            }
+            if let Some(host_cap) = get_cached_host_concurrency_cap(&clean_url) {
+                max_conns = max_conns
+                    .min(host_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
+                    .max(1);
+            }
         }
 
         let mut merged_custom_headers = ytdlp_ctx
@@ -4103,12 +4176,19 @@ impl SegmentEngine {
                     }
                 }
 
-                let effective_conns = resolve_effective_connections(
+                let mut effective_conns = resolve_effective_connections(
                     initial_task.max_connections,
                     known_total,
                     true,
                     is_onion,
                 );
+                if !is_onion && !is_googlevideo_url(&active_url) {
+                    if let Some(host_cap) = get_cached_host_concurrency_cap(&active_url) {
+                        effective_conns = effective_conns
+                            .min(host_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
+                            .max(1);
+                    }
+                }
                 info!(
                     "Task {} Fast Path A: zero-probe launch (total_bytes={}, conns={}, onion={})",
                     initial_task.id, known_total, effective_conns, is_onion
@@ -4122,6 +4202,9 @@ impl SegmentEngine {
                         first_file.size_bytes = known_total;
                     }
                 }
+                state
+                    .max_target_concurrency
+                    .store(usize::from(effective_conns), Ordering::Release);
                 state
                     .target_concurrency
                     .store(usize::from(effective_conns), Ordering::Release);
@@ -4398,12 +4481,19 @@ impl SegmentEngine {
 
                 // Case 1: 206 Partial Content with valid total_bytes >= 256 KiB -> fan out 1..N at 0ms
                 // Case 2: 200 OK or missing total length -> seamless 1/1 on Connection #0's live stream
-                let effective_conns = resolve_effective_connections(
+                let mut effective_conns = resolve_effective_connections(
                     initial_task.max_connections,
                     probe.total_bytes,
                     probe.supports_range,
                     is_onion,
                 );
+                if !is_onion && !is_googlevideo_url(&active_url) {
+                    if let Some(host_cap) = get_cached_host_concurrency_cap(&active_url) {
+                        effective_conns = effective_conns
+                            .min(host_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
+                            .max(1);
+                    }
+                }
                 info!(
                     "Task {} live stream ready (status={}, total_bytes={}, supports_range={}, conns={}, onion={}, name='{}')",
                     initial_task.id,
@@ -4427,6 +4517,9 @@ impl SegmentEngine {
                         first_file.size_bytes = probe.total_bytes;
                     }
                 }
+                state
+                    .max_target_concurrency
+                    .store(usize::from(effective_conns), Ordering::Release);
                 state
                     .target_concurrency
                     .store(usize::from(effective_conns), Ordering::Release);
@@ -4519,13 +4612,26 @@ impl SegmentEngine {
 
         // Initialize or reuse worker slots
         let mut active_supports_range = supports_range;
-        // Strictly initialize concurrency to the full requested connection count (0ms ramp-up).
         let is_onion_task = is_onion_url(&active_url);
+        let is_gvs_init = is_googlevideo_url(&active_url);
+        let stagger_clearnet_init = !is_gvs_init
+            && !is_onion_task
+            && supports_range
+            && usize::from(target_connections) > CLEARNET_INITIAL_BURST_WORKERS;
+        let initial_active_cap = if stagger_clearnet_init {
+            CLEARNET_INITIAL_BURST_WORKERS
+        } else {
+            usize::from(target_connections)
+        };
+        state
+            .max_target_concurrency
+            .store(usize::from(target_connections), Ordering::Release);
         state
             .target_concurrency
-            .store(usize::from(target_connections), Ordering::Release);
+            .store(initial_active_cap, Ordering::Release);
         *state.throttle_stepdown_at.lock() = None;
         state.recent_burst_errors.lock().clear();
+        state.ramp_halted.store(false, Ordering::Release);
         state.first_bytes_received.store(false, Ordering::Release);
         state.first_bytes_worker_mask.store(0, Ordering::Release);
         *state.launch_instant.write() = Instant::now();
@@ -4676,7 +4782,7 @@ impl SegmentEngine {
                             if worker_state.ramp_halted.load(Ordering::Acquire)
                                 || worker_engine
                                     .is_task_cancelled_or_terminal(&worker_state, &worker_cancel)
-                                || idx >= worker_state.target_concurrency.load(Ordering::Acquire)
+                                || idx >= worker_state.max_target_concurrency.load(Ordering::Acquire)
                             {
                                 if let Some((cur, end)) = worker_slot.drain_remaining_range() {
                                     worker_state.repair_queue.lock().push_back(RepairOrder {
@@ -4731,6 +4837,46 @@ impl SegmentEngine {
                             worker_slot.set_status(SegmentStatus::Idle);
                             return Ok(());
                         }
+                        let max_allowed = worker_state.max_target_concurrency.load(Ordering::Acquire);
+                        if worker_state.ramp_halted.load(Ordering::Acquire) || idx >= max_allowed {
+                            if let Some((cur, end)) = worker_slot.drain_remaining_range() {
+                                worker_state.repair_queue.lock().push_back(RepairOrder {
+                                    start_byte: cur,
+                                    end_byte: end,
+                                    reason: format!(
+                                        "Skipped ramp-up worker #{idx} after stepdown/halt (max_allowed={max_allowed})"
+                                    ),
+                                    override_mirror_url: None,
+                                });
+                            }
+                            worker_slot.pending_bytes.store(0, Ordering::Release);
+                            worker_slot.speed_bps.store(0, Ordering::Release);
+                            worker_slot.set_status(SegmentStatus::Idle);
+                            crate::bump_state_version();
+                            return Ok(());
+                        }
+                        // Advance active_cap cleanly with the current ramp stage (`4 -> 8 -> 16 -> 32`).
+                        let stage_cap = if idx < 8 {
+                            8
+                        } else if idx < 16 {
+                            16
+                        } else {
+                            32
+                        }
+                        .min(max_allowed);
+                        let _ = worker_state.target_concurrency.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |cur| {
+                                if worker_state.ramp_halted.load(Ordering::Acquire)
+                                    || cur >= stage_cap
+                                {
+                                    None
+                                } else {
+                                    Some(stage_cap)
+                                }
+                            },
+                        );
                         let allowed = worker_state.target_concurrency.load(Ordering::Acquire);
                         if worker_state.ramp_halted.load(Ordering::Acquire) || idx >= allowed {
                             if let Some((cur, end)) = worker_slot.drain_remaining_range() {
@@ -5659,20 +5805,96 @@ impl SegmentEngine {
         let summary = match hls_res {
             Ok(s) => s,
             Err(err) => {
+                // Short-circuit immediately when 15s HTTP 403 cooldown is active — never spawn yt-dlp.
+                if matches!(err, HlsError::HttpForbiddenCooldown(_)) {
+                    warn!(
+                        "HLS task {} aborted immediately (15s HTTP 403 cooldown active; skipping yt-dlp fallback)",
+                        initial_task.id
+                    );
+                    return Err(EngineError::InvalidState(
+                        HLS_FORBIDDEN_USER_ERROR.to_string(),
+                    ));
+                }
                 if is_youtube_or_googlevideo_host(&initial_task.url) {
                     return Err(EngineError::InvalidState(err.to_string()));
                 }
+                let is_fresh_403 = matches!(err, HlsError::HttpStatus(403));
                 warn!(
                     "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback on direct .m3u8 URL",
                     initial_task.id
                 );
-                return self
+                let ytdlp_res = self
                     .run_ytdlp_native_track_fallback(
                         &state,
                         initial_task.active_disk_path(),
                         &cancel_rx,
                     )
                     .await;
+                if ytdlp_res.is_ok() {
+                    return Ok(());
+                }
+                if is_fresh_403 {
+                    // Auto-probe local Orbot/Tor SOCKS5 (127.0.0.1:9050 / 8118) once on fresh HLS 403.
+                    if !settings.orbot_enabled && self.network.is_orbot_reachable() {
+                        info!(
+                            "HLS task {} direct + yt-dlp returned HTTP 403; local Orbot/Tor detected, retrying once over Tor",
+                            initial_task.id
+                        );
+                        clear_hls_403_cooldown(&initial_task.url);
+                        state.pinned_use_tor.store(true, Ordering::Release);
+                        let mut tor_settings = settings.clone();
+                        tor_settings.orbot_enabled = true;
+                        let tor_file_handle = Arc::new(self.open_output_file_with_fallback(
+                            &state,
+                            &initial_task.final_path,
+                            0,
+                        )?);
+                        let tor_sink = Arc::new(SegmentHlsSink {
+                            state: Arc::clone(&state),
+                            storage: Arc::clone(&self.storage),
+                        });
+                        let tor_res = run_hls_download_with_context(
+                            Arc::clone(&self.network),
+                            tor_settings,
+                            &initial_task.url,
+                            synthesize_hls_task_headers(
+                                &initial_task.url,
+                                state.yt_webpage_url.read().as_deref(),
+                                &initial_task.custom_headers,
+                            ),
+                            Arc::clone(&tor_file_handle),
+                            hls_conns,
+                            hint_height,
+                            cancel_rx.clone(),
+                            tor_sink,
+                        )
+                        .await;
+                        let _ = tor_file_handle.fsync();
+                        self.record_telemetry_tick(&state, 1000, true);
+                        let _ = tor_file_handle.close();
+                        if *cancel_rx.borrow() {
+                            return Ok(());
+                        }
+                        match tor_res {
+                            Ok(tor_summary) => tor_summary,
+                            Err(tor_err) => {
+                                warn!(
+                                    "HLS task {} Tor fallback retry also failed: {tor_err}",
+                                    initial_task.id
+                                );
+                                return Err(EngineError::InvalidState(
+                                    HLS_FORBIDDEN_USER_ERROR.to_string(),
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(EngineError::InvalidState(
+                            HLS_FORBIDDEN_USER_ERROR.to_string(),
+                        ));
+                    }
+                } else {
+                    return ytdlp_res;
+                }
             }
         };
 
@@ -9160,6 +9382,66 @@ impl SegmentEngine {
 
         if is_hard_throttle {
             state.ramp_halted.store(true, Ordering::Release);
+            // Single-strike ramp rollback: if any newly ramped worker (worker_id >= 4) hits
+            // Connection refused / reset / 429 / 503 / 509 while >= 4 siblings are healthy,
+            // immediately roll back active_cap (8 -> 4), cache the learned per-host cap for 30m,
+            // and retire this worker on attempt 1 with zero wasted retries.
+            if !is_onion
+                && usize::from(slot.connection_index) >= CLEARNET_INITIAL_BURST_WORKERS
+                && healthy_worker_count >= CLEARNET_INITIAL_BURST_WORKERS
+            {
+                let rollback_cap = CLEARNET_INITIAL_BURST_WORKERS.min(cur_target).max(1);
+                let (task_id_log, task_url_log) = {
+                    let t = state.task.read();
+                    (t.id.clone(), t.url.clone())
+                };
+                if rollback_cap < cur_target {
+                    *state.throttle_stepdown_at.lock() = Some(Instant::now());
+                    state
+                        .target_concurrency
+                        .store(rollback_cap, Ordering::Release);
+                    state
+                        .max_target_concurrency
+                        .store(rollback_cap, Ordering::Release);
+                    state
+                        .onion_allowed_conns
+                        .store(rollback_cap.min(u8::MAX as usize) as u8, Ordering::Release);
+                    {
+                        let mut task = state.task.write();
+                        task.max_connections = rollback_cap.min(u8::MAX as usize) as u8;
+                        let _ = self.storage.update_existing_task(&task);
+                    }
+                    record_host_concurrency_cap(&task_url_log, rollback_cap);
+                    let host_label = extract_normalized_host(&task_url_log)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    warn!(
+                        "Ramp rollback: cap {cur_target} -> {rollback_cap} for task {task_id_log} (worker={}, healthy={healthy_worker_count}, host={host_label}, {reason}); cached host cap={rollback_cap} for 30m",
+                        slot.connection_index
+                    );
+                }
+                if supports_range {
+                    if let Some((cur, end)) = slot.drain_remaining_range() {
+                        state.repair_queue.lock().push_back(RepairOrder {
+                            start_byte: cur,
+                            end_byte: end,
+                            reason: format!(
+                                "Ramp rollback {cur_target} -> {rollback_cap} ({reason}) from worker {}",
+                                slot.connection_index
+                            ),
+                            override_mirror_url: None,
+                        });
+                    }
+                    warn!(
+                        "Worker #{} retired (active_cap={rollback_cap}); chunk requeued",
+                        slot.connection_index
+                    );
+                    slot.pending_bytes.store(0, Ordering::Release);
+                    slot.speed_bps.store(0, Ordering::Release);
+                    slot.set_status(SegmentStatus::Idle);
+                    crate::bump_state_version();
+                    return true;
+                }
+            }
         }
         let next_target = {
             let mut last_at = state.throttle_stepdown_at.lock();
@@ -9182,6 +9464,9 @@ impl SegmentEngine {
                 if desired < cur_target {
                     *last_at = Some(Instant::now());
                     state.target_concurrency.store(desired, Ordering::Release);
+                    state
+                        .max_target_concurrency
+                        .store(desired, Ordering::Release);
                     state
                         .onion_allowed_conns
                         .store(desired.min(u8::MAX as usize) as u8, Ordering::Release);

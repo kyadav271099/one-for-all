@@ -1561,7 +1561,11 @@ class BrowserTabManager {
             return true
           }
           if (BuildConfig.DEBUG && consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-            Log.w(TAG, "WebView console error: $msg")
+            if (isBenignThirdPartyConsoleError(msg)) {
+              Log.d(TAG, "WebView benign third-party console error: $msg")
+            } else {
+              Log.w(TAG, "WebView console error: $msg")
+            }
           }
           return true
         }
@@ -2714,12 +2718,19 @@ class BrowserTabManager {
     // so identical back-to-back pot_new=false emissions are dropped with zero extra JNI calls.
     synchronized(sessionDispatchLock) {
       val prevForVid = lastDispatchedSessionByVid[cleanVid]
-      if (
+      val lastPushed = lastPushedSessionRef.get()
+      val matchesPrev =
         prevForVid != null &&
-          prevForVid.visitorData == effectiveVisitor &&
+          (effectiveVisitor.isEmpty() || prevForVid.visitorData == effectiveVisitor) &&
           (prevForVid.poToken == effectivePot ||
             (effectivePot.isEmpty() && prevForVid.poToken.isNotEmpty()))
-      ) {
+      val matchesLastPushed =
+        lastPushed != null &&
+          lastPushed.videoId == cleanVid &&
+          (effectiveVisitor.isEmpty() || lastPushed.visitorData == effectiveVisitor) &&
+          (lastPushed.poToken == effectivePot ||
+            (effectivePot.isEmpty() && lastPushed.poToken.isNotEmpty()))
+      if (matchesPrev || matchesLastPushed) {
         return
       }
     }
@@ -2752,16 +2763,24 @@ class BrowserTabManager {
                   (effectiveVisitor.isEmpty() || inFlight.visitorData == effectiveVisitor))
             val skipPotDowngrade =
               effectivePot.isEmpty() &&
-                prevForVid != null &&
-                prevForVid.poToken.isNotEmpty() &&
-                prevForVid.visitorData == effectiveVisitor &&
-                prevForVid.cookiesHash == cookiesHash
+                ((prevForVid != null &&
+                  prevForVid.poToken.isNotEmpty() &&
+                  (effectiveVisitor.isEmpty() || prevForVid.visitorData == effectiveVisitor)) ||
+                  (lastPushed != null &&
+                    lastPushed.videoId == cleanVid &&
+                    lastPushed.poToken.isNotEmpty() &&
+                    (effectiveVisitor.isEmpty() || lastPushed.visitorData == effectiveVisitor)))
             val skipUnchangedPlayerResp =
               source == "js_player_resp" &&
-                prevForVid != null &&
-                prevForVid.poToken == effectivePot &&
-                (effectiveVisitor.isEmpty() || prevForVid.visitorData == effectiveVisitor) &&
-                prevForVid.cookiesHash == cookiesHash
+                ((prevForVid != null &&
+                  prevForVid.poToken == effectivePot &&
+                  (effectiveVisitor.isEmpty() || prevForVid.visitorData == effectiveVisitor) &&
+                  (prevForVid.cookiesHash == cookiesHash || prevForVid.poToken.isNotEmpty())) ||
+                  (lastPushed != null &&
+                    lastPushed.videoId == cleanVid &&
+                    lastPushed.poToken == effectivePot &&
+                    (effectiveVisitor.isEmpty() || lastPushed.visitorData == effectiveVisitor) &&
+                    (lastPushed.cookiesHash == cookiesHash || lastPushed.poToken.isNotEmpty())))
             if (skipDuplicate || skipPotDowngrade || skipUnchangedPlayerResp) {
               false
             } else {
@@ -2780,7 +2799,22 @@ class BrowserTabManager {
         if (!shouldDispatch) return@launch
         try {
           synchronized(sessionJniLock) {
-            if (lastPushedSessionRef.get() == fullKey) return@synchronized
+            val lastPushedNow = lastPushedSessionRef.get()
+            if (lastPushedNow != null && lastPushedNow.videoId == cleanVid) {
+              val sameKey = lastPushedNow == fullKey
+              val potDowngrade =
+                effectivePot.isEmpty() &&
+                  lastPushedNow.poToken.isNotEmpty() &&
+                  (effectiveVisitor.isEmpty() || lastPushedNow.visitorData == effectiveVisitor)
+              val redundantPlayerResp =
+                source == "js_player_resp" &&
+                  lastPushedNow.poToken == effectivePot &&
+                  (effectiveVisitor.isEmpty() || lastPushedNow.visitorData == effectiveVisitor) &&
+                  (lastPushedNow.cookiesHash == cookiesHash || lastPushedNow.poToken.isNotEmpty())
+              if (sameKey || potDowngrade || redundantPlayerResp) {
+                return@synchronized
+              }
+            }
             NativeRustBridge.safeUpdateYoutubeSession(
               videoId = cleanVid,
               visitorData = effectiveVisitor,
@@ -4581,6 +4615,14 @@ class BrowserTabManager {
         (lower.contains("permissions policy violation") && lower.contains("accelerometer")) ||
         ((lower.contains("touchmove") || lower.contains("touchend")) && lower.contains("cancelable=false")) ||
         lower.contains("cannot read properties of undefined (reading 'ph')")
+    }
+
+    private fun isBenignThirdPartyConsoleError(rawMessage: String): Boolean {
+      val lower = rawMessage.lowercase(Locale.US)
+      return lower.contains("has been blocked by cors policy") ||
+        lower.contains("[object object]") ||
+        lower.contains("[object mediaerror]") ||
+        lower.contains("jw player error")
     }
 
     private fun isLegitimateMediaOrHlsRequest(

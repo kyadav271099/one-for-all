@@ -233,6 +233,8 @@ pub enum HlsError {
     Http(#[from] reqwest::Error),
     #[error("HTTP {0} while fetching HLS resource")]
     HttpStatus(u16),
+    #[error("HLS mirror returned HTTP 403 Forbidden (cooldown active for '{0}')")]
+    HttpForbiddenCooldown(String),
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("HLS download cancelled")]
@@ -1100,6 +1102,10 @@ fn record_hls_403(url: &str) {
         .insert(url.to_string(), Instant::now());
 }
 
+pub fn clear_hls_403_cooldown(url: &str) {
+    recent_hls_403_cache().lock().remove(url);
+}
+
 /// Fetches an HLS playlist body using the multi-socket HTTP/1.1 client (falling back cleanly to
 /// the HTTP/2+HTTP/3 client if the origin rejects HTTP/1.1), cycling through the 4-profile HTTP 403
 /// header fallback matrix before returning `HlsError::HttpStatus(403)`.
@@ -1117,7 +1123,7 @@ async fn fetch_playlist_text(
             "Skipping duplicate HLS playlist fetch in 15s HTTP 403 cooldown for '{}'",
             parsed_req_url.as_str()
         );
-        return Err(HlsError::HttpStatus(403));
+        return Err(HlsError::HttpForbiddenCooldown(parsed_req_url.to_string()));
     }
 
     let is_googlevideo = parsed_req_url
