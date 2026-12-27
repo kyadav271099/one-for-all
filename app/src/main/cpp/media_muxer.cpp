@@ -3382,8 +3382,6 @@ constexpr uint32_t kEbmlIdReferenceBlock = 0xFBu;
 constexpr uint32_t kEbmlIdBlockAdditions = 0x75A1u;
 constexpr uint32_t kEbmlIdDiscardPadding = 0x75A2u;
 constexpr uint32_t kEbmlIdSlices = 0x8Eu;
-constexpr uint32_t kEbmlIdPosition = 0xA7u;
-constexpr uint32_t kEbmlIdPrevSize = 0xABu;
 
 constexpr uint32_t kEbmlIdCues = 0x1C53BB6Bu;
 constexpr uint32_t kEbmlIdCuePoint = 0xBBu;

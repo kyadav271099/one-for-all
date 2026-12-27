@@ -143,7 +143,7 @@ macro_rules! native_method {
 }
 
 fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
-    let methods: [NativeMethod; 45] = [
+    let methods = [
         // Zero-overhead snapshot & AdBlock fast paths
         native_method!(
             "nativeGetDownloadsVersion",
