@@ -60,7 +60,7 @@ object YtDlpEngineBridge {
   private const val EXCLUDED_CLIENTS = "-android,-android_vr"
   private const val SLIM_JSON_PRINT_TEMPLATE =
     "%(.{id,title,duration,thumbnail,webpage_url,uploader,channel,formats})j"
-  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin")
+  private val ALLOWED_FORWARD_HEADERS = setOf("referer", "user-agent", "origin", "cookie")
 
   private val LOGIN_COOKIE_NAMES = setOf("SAPISID", "__Secure-3PAPISID")
   private val VIDEO_4K_ITAGS = setOf("401", "313", "315", "337", "571")
@@ -474,6 +474,47 @@ object YtDlpEngineBridge {
     writtenCookieSignature = signature
     return target
   }
+
+  /**
+   * A private Netscape jar with host-only cookies for the media URL and its Referer. The captured
+   * `Cookie` header belongs to the media host. The caller deletes the file after the attempt.
+   */
+  private fun writeSiteCookieFile(
+    context: Context,
+    mediaUrl: String,
+    referer: String?,
+    capturedCookie: String?,
+  ): File? =
+    runCatching {
+        val jar = LinkedHashMap<String, LinkedHashMap<String, String>>()
+        fun collect(url: String, captured: String?) {
+          val host = Uri.parse(url).host?.lowercase(Locale.US) ?: return
+          val cookies = jar.getOrPut(host) { LinkedHashMap() }
+          runCatching {
+            parseCookieHeader(CookieManager.getInstance().getCookie(url).orEmpty(), cookies)
+          }
+          captured?.let { parseCookieHeader(it, cookies) }
+        }
+        referer?.let { collect(it, null) }
+        collect(mediaUrl, capturedCookie)
+        if (jar.values.all { it.isEmpty() }) return@runCatching null
+
+        val expiresEpoch = (System.currentTimeMillis() / 1000L) + 24L * 60L * 60L
+        val text = StringBuilder("# Netscape HTTP Cookie File\n")
+        jar.forEach { (host, cookies) ->
+          cookies.forEach { (name, value) ->
+            val secure =
+              if (name.startsWith("__Secure-") || name.startsWith("__Host-")) "TRUE" else "FALSE"
+            text.append("$host\tFALSE\t/\t$secure\t$expiresEpoch\t$name\t$value\n")
+          }
+        }
+        val file = File.createTempFile("site_cookies", ".txt", context.cacheDir)
+        Os.chmod(file.absolutePath, 384) // 0600
+        file.writeText(text.toString())
+        file
+      }
+      .onFailure { Log.w(TAG, "site cookie jar skipped: ${it.javaClass.simpleName}") }
+      .getOrNull()
 
   private fun buildYoutubeExtractorArgs(
     clients: String,
@@ -1089,10 +1130,17 @@ object YtDlpEngineBridge {
     val taskKey = cleanTaskId.removePrefix("dl_").ifEmpty { cleanTaskId }
     val outFile = File(cleanOutput)
     val qjsFile = resolveQuickJsBinary(ctx)
-    val sanitizedHeaders = sanitizeForwardHeaders(headers)
+    val capturedHeaders = sanitizeForwardHeaders(headers)
     val incomingVideoId = BrowserTabManager.extractYouTubeVideoId(cleanUrl)
     val effectiveUrl = stripYouTubePlaylistParamIfWatchUrl(cleanUrl, incomingVideoId)
     val isYouTubeTarget = incomingVideoId != null || isYouTubeUrl(effectiveUrl)
+
+    // YouTube keeps yt-dlp's own per-client headers; other sites get the captured ones.
+    val siteHeaders = if (isYouTubeTarget) emptyMap() else capturedHeaders
+    val referer = siteHeaders["Referer"]
+    val playlistPath = effectiveUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+    val isDirectPlaylist =
+      !isYouTubeTarget && (playlistPath.endsWith(".m3u8") || playlistPath.endsWith(".mpd"))
 
     // Each process ID is registered before any waiting, so cancelProcess() can stop a task that
     // has not spawned its next yt-dlp process yet.
@@ -1106,13 +1154,21 @@ object YtDlpEngineBridge {
         activeDownloadProcs.remove(taskKey, processId)
         return TrackAttemptResult(succeeded = false, cancelled = true)
       }
-      val cookiesFile = exportYouTubeCookiesIfLoggedIn(ctx)
+      val siteCookies =
+        if (isYouTubeTarget) {
+          null
+        } else {
+          writeSiteCookieFile(ctx, effectiveUrl, referer, siteHeaders["Cookie"])
+        }
+      val cookiesFile =
+        if (isYouTubeTarget) exportYouTubeCookiesIfLoggedIn(ctx) else siteCookies
       Log.i(
         TAG,
         "yt-dlp track attempt (task=$cleanTaskId, selector=$selector, " +
-          "clients=${if (isYouTubeTarget) clients else "non_yt"}, proxy=${proxy ?: "direct"})",
+          "clients=${if (isYouTubeTarget) clients else "non_yt"}, proxy=${proxy ?: "direct"}, " +
+          "cookies=${cookiesFile != null}, referer=${referer != null})",
       )
-      return executeDownloadTrackAttempt(
+      val outcome = executeDownloadTrackAttempt(
         cleanTaskId = cleanTaskId,
         taskKey = taskKey,
         processId = processId,
@@ -1134,13 +1190,16 @@ object YtDlpEngineBridge {
           },
         activeProxy = proxy,
         isAudio = isAudio,
-        headers = sanitizedHeaders,
+        headers = siteHeaders - "Cookie",
       )
+      siteCookies?.delete()
+      return outcome
     }
 
     fun isFinal(result: TrackAttemptResult): Boolean =
       result.succeeded ||
         result.cancelled ||
+        (isDirectPlaylist && result.errorText.contains("403")) ||
         result.errorText.contains("unsupported url", ignoreCase = true)
 
     val firstId = allocateDownloadProcessId(taskKey)
@@ -1239,7 +1298,11 @@ object YtDlpEngineBridge {
             addOption("--newline")
             addOption("--concurrent-fragments", "4")
             headers.forEach { (name, value) ->
-              addOption("--add-header", "$name:$value")
+              when (name) {
+                "Referer" -> addOption("--referer", value)
+                "User-Agent" -> addOption("--user-agent", value)
+                else -> addOption("--add-header", "$name:$value")
+              }
             }
             if (qjsFile != null) {
               addOption("--js-runtimes", "quickjs:${qjsFile.absolutePath}")
@@ -1500,14 +1563,14 @@ object YtDlpEngineBridge {
 
   private fun sanitizeForwardHeaders(rawHeaders: Map<String, String>): Map<String, String> {
     if (rawHeaders.isEmpty()) return emptyMap()
-    val out = LinkedHashMap<String, String>(3)
+    val out = LinkedHashMap<String, String>(4)
     rawHeaders.forEach { (rawKey, rawVal) ->
       val keyLower = rawKey.trim().lowercase(Locale.US)
       if (keyLower !in ALLOWED_FORWARD_HEADERS) return@forEach
       val cleanVal = rawVal.trim()
       if (
         cleanVal.isEmpty() ||
-          cleanVal.length > 2048 ||
+          cleanVal.length > (if (keyLower == "cookie") 16_384 else 2048) ||
           cleanVal.any { it == '\r' || it == '\n' || it.isISOControl() }
       ) {
         return@forEach
@@ -1517,6 +1580,7 @@ object YtDlpEngineBridge {
           "referer" -> "Referer"
           "user-agent" -> "User-Agent"
           "origin" -> "Origin"
+          "cookie" -> "Cookie"
           else -> return@forEach
         }
       out[canonicalName] = cleanVal

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -587,13 +588,18 @@ object NativeRustBridge {
     formatId: String,
     outputPartPath: String,
     isAudio: Boolean,
+    headersJson: String,
   ): Boolean {
+    val headers =
+      runCatching { json.decodeFromString<Map<String, String>>(headersJson) }
+        .getOrDefault(emptyMap())
     return YtDlpEngineBridge.downloadTrackFallback(
       taskId = taskId,
       webpageUrl = webpageUrl,
       formatId = formatId,
       outputPartPath = outputPartPath,
       isAudio = isAudio,
+      headers = headers,
     )
   }
 

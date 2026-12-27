@@ -94,7 +94,7 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
     let run_ytdlp_track_download = env.get_static_method_id(
         bridge_class,
         "runYtDlpTrackDownloadFromNative",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z",
     )?;
     let cancel_ytdlp_process = env.get_static_method_id(
         bridge_class,
@@ -713,6 +713,7 @@ pub fn run_ytdlp_track_download_from_native(
     format_id: &str,
     output_part_path: &str,
     is_audio: bool,
+    headers_json: &str,
 ) -> Result<(), String> {
     let (mut env, bridge_ref, callbacks) = get_cached_env_and_callbacks()?;
 
@@ -724,12 +725,14 @@ pub fn run_ytdlp_track_download_from_native(
         let j_format_id = env.new_string(format_id)?;
         let j_out_path = env.new_string(output_part_path)?;
         let j_is_audio: jboolean = if is_audio { JNI_TRUE } else { JNI_FALSE };
+        let j_headers = env.new_string(headers_json)?;
         let args = [
             jvalue { l: j_task_id.as_raw() },
             jvalue { l: j_webpage.as_raw() },
             jvalue { l: j_format_id.as_raw() },
             jvalue { l: j_out_path.as_raw() },
             jvalue { z: j_is_audio },
+            jvalue { l: j_headers.as_raw() },
         ];
         let call_res = unsafe {
             env.call_static_method_unchecked(
