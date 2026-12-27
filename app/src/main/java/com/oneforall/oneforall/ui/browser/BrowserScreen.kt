@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
+import com.oneforall.oneforall.nativebridge.BrowserFavoriteDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
@@ -250,7 +251,7 @@ fun BrowserScreen(
 
   Box(modifier = modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
-      BrowserTopBarHost(
+      BrowserAddressBar(
         activeTab = activeTab,
         tabCount = tabsState.tabs.size,
         settings = snapshot.settings,
@@ -261,69 +262,49 @@ fun BrowserScreen(
         onOpenTabSwitcher = { showTabSwitcher = true },
       )
 
-      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        BrowserWebViewStage(
-          activeWebView = activeWebView,
-          isScreenVisible = isVisible,
-          isHomePage = isHomePage,
-          isRefreshing = isPullRefreshing,
-          favorites = snapshot.settings.favorites,
-          orbotEnabled = snapshot.torSocks5hEnabled,
-          adblockEnabled = snapshot.settings.adblockGlobalEnabled,
-          adblockRulesCount = snapshot.adblockRulesLoaded,
-          onRefresh = {
-            if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
-              isPullRefreshing = true
-              tabManager.reloadActive()
-            } else {
-              isPullRefreshing = false
+      BrowserWebViewContainer(
+        activeWebView = activeWebView,
+        isVisible = isVisible,
+        isHomePage = isHomePage,
+        isPullRefreshing = isPullRefreshing,
+        favorites = snapshot.settings.favorites,
+        orbotEnabled = snapshot.torSocks5hEnabled,
+        adblockEnabled = snapshot.settings.adblockGlobalEnabled,
+        adblockRulesCount = snapshot.adblockRulesLoaded,
+        activeTab = activeTab,
+        currentTabId = currentTabId,
+        currentUrl = currentUrl,
+        currentYtVideoId = currentYtVideoId,
+        activeYouTubeVideoId = activeYouTubeVideoId,
+        isYouTubeVideoPage = isYouTubeVideoPage,
+        genericMediaResult = genericMediaResult,
+        isFetchingGenericMedia = isFetchingGenericMedia,
+        viewModel = viewModel,
+        tabManager = tabManager,
+        onSetPullRefreshing = { isPullRefreshing = it },
+        onViewDownloads = navigateToDownloads,
+        onOpenMediaSheet = {
+          pendingWebViewDownload = null
+          showMediaSheet = true
+          if (activeYouTubeVideoId != null) {
+            val yt = viewModel.browserYouTubeState.value
+            val hasCurrentResult = yt.videoId == activeYouTubeVideoId && yt.mediaResult != null
+            if (!hasCurrentResult && !yt.isDetecting) {
+              viewModel.onBrowserYouTubeUrlChanged(
+                youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
+                videoId = activeYouTubeVideoId,
+                forceRefresh = true,
+              )
             }
-          },
-          onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
-          onAddFavorite = viewModel::addFavorite,
-          onEditFavorite = viewModel::updateFavorite,
-          onRemoveFavorite = viewModel::removeFavorite,
-        )
-
-        // Brave-style top floating "Download started" banner (collects ONLY its own StateFlow).
-        BraveDownloadStartedBannerHost(
-          viewModel = viewModel,
-          onViewDownloads = navigateToDownloads,
-          modifier = Modifier.align(Alignment.TopCenter),
-        )
-
-        BrowserDownloadPillHost(
-          viewModel = viewModel,
-          visible = activeTab != null && !activeTab.isHomePage,
-          currentTabId = currentTabId,
-          currentUrl = currentUrl,
-          currentYtVideoId = currentYtVideoId,
-          isYouTubeVideoPage = isYouTubeVideoPage,
-          genericMediaResult = genericMediaResult,
-          isFetchingGenericMedia = isFetchingGenericMedia,
-          onOpenSheet = {
-            pendingWebViewDownload = null
-            showMediaSheet = true
-            if (activeYouTubeVideoId != null) {
-              val yt = viewModel.browserYouTubeState.value
-              val hasCurrentResult = yt.videoId == activeYouTubeVideoId && yt.mediaResult != null
-              if (!hasCurrentResult && !yt.isDetecting) {
-                viewModel.onBrowserYouTubeUrlChanged(
-                  youtubeUrl = "https://www.youtube.com/watch?v=$activeYouTubeVideoId",
-                  videoId = activeYouTubeVideoId,
-                  forceRefresh = true,
-                )
-              }
-            } else if (genericMediaResult == null && !isFetchingGenericMedia) {
-              val badge = viewModel.browserFabBadgeState.value
-              if (badge.directProbeResult?.ok != true) {
-                requestGenericMediaFetch(true)
-              }
+          } else if (genericMediaResult == null && !isFetchingGenericMedia) {
+            val badge = viewModel.browserFabBadgeState.value
+            if (badge.directProbeResult?.ok != true) {
+              requestGenericMediaFetch(true)
             }
-          },
-          modifier = Modifier.align(Alignment.BottomEnd),
-        )
-      }
+          }
+        },
+        modifier = Modifier.weight(1f).fillMaxWidth(),
+      )
 
       BrowserBottomBarHost(
         activeTab = activeTab,
@@ -346,7 +327,7 @@ fun BrowserScreen(
     }
 
     if (isVisible && showMediaSheet) {
-      BrowserMediaSheetHost(
+      BrowserDownloadSheet(
         viewModel = viewModel,
         tabManager = tabManager,
         currentTabId = currentTabId,
@@ -371,6 +352,163 @@ fun BrowserScreen(
       )
     }
   }
+}
+
+@Composable
+private fun BrowserAddressBar(
+  activeTab: BrowserTabState?,
+  tabCount: Int,
+  settings: AppSettingsDto,
+  torEnabled: Boolean,
+  viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
+  onExitBrowser: () -> Unit,
+  onOpenTabSwitcher: () -> Unit,
+) {
+  BrowserTopBarHost(
+    activeTab = activeTab,
+    tabCount = tabCount,
+    settings = settings,
+    torEnabled = torEnabled,
+    viewModel = viewModel,
+    tabManager = tabManager,
+    onExitBrowser = onExitBrowser,
+    onOpenTabSwitcher = onOpenTabSwitcher,
+  )
+}
+
+@Composable
+private fun BrowserWebViewContainer(
+  activeWebView: OneForAllWebView?,
+  isVisible: Boolean,
+  isHomePage: Boolean,
+  isPullRefreshing: Boolean,
+  favorites: List<BrowserFavoriteDto>,
+  orbotEnabled: Boolean,
+  adblockEnabled: Boolean,
+  adblockRulesCount: Int,
+  activeTab: BrowserTabState?,
+  currentTabId: String?,
+  currentUrl: String,
+  currentYtVideoId: String?,
+  activeYouTubeVideoId: String?,
+  isYouTubeVideoPage: Boolean,
+  genericMediaResult: MediaFetchResultDto?,
+  isFetchingGenericMedia: Boolean,
+  viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
+  onSetPullRefreshing: (Boolean) -> Unit,
+  onViewDownloads: () -> Unit,
+  onOpenMediaSheet: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(modifier = modifier) {
+    BrowserWebViewStage(
+      activeWebView = activeWebView,
+      isScreenVisible = isVisible,
+      isHomePage = isHomePage,
+      isRefreshing = isPullRefreshing,
+      favorites = favorites,
+      orbotEnabled = orbotEnabled,
+      adblockEnabled = adblockEnabled,
+      adblockRulesCount = adblockRulesCount,
+      onRefresh = {
+        if (activeWebView == null || activeWebView.canStartPullRefreshNow()) {
+          onSetPullRefreshing(true)
+          tabManager.reloadActive()
+        } else {
+          onSetPullRefreshing(false)
+        }
+      },
+      onOpenUrl = { url -> tabManager.loadUrlOrSearch(url) },
+      onAddFavorite = viewModel::addFavorite,
+      onEditFavorite = viewModel::updateFavorite,
+      onRemoveFavorite = viewModel::removeFavorite,
+    )
+
+    BraveDownloadStartedBannerHost(
+      viewModel = viewModel,
+      onViewDownloads = onViewDownloads,
+      modifier = Modifier.align(Alignment.TopCenter),
+    )
+
+    BrowserMediaFabOverlay(
+      viewModel = viewModel,
+      visible = activeTab != null && !activeTab.isHomePage,
+      currentTabId = currentTabId,
+      currentUrl = currentUrl,
+      currentYtVideoId = currentYtVideoId,
+      isYouTubeVideoPage = isYouTubeVideoPage,
+      genericMediaResult = genericMediaResult,
+      isFetchingGenericMedia = isFetchingGenericMedia,
+      onOpenSheet = onOpenMediaSheet,
+      modifier = Modifier.align(Alignment.BottomEnd),
+    )
+  }
+}
+
+@Composable
+private fun BrowserMediaFabOverlay(
+  viewModel: OneForAllViewModel,
+  visible: Boolean,
+  currentTabId: String?,
+  currentUrl: String,
+  currentYtVideoId: String?,
+  isYouTubeVideoPage: Boolean,
+  genericMediaResult: MediaFetchResultDto?,
+  isFetchingGenericMedia: Boolean,
+  onOpenSheet: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  BrowserDownloadPillHost(
+    viewModel = viewModel,
+    visible = visible,
+    currentTabId = currentTabId,
+    currentUrl = currentUrl,
+    currentYtVideoId = currentYtVideoId,
+    isYouTubeVideoPage = isYouTubeVideoPage,
+    genericMediaResult = genericMediaResult,
+    isFetchingGenericMedia = isFetchingGenericMedia,
+    onOpenSheet = onOpenSheet,
+    modifier = modifier,
+  )
+}
+
+@Composable
+private fun BrowserDownloadSheet(
+  viewModel: OneForAllViewModel,
+  tabManager: BrowserTabManager,
+  currentTabId: String?,
+  currentUrl: String,
+  currentYtVideoId: String?,
+  activeYouTubeVideoId: String?,
+  isYouTubeVideoPage: Boolean,
+  sniffedRevision: Int,
+  genericMediaResult: MediaFetchResultDto?,
+  isFetchingGenericMedia: Boolean,
+  pendingWebViewDownload: PendingWebViewDownload?,
+  defaultConnections: Int,
+  onDismiss: () -> Unit,
+  onRefreshGeneric: () -> Unit,
+  onRequestNotificationPermission: () -> Unit,
+) {
+  BrowserMediaSheetHost(
+    viewModel = viewModel,
+    tabManager = tabManager,
+    currentTabId = currentTabId,
+    currentUrl = currentUrl,
+    currentYtVideoId = currentYtVideoId,
+    activeYouTubeVideoId = activeYouTubeVideoId,
+    isYouTubeVideoPage = isYouTubeVideoPage,
+    sniffedRevision = sniffedRevision,
+    genericMediaResult = genericMediaResult,
+    isFetchingGenericMedia = isFetchingGenericMedia,
+    pendingWebViewDownload = pendingWebViewDownload,
+    defaultConnections = defaultConnections,
+    onDismiss = onDismiss,
+    onRefreshGeneric = onRefreshGeneric,
+    onRequestNotificationPermission = onRequestNotificationPermission,
+  )
 }
 
 @Composable
@@ -981,9 +1119,14 @@ private fun mergeSniffedAssetsIntoMediaResult(
     recordUrls(baseResult.adaptiveAudioStreams)
   }
 
+  val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "svg", "ico", "bmp", "tiff", "tif")
   val extraProgressive = ArrayList<MediaStreamFormatDto>()
   val extraAudio = ArrayList<MediaStreamFormatDto>()
   for (asset in sniffedAssets) {
+    if (asset.mimeHint?.trim()?.startsWith("image/", ignoreCase = true) == true) continue
+    val pathExt =
+      asset.url.substringBefore('#').substringBefore('?').substringAfterLast('.', "").lowercase(Locale.US)
+    if (pathExt in imageExts) continue
     val canon = BrowserTabManager.canonicalizeMediaUrl(asset.url)
     if (canon.isEmpty() || !existingCanonicalUrls.add(canon)) continue
     val effectiveReferer = asset.referer.ifBlank { pageUrl }
@@ -1016,19 +1159,21 @@ private fun mergeSniffedAssetsIntoMediaResult(
         Formatters.splitFilenameAndExtension(hintName).second
       )
         ?: inferDotExtFromMime(asset.mimeHint)
-        ?: ".bin"
+        ?: ".mp4"
     val cleanExt = dotExt.trimStart('.').lowercase(Locale.US)
+    if (cleanExt in imageExts) continue
     val isAudio = cleanExt in setOf("mp3", "m4a", "aac", "ogg", "flac", "opus") ||
       asset.mimeHint?.startsWith("audio/", ignoreCase = true) == true
     val isHls = cleanExt == "m3u8" || asset.mimeHint?.contains("mpegurl", ignoreCase = true) == true
     val isDash = cleanExt == "mpd" || asset.mimeHint?.contains("dash+xml", ignoreCase = true) == true
+    val resolvedExt = if (!isAudio && cleanExt == "bin") "mp4" else cleanExt
     val format =
       MediaStreamFormatDto(
         url = asset.url,
         mimeType = asset.mimeHint.orEmpty(),
-        container = cleanExt,
-        containerExt = cleanExt,
-        extension = cleanExt,
+        container = resolvedExt,
+        containerExt = resolvedExt,
+        extension = resolvedExt,
         qualityLabel = hintName.take(64),
         isProgressive = !isAudio && !isHls && !isDash,
         hasVideo = !isAudio,

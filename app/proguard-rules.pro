@@ -43,6 +43,7 @@
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     public static java.lang.String fetchUrlViaAndroidHttpFromNative(java.lang.String, java.lang.String, boolean);
+    public static void prewarmEjsBundleFromNative(java.lang.String, java.lang.String);
 }
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;

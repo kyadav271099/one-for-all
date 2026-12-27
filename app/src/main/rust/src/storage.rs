@@ -1411,6 +1411,45 @@ pub fn resolve_display_extension(
     resolve_display_extension_with_size(filename, url, mime_type, 0)
 }
 
+/// Returns true when a URL path segment looks like an obfuscated, extensionless CDN token
+/// (e.g., `3h3whyhkjh~qhN7eBn1wP` or a 24+ char mixed-case/digit blob) rather than a human-readable
+/// filename. Recognized media/archive extensions always return `false`.
+pub fn is_obfuscated_token_segment(seg: &str) -> bool {
+    let clean = seg
+        .split('#')
+        .next()
+        .unwrap_or(seg)
+        .split('?')
+        .next()
+        .unwrap_or(seg)
+        .trim();
+    if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if !extract_validated_display_ext_from_segment(clean).is_empty() {
+        return false;
+    }
+    if clean.contains('~') {
+        return true;
+    }
+    let bytes = clean.as_bytes();
+    if bytes.len() < 12 {
+        return false;
+    }
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let all_token_chars = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'));
+    if !all_token_chars {
+        return false;
+    }
+    (has_digit && (has_lower || has_upper))
+        || (has_lower && has_upper && bytes.len() >= 16)
+        || bytes.len() >= 24
+}
+
 /// Maps a normalized dot-prefixed lowercase file extension (e.g. `".mkv"`, `".jpg"`, `".zip"`)
 /// to its canonical MIME type so generic `application/octet-stream` headers are upgraded once a
 /// real file format is resolved from `Content-Disposition`, URL path, or magic bytes.

@@ -597,6 +597,10 @@ impl MediaFetcher {
             .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
     }
 
+    pub fn mark_url_rejected_403(&self, url: &str) {
+        self.record_probe_403(url);
+    }
+
     fn record_probe_403(&self, url: &str) {
         let trimmed = url.trim();
         if trimmed.is_empty() {
@@ -1150,42 +1154,61 @@ impl MediaFetcher {
             }
         }
         let mut final_res = resolved.result;
-        // Preserve AV1 formats from cached `youtube-instant` (or any richer cached entry for the
-        // same video) when a winning InnerTube client like `VISIONOS` omits `av01`.
-        let fallback_cached = {
-            let vid_key = format!("yt:{clean_vid}");
-            self.probed_metadata_cache
-                .get(&vid_key)
-                .map(|e| e.result.clone())
-                .or_else(|| {
-                    let norm_canon = normalize_cache_key(canonical_url);
-                    (!norm_canon.is_empty())
-                        .then(|| {
-                            self.probed_metadata_cache
-                                .get(&norm_canon)
-                                .map(|e| e.result.clone())
-                        })
-                        .flatten()
-                })
-                .or_else(|| {
-                    let norm_alt = normalize_cache_key(alt_url);
-                    (!norm_alt.is_empty())
-                        .then(|| {
-                            self.probed_metadata_cache
-                                .get(&norm_alt)
-                                .map(|e| e.result.clone())
-                        })
-                        .flatten()
-                })
+        // Preserve AV1 formats from cached `youtube-instant` (`browser_preview_cache` when streams
+        // were ciphered AND `probed_metadata_cache` when direct) whenever a winning InnerTube
+        // client such as `VISIONOS` omits `av01`.
+        let vid_key = format!("yt:{clean_vid}");
+        let norm_canon = normalize_cache_key(canonical_url);
+        let norm_alt = normalize_cache_key(alt_url);
+        let mut fallback_sources: Vec<MediaFetchResult> = Vec::with_capacity(4);
+        let mut push_unique_source = |cand: MediaFetchResult| {
+            if result_has_av1(&cand) {
+                fallback_sources.push(cand);
+            }
         };
-        if let Some(ref cached_res) = fallback_cached {
+        if let Some(e) = self.browser_preview_cache.get(&vid_key) {
+            push_unique_source(e.result.clone());
+        }
+        if !norm_canon.is_empty() {
+            if let Some(e) = self.browser_preview_cache.get(&norm_canon) {
+                push_unique_source(e.result.clone());
+            }
+        }
+        if !norm_alt.is_empty() && norm_alt != norm_canon {
+            if let Some(e) = self.browser_preview_cache.get(&norm_alt) {
+                push_unique_source(e.result.clone());
+            }
+        }
+        if let Some(e) = self.probed_metadata_cache.get(&vid_key) {
+            push_unique_source(e.result.clone());
+        }
+        if !norm_canon.is_empty() {
+            if let Some(e) = self.probed_metadata_cache.get(&norm_canon) {
+                push_unique_source(e.result.clone());
+            }
+        }
+        if !norm_alt.is_empty() && norm_alt != norm_canon {
+            if let Some(e) = self.probed_metadata_cache.get(&norm_alt) {
+                push_unique_source(e.result.clone());
+            }
+        }
+        let mut merged_av1_from_instant = 0usize;
+        for cached_res in &fallback_sources {
             let merged_av1 = merge_missing_av1_formats(&mut final_res, cached_res);
             if merged_av1 > 0 {
+                merged_av1_from_instant = merged_av1_from_instant.saturating_add(merged_av1);
                 info!(
                     "Merged {merged_av1} missing AV1 format(s) from '{}' into '{}' for vid='{clean_vid}'",
                     cached_res.extractor, resolved.client_name
                 );
             }
+        }
+        if merged_av1_from_instant > 0 {
+            info!(
+                "Rust InnerTube '{}' (vid='{clean_vid}'): merged_av1_from_instant={merged_av1_from_instant} (av1_after={})",
+                resolved.client_name,
+                result_has_av1(&final_res)
+            );
         }
         self.innertube_cache.insert(
             flight_key,
@@ -1691,9 +1714,10 @@ impl MediaFetcher {
             webpage_url.trim().to_string()
         };
 
-        // If full signed yt-dlp metadata is already cached for this video, mark it active
-        // (superseding any previous tab's background probe) and return it directly!
-        if let Some(cached_ytdlp) = self
+        // If full signed yt-dlp / InnerTube metadata is already cached for this video, NEVER skip
+        // a late `playerResponse` blindly: parse it and merge any missing AV1 (`av01`) formats
+        // (e.g., `VISIONOS` won first without AV1) into the cached result and return immediately.
+        if let Some(mut cached_ytdlp) = self
             .lookup_cached_ytdlp_with_mode(&canonical_url, true)
             .or_else(|| self.lookup_cached_ytdlp_with_mode(webpage_url, true))
         {
@@ -1703,6 +1727,51 @@ impl MediaFetcher {
                 .or_else(|| is_valid_youtube_id(clean_vid).then(|| clean_vid.to_string()))
                 .or_else(|| extract_youtube_video_id(webpage_url));
             self.note_active_browser_video(active_vid.as_deref());
+
+            if !raw_json.trim().is_empty() {
+                if let Ok(late_preview) =
+                    parse_browser_player_response_json(clean_vid, webpage_url, raw_json)
+                {
+                    if result_has_av1(&late_preview) {
+                        let now = Instant::now();
+                        let cached_prev = CachedProbe {
+                            result: late_preview.clone(),
+                            cached_at: now,
+                        };
+                        if let Some(ref vid) = late_preview.video_id {
+                            self.browser_preview_cache
+                                .insert(format!("yt:{vid}"), cached_prev.clone());
+                        }
+                        let norm_key = normalize_cache_key(&canonical_url);
+                        if !norm_key.is_empty() {
+                            self.browser_preview_cache.insert(norm_key, cached_prev);
+                        }
+                        let merged_av1 =
+                            merge_missing_av1_formats(&mut cached_ytdlp, &late_preview);
+                        if merged_av1 > 0 {
+                            if let Some(ref vid) = active_vid {
+                                let fk = format!("yt:{vid}");
+                                if let Some(mut entry) = self.innertube_cache.get_mut(&fk) {
+                                    entry.result = cached_ytdlp.clone();
+                                }
+                            }
+                            self.cache_ytdlp_result(&canonical_url, &cached_ytdlp);
+                            if !webpage_url.is_empty()
+                                && normalize_cache_key(webpage_url)
+                                    != normalize_cache_key(&canonical_url)
+                            {
+                                self.cache_ytdlp_result(webpage_url, &cached_ytdlp);
+                            }
+                            info!(
+                                "Late playerResponse merged_av1_from_late_instant={merged_av1} into '{}' for vid='{}' (av1_after={})",
+                                cached_ytdlp.extractor,
+                                active_vid.as_deref().unwrap_or(clean_vid),
+                                result_has_av1(&cached_ytdlp)
+                            );
+                        }
+                    }
+                }
+            }
             return Ok(cached_ytdlp);
         }
 
@@ -3425,11 +3494,15 @@ impl MediaFetcher {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
+            if is_image_url_or_mime(u, &mime_lower) {
+                continue;
+            }
             if is_hls_url(u) || is_hls_mime(&mime_lower) {
                 hls_candidates.push((u.to_string(), hdrs));
             } else if let Some(ref hls_u) = item.hls_manifest_url {
-                if !hls_u.trim().is_empty() {
-                    hls_candidates.push((hls_u.trim().to_string(), hdrs.clone()));
+                let hls_trimmed = hls_u.trim();
+                if !hls_trimmed.is_empty() && !is_image_url_or_mime(hls_trimmed, "") {
+                    hls_candidates.push((hls_trimmed.to_string(), hdrs.clone()));
                 }
             } else if mime_lower.starts_with("video/")
                 || mime_lower.starts_with("audio/")
@@ -3507,7 +3580,9 @@ impl MediaFetcher {
                 .to_ascii_lowercase();
             let is_audio = mime.starts_with("audio/");
             let resolved_dot_ext = resolve_display_extension(None, &url, Some(&mime));
-            let dot_ext = if resolved_dot_ext.is_empty() {
+            let dot_ext = if resolved_dot_ext.is_empty()
+                || (!is_audio && resolved_dot_ext.eq_ignore_ascii_case(".bin"))
+            {
                 if is_audio {
                     ".m4a".to_string()
                 } else {
@@ -8459,6 +8534,42 @@ fn is_same_webpage_or_non_media_url(candidate_url: &str, base_url: &str) -> bool
     false
 }
 
+fn is_image_url_or_mime(url: &str, mime: &str) -> bool {
+    let clean_mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if clean_mime.starts_with("image/") {
+        return true;
+    }
+    let path_lower = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .trim()
+        .to_ascii_lowercase();
+    [
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".svg", ".ico", ".bmp", ".tiff", ".tif",
+    ]
+    .iter()
+    .any(|ext| path_lower.ends_with(ext))
+}
+
+fn json_ld_is_type(obj: &serde_json::Map<String, serde_json::Value>, needle: &str) -> bool {
+    match obj.get("@type") {
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case(needle),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(needle))),
+        _ => false,
+    }
+}
+
 fn extract_html_media_and_file_links(
     html: &str,
     base_url: &str,
@@ -8478,11 +8589,16 @@ fn extract_html_media_and_file_links(
         if is_same_webpage_or_non_media_url(&abs_url, base_url) {
             return;
         }
-        if !seen.insert(abs_url.clone()) {
-            return;
-        }
         let guessed_mime = guess_mime_from_url(&abs_url).to_string();
         if guessed_mime.starts_with("text/html") || guessed_mime.starts_with("application/xhtml") {
+            return;
+        }
+        if !tag_label.eq_ignore_ascii_case("File Link")
+            && is_image_url_or_mime(&abs_url, &guessed_mime)
+        {
+            return;
+        }
+        if !seen.insert(abs_url.clone()) {
             return;
         }
         let dot_ext = resolve_display_extension(None, &abs_url, Some(&guessed_mime));
@@ -8562,19 +8678,80 @@ fn extract_html_media_and_file_links(
         }
     }
 
-    // Scan JSON-LD `"contentUrl": "..."`
-    let mut jpos = 0usize;
-    while let Some(rel) = lower[jpos..].find("\"contenturl\"") {
-        let idx = jpos + rel + 12;
-        if let Some(colon_rel) = html[idx..].find(':') {
-            let after_colon = html[idx + colon_rel + 1..].trim_start();
-            if let Some(stripped) = after_colon.strip_prefix('"') {
-                if let Some(end_q) = stripped.find('"') {
-                    push_candidate(&stripped[..end_q], "JSON-LD Media");
+    // Parse `<script type="application/ld+json">` properly, extracting ONLY VideoObject /
+    // AudioObject `contentUrl` / `embedUrl` and strictly skipping ImageObject / thumbnailUrl /
+    // image / poster entries so `.jpg` posters are never promoted as playable video streams.
+    let mut spos = 0usize;
+    while let Some(s_rel) = lower[spos..].find("<script") {
+        let s_start = spos + s_rel;
+        let Some(open_end_rel) = html[s_start..].find('>') else {
+            break;
+        };
+        let open_end = s_start + open_end_rel;
+        let open_tag = &lower[s_start..=open_end];
+        let body_start = open_end + 1;
+        let Some(close_rel) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        spos = body_end + 9;
+
+        if !open_tag.contains("application/ld+json") {
+            continue;
+        }
+        let json_body = html[body_start..body_end].trim();
+        if json_body.is_empty() || json_body.len() > 200_000 {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_body) else {
+            continue;
+        };
+        let mut stack = vec![parsed];
+        let mut guard = 0usize;
+        while let Some(cur) = stack.pop() {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            match cur {
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        stack.push(item);
+                    }
                 }
+                serde_json::Value::Object(map) => {
+                    if json_ld_is_type(&map, "ImageObject") {
+                        continue;
+                    }
+                    let is_video_or_audio =
+                        json_ld_is_type(&map, "VideoObject") || json_ld_is_type(&map, "AudioObject");
+                    if is_video_or_audio {
+                        if let Some(cu) = map.get("contentUrl").and_then(|v| v.as_str()) {
+                            if !is_image_url_or_mime(cu, "") {
+                                push_candidate(cu, "JSON-LD Media");
+                            }
+                        }
+                        if json_ld_is_type(&map, "VideoObject") {
+                            if let Some(eu) = map.get("embedUrl").and_then(|v| v.as_str()) {
+                                if !is_image_url_or_mime(eu, "") {
+                                    push_candidate(eu, "JSON-LD Media");
+                                }
+                            }
+                        }
+                    }
+                    if let Some(graph) = map.get("@graph") {
+                        stack.push(graph.clone());
+                    }
+                    if let Some(video) = map.get("video") {
+                        stack.push(video.clone());
+                    }
+                    if let Some(audio) = map.get("audio") {
+                        stack.push(audio.clone());
+                    }
+                }
+                _ => {}
             }
         }
-        jpos = idx;
     }
 
     out

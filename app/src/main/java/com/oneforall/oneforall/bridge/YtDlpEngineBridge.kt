@@ -75,6 +75,10 @@ object YtDlpEngineBridge {
   private const val WARM_WORKER_REQ_TIMEOUT_MS = 65_000L
   private const val WARM_WORKER_STDERR_RING_MAX = 12
   private const val MIN_YTDLP_VERSION = "2026.01.01"
+  private const val PREFS_NAME = "oneforall_ytdlp_meta"
+  private const val PREF_KEY_VERSION = "installed_version"
+  private const val PREF_KEY_UPDATED_AT_MS = "updated_at_ms"
+  private const val STARTUP_MAX_STALE_MS = 7L * 24L * 60L * 60L * 1000L
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
@@ -1082,7 +1086,115 @@ def _sanitize_error_line(err_text):
     return clean[:400]
 
 
+def _handle_prewarm_ejs(req):
+    req_id = str(req.get("id") or "")
+    player_hash = str(req.get("player_hash") or "").strip().lower()
+    player_js_path = str(req.get("player_js_path") or "").strip()
+    qjs_path = str(req.get("qjs_path") or "").strip()
+    if not player_hash or not player_js_path or not os.path.isfile(player_js_path):
+        _write_line("__OFA_ERR__:" + req_id + ":missing player_js_path")
+        return
+    if not qjs_path or not os.path.isfile(qjs_path):
+        _write_line("__OFA_ERR__:" + req_id + ":missing qjs_path")
+        return
+    try:
+        with open(player_js_path, "r", encoding="utf-8", errors="ignore") as fh:
+            raw_player = fh.read()
+    except Exception as exc:
+        _write_line("__OFA_ERR__:" + req_id + ":read player failed: " + _sanitize_error_line(exc))
+        return
+    if len(raw_player) < 1024:
+        _write_line("__OFA_ERR__:" + req_id + ":player_js too small")
+        return
+    sha256_key = hashlib.sha256(raw_player.encode("utf-8", "ignore")).hexdigest()[:16]
+    existing_bundle, _ = _load_ejs_bundle(player_hash, sha256_key)
+    if existing_bundle is not None:
+        pre_existing = existing_bundle.get("preprocessed_player") or ""
+        if len(pre_existing) >= 64:
+            _store_ejs_bundle(
+                player_hash,
+                sha256_key,
+                pre_existing,
+                existing_bundle.get("solver_preamble") or "",
+                existing_bundle.get("solver_call_template") or "",
+            )
+            _write_line("__OFA_OK__:" + req_id)
+            _write_line(json.dumps({"bytes": len(pre_existing), "cached": True}))
+            return
+    preamble_parts = []
+    try:
+        import yt_dlp_ejs as _ejs_mod
+        _lib_fn = getattr(_ejs_mod, "get_lib_code", None)
+        _core_fn = getattr(_ejs_mod, "get_core_code", None)
+        if callable(_lib_fn):
+            preamble_parts.append(str(_lib_fn() or ""))
+        if callable(_core_fn):
+            preamble_parts.append(str(_core_fn() or ""))
+    except Exception:
+        pass
+    if not "".join(preamble_parts).strip():
+        try:
+            from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP as _EjsBase
+            for _attr in ("_get_solver_lib", "_get_solver_core"):
+                _m = getattr(_EjsBase, _attr, None)
+                if callable(_m):
+                    _val = _m()
+                    if isinstance(_val, str) and _val.strip():
+                        preamble_parts.append(_val)
+        except Exception:
+            pass
+    preamble = "\n".join(p for p in preamble_parts if p and p.strip())
+    if len(preamble.strip()) < 64:
+        _write_line("__OFA_ERR__:" + req_id + ":yt_dlp_ejs_unavailable")
+        return
+    req_obj = {
+        "type": "player",
+        "player": raw_player,
+        "requests": [],
+        "output_preprocessed": True,
+    }
+    suffix = ");\n"
+    full_preamble = preamble + "\njsc("
+    js_payload = full_preamble + json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")) + suffix
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="ofa_prewarm_", suffix=".js", dir=(_CACHE_DIR if _CACHE_DIR and os.path.isdir(_CACHE_DIR) else None))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(js_payload)
+        proc = subprocess.run(
+            [qjs_path, "--script", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=(_CACHE_DIR if _CACHE_DIR and os.path.isdir(_CACHE_DIR) else None),
+            env={
+                "PATH": _SAFE_MIN_PATH,
+                "HOME": _CACHE_DIR or "",
+                "TMPDIR": _CACHE_DIR or "",
+            },
+        )
+        out_obj = _extract_json_object_from_stdout(proc.stdout or "")
+        pre_js = out_obj.get("preprocessed_player") if isinstance(out_obj, dict) else ""
+        if isinstance(pre_js, str) and len(pre_js) >= 64:
+            stored = _store_ejs_bundle(player_hash, sha256_key, pre_js, full_preamble, suffix)
+            _write_line("__OFA_OK__:" + req_id)
+            _write_line(json.dumps({"bytes": stored, "cached": False}))
+            return
+        _write_line("__OFA_ERR__:" + req_id + ":prewarm_empty_output")
+    except Exception as exc:
+        _write_line("__OFA_ERR__:" + req_id + ":prewarm_failed: " + _sanitize_error_line(exc))
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
 def _handle_request(req):
+    if str(req.get("cmd") or "") == "prewarm_ejs":
+        _handle_prewarm_ejs(req)
+        return
     req_id = str(req.get("id") or "")
     url = str(req.get("url") or "").strip()
     if not url:
@@ -1516,6 +1628,57 @@ if __name__ == "__main__":
       }
     }
 
+    fun prewarmEjsBundle(
+      ctx: Context,
+      reqId: String,
+      playerHash: String,
+      playerJsPath: String,
+      qjsFile: File,
+    ): Boolean {
+      return synchronized(execLock) {
+        if (!ensureStartedLocked(ctx)) {
+          return@synchronized false
+        }
+        val activeWriter = stdinWriter ?: return@synchronized false
+        val activeReader = stdoutReader ?: return@synchronized false
+        val payload =
+          JSONObject().apply {
+            put("cmd", "prewarm_ejs")
+            put("id", reqId)
+            put("player_hash", playerHash)
+            put("player_js_path", playerJsPath)
+            put("qjs_path", qjsFile.absolutePath)
+          }.toString()
+        try {
+          activeWriter.write(payload)
+          activeWriter.newLine()
+          activeWriter.flush()
+          val okHeader = "$WARM_OK_PREFIX$reqId"
+          val errPrefix = "$WARM_ERR_PREFIX$reqId:"
+          val deadlineMs = SystemClock.elapsedRealtime() + 65_000L
+          while (true) {
+            val remainingMs = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+            val line = readLineWithTimeout(activeReader, remainingMs) ?: return@synchronized false
+            when {
+              line == okHeader -> {
+                readLineWithTimeout(activeReader, (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+                return@synchronized true
+              }
+              line.startsWith(errPrefix) -> {
+                Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): ${line.removePrefix(errPrefix).trim()}")
+                return@synchronized false
+              }
+              SystemClock.elapsedRealtime() >= deadlineMs -> return@synchronized false
+            }
+          }
+        } catch (err: Throwable) {
+          Log.w(TAG, "Background EJS pre-warm slot=$slotId failed ($playerHash): ${err.message}")
+          return@synchronized false
+        }
+        false
+      }
+    }
+
     /**
      * Thread-safe non-blocking abort callable from any thread to kill a hung or superseded warm
      * worker without waiting on [execLock].
@@ -1598,6 +1761,9 @@ if __name__ == "__main__":
         val readyLine = readLineWithTimeout(reader, WARM_WORKER_READY_TIMEOUT_MS)
         if (readyLine != null && readyLine.startsWith(WARM_READY_PREFIX)) {
           loadedVersion = readyLine.removePrefix(WARM_READY_PREFIX).trim().ifEmpty { "unknown" }
+          if (!isYtDlpVersionOutdated(loadedVersion)) {
+            saveCachedYtDlpVersion(ctx, loadedVersion, updateTimestamp = false)
+          }
           val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
           Log.i(TAG, "Warm yt-dlp worker slot=$slotId ready in ${elapsedMs}ms (yt-dlp=$loadedVersion)")
           true
@@ -1714,6 +1880,8 @@ if __name__ == "__main__":
   private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
   private val pinnedVideoIds: ConcurrentHashMap.KeySetView<String, Boolean> =
     ConcurrentHashMap.newKeySet<String>()
+  private val ejsPrewarmedHashes: ConcurrentHashMap.KeySetView<String, Boolean> =
+    ConcurrentHashMap.newKeySet<String>()
   private val orbotProxyUrl = AtomicReference<String?>(null)
 
   @Volatile private var appContext: Context? = null
@@ -1750,6 +1918,55 @@ if __name__ == "__main__":
       bgScope.launch {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
         slot.warmWorker.prewarm(ctx)
+      }
+    }
+  }
+
+  /**
+   * One-shot deduplicated background EJS bundle pre-warm triggered from Rust when a local cached
+   * `player.js` lacks `oneforall_ejs_bundle_<hash>.json` and native `n`-extraction missed.
+   * Never downloads any video; runs strictly on an idle warm worker.
+   */
+  fun prewarmEjsBundleForPlayer(playerHash: String, playerJsPath: String) {
+    val cleanHash = playerHash.trim().lowercase(Locale.ROOT)
+    if (cleanHash.isEmpty() || cleanHash.any { !it.isLetterOrDigit() && it != '_' && it != '-' }) {
+      return
+    }
+    val jsFile = File(playerJsPath.trim())
+    if (!jsFile.isFile || jsFile.length() < 1024L) {
+      return
+    }
+    val ctx = appContext ?: return
+    if (!initialized || updateInProgress.get()) {
+      return
+    }
+    val bundleInAppCache = File(ctx.cacheDir, "oneforall_ejs_bundle_$cleanHash.json")
+    val bundleInYtdlpCache = File(resolveYtDlpCacheDir(ctx), "oneforall_ejs_bundle_$cleanHash.json")
+    if (bundleInAppCache.isFile || bundleInYtdlpCache.isFile) {
+      return
+    }
+    if (!ejsPrewarmedHashes.add(cleanHash)) {
+      return
+    }
+    val qjsFile = resolveQuickJsBinary(ctx) ?: return
+    bgScope.launch {
+      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+      val idleSlot = slots.firstOrNull { it.activeFetch.get() == null }
+      if (idleSlot == null) {
+        ejsPrewarmedHashes.remove(cleanHash)
+        return@launch
+      }
+      val reqId = "prewarm_${cleanHash}_${procSeq.incrementAndGet()}"
+      val ok =
+        idleSlot.warmWorker.prewarmEjsBundle(
+          ctx = ctx,
+          reqId = reqId,
+          playerHash = cleanHash,
+          playerJsPath = jsFile.absolutePath,
+          qjsFile = qjsFile,
+        )
+      if (ok) {
+        Log.i(TAG, "Background EJS bundle pre-warm finished for player=$cleanHash (slot=${idleSlot.slotId})")
       }
     }
   }
@@ -1918,7 +2135,7 @@ if __name__ == "__main__":
             resolveSlotCacheDir(ctx, 0)
             resolveSlotCacheDir(ctx, 1)
             initialized = true
-            val version = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+            val version = readInstalledYtDlpVersion(ctx)
             initVersion = version
             val qjsFile = File(ctx.applicationInfo.nativeLibraryDir, "libqjs.so")
             Log.i(
@@ -1931,7 +2148,7 @@ if __name__ == "__main__":
             Log.e(TAG, "Failed to initialize embedded youtubedl-android: ${err.message}", err)
           }.getOrDefault(false)
         if (ok) {
-          if (isYtDlpVersionOutdated(initVersion)) {
+          if (shouldTriggerStartupUpdate(ctx, initVersion)) {
             triggerImmediateStartupUpdate(ctx, initVersion)
           } else {
             launchBothWarmWorkersParallel(ctx)
@@ -1950,6 +2167,99 @@ if __name__ == "__main__":
     if (initialized) return true
     val ctx = context ?: appContext ?: return false
     return runBlocking(Dispatchers.IO) { ensureInitialized(ctx) }
+  }
+
+  private fun parseVersionFromPythonText(text: String): String {
+    val match = Regex("""__version__\s*=\s*['"]([0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}[^'"]*)['"]""").find(text)
+    return match?.groupValues?.getOrNull(1)?.trim().orEmpty()
+  }
+
+  private fun readVersionFromYtDlpZip(zipFile: File): String {
+    if (!zipFile.isFile) return ""
+    return runCatching {
+      java.util.zip.ZipFile(zipFile).use { zip ->
+        val entry = zip.getEntry("yt_dlp/version.py") ?: return@use ""
+        val content = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        parseVersionFromPythonText(content)
+      }
+    }.getOrDefault("")
+  }
+
+  private fun findVersionPyShallow(root: File, maxDepth: Int): File? {
+    if (!root.isDirectory || maxDepth < 0) return null
+    val direct = File(root, "yt_dlp/version.py")
+    if (direct.isFile) return direct
+    if (maxDepth == 0) return null
+    val children = root.listFiles() ?: return null
+    for (child in children) {
+      if (child.isDirectory) {
+        val found = findVersionPyShallow(child, maxDepth - 1)
+        if (found != null) return found
+      }
+    }
+    return null
+  }
+
+  private fun saveCachedYtDlpVersion(ctx: Context, version: String, updateTimestamp: Boolean) {
+    val clean = version.trim()
+    if (clean.isEmpty() || clean.equals("unknown", ignoreCase = true)) return
+    runCatching {
+      val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val editor = prefs.edit().putString(PREF_KEY_VERSION, clean)
+      if (updateTimestamp) {
+        editor.putLong(PREF_KEY_UPDATED_AT_MS, System.currentTimeMillis())
+      }
+      editor.apply()
+    }
+  }
+
+  /**
+   * Resolves the installed `yt-dlp` version without relying solely on `YoutubeDL.version(ctx)`
+   * (which can return blank/`unknown` on cold start):
+   * 1. `YoutubeDL.getInstance().version(ctx)`
+   * 2. Direct `__version__` read from `yt_dlp/version.py` inside the `yt-dlp` zipapp
+   * 3. Direct `__version__` read from an unpacked `yt_dlp/version.py` under `noBackupFilesDir/youtubedl-android`
+   * 4. Cached `SharedPreferences` version from the last verified boot/update
+   */
+  private fun readInstalledYtDlpVersion(ctx: Context): String {
+    val sdkVer = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty().trim()
+    if (sdkVer.isNotEmpty() && !sdkVer.equals("unknown", ignoreCase = true)) {
+      saveCachedYtDlpVersion(ctx, sdkVer, updateTimestamp = false)
+      return sdkVer
+    }
+    val baseDir = File(ctx.noBackupFilesDir, "youtubedl-android")
+    val zipVer = readVersionFromYtDlpZip(File(File(baseDir, "yt-dlp"), "yt-dlp"))
+    if (zipVer.isNotEmpty()) {
+      saveCachedYtDlpVersion(ctx, zipVer, updateTimestamp = false)
+      return zipVer
+    }
+    val unpackedFile = findVersionPyShallow(baseDir, maxDepth = 4)
+    if (unpackedFile != null) {
+      val pyVer = runCatching { parseVersionFromPythonText(unpackedFile.readText(Charsets.UTF_8)) }.getOrDefault("")
+      if (pyVer.isNotEmpty()) {
+        saveCachedYtDlpVersion(ctx, pyVer, updateTimestamp = false)
+        return pyVer
+      }
+    }
+    val prefs = runCatching { ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
+    return prefs?.getString(PREF_KEY_VERSION, "").orEmpty().trim()
+  }
+
+  private fun shouldTriggerStartupUpdate(ctx: Context, version: String?): Boolean {
+    if (isYtDlpVersionOutdated(version)) {
+      return true
+    }
+    val prefs = runCatching { ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
+    val updatedAtMs = prefs?.getLong(PREF_KEY_UPDATED_AT_MS, 0L) ?: 0L
+    if (updatedAtMs > 0L) {
+      val ageMs = System.currentTimeMillis() - updatedAtMs
+      if (ageMs > STARTUP_MAX_STALE_MS) {
+        return true
+      }
+    } else if (!version.isNullOrBlank()) {
+      saveCachedYtDlpVersion(ctx, version, updateTimestamp = true)
+    }
+    return false
   }
 
   /**
@@ -1981,7 +2291,7 @@ if __name__ == "__main__":
       runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
       Log.i(
         TAG,
-        "Bundled yt-dlp version '${currentVersion.orEmpty().ifBlank { "unknown" }}' is outdated (< $MIN_YTDLP_VERSION); updating immediately",
+        "Bundled yt-dlp version '${currentVersion.orEmpty().ifBlank { "unknown" }}' is outdated (< $MIN_YTDLP_VERSION or >7d stale); updating immediately",
       )
       if (runYoutubeDlSelfUpdate(ctx, reason = "outdated_or_unknown_init")) {
         recordUpdateSuccessTimestamp(File(ctx.noBackupFilesDir, UPDATE_STAMP_FILE), System.currentTimeMillis())
@@ -2084,7 +2394,10 @@ if __name__ == "__main__":
           }
         if (stableResult.isSuccess) {
           val status = stableResult.getOrNull()
-          val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+          val ver = readInstalledYtDlpVersion(ctx)
+          if (ver.isNotBlank()) {
+            saveCachedYtDlpVersion(ctx, ver, updateTimestamp = true)
+          }
           val binaryChanged =
             status?.name?.equals("DONE", ignoreCase = true) == true ||
               (ver.isNotBlank() && ver != beforeVer)
@@ -2110,7 +2423,10 @@ if __name__ == "__main__":
           }
         if (nightlyResult.isSuccess) {
           val status = nightlyResult.getOrNull()
-          val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+          val ver = readInstalledYtDlpVersion(ctx)
+          if (ver.isNotBlank()) {
+            saveCachedYtDlpVersion(ctx, ver, updateTimestamp = true)
+          }
           val binaryChanged =
             status?.name?.equals("DONE", ignoreCase = true) == true ||
               (ver.isNotBlank() && ver != beforeVer)

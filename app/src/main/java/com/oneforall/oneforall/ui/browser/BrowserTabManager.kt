@@ -1253,6 +1253,12 @@ class BrowserTabManager {
           val resolvedUa = resolveCleanChromeUserAgent(targetUrl, currentSettings)
           lastUserAgentByTab[tabId] = resolvedUa
           view.settings.userAgentString = resolvedUa
+          val prevUrl = lastPageUrlByTab[tabId].orEmpty()
+          val changedLogicalPage = prevUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, targetUrl)
+          if (changedLogicalPage) {
+            clearTabSniffedMedia(tabId)
+            lastPageTitleByTab.remove(tabId)
+          }
           lastPageUrlByTab[tabId] = targetUrl
           val ytVid = extractYouTubeVideoId(targetUrl)
           if (tabId == _state.value.activeTabId) {
@@ -1268,7 +1274,14 @@ class BrowserTabManager {
               isHomePage = false,
               canGoBack = view.canGoBack(),
               canGoForward = view.canGoForward(),
+              sniffedMediaCount = if (changedLogicalPage) 0 else it.sniffedMediaCount,
+              sniffedRevision = if (changedLogicalPage) 0 else it.sniffedRevision,
               youtubeVideoId = ytVid,
+              detectedDownloadUrl = if (changedLogicalPage) null else it.detectedDownloadUrl,
+              detectedDownloadFileName = if (changedLogicalPage) null else it.detectedDownloadFileName,
+              detectedDownloadMimeType = if (changedLogicalPage) null else it.detectedDownloadMimeType,
+              detectedDownloadContentLength = if (changedLogicalPage) 0L else it.detectedDownloadContentLength,
+              detectedDownloadHeaders = if (changedLogicalPage) emptyMap() else it.detectedDownloadHeaders,
             )
           }
           return false
@@ -1619,8 +1632,29 @@ class BrowserTabManager {
 
         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
           val msg = consoleMessage?.message().orEmpty()
-          if (msg.isNotEmpty() && isNoisyThirdPartyConsoleMessage(msg)) {
-            return true
+          if (msg.isNotEmpty()) {
+            val lowerMsg = msg.lowercase(Locale.US)
+            val isCorsBlock = lowerMsg.contains("blocked by cors")
+            val isJw232011 = lowerMsg.contains("232011")
+            if (isCorsBlock || isJw232011) {
+              var markedAny = false
+              CONSOLE_URL_REGEX.findAll(msg).forEach { m ->
+                val badUrl = m.value.trimEnd('.', ',', ';', ')')
+                if (badUrl.startsWith("http://", true) || badUrl.startsWith("https://", true)) {
+                  NativeRustBridge.safeMarkUrlRejected403(badUrl)
+                  markedAny = true
+                }
+              }
+              if (!markedAny && isJw232011) {
+                val src = consoleMessage?.sourceId()?.trim().orEmpty()
+                if (src.startsWith("http://", true) || src.startsWith("https://", true)) {
+                  NativeRustBridge.safeMarkUrlRejected403(src)
+                }
+              }
+            }
+            if (isNoisyThirdPartyConsoleMessage(msg)) {
+              return true
+            }
           }
           if (BuildConfig.DEBUG && consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
             if (isBenignThirdPartyConsoleError(msg)) {
@@ -2093,6 +2127,7 @@ class BrowserTabManager {
       if (cleanFrameUrl != null && strippedMedia.equals(stripUrlQueryAndTrailingSlash(cleanFrameUrl), true)) {
         return
       }
+      if (mimeHint?.trim()?.startsWith("image/", ignoreCase = true) == true) return
       if (isRejectedWebpageOrNonMediaUrl(cleanMediaUrl)) return
       if (!isSniffableGenericMediaUrl(cleanMediaUrl) &&
         mimeHint?.contains("mpegurl", true) != true &&
@@ -3064,10 +3099,29 @@ class BrowserTabManager {
         }
         window.__ofaUrlHooked = true;
         var lastHref = '';
+        var lastPathKey = '';
+        function stripHash(u){
+          try { return String(u || '').split('#')[0]; } catch (_e) { return ''; }
+        }
+        function pauseActiveVideos(){
+          try {
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {
+              try { vids[i].pause(); } catch (_vp) {}
+            }
+          } catch (_e) {}
+        }
         function notify(){
           try {
             var h = location && location.href ? location.href : '';
             if (h && h !== lastHref) {
+              var pk = stripHash(h);
+              if (pk !== lastPathKey) {
+                lastPathKey = pk;
+                if (window.__oneforallSeenUrls && typeof window.__oneforallSeenUrls.clear === 'function') {
+                  window.__oneforallSeenUrls.clear();
+                }
+              }
               lastHref = h;
               if (window.OneForAllBridge) window.OneForAllBridge.onUrlChanged(h);
               if (typeof window.__ofaScheduleYtInspect === 'function') {
@@ -3094,6 +3148,11 @@ class BrowserTabManager {
             };
           }
         } catch (_h) {}
+        if (!window.__ofaYtPauseHooked) {
+          window.__ofaYtPauseHooked = true;
+          window.addEventListener('yt-navigate-start', pauseActiveVideos, true);
+          document.addEventListener('yt-navigate-start', pauseActiveVideos, true);
+        }
         window.addEventListener('popstate', notify, true);
         window.addEventListener('hashchange', notify, true);
         window.addEventListener('yt-navigate-finish', notify, true);
@@ -3179,8 +3238,9 @@ class BrowserTabManager {
         window.__ofaMediaObserverInstalled = true;
         var seen = new Set();
         window.__oneforallSeenUrls = seen;
+        var lastPageKey = '';
         var MEDIA_EXT_RE = /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|m4a|mp3)(?:$|[?#])/i;
-        var EXCLUDE_RE = /\.(js|mjs|css|jpg|jpeg|png|webp|gif|svg|ico|woff2?|ttf|ts|m4s|vtt|srt)(?:$|[?#])/i;
+        var EXCLUDE_RE = /\.(js|mjs|css|jpg|jpeg|png|webp|gif|avif|bmp|tiff?|svg|ico|woff2?|ttf|ts|m4s|vtt|srt)(?:$|[?#])/i;
         var HLS_PATH_RE = /\/hls(?:4)?\/[^/?#]+/i;
         var PAGE_EXT_RE = /\.(html?|php|aspx?|jsp)(?:$|[?#])/i;
         var AD_RE = /(banner_300x100|top_banner|300x100|300x250|728x90|doubleclick\.net|googlesyndication|google-analytics)/i;
@@ -3189,9 +3249,24 @@ class BrowserTabManager {
             return String(u || '').split('#')[0].split('?')[0].replace(/\/+$/, '').toLowerCase();
           } catch (_e) { return ''; }
         }
+        function stripPageKey(u){
+          try { return String(u || '').split('#')[0].toLowerCase(); } catch (_e) { return ''; }
+        }
+        function isTypeName(node, name){
+          if (!node) return false;
+          var t = node['@type'];
+          if (typeof t === 'string') return t.toLowerCase() === name;
+          if (Array.isArray(t)) {
+            for (var i = 0; i < t.length; i++) {
+              if (typeof t[i] === 'string' && t[i].toLowerCase() === name) return true;
+            }
+          }
+          return false;
+        }
         function report(rawUrl, mimeHint, requireVerifiedExt){
           try {
             if (!rawUrl || typeof rawUrl !== 'string') return;
+            if (mimeHint && /^\s*image\//i.test(String(mimeHint))) return;
             var trimmed = rawUrl.trim();
             if (!trimmed || /^(blob|data|javascript|about):/i.test(trimmed)) return;
             var abs = new URL(trimmed, window.location.href).href;
@@ -3199,6 +3274,11 @@ class BrowserTabManager {
             if (AD_RE.test(abs) || EXCLUDE_RE.test(abs)) return;
             var pageUrl = window.location.href || '';
             if (/^https?:\/\/(?:[^/]+\.)?(youtube\.com|youtu\.be)\//i.test(pageUrl)) return;
+            var pk = stripPageKey(pageUrl);
+            if (pk && pk !== lastPageKey) {
+              lastPageKey = pk;
+              seen.clear();
+            }
             var absBase = stripBase(abs);
             var pageBase = stripBase(pageUrl);
             if (!absBase || absBase === pageBase) return;
@@ -3270,10 +3350,16 @@ class BrowserTabManager {
                   for (var k = 0; k < cur.length; k++) stack.push(cur[k]);
                   continue;
                 }
-                if (typeof cur.contentUrl === 'string') report(cur.contentUrl, '', true);
-                if (typeof cur.embedUrl === 'string') report(cur.embedUrl, '', true);
+                if (isTypeName(cur, 'imageobject')) continue;
+                var isVideoObj = isTypeName(cur, 'videoobject');
+                var isAudioObj = isTypeName(cur, 'audioobject');
+                if (isVideoObj || isAudioObj) {
+                  if (typeof cur.contentUrl === 'string') report(cur.contentUrl, '', true);
+                  if (isVideoObj && typeof cur.embedUrl === 'string') report(cur.embedUrl, '', true);
+                }
                 if (cur['@graph']) stack.push(cur['@graph']);
                 if (cur.video) stack.push(cur.video);
+                if (cur.audio) stack.push(cur.audio);
               }
             }
           } catch (_e) {}
@@ -4193,6 +4279,19 @@ class BrowserTabManager {
               potObserver.observe({ type: 'resource', buffered: true });
             }
           } catch (_poErr) {}
+          if (!window.__ofaYtPauseHooked) {
+            window.__ofaYtPauseHooked = true;
+            var pauseYtVideos = function(){
+              try {
+                var vids = document.querySelectorAll('video');
+                for (var vi = 0; vi < vids.length; vi++) {
+                  try { vids[vi].pause(); } catch (_vp) {}
+                }
+              } catch (_vpe) {}
+            };
+            window.addEventListener('yt-navigate-start', pauseYtVideos, true);
+            document.addEventListener('yt-navigate-start', pauseYtVideos, true);
+          }
           window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           window.addEventListener('popstate', scheduleYtInspect, true);
@@ -4623,6 +4722,8 @@ class BrowserTabManager {
     private fun stripUrlQueryAndTrailingSlash(url: String): String =
       url.substringBefore('#').substringBefore('?').trimEnd('/').lowercase(Locale.US)
 
+    private val CONSOLE_URL_REGEX = Regex("https?://[^'\"\\s)]+")
+
     private fun isRejectedWebpageOrNonMediaUrl(url: String): Boolean {
       val path = url.lowercase(Locale.US).substringBefore('#').substringBefore('?')
       return path.endsWith("/") ||
@@ -4644,6 +4745,10 @@ class BrowserTabManager {
         path.endsWith(".png") ||
         path.endsWith(".webp") ||
         path.endsWith(".gif") ||
+        path.endsWith(".avif") ||
+        path.endsWith(".bmp") ||
+        path.endsWith(".tiff") ||
+        path.endsWith(".tif") ||
         path.endsWith(".svg") ||
         path.endsWith(".ico")
     }

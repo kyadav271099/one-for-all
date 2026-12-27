@@ -50,8 +50,9 @@ use crate::post_checksum_repair::{
 };
 use crate::storage::{
     crc32c_buffer_fast, enforce_preserved_extension, extract_preserved_extension,
-    map_mime_to_extension, resolve_non_colliding_public_path, resolve_unique_output_path,
-    resolve_writable_download_dir, NativeFileHandle, StorageDb, StorageError,
+    is_obfuscated_token_segment, map_mime_to_extension, resolve_non_colliding_public_path,
+    resolve_unique_output_path, resolve_writable_download_dir, NativeFileHandle, StorageDb,
+    StorageError,
 };
 
 /// Minimum uncompleted tail size required before a finished clearnet worker steals half a donor's range.
@@ -1421,6 +1422,23 @@ impl SegmentEngine {
             .map(|n| sanitize_filename(&n))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| derive_filename_from_url(&parsed));
+
+        // Never leave sniffed/direct video downloads with a raw `.bin` suffix when cached probe
+        // metadata or URL hints indicate a video stream.
+        if file_name.to_ascii_lowercase().ends_with(".bin") {
+            let probe_mime = cached_probe
+                .as_ref()
+                .map(|p| p.mime_type.to_ascii_lowercase())
+                .unwrap_or_default();
+            let looks_video = probe_mime.starts_with("video/")
+                || effective_protocol == DownloadProtocol::Hls
+                || is_gvs;
+            if looks_video {
+                let mapped = map_mime_to_extension(&probe_mime);
+                let target_ext = if !mapped.is_empty() { mapped } else { ".mp4" };
+                file_name = replace_placeholder_or_set_extension(&file_name, target_ext);
+            }
+        }
 
         if effective_protocol == DownloadProtocol::Hls {
             file_name = normalize_hls_filename(&file_name);
@@ -4671,13 +4689,26 @@ impl SegmentEngine {
                 let mut updated_final_path = initial_task.final_path.clone();
                 let mut updated_name = initial_task.name.clone();
                 let mut updated_disk_path = initial_task.active_disk_path().to_string();
+                let mut updated_storage_path = initial_task.storage_path.clone();
 
                 let is_onion_staged = is_onion
                     && initial_task
                         .storage_path
                         .as_deref()
                         .is_some_and(|p| p.ends_with(".ofapart"));
-                let allow_disp_rename = (initial_task.storage_path.is_none() || is_onion_staged)
+                let is_placeholder_task = is_generic_or_extensionless_filename(&initial_task.name)
+                    || initial_task
+                        .final_path
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "bin" | "tmp" | "part" | "dat" | "octet-stream"
+                            )
+                        });
+                let allow_disp_rename = (initial_task.storage_path.is_none()
+                    || is_onion_staged
+                    || is_placeholder_task)
                     && initial_task.child_task_id.is_none()
                     && !initial_task.internal_hidden;
                 if allow_disp_rename {
@@ -4688,15 +4719,44 @@ impl SegmentEngine {
                                 &disp_name,
                                 &initial_task.id,
                             );
-                            updated_name = Path::new(&unique_path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&disp_name)
-                                .to_string();
-                            updated_final_path = unique_path;
-                            if !is_onion_staged {
-                                updated_disk_path = updated_final_path.clone();
+                            if unique_path != updated_final_path {
+                                let old_disk = updated_disk_path.clone();
+                                if !is_onion_staged && Path::new(&old_disk).exists() {
+                                    if let Err(rename_err) = std::fs::rename(&old_disk, &unique_path)
+                                    {
+                                        warn!(
+                                            "Task {} failed atomic rename '{}' -> '{}': {}",
+                                            initial_task.id, old_disk, unique_path, rename_err
+                                        );
+                                    } else {
+                                        info!(
+                                            "Task {} atomically renamed placeholder file '{}' -> '{}'",
+                                            initial_task.id, old_disk, unique_path
+                                        );
+                                        updated_disk_path = unique_path.clone();
+                                        if updated_storage_path
+                                            .as_deref()
+                                            .is_some_and(|p| !p.ends_with(".ofapart"))
+                                        {
+                                            updated_storage_path = Some(unique_path.clone());
+                                        }
+                                    }
+                                } else if !is_onion_staged {
+                                    updated_disk_path = unique_path.clone();
+                                    if updated_storage_path
+                                        .as_deref()
+                                        .is_some_and(|p| !p.ends_with(".ofapart"))
+                                    {
+                                        updated_storage_path = Some(unique_path.clone());
+                                    }
+                                }
+                                updated_name = Path::new(&unique_path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&disp_name)
+                                    .to_string();
+                                updated_final_path = unique_path;
                             }
                         }
                     }
@@ -4732,6 +4792,7 @@ impl SegmentEngine {
                     let mut task = state.task.write();
                     task.name = updated_name.clone();
                     task.final_path = updated_final_path;
+                    task.storage_path = updated_storage_path;
                     task.total_bytes = probe.total_bytes;
                     task.supports_range = probe.supports_range;
                     task.max_connections = effective_conns;
@@ -6044,25 +6105,23 @@ impl SegmentEngine {
                     return Err(EngineError::InvalidState(err.to_string()));
                 }
                 let is_fresh_403 = matches!(err, HlsError::HttpStatus(403));
-                warn!(
-                    "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback on direct .m3u8 URL",
-                    initial_task.id
-                );
-                let ytdlp_res = self
-                    .run_ytdlp_native_track_fallback(
-                        &state,
-                        initial_task.active_disk_path(),
-                        &cancel_rx,
-                    )
-                    .await;
-                if ytdlp_res.is_ok() {
-                    return Ok(());
-                }
+                let yt_webpage_url_opt = state
+                    .yt_webpage_url
+                    .read()
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let has_distinct_non_hls_webpage = yt_webpage_url_opt.as_deref().is_some_and(|wp| {
+                    wp != initial_task.url.trim()
+                        && !is_hls_url(wp)
+                        && !wp.to_ascii_lowercase().contains(".m3u8")
+                });
+
                 if is_fresh_403 {
-                    // Auto-probe local Orbot/Tor SOCKS5 (127.0.0.1:9050 / 8118) once on fresh HLS 403.
+                    // 1) Try local Orbot/Tor SOCKS5h FIRST before touching yt-dlp.
                     if !orbot_enabled && self.network.is_orbot_reachable() {
                         info!(
-                            "HLS task {} direct + yt-dlp returned HTTP 403; local Orbot/Tor detected, retrying once over Tor",
+                            "HLS task {} direct returned HTTP 403; local Orbot/Tor detected, retrying once over Tor before yt-dlp",
                             initial_task.id
                         );
                         clear_hls_403_cooldown(&initial_task.url);
@@ -6078,10 +6137,9 @@ impl SegmentEngine {
                             state: Arc::clone(&state),
                             storage: Arc::clone(&self.storage),
                         });
-                        let yt_webpage_url = state.yt_webpage_url.read().clone();
                         let tor_hls_headers = synthesize_hls_task_headers(
                             &initial_task.url,
-                            yt_webpage_url.as_deref(),
+                            yt_webpage_url_opt.as_deref(),
                             &initial_task.custom_headers,
                         );
                         let tor_res = run_hls_download_with_context(
@@ -6114,12 +6172,49 @@ impl SegmentEngine {
                                 ));
                             }
                         }
+                    } else if !has_distinct_non_hls_webpage {
+                        // 2) Skip spawning cold 6s yt-dlp on an already-403 raw .m3u8 URL.
+                        warn!(
+                            "HLS task {} returned HTTP 403 with no distinct webpage URL and no reachable Orbot; failing fast (skipping yt-dlp)",
+                            initial_task.id
+                        );
+                        return Err(EngineError::InvalidState(
+                            HLS_FORBIDDEN_USER_ERROR.to_string(),
+                        ));
                     } else {
+                        warn!(
+                            "HLS task {} returned HTTP 403; attempting yt-dlp fallback using distinct webpage URL",
+                            initial_task.id
+                        );
+                        let ytdlp_res = self
+                            .run_ytdlp_native_track_fallback(
+                                &state,
+                                initial_task.active_disk_path(),
+                                &cancel_rx,
+                            )
+                            .await;
+                        if ytdlp_res.is_ok() {
+                            return Ok(());
+                        }
                         return Err(EngineError::InvalidState(
                             HLS_FORBIDDEN_USER_ERROR.to_string(),
                         ));
                     }
                 } else {
+                    warn!(
+                        "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback",
+                        initial_task.id
+                    );
+                    let ytdlp_res = self
+                        .run_ytdlp_native_track_fallback(
+                            &state,
+                            initial_task.active_disk_path(),
+                            &cancel_rx,
+                        )
+                        .await;
+                    if ytdlp_res.is_ok() {
+                        return Ok(());
+                    }
                     return ytdlp_res;
                 }
             }
@@ -6254,9 +6349,27 @@ impl SegmentEngine {
                 || task_url.to_ascii_lowercase().contains(".m3u8")
                 || is_hls_url(&task_url));
         let webpage_url = if is_non_yt_hls {
+            let distinct_wp = state
+                .yt_webpage_url
+                .read()
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s != &task_url
+                        && !is_hls_url(s)
+                        && !s.to_ascii_lowercase().contains(".m3u8")
+                });
+            if crate::hls_downloader::is_hls_url_in_403_cooldown(&task_url)
+                && distinct_wp.is_none()
+            {
+                return Err(EngineError::InvalidState(
+                    HLS_FORBIDDEN_USER_ERROR.to_string(),
+                ));
+            }
             // Never pass an unsupported host page URL (e.g., `vidara.to/v/...`) to yt-dlp when
-            // we already have the direct `.m3u8` manifest URL.
-            task_url.clone()
+            // we already have a non-403 direct `.m3u8` manifest URL.
+            distinct_wp.unwrap_or_else(|| task_url.clone())
         } else {
             state
                 .yt_webpage_url
@@ -10864,13 +10977,15 @@ fn parse_content_disposition_filename(header_value: &str) -> Option<String> {
 fn derive_filename_from_url(url: &Url) -> String {
     if let Some(segments) = url.path_segments() {
         if let Some(last) = segments.filter(|s| !s.is_empty()).next_back() {
-            let clean = sanitize_filename(last);
-            if !clean.is_empty() {
-                return clean;
+            if !is_obfuscated_token_segment(last) {
+                let clean = sanitize_filename(last);
+                if !clean.is_empty() {
+                    return clean;
+                }
             }
         }
     }
-    format!("download_{}.bin", now_epoch_secs())
+    format!("video_{}.mp4", now_epoch_secs())
 }
 
 /// Delegates to the authoritative clean 140-char word-boundary sanitizer in `models.rs`.

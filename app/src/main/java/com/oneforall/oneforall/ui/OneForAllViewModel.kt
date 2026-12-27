@@ -512,32 +512,102 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
           browserPreviewByVideoId[cap.videoId] = preview
 
+          var emittedForBadge: MediaFetchResultDto = preview
           _browserYouTubeState.update { cur ->
             val matchesActive =
               cur.videoId == cap.videoId ||
                 (cur.videoId == null && manager.currentYouTubeVideoId.value == cap.videoId)
-            if (
-              matchesActive &&
-                cur.mediaResult?.extractor != "yt-dlp" &&
+            if (!matchesActive) {
+              cur
+            } else if (
+              cur.mediaResult?.extractor != "yt-dlp" &&
                 cur.mediaResult?.extractor != "youtube-innertube"
             ) {
+              val merged = mergeMissingAv1Dto(preview, cur.mediaResult)
+              emittedForBadge = merged
               cur.copy(
                 videoId = cap.videoId,
                 url = cur.url ?: cap.webpageUrl,
                 isDetecting = false,
-                mediaResult = preview,
+                mediaResult = merged,
                 errorMessage = null,
               )
             } else {
-              cur
+              val existing = cur.mediaResult
+              val merged = if (existing != null) mergeMissingAv1Dto(existing, preview) else preview
+              if (merged !== existing) {
+                emittedForBadge = merged
+                cur.copy(
+                  videoId = cap.videoId,
+                  url = cur.url ?: cap.webpageUrl,
+                  isDetecting = false,
+                  mediaResult = merged,
+                  errorMessage = null,
+                )
+              } else {
+                emittedForBadge = existing ?: preview
+                cur
+              }
             }
           }
           val activeTab = browserTabManager?.state?.value?.activeTab
           if (activeTab != null && activeTab.youtubeVideoId == cap.videoId) {
-            updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, preview)
+            updateFabBadgeFromMediaResult(activeTab.id, activeTab.url, emittedForBadge)
           }
         }
       }
+  }
+
+  private fun isAv1Dto(fmt: MediaStreamFormatDto): Boolean {
+    val codec = fmt.codec?.lowercase().orEmpty()
+    if (codec.startsWith("av01") || codec.startsWith("av1")) return true
+    val label = fmt.qualityLabel.lowercase()
+    return label.contains("av1 ") || label.endsWith("av1")
+  }
+
+  private fun hasAv1Dto(res: MediaFetchResultDto?): Boolean {
+    if (res == null) return false
+    return res.adaptiveVideoStreams.any(::isAv1Dto) || res.progressiveStreams.any(::isAv1Dto)
+  }
+
+  private fun mergeMissingAv1Dto(
+    primary: MediaFetchResultDto,
+    fallback: MediaFetchResultDto?,
+  ): MediaFetchResultDto {
+    if (fallback == null || !hasAv1Dto(fallback)) return primary
+    if (!primary.videoId.isNullOrEmpty() && !fallback.videoId.isNullOrEmpty() && primary.videoId != fallback.videoId) {
+      return primary
+    }
+    if (hasAv1Dto(primary)) {
+      return primary
+    }
+    val existingAdaptiveKeys =
+      primary.adaptiveVideoStreams
+        .filter(::isAv1Dto)
+        .map { (it.height ?: 0) to ((it.fps ?: 0) >= 48) }
+        .toHashSet()
+    val existingProgKeys =
+      primary.progressiveStreams
+        .filter(::isAv1Dto)
+        .map { (it.height ?: 0) to ((it.fps ?: 0) >= 48) }
+        .toHashSet()
+    val extraAdaptive =
+      fallback.adaptiveVideoStreams.filter { fmt ->
+        isAv1Dto(fmt) &&
+          (fmt.height ?: 0) > 0 &&
+          existingAdaptiveKeys.add((fmt.height ?: 0) to ((fmt.fps ?: 0) >= 48))
+      }
+    val extraProg =
+      fallback.progressiveStreams.filter { fmt ->
+        isAv1Dto(fmt) &&
+          (fmt.height ?: 0) > 0 &&
+          existingProgKeys.add((fmt.height ?: 0) to ((fmt.fps ?: 0) >= 48))
+      }
+    if (extraAdaptive.isEmpty() && extraProg.isEmpty()) return primary
+    return primary.copy(
+      adaptiveVideoStreams = primary.adaptiveVideoStreams + extraAdaptive,
+      progressiveStreams = primary.progressiveStreams + extraProg,
+    )
   }
 
   private fun startBrowserTabBadgeObserver(manager: BrowserTabManager) {
@@ -885,9 +955,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   (result?.progressiveStreams?.size ?: 0) +
                   (result?.adaptiveAudioStreams?.size ?: 0)
               val existingPreview =
-                latest.mediaResult?.takeIf { it.extractor == "youtube-instant" }
+                latest.mediaResult?.takeIf { it.videoId == cleanVid || it.extractor == "youtube-instant" }
                   ?: browserPreviewByVideoId[cleanVid]
-              val resolvedMedia = if (streamCount > 0) result else existingPreview ?: result
+              val rawResolved = if (streamCount > 0) result else existingPreview ?: result
+              val resolvedMedia =
+                if (rawResolved != null) {
+                  val withLatest = mergeMissingAv1Dto(rawResolved, latest.mediaResult)
+                  mergeMissingAv1Dto(withLatest, browserPreviewByVideoId[cleanVid])
+                } else {
+                  null
+                }
               val resolvedCount =
                 (resolvedMedia?.adaptiveVideoStreams?.size ?: 0) +
                   (resolvedMedia?.progressiveStreams?.size ?: 0) +

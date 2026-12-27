@@ -45,6 +45,7 @@ struct CachedJavaCallbacks {
     cancel_ytdlp_process: JStaticMethodID,
     set_ytdlp_video_pinned: JStaticMethodID,
     fetch_url_via_android_http: Option<JStaticMethodID>,
+    prewarm_ejs_bundle: Option<JStaticMethodID>,
 }
 
 unsafe impl Send for CachedJavaCallbacks {}
@@ -120,6 +121,19 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         }
         warn!("Optional NativeRustBridge.fetchUrlViaAndroidHttpFromNative callback unavailable");
     }
+    let prewarm_ejs_bundle = env
+        .get_static_method_id(
+            bridge_class,
+            "prewarmEjsBundleFromNative",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+        )
+        .ok();
+    if prewarm_ejs_bundle.is_none() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        warn!("Optional NativeRustBridge.prewarmEjsBundleFromNative callback unavailable");
+    }
 
     let _ = CACHED_CALLBACKS.set(CachedJavaCallbacks {
         fetch_ytdlp_info_json,
@@ -127,6 +141,7 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         cancel_ytdlp_process,
         set_ytdlp_video_pinned,
         fetch_url_via_android_http,
+        prewarm_ejs_bundle,
     });
     Ok(())
 }
@@ -305,6 +320,11 @@ fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::
             "nativeClearTabMedia",
             "(Ljava/lang/String;J)I",
             crate::native_clear_tab_media_jni
+        ),
+        native_method!(
+            "nativeMarkUrlRejected403",
+            "(Ljava/lang/String;)I",
+            crate::native_mark_url_rejected_403_jni
         ),
         native_method!(
             "nativeProbeDownloadUrl",
@@ -975,6 +995,50 @@ pub fn invoke_android_http_fallback(
         Ok(inner) => inner,
         Err(_) => Err("panic_in_android_http_fallback".to_string()),
     }
+}
+
+/// Non-blocking fire-and-forget Rust -> Kotlin callback requesting a one-shot background EJS
+/// bundle pre-warm for an already-cached local `player.js`. Safe to invoke from Tokio workers.
+pub fn invoke_prewarm_ejs_bundle(player_hash: &str, player_js_path: &str) {
+    let clean_hash = player_hash.trim();
+    let clean_path = player_js_path.trim();
+    if clean_hash.is_empty() || clean_path.is_empty() {
+        return;
+    }
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok((mut env, bridge_ref, callbacks)) = get_cached_env_and_callbacks() else {
+            return;
+        };
+        let Some(method_id) = callbacks.prewarm_ejs_bundle else {
+            return;
+        };
+        let res = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+            let bridge_class = JClass::from(local_obj);
+            let j_hash = env.new_string(clean_hash)?;
+            let j_path = env.new_string(clean_path)?;
+            let args = [
+                jvalue { l: j_hash.as_raw() },
+                jvalue { l: j_path.as_raw() },
+            ];
+            let _ = unsafe {
+                env.call_static_method_unchecked(
+                    &bridge_class,
+                    method_id,
+                    ReturnType::Primitive(Primitive::Void),
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Ok(())
+        });
+        if res.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }));
 }
 
 // ============================================================================

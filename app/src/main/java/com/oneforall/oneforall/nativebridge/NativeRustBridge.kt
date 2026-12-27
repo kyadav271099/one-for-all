@@ -202,6 +202,9 @@ object NativeRustBridge {
   external fun nativeClearTabMedia(tabId: String, newNavGeneration: Long): Int
 
   @JvmStatic
+  external fun nativeMarkUrlRejected403(url: String): Int
+
+  @JvmStatic
   external fun nativeProbeDownloadUrl(url: String, headersJson: String): String
 
   @JvmStatic
@@ -499,6 +502,11 @@ object NativeRustBridge {
     return runCatching { nativeClearTabMedia(tabId, newNavGeneration) }.getOrDefault(-101)
   }
 
+  fun safeMarkUrlRejected403(url: String): Int {
+    if (!isLoaded || url.isBlank()) return 0
+    return runCatching { nativeMarkUrlRejected403(url.trim()) }.getOrDefault(-101)
+  }
+
   fun safeProbeDownloadUrl(
     url: String,
     headers: Map<String, String> = emptyMap(),
@@ -654,6 +662,18 @@ object NativeRustBridge {
   @JvmStatic
   fun setYtDlpVideoPinnedFromNative(videoId: String, pinned: Boolean) {
     YtDlpEngineBridge.setVideoPinned(videoId, pinned)
+  }
+
+  /**
+   * Native -> Kotlin JNI callback invoked by Rust at most once per `player_hash` when a local
+   * cached `player.js` lacks an `oneforall_ejs_bundle_<hash>.json` and native `n`-extraction missed.
+   *
+   * Matches exact JNI signature `(Ljava/lang/String;Ljava/lang/String;)V`.
+   */
+  @Keep
+  @JvmStatic
+  fun prewarmEjsBundleFromNative(playerHash: String, playerJsPath: String) {
+    YtDlpEngineBridge.prewarmEjsBundleForPlayer(playerHash, playerJsPath)
   }
 
   /**

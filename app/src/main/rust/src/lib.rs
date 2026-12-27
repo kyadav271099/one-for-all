@@ -2490,6 +2490,30 @@ pub(crate) extern "system" fn native_clear_tab_media_jni(
     result.unwrap_or(-99)
 }
 
+pub(crate) extern "system" fn native_mark_url_rejected_403_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(app) = ENGINE.get() else {
+            return 0;
+        };
+        let Some(url_str) = read_jstring(&mut env, &url) else {
+            return -1;
+        };
+        let trimmed = url_str.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        app.media_fetcher.mark_url_rejected_403(trimmed);
+        info!("nativeMarkUrlRejected403 demoted failing mirror url='{}'", trimmed);
+        0
+    }));
+
+    result.unwrap_or(-99)
+}
+
 pub(crate) extern "system" fn native_probe_download_url_jni(
     mut env: JNIEnv,
     _class: JClass,
