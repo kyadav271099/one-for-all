@@ -5854,15 +5854,17 @@ impl SegmentEngine {
                             state: Arc::clone(&state),
                             storage: Arc::clone(&self.storage),
                         });
+                        let yt_webpage_url = state.yt_webpage_url.read().clone();
+                        let tor_hls_headers = synthesize_hls_task_headers(
+                            &initial_task.url,
+                            yt_webpage_url.as_deref(),
+                            &initial_task.custom_headers,
+                        );
                         let tor_res = run_hls_download_with_context(
                             Arc::clone(&self.network),
                             tor_settings,
                             &initial_task.url,
-                            synthesize_hls_task_headers(
-                                &initial_task.url,
-                                state.yt_webpage_url.read().as_deref(),
-                                &initial_task.custom_headers,
-                            ),
+                            tor_hls_headers,
                             Arc::clone(&tor_file_handle),
                             hls_conns,
                             hint_height,

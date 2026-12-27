@@ -5196,7 +5196,7 @@ async fn finalize_candidates_with_qjs_hint(
 
             if !missing_sigs.is_empty() || !missing_ns.is_empty() {
                 let skip_for_cached_n_403 = !missing_ns.is_empty()
-                    && !has_oneforall_ejs_bundle_for_player(player_js)
+                    && !has_oneforall_ejs_bundle_for_player(&player_js)
                     && !has_oneforall_ejs_n_override(&player_js.hash)
                     && is_player_n_unsolved_fail_fast(&player_js.hash);
                 if skip_for_cached_n_403 {
