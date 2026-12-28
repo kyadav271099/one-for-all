@@ -1252,7 +1252,7 @@ impl NetworkManager {
         build_fresh_single_socket_client_for_proxy(Some(proxy_url))
     }
 
-    /// Builds a fresh, zero-cookie, unpooled client for clean InnerTube `ANDROID_VR`
+    /// Builds a fresh, zero-cookie, unpooled client for clean InnerTube `TV_SAMSUNG` / `VISIONOS`
     /// `visitor_id` + `player` recovery without reusing stale connection state.
     pub fn fresh_zero_cookie_client(&self, url_str: &str) -> Result<Client, NetworkError> {
         let onion = is_onion_url(url_str);

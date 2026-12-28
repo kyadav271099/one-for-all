@@ -628,6 +628,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
           val tabId = activeTab.id
           val pageUrl = activeTab.url
+          if (
+            !pageUrl.startsWith("http://", ignoreCase = true) &&
+              !pageUrl.startsWith("https://", ignoreCase = true)
+          ) {
+            directFileProbeJob?.cancel()
+            lastDirectProbeKey = ""
+            fabBadgeByTab.remove(tabId)
+            _browserFabBadgeState.value = BrowserFabBadgeUiState(tabId = tabId)
+            return@collect
+          }
           val cachedForTab = fabBadgeByTab[tabId]
           val sameLogicalCached =
             cachedForTab != null && BrowserTabManager.isSameLogicalPage(cachedForTab.pageUrl, pageUrl)
@@ -663,11 +673,22 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             activeTab.detectedDownloadUrl?.takeIf { it.isNotBlank() }
               ?: latestSniffed?.url?.takeIf { it.isNotBlank() }
               ?: pageUrl
+          if (
+            !candidateUrl.startsWith("http://", ignoreCase = true) &&
+              !candidateUrl.startsWith("https://", ignoreCase = true)
+          ) {
+            return@collect
+          }
           val candidateFileName = activeTab.detectedDownloadFileName.orEmpty()
           val candidateMime =
             activeTab.detectedDownloadMimeType?.takeIf { it.isNotBlank() }
               ?: latestSniffed?.mimeType.orEmpty()
           val candidateLen = activeTab.detectedDownloadContentLength
+          val probeKey =
+            "$tabId|$pageUrl|$candidateUrl|$candidateFileName|$candidateMime|$candidateLen|${activeTab.sniffedRevision}"
+          if (probeKey == lastDirectProbeKey) return@collect
+          lastDirectProbeKey = probeKey
+
           val candidateHeaders =
             if (activeTab.detectedDownloadHeaders.isNotEmpty()) {
               activeTab.detectedDownloadHeaders
@@ -692,10 +713,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             }
           val hasExplicitDownloadHit =
             !activeTab.detectedDownloadUrl.isNullOrBlank() || latestSniffed != null
-          val probeKey =
-            "$tabId|$pageUrl|$candidateUrl|$candidateFileName|$candidateMime|$candidateLen|${activeTab.sniffedRevision}"
-          if (probeKey == lastDirectProbeKey) return@collect
-          lastDirectProbeKey = probeKey
 
           directFileProbeJob?.cancel()
           directFileProbeJob =

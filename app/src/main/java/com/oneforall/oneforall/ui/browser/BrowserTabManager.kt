@@ -243,6 +243,7 @@ class BrowserTabManager {
   private val navGenerationByTab = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
   private val lastPageTitleByTab = ConcurrentHashMap<String, String>()
   private val lastUserAgentByTab = ConcurrentHashMap<String, String>()
+  private val rejected403UrlsByTab = ConcurrentHashMap<String, MutableSet<String>>()
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
   private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
   private val lastDispatchedSessionRef = AtomicReference<SessionDispatchKey?>(null)
@@ -447,8 +448,15 @@ class BrowserTabManager {
   }
 
   fun getCookiesForUrl(url: String): String {
-    if (url.isBlank()) return ""
-    return runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return ""
+    if (
+      !trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+      return ""
+    }
+    return runCatching { CookieManager.getInstance().getCookie(trimmed).orEmpty() }.getOrDefault("")
   }
 
   /**
@@ -503,6 +511,7 @@ class BrowserTabManager {
       sniffedTotalBytesByTab[tabId]?.clear()
     }
     sniffedAssetsByTab[tabId]?.clear()
+    rejected403UrlsByTab[tabId]?.clear()
     webViews[tabId]?.let { wv ->
       if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
         runCatching { wv.evaluateJavascript(CLEAR_SEEN_URLS_JS, null) }
@@ -517,6 +526,26 @@ class BrowserTabManager {
     if (NativeRustBridge.isLoaded) {
       NativeRustBridge.safeClearTabMedia(tabId, newGen)
     }
+  }
+
+  private fun resolveMeaningfulTopLevelTitle(
+    tabId: String,
+    pageUrl: String,
+    fallback: String?,
+  ): String? {
+    val cached = lastPageTitleByTab[tabId]?.trim().orEmpty()
+    if (cached.isNotEmpty() && !isBareHostnameTitle(cached, pageUrl)) {
+      return cached
+    }
+    val tabTitle = _state.value.tabs.firstOrNull { it.id == tabId }?.title?.trim().orEmpty()
+    if (tabTitle.isNotEmpty() && !isBareHostnameTitle(tabTitle, pageUrl)) {
+      return tabTitle
+    }
+    val fb = fallback?.trim().orEmpty()
+    if (fb.isNotEmpty() && !isBareHostnameTitle(fb, pageUrl)) {
+      return fb
+    }
+    return cached.ifEmpty { tabTitle.ifEmpty { fb.ifEmpty { null } } }
   }
 
   private fun getSniffedCount(tabId: String): Int =
@@ -622,6 +651,7 @@ class BrowserTabManager {
     navGenerationByTab.remove(tabId)
     lastPageTitleByTab.remove(tabId)
     lastUserAgentByTab.remove(tabId)
+    rejected403UrlsByTab.remove(tabId)
     mediaTeardownTabs.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
@@ -734,19 +764,7 @@ class BrowserTabManager {
   }
 
   fun reloadActive() {
-    val active = _state.value.activeTab ?: return
-    if (active.isHomePage) return
-    val wv = webViews[active.id] ?: return
-    if (isOnionHost(active.url) && !currentSettings.orbotEnabled) {
-      hostCallbacks?.onOnionBlockedNeedsOrbot()
-      return
-    }
-    val resolvedUa = resolveCleanChromeUserAgent(active.url, currentSettings)
-    lastUserAgentByTab[active.id] = resolvedUa
-    activeTabUserAgent = resolvedUa
-    wv.settings.userAgentString = resolvedUa
-    updateTab(active.id) { it.copy(isLoading = true, progress = 10) }
-    wv.reload()
+    reloadActiveWithMediaTeardown()
   }
 
   /**
@@ -754,6 +772,10 @@ class BrowserTabManager {
    * AdBlock toggle so Chromium Viz avoids mid-decode `SharedImageManager::ProduceSkia` bursts.
    */
   fun reloadActiveForAdblockToggle() {
+    reloadActiveWithMediaTeardown()
+  }
+
+  private fun reloadActiveWithMediaTeardown() {
     val active = _state.value.activeTab ?: return
     if (active.isHomePage) return
     val wv = webViews[active.id] ?: return
@@ -1240,7 +1262,11 @@ class BrowserTabManager {
             return true
           }
 
-          if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+          if (
+            isBlockedAdRedirectScheme(lower) ||
+              (!request.hasGesture() && isPlayStoreHijackUrl(lower)) ||
+              (!lower.startsWith("http://") && !lower.startsWith("https://"))
+          ) {
             return true
           }
 
@@ -1289,6 +1315,15 @@ class BrowserTabManager {
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
           val safeUrl = url.orEmpty()
+          val lowerStart = safeUrl.lowercase(Locale.US)
+          if (
+            safeUrl.isNotEmpty() &&
+              lowerStart != "about:blank" &&
+              !lowerStart.startsWith("http://") &&
+              !lowerStart.startsWith("https://")
+          ) {
+            return
+          }
           val prevUrl = lastPageUrlByTab[tabId].orEmpty()
           val changedLogicalPage = safeUrl.isNotEmpty() && !isSameLogicalPage(prevUrl, safeUrl)
           lastPageUrlByTab[tabId] = safeUrl
@@ -1580,8 +1615,13 @@ class BrowserTabManager {
         override fun onReceivedTitle(view: WebView, title: String?) {
           val cleanTitle = title?.trim().orEmpty()
           if (cleanTitle.isNotEmpty()) {
-            lastPageTitleByTab[tabId] = cleanTitle
-            updateTab(tabId) { it.copy(title = cleanTitle) }
+            val pageUrlForCheck = view.url.orEmpty().ifBlank { lastPageUrlByTab[tabId].orEmpty() }
+            val existing = lastPageTitleByTab[tabId].orEmpty()
+            val incomingIsHostOnly = isBareHostnameTitle(cleanTitle, pageUrlForCheck)
+            if (!incomingIsHostOnly || existing.isBlank()) {
+              lastPageTitleByTab[tabId] = cleanTitle
+              updateTab(tabId) { it.copy(title = cleanTitle) }
+            }
           }
         }
 
@@ -1637,18 +1677,25 @@ class BrowserTabManager {
             val isCorsBlock = lowerMsg.contains("blocked by cors")
             val isJw232011 = lowerMsg.contains("232011")
             if (isCorsBlock || isJw232011) {
-              var markedAny = false
-              CONSOLE_URL_REGEX.findAll(msg).forEach { m ->
-                val badUrl = m.value.trimEnd('.', ',', ';', ')')
-                if (badUrl.startsWith("http://", true) || badUrl.startsWith("https://", true)) {
-                  NativeRustBridge.safeMarkUrlRejected403(badUrl)
-                  markedAny = true
+              val corsRequestUrl =
+                CORS_REQUEST_URL_REGEX.find(msg)?.groupValues?.getOrNull(1)
+                  ?.trim()
+                  ?.trimEnd('.', ',', ';', ')')
+                  .orEmpty()
+              val candidateUrl =
+                when {
+                  isDemotableMediaUrl(corsRequestUrl) -> corsRequestUrl
+                  isJw232011 -> {
+                    val src = consoleMessage?.sourceId()?.trim().orEmpty()
+                    if (isDemotableMediaUrl(src)) src else ""
+                  }
+                  else -> ""
                 }
-              }
-              if (!markedAny && isJw232011) {
-                val src = consoleMessage?.sourceId()?.trim().orEmpty()
-                if (src.startsWith("http://", true) || src.startsWith("https://", true)) {
-                  NativeRustBridge.safeMarkUrlRejected403(src)
+              if (candidateUrl.isNotEmpty()) {
+                val seenSet =
+                  rejected403UrlsByTab.getOrPut(tabId) { ConcurrentHashMap.newKeySet() }
+                if (seenSet.size < 64 && seenSet.add(candidateUrl)) {
+                  NativeRustBridge.safeMarkUrlRejected403(candidateUrl)
                 }
               }
             }
@@ -1913,7 +1960,7 @@ class BrowserTabManager {
       if (bestTotal > 0L) {
         sizeMap[dedupKey] = bestTotal
       }
-      val pageTitle = lastPageTitleByTab[tabId]?.takeIf { it.isNotBlank() } ?: prev?.pageTitle
+      val pageTitle = resolveMeaningfulTopLevelTitle(tabId, pageUrl, prev?.pageTitle)
       val parentPageUrl = pageUrl.takeIf { it.isNotBlank() } ?: prev?.parentPageUrl
       val entry =
         SniffedMediaInputDto(
@@ -4722,7 +4769,51 @@ class BrowserTabManager {
     private fun stripUrlQueryAndTrailingSlash(url: String): String =
       url.substringBefore('#').substringBefore('?').trimEnd('/').lowercase(Locale.US)
 
-    private val CONSOLE_URL_REGEX = Regex("https?://[^'\"\\s)]+")
+    private val CORS_REQUEST_URL_REGEX =
+      Regex("""Access to (?:XMLHttpRequest|fetch) at '([^']+)'""", RegexOption.IGNORE_CASE)
+
+    private fun isBlockedAdRedirectScheme(lowerUrl: String): Boolean =
+      lowerUrl.startsWith("market://") ||
+        lowerUrl.startsWith("intent://") ||
+        lowerUrl.startsWith("tel:") ||
+        lowerUrl.startsWith("sms:") ||
+        lowerUrl.startsWith("mailto:")
+
+    private fun isPlayStoreHijackUrl(lowerUrl: String): Boolean =
+      lowerUrl.startsWith("https://play.google.com/store/apps/details") ||
+        lowerUrl.startsWith("http://play.google.com/store/apps/details")
+
+    private fun isBareHostnameTitle(title: String, pageUrl: String): Boolean {
+      val trimmed = title.trim().lowercase(Locale.US)
+      if (trimmed.isEmpty()) return true
+      val stripped = trimmed.removePrefix("www.").trimEnd('/')
+      val pageHost = runCatching { Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.US).removePrefix("www.") }.getOrDefault("")
+      if (pageHost.isNotEmpty() && stripped == pageHost) return true
+      if (!stripped.contains(' ') && stripped.contains('.') && !stripped.contains('/')) {
+        val labelOnly = stripped.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == ':' }
+        if (labelOnly) return true
+      }
+      return false
+    }
+
+    private fun isDemotableMediaUrl(rawUrl: String): Boolean {
+      val trimmed = rawUrl.trim()
+      if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+      ) {
+        return false
+      }
+      val lower = trimmed.lowercase(Locale.US)
+      if (lower.contains("developer.jwplayer.com")) return false
+      val withoutQuery = lower.substringBefore('#').substringBefore('?')
+      val afterScheme = withoutQuery.substringAfter("://", "")
+      val path = if (afterScheme.contains('/')) afterScheme.substringAfter('/') else ""
+      if (path.isEmpty()) return false
+      val nonMediaExts =
+        listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico", ".css", ".js", ".woff", ".woff2")
+      if (nonMediaExts.any { path.endsWith(it) }) return false
+      return true
+    }
 
     private fun isRejectedWebpageOrNonMediaUrl(url: String): Boolean {
       val path = url.lowercase(Locale.US).substringBefore('#').substringBefore('?')

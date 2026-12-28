@@ -2568,13 +2568,13 @@ fn parse_js_string_table_rhs(js: &str, rhs: usize) -> Option<(usize, Vec<String>
 fn discover_n_string_table(js: &str) -> Option<ResolvedStringTable> {
     static RE_TABLE_DECL: OnceLock<Option<Regex>> = OnceLock::new();
     let re = RE_TABLE_DECL
-        .get_or_init(|| Regex::new(r#"\b(?:var|let|const)\s+([a-zA-Z_$][a-zA-Z0-9_$]{0,4})\s*="#).ok())
+        .get_or_init(|| Regex::new(r#"\b(?:var|let|const)\s+([a-zA-Z_$][a-zA-Z0-9_$]{0,12})\s*="#).ok())
         .as_ref()?;
 
     let mut best: Option<ResolvedStringTable> = None;
     let mut scanned = 0usize;
     for caps in re.captures_iter(js) {
-        if scanned >= 24 {
+        if scanned >= 160 {
             break;
         }
         let Some(full_match) = caps.get(0) else {
@@ -3667,11 +3667,50 @@ fn locate_n_fn_after_alr_anchor(js: &str, table: Option<&ResolvedStringTable>) -
     }
 
     for cand in candidates {
-        let Some(fn_def) = extract_js_function_by_name(js, &cand) else {
+        let Some(fn_def) = extract_js_function_by_name(js, &cand)
+            .or_else(|| extract_js_helper_body_by_name(js, &cand))
+        else {
             continue;
         };
         if looks_like_extracted_n_fn(&fn_def) {
             return Some((cand, fn_def));
+        }
+    }
+    // Check collected nested helper bodies directly for `enhanced_except_` / string-table n-fn markers.
+    let ee_tok = table
+        .and_then(|t| t.idx_enhanced_except.map(|ei| format!("{}[{}]", t.var_name, ei)));
+    for region in search_regions.iter().skip(1) {
+        if (region.contains("enhanced_except_")
+            || ee_tok.as_deref().is_some_and(|tok| region.contains(tok)))
+            && looks_like_extracted_n_fn(region)
+        {
+            let head = region
+                .strip_prefix("function ")
+                .or_else(|| region.strip_prefix("var "))
+                .or_else(|| region.strip_prefix("let "))
+                .or_else(|| region.strip_prefix("const "))
+                .unwrap_or(region)
+                .trim_start();
+            let before_body = head
+                .split_once('(')
+                .map(|(lhs, _)| lhs)
+                .unwrap_or(head);
+            let before_eq = before_body
+                .split_once('=')
+                .map(|(lhs, _)| lhs.trim())
+                .unwrap_or(before_body.trim());
+            if let Some(name) = before_eq
+                .rsplit('.')
+                .next()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.bytes().all(is_js_ident_char)
+                        && !is_js_reserved_or_builtin(s)
+                })
+            {
+                return Some((name.to_string(), region.clone()));
+            }
         }
     }
     None
@@ -4012,7 +4051,32 @@ fn format_n_miss_diagnostic(js: &str, table: Option<&ResolvedStringTable>) -> St
             .take(600)
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
             .collect();
-        return format!("post_alr_600='{snippet}'");
+        let mut helper_diag = String::new();
+        static RE_DIAG_HELPER: OnceLock<Option<Regex>> = OnceLock::new();
+        if let Some(re) = RE_DIAG_HELPER
+            .get_or_init(|| {
+                Regex::new(r"&&\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?([A-Za-z_$][A-Za-z0-9_$]{1,24})\s*\(").ok()
+            })
+            .as_ref()
+        {
+            if let Some(caps) = re.captures(&snippet) {
+                if let Some(hname) = caps.get(1).map(|m| m.as_str()) {
+                    if !is_js_reserved_or_builtin(hname) {
+                        if let Some(body) = extract_js_helper_body_by_name(js, hname) {
+                            let hsnip: String = body
+                                .chars()
+                                .take(400)
+                                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                                .collect();
+                            helper_diag = format!("; helper_{hname}_400='{hsnip}'");
+                        } else {
+                            helper_diag = format!("; helper_{hname}=not_found");
+                        }
+                    }
+                }
+            }
+        }
+        return format!("post_alr_600='{snippet}'{helper_diag}");
     }
     if let Some(ee_pos) = js.find("enhanced_except_") {
         let mut s = ee_pos.saturating_sub(45);
@@ -6229,11 +6293,11 @@ pub async fn resolve_youtube_formats(
                 let mut av1_source: Option<&'static str> =
                     result_has_av1(&resolved.result).then_some(winner);
                 // If the first winner omits AV1 (e.g. `VISIONOS`), give in-flight AV1-capable
-                // clients (`TV_SAMSUNG` / `TVHTML5_SIMPLY` / `WEBVIEW_DIRECT`) up to 350ms to
+                // clients (`TV_SAMSUNG` / `TVHTML5_SIMPLY` / `WEBVIEW_DIRECT`) up to 450ms to
                 // supply direct signed AV1 formats before aborting the race.
                 if !result_has_av1(&resolved.result) && !join_set.is_empty() {
                     let grace_deadline =
-                        tokio::time::Instant::now() + Duration::from_millis(350);
+                        tokio::time::Instant::now() + Duration::from_millis(450);
                     loop {
                         match tokio::time::timeout_at(grace_deadline, join_set.join_next()).await {
                             Ok(Some(Ok(Ok(other)))) => {

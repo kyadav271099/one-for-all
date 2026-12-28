@@ -1143,6 +1143,53 @@ def _handle_prewarm_ejs(req):
                         preamble_parts.append(_val)
         except Exception:
             pass
+    if not "".join(preamble_parts).strip() and _CACHE_DIR:
+        try:
+            _ejs_roots = [
+                os.path.join(_CACHE_DIR, "youtube-ejs"),
+                os.path.join(_CACHE_DIR, "ejs"),
+            ]
+            if _APP_CACHE_DIR and _APP_CACHE_DIR != _CACHE_DIR:
+                _ejs_roots.extend([
+                    os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "youtube-ejs"),
+                    os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "ejs"),
+                ])
+            _seen_js = set()
+            _lib_chunks = []
+            _core_chunks = []
+            _other_chunks = []
+            for _root in _ejs_roots:
+                if not os.path.isdir(_root):
+                    continue
+                for _dp, _dns, _fns in os.walk(_root):
+                    for _fn in sorted(_fns):
+                        _fl = _fn.lower()
+                        if not _fl.endswith(".js") or _fl.startswith("ofa_prewarm_") or _fl.endswith(".player.js"):
+                            continue
+                        _full = os.path.join(_dp, _fn)
+                        if _full in _seen_js or not os.path.isfile(_full):
+                            continue
+                        _seen_js.add(_full)
+                        try:
+                            if os.path.getsize(_full) < 64 or os.path.getsize(_full) > 8 * 1024 * 1024:
+                                continue
+                            with open(_full, "r", encoding="utf-8", errors="ignore") as _fh:
+                                _code = _fh.read()
+                            if len(_code.strip()) < 64:
+                                continue
+                            if "lib" in _fl:
+                                _lib_chunks.append(_code)
+                            elif "core" in _fl:
+                                _core_chunks.append(_code)
+                            elif "ejs" in _fl or "solver" in _fl:
+                                _other_chunks.append(_code)
+                        except Exception:
+                            pass
+            _found = _lib_chunks + _core_chunks + _other_chunks
+            if _found:
+                preamble_parts.extend(_found)
+        except Exception:
+            pass
     preamble = "\n".join(p for p in preamble_parts if p and p.strip())
     if len(preamble.strip()) < 64:
         _write_line("__OFA_ERR__:" + req_id + ":yt_dlp_ejs_unavailable")
@@ -1665,7 +1712,14 @@ if __name__ == "__main__":
                 return@synchronized true
               }
               line.startsWith(errPrefix) -> {
-                Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): ${line.removePrefix(errPrefix).trim()}")
+                val errDetail = line.removePrefix(errPrefix).trim()
+                if (errDetail.contains("yt_dlp_ejs_unavailable", ignoreCase = true)) {
+                  if (ejsUnavailableInSession.compareAndSet(false, true)) {
+                    Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): $errDetail (deduplicated for session)")
+                  }
+                } else {
+                  Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): $errDetail")
+                }
                 return@synchronized false
               }
               SystemClock.elapsedRealtime() >= deadlineMs -> return@synchronized false
@@ -1882,6 +1936,7 @@ if __name__ == "__main__":
     ConcurrentHashMap.newKeySet<String>()
   private val ejsPrewarmedHashes: ConcurrentHashMap.KeySetView<String, Boolean> =
     ConcurrentHashMap.newKeySet<String>()
+  private val ejsUnavailableInSession = AtomicBoolean(false)
   private val orbotProxyUrl = AtomicReference<String?>(null)
 
   @Volatile private var appContext: Context? = null
@@ -1937,7 +1992,7 @@ if __name__ == "__main__":
       return
     }
     val ctx = appContext ?: return
-    if (!initialized || updateInProgress.get()) {
+    if (!initialized || updateInProgress.get() || ejsUnavailableInSession.get()) {
       return
     }
     val bundleInAppCache = File(ctx.cacheDir, "oneforall_ejs_bundle_$cleanHash.json")
@@ -2135,12 +2190,12 @@ if __name__ == "__main__":
             resolveSlotCacheDir(ctx, 0)
             resolveSlotCacheDir(ctx, 1)
             initialized = true
-            val version = readInstalledYtDlpVersion(ctx)
+            val (version, verSrc) = readInstalledYtDlpVersionWithSource(ctx)
             initVersion = version
             val qjsFile = File(ctx.applicationInfo.nativeLibraryDir, "libqjs.so")
             Log.i(
               TAG,
-              "Embedded youtubedl-android initialized (yt-dlp=${version.ifBlank { "unknown" }}, " +
+              "Embedded youtubedl-android initialized (yt-dlp=${version.ifBlank { "unknown" }}, verSrc=$verSrc, " +
                 "qjsExists=${qjsFile.exists()}, qjsExec=${qjsFile.canExecute()}, qjsPath=${qjsFile.absolutePath})",
             )
             true
@@ -2221,40 +2276,71 @@ if __name__ == "__main__":
    * 3. Direct `__version__` read from an unpacked `yt_dlp/version.py` under `noBackupFilesDir/youtubedl-android`
    * 4. Cached `SharedPreferences` version from the last verified boot/update
    */
-  private fun readInstalledYtDlpVersion(ctx: Context): String {
+  private fun readInstalledYtDlpVersionWithSource(ctx: Context): Pair<String, String> {
     val sdkVer = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty().trim()
     if (sdkVer.isNotEmpty() && !sdkVer.equals("unknown", ignoreCase = true)) {
       saveCachedYtDlpVersion(ctx, sdkVer, updateTimestamp = false)
-      return sdkVer
+      return sdkVer to "sdk"
     }
-    val baseDir = File(ctx.noBackupFilesDir, "youtubedl-android")
-    val zipVer = readVersionFromYtDlpZip(File(File(baseDir, "yt-dlp"), "yt-dlp"))
-    if (zipVer.isNotEmpty()) {
-      saveCachedYtDlpVersion(ctx, zipVer, updateTimestamp = false)
-      return zipVer
+    val noBackupBase = File(ctx.noBackupFilesDir, "youtubedl-android")
+    val filesBase = File(ctx.filesDir, "youtubedl-android")
+    val zipCandidates =
+      listOf(
+        File(File(noBackupBase, "yt-dlp"), "yt-dlp") to "nobackup_zip",
+        File(File(File(noBackupBase, "packages"), "yt-dlp"), "yt-dlp") to "nobackup_packages_zip",
+        File(File(filesBase, "yt-dlp"), "yt-dlp") to "files_zip",
+        File(File(File(filesBase, "packages"), "yt-dlp"), "yt-dlp") to "files_packages_zip",
+      )
+    for ((zipFile, src) in zipCandidates) {
+      val zipVer = readVersionFromYtDlpZip(zipFile)
+      if (zipVer.isNotEmpty()) {
+        saveCachedYtDlpVersion(ctx, zipVer, updateTimestamp = false)
+        return zipVer to src
+      }
     }
-    val unpackedFile = findVersionPyShallow(baseDir, maxDepth = 4)
-    if (unpackedFile != null) {
-      val pyVer = runCatching { parseVersionFromPythonText(unpackedFile.readText(Charsets.UTF_8)) }.getOrDefault("")
-      if (pyVer.isNotEmpty()) {
-        saveCachedYtDlpVersion(ctx, pyVer, updateTimestamp = false)
-        return pyVer
+    for ((root, src) in listOf(noBackupBase to "nobackup_unpacked_py", filesBase to "files_unpacked_py")) {
+      val unpackedFile = findVersionPyShallow(root, maxDepth = 4)
+      if (unpackedFile != null) {
+        val pyVer = runCatching { parseVersionFromPythonText(unpackedFile.readText(Charsets.UTF_8)) }.getOrDefault("")
+        if (pyVer.isNotEmpty()) {
+          saveCachedYtDlpVersion(ctx, pyVer, updateTimestamp = false)
+          return pyVer to src
+        }
       }
     }
     val prefs = runCatching { ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
-    return prefs?.getString(PREF_KEY_VERSION, "").orEmpty().trim()
+    val prefVer = prefs?.getString(PREF_KEY_VERSION, "").orEmpty().trim()
+    return if (prefVer.isNotEmpty() && !prefVer.equals("unknown", ignoreCase = true)) {
+      prefVer to "prefs"
+    } else {
+      "" to "none"
+    }
   }
+
+  private fun readInstalledYtDlpVersion(ctx: Context): String =
+    readInstalledYtDlpVersionWithSource(ctx).first
 
   private fun shouldTriggerStartupUpdate(ctx: Context, version: String?): Boolean {
     if (isYtDlpVersionOutdated(version)) {
       return true
     }
     val prefs = runCatching { ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
-    val updatedAtMs = prefs?.getLong(PREF_KEY_UPDATED_AT_MS, 0L) ?: 0L
+    val prefUpdatedAtMs = prefs?.getLong(PREF_KEY_UPDATED_AT_MS, 0L) ?: 0L
+    val stampFile = File(ctx.noBackupFilesDir, UPDATE_STAMP_FILE)
+    val stampUpdatedAtMs =
+      if (stampFile.isFile) {
+        runCatching { stampFile.readText().trim().toLongOrNull() ?: 0L }.getOrDefault(0L)
+      } else {
+        0L
+      }
+    val updatedAtMs = maxOf(prefUpdatedAtMs, stampUpdatedAtMs)
     if (updatedAtMs > 0L) {
       val ageMs = System.currentTimeMillis() - updatedAtMs
       if (ageMs > STARTUP_MAX_STALE_MS) {
         return true
+      }
+      if (prefUpdatedAtMs == 0L && !version.isNullOrBlank()) {
+        saveCachedYtDlpVersion(ctx, version, updateTimestamp = true)
       }
     } else if (!version.isNullOrBlank()) {
       saveCachedYtDlpVersion(ctx, version, updateTimestamp = true)

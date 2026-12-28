@@ -50,7 +50,8 @@ use crate::post_checksum_repair::{
 };
 use crate::storage::{
     crc32c_buffer_fast, enforce_preserved_extension, extract_preserved_extension,
-    is_obfuscated_token_segment, map_mime_to_extension, resolve_non_colliding_public_path,
+    is_generic_or_obfuscated_media_filename, is_obfuscated_token_segment, map_mime_to_extension,
+    resolve_non_colliding_public_path, resolve_preferred_media_filename,
     resolve_unique_output_path, resolve_writable_download_dir, NativeFileHandle, StorageDb,
     StorageError,
 };
@@ -190,18 +191,71 @@ fn extract_normalized_host(url: &str) -> Option<String> {
     }
 }
 
+fn extract_shared_cdn_wildcard_key(host: &str) -> Option<String> {
+    let parts: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let leftmost = parts[0];
+    let has_digit = leftmost.bytes().any(|b| b.is_ascii_digit());
+    let looks_rotating_node = leftmost.len() >= 3
+        && leftmost.len() <= 20
+        && leftmost.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && (has_digit || leftmost.starts_with("edge") || leftmost.starts_with("cdn") || leftmost.starts_with("srv"));
+    if !looks_rotating_node {
+        return None;
+    }
+    Some(format!("*.{}", parts[1..].join(".")))
+}
+
+fn dpi_tls_blocked_hosts() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_host_dpi_tls_blocked(url: &str) -> bool {
+    let Some(host) = extract_normalized_host(url) else {
+        return false;
+    };
+    let now = Instant::now();
+    let mut cache = dpi_tls_blocked_hosts().lock();
+    cache.retain(|_, ts| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
+    cache.contains_key(&host)
+}
+
+fn record_host_dpi_tls_blocked(url: &str) {
+    let Some(host) = extract_normalized_host(url) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut cache = dpi_tls_blocked_hosts().lock();
+    if cache.len() >= 128 && !cache.contains_key(&host) {
+        cache.retain(|_, ts| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
+    }
+    cache.insert(host, now);
+}
+
 fn get_cached_host_concurrency_cap(url: &str) -> Option<usize> {
     let host = extract_normalized_host(url)?;
     let now = Instant::now();
     let mut cache = learned_host_concurrency_cache().lock();
     cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
-    cache.get(&host).map(|(cap, _)| (*cap).max(1))
+    if let Some((cap, _)) = cache.get(&host) {
+        return Some((*cap).max(1));
+    }
+    if let Some(wildcard) = extract_shared_cdn_wildcard_key(&host) {
+        if let Some((cap, _)) = cache.get(&wildcard) {
+            return Some((*cap).max(1));
+        }
+    }
+    None
 }
 
 fn record_host_concurrency_cap(url: &str, cap: usize) {
     let Some(host) = extract_normalized_host(url) else {
         return;
     };
+    let wildcard = extract_shared_cdn_wildcard_key(&host);
     let now = Instant::now();
     let mut cache = learned_host_concurrency_cache().lock();
     if cache.len() >= 128 && !cache.contains_key(&host) {
@@ -212,7 +266,11 @@ fn record_host_concurrency_cap(url: &str, cap: usize) {
             }
         }
     }
-    cache.insert(host, (cap.max(1), now));
+    let clamped = cap.max(1);
+    cache.insert(host, (clamped, now));
+    if let Some(wc) = wildcard {
+        cache.insert(wc, (clamped, now));
+    }
 }
 
 /// Computes the effective parallel connection count for HTTP/HTTPS/`.onion` downloads.
@@ -399,6 +457,22 @@ fn format_engine_error(err: &EngineError) -> String {
         EngineError::Storage(st_err) => format!("Storage error: {}", format_error_chain(st_err)),
         other => format_error_chain(other),
     }
+}
+
+fn is_non_retryable_worker_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("url scheme is not allowed")
+        || lower.contains("builder error")
+        || lower.contains("invalidresolvedurl")
+        || lower.contains("relative url without a base")
+        || lower.contains("unsupported url scheme")
+}
+
+#[inline]
+fn is_mux_staging_artifact_path(path: &str) -> bool {
+    path.contains("/mux_staging/")
+        || path.ends_with(".video.part")
+        || path.ends_with(".audio.part")
 }
 
 fn is_rapid_reset_or_refusal(msg_lower: &str) -> bool {
@@ -1423,6 +1497,19 @@ impl SegmentEngine {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| derive_filename_from_url(&parsed));
 
+        if is_generic_or_obfuscated_media_filename(&file_name) {
+            let probe_title = cached_probe
+                .as_ref()
+                .map(|p| p.title.as_str())
+                .filter(|t| !t.trim().is_empty());
+            let preferred_ext = if effective_protocol == DownloadProtocol::Hls {
+                ".mp4"
+            } else {
+                ".mp4"
+            };
+            file_name = resolve_preferred_media_filename(&file_name, probe_title, preferred_ext);
+        }
+
         // Never leave sniffed/direct video downloads with a raw `.bin` suffix when cached probe
         // metadata or URL hints indicate a video stream.
         if file_name.to_ascii_lowercase().ends_with(".bin") {
@@ -2145,6 +2232,7 @@ impl SegmentEngine {
 
     pub fn delete_task(&self, task_id: &str, remove_file: bool) -> Result<(), EngineError> {
         let mut child_to_delete: Option<String> = None;
+        let mut files_to_remove: Vec<String> = Vec::new();
         if let Some((_, state)) = self.tasks.remove(task_id) {
             self.refresh_task_order_cache();
             state.trigger_cancel_and_abort();
@@ -2153,24 +2241,36 @@ impl SegmentEngine {
             let t = state.task.read();
             child_to_delete = t.child_task_id.clone();
             if remove_file {
-                let _ = std::fs::remove_file(&t.final_path);
-                if let Some(ref sp) = t.storage_path {
-                    if sp != &t.final_path {
-                        let _ = std::fs::remove_file(sp);
-                    }
+                files_to_remove.push(t.final_path.clone());
+            }
+            if let Some(ref sp) = t.storage_path {
+                if sp != &t.final_path
+                    && (remove_file || is_mux_staging_artifact_path(sp))
+                {
+                    files_to_remove.push(sp.clone());
                 }
-                if let Some(ref mux) = t.pending_mux {
-                    let _ = std::fs::remove_file(&mux.video_path);
-                    let _ = std::fs::remove_file(&mux.audio_path);
+            }
+            if let Some(ref mux) = t.pending_mux {
+                if remove_file || is_mux_staging_artifact_path(&mux.video_path) {
+                    files_to_remove.push(mux.video_path.clone());
+                }
+                if remove_file || is_mux_staging_artifact_path(&mux.audio_path) {
+                    files_to_remove.push(mux.audio_path.clone());
                 }
             }
         } else {
             let _ = crate::cancel_ytdlp_download_from_native(task_id);
         }
+        for path in files_to_remove {
+            if !path.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         self.storage.delete_task(task_id)?;
         if let Some(child_id) = child_to_delete {
             if child_id != task_id {
-                let _ = self.delete_task(&child_id, remove_file);
+                // Always remove hidden audio child rows and their staging `.audio.part` artifacts.
+                let _ = self.delete_task(&child_id, true);
             }
         }
         crate::bump_state_version();
@@ -2238,9 +2338,50 @@ impl SegmentEngine {
 
     /// Cancels an active task across both Rust workers and any active embedded `yt-dlp` fallback
     /// subprocess (`YoutubeDL.getInstance().destroyProcessById(taskId)`).
+    /// For already-`Failed` or `Paused` adaptive parents, removes private `mux_staging` `.video.part`
+    /// / `.audio.part` files and deletes the hidden audio child row cleanly.
     pub fn cancel_task(&self, task_id: &str) -> Result<(), EngineError> {
         info!("Download task {task_id} Cancelled by user/caller");
         let _ = crate::cancel_ytdlp_download_from_native(task_id);
+        let cleanup_info = self.tasks.get(task_id).and_then(|entry| {
+            let state = Arc::clone(entry.value());
+            let mut task = state.task.write();
+            if !matches!(task.status, DownloadStatus::Failed | DownloadStatus::Paused) {
+                return None;
+            }
+            let child_id = task.child_task_id.clone()?;
+            let mut staging_paths: Vec<String> = Vec::new();
+            if let Some(ref sp) = task.storage_path {
+                if is_mux_staging_artifact_path(sp) {
+                    staging_paths.push(sp.clone());
+                }
+            }
+            if let Some(ref mux) = task.pending_mux {
+                if is_mux_staging_artifact_path(&mux.video_path) {
+                    staging_paths.push(mux.video_path.clone());
+                }
+                if is_mux_staging_artifact_path(&mux.audio_path) {
+                    staging_paths.push(mux.audio_path.clone());
+                }
+            }
+            task.child_task_id = None;
+            task.pending_mux = None;
+            let snap = task.clone();
+            drop(task);
+            let _ = self.storage.update_existing_task(&snap);
+            state.trigger_cancel_and_abort();
+            Some((child_id, staging_paths))
+        });
+        if let Some((child_id, staging_paths)) = cleanup_info {
+            for p in staging_paths {
+                let _ = std::fs::remove_file(&p);
+            }
+            if child_id != task_id {
+                let _ = self.delete_task(&child_id, true);
+            }
+            crate::bump_state_version();
+            return Ok(());
+        }
         self.pause_task(task_id)
     }
 
@@ -3779,6 +3920,15 @@ impl SegmentEngine {
             } else {
                 resolved_url_raw
             };
+            if is_ytdlp_resolve_uri(&final_resolved_url)
+                || (!final_resolved_url.starts_with("http://")
+                    && !final_resolved_url.starts_with("https://"))
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "InvalidResolvedUrl: refused non-http(s) stream URL (len={})",
+                    final_resolved_url.len()
+                )));
+            }
             let resolved_itag = extract_gvs_itag(&final_resolved_url).or(resolved.itag);
             if let Err(reason) = validate_resolved_youtube_quality(
                 original_fid_opt.as_deref(),
@@ -4252,8 +4402,20 @@ impl SegmentEngine {
                 // `GET Range: bytes=0-` (NEVER a throwaway HEAD or bytes=0-0!). On 206 we keep
                 // Connection #0's live body stream for chunk 0 and spawn Connections 1..N at 0ms
                 // stagger in the same millisecond. On 200 OK we stream Connection #0 to EOF (1/1).
-                let task_use_tor =
-                    is_onion_url(&active_url) || state.pinned_use_tor.load(Ordering::Acquire);
+                let dpi_auto_tor = !is_googlevideo_url(&active_url)
+                    && is_host_dpi_tls_blocked(&active_url)
+                    && self.network.is_orbot_reachable();
+                if dpi_auto_tor {
+                    info!(
+                        "Task {} routing '{}' directly over Orbot (30m DPI TLS CloseNotify cache)",
+                        initial_task.id,
+                        truncate_url_for_log(&active_url)
+                    );
+                    state.pinned_use_tor.store(true, Ordering::Release);
+                }
+                let task_use_tor = is_onion_url(&active_url)
+                    || state.pinned_use_tor.load(Ordering::Acquire)
+                    || dpi_auto_tor;
                 let resp = match self
                     .send_initial_probe(
                         &active_url,
@@ -4353,19 +4515,24 @@ impl SegmentEngine {
                                 r
                             } else {
                                 // Both direct Rust TLS and Android BoringSSL hit CloseNotify / handshake alert.
-                                // Fast 300ms TCP probe to local Tor/Orbot SOCKS5 proxy; auto-route over SOCKS5 if reachable.
+                                // Record host for 30m so subsequent requests auto-route over Orbot when reachable.
+                                record_host_dpi_tls_blocked(&active_url);
                                 let socks_host = settings.orbot_socks_host.trim().to_string();
                                 let socks_port = settings.orbot_socks_port;
-                                let tor_reachable = tokio::time::timeout(
-                                    Duration::from_millis(300),
-                                    tokio::net::TcpStream::connect((socks_host.as_str(), socks_port)),
-                                )
-                                .await
-                                .is_ok_and(|res| res.is_ok());
+                                let tor_reachable = self.network.is_orbot_reachable()
+                                    || tokio::time::timeout(
+                                        Duration::from_millis(300),
+                                        tokio::net::TcpStream::connect((
+                                            socks_host.as_str(),
+                                            socks_port,
+                                        )),
+                                    )
+                                    .await
+                                    .is_ok_and(|res| res.is_ok());
 
                                 if tor_reachable {
                                     warn!(
-                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback (onion=true)",
+                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback (onion=true) and caching host for 30m",
                                         initial_task.id,
                                         truncate_url_for_log(&active_url),
                                         socks_host,
@@ -6181,6 +6348,17 @@ impl SegmentEngine {
                         return Err(EngineError::InvalidState(
                             HLS_FORBIDDEN_USER_ERROR.to_string(),
                         ));
+                    } else if yt_webpage_url_opt
+                        .as_deref()
+                        .is_some_and(|wp| self.media_fetcher.is_ytdlp_host_unsupported(wp))
+                    {
+                        info!(
+                            "HLS task {} skipped yt-dlp in 0ms (host cached unsupported for 24h)",
+                            initial_task.id
+                        );
+                        return Err(EngineError::InvalidState(
+                            HLS_FORBIDDEN_USER_ERROR.to_string(),
+                        ));
                     } else {
                         warn!(
                             "HLS task {} returned HTTP 403; attempting yt-dlp fallback using distinct webpage URL",
@@ -6389,6 +6567,17 @@ impl SegmentEngine {
                     )
                 })?
         };
+        if !is_youtube_or_googlevideo_host(&webpage_url)
+            && self.media_fetcher.is_ytdlp_host_unsupported(&webpage_url)
+        {
+            info!(
+                "Task {} skipped yt-dlp track fallback in 0ms (unsupported host cached for 24h)",
+                task_id
+            );
+            return Err(EngineError::InvalidState(
+                HLS_FORBIDDEN_USER_ERROR.to_string(),
+            ));
+        }
         let format_id = state
             .yt_format_id
             .read()
@@ -6473,6 +6662,11 @@ impl SegmentEngine {
             return Ok(());
         }
 
+        if let Err(ref msg) = fallback_res {
+            if msg.to_ascii_lowercase().contains("unsupported url") {
+                self.media_fetcher.mark_ytdlp_host_unsupported(&webpage_url);
+            }
+        }
         fallback_res.map_err(|msg| EngineError::InvalidState(format!("yt-dlp fallback failed: {msg}")))?;
 
         let disk_size = std::fs::metadata(output_part_path)
@@ -9200,6 +9394,17 @@ impl SegmentEngine {
                                     }
                                 }
                                 let err_text = format_engine_error(&err);
+                                if is_non_retryable_worker_error(&err_text) {
+                                    error!(
+                                        "Worker hit non-retryable terminal error task_id={} worker={} err='{}' (0 retries)",
+                                        state.task.read().id,
+                                        slot.connection_index,
+                                        err_text
+                                    );
+                                    *slot.last_error.write() = Some(err_text);
+                                    slot.set_status(SegmentStatus::Failed);
+                                    return Err(err);
+                                }
                                 if !is_gvs
                                     && !is_onion_active
                                     && slot.connection_index > 0
@@ -9371,6 +9576,17 @@ impl SegmentEngine {
                         }
                         slot.crc32c_valid.store(false, Ordering::Release);
                         let err_text = format_engine_error(&err);
+                        if is_non_retryable_worker_error(&err_text) {
+                            error!(
+                                "Worker hit non-retryable terminal error task_id={} worker={} err='{}' (0 retries)",
+                                state.task.read().id,
+                                slot.connection_index,
+                                err_text
+                            );
+                            *slot.last_error.write() = Some(err_text);
+                            slot.set_status(SegmentStatus::Failed);
+                            return Err(err);
+                        }
                         *slot.last_error.write() = Some(err_text.clone());
                         slot.set_status(SegmentStatus::Retrying);
 
@@ -9761,8 +9977,11 @@ impl SegmentEngine {
                     record_host_concurrency_cap(&task_url_log, rollback_cap);
                     let host_label = extract_normalized_host(&task_url_log)
                         .unwrap_or_else(|| "unknown".to_string());
+                    let wc_suffix = extract_shared_cdn_wildcard_key(&host_label)
+                        .map(|w| format!(", wildcard={w}"))
+                        .unwrap_or_default();
                     warn!(
-                        "Ramp rollback: cap {cur_target} -> {rollback_cap} for task {task_id_log} (worker={}, healthy={healthy_worker_count}, host={host_label}, {reason}); cached host cap={rollback_cap} for 30m",
+                        "Ramp rollback: cap {cur_target} -> {rollback_cap} for task {task_id_log} (worker={}, healthy={healthy_worker_count}, host={host_label}{wc_suffix}, {reason}); cached host cap={rollback_cap} for 30m",
                         slot.connection_index
                     );
                 }
@@ -10977,9 +11196,9 @@ fn parse_content_disposition_filename(header_value: &str) -> Option<String> {
 fn derive_filename_from_url(url: &Url) -> String {
     if let Some(segments) = url.path_segments() {
         if let Some(last) = segments.filter(|s| !s.is_empty()).next_back() {
-            if !is_obfuscated_token_segment(last) {
+            if !is_obfuscated_token_segment(last) && !is_generic_or_obfuscated_media_filename(last) {
                 let clean = sanitize_filename(last);
-                if !clean.is_empty() {
+                if !clean.is_empty() && !is_generic_or_obfuscated_media_filename(&clean) {
                     return clean;
                 }
             }

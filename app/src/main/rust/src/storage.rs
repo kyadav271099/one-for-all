@@ -1411,9 +1411,99 @@ pub fn resolve_display_extension(
     resolve_display_extension_with_size(filename, url, mime_type, 0)
 }
 
+/// Returns true when a filename stem is a generic player/endpoint name (e.g. `get_video`,
+/// `videoplayback`, `file`, `stream`, `play`, `watch`, `media`, `video`, `index`, `master`).
+pub fn is_generic_media_endpoint_stem(seg: &str) -> bool {
+    let lower = seg
+        .split('#')
+        .next()
+        .unwrap_or(seg)
+        .split('?')
+        .next()
+        .unwrap_or(seg)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&lower)
+        .trim();
+    matches!(
+        stem,
+        "" | "get_video"
+            | "videoplayback"
+            | "file"
+            | "stream"
+            | "play"
+            | "watch"
+            | "media"
+            | "video"
+            | "index"
+            | "master"
+            | "playlist"
+            | "chunklist"
+            | "manifest"
+            | "embed"
+            | "player"
+            | "download"
+            | "get"
+            | "load"
+            | "load_files"
+            | "bin"
+    )
+}
+
+/// Returns true when a stem (extension already stripped) looks like an obfuscated CDN token
+/// (contains `~`, or >= 10 mixed-alphanumeric/underscore gibberish chars like `96b64gwydg_jzzdrj7it`).
+pub fn is_obfuscated_media_stem(seg: &str) -> bool {
+    let clean = seg
+        .split('#')
+        .next()
+        .unwrap_or(seg)
+        .split('?')
+        .next()
+        .unwrap_or(seg)
+        .trim();
+    if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if clean.contains('~') {
+        return true;
+    }
+    let bytes = clean.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    let all_token_chars = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'));
+    if !all_token_chars {
+        return false;
+    }
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_alpha = bytes.iter().any(|b| b.is_ascii_alphabetic());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let has_underscore = bytes.contains(&b'_');
+    // Catch strings like `96b64gwydg_jzzdrj7it`, `3h3whyhkjh~qhN7eBn1wP`, or long random hashes.
+    if has_digit && has_alpha {
+        return true;
+    }
+    if has_underscore && has_alpha && bytes.len() >= 10 {
+        let vowel_count = bytes
+            .iter()
+            .filter(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'))
+            .count();
+        if vowel_count * 4 <= bytes.len() {
+            return true;
+        }
+    }
+    (has_lower && has_upper && bytes.len() >= 16) || bytes.len() >= 24
+}
+
 /// Returns true when a URL path segment looks like an obfuscated, extensionless CDN token
-/// (e.g., `3h3whyhkjh~qhN7eBn1wP` or a 24+ char mixed-case/digit blob) rather than a human-readable
-/// filename. Recognized media/archive extensions always return `false`.
+/// (e.g., `3h3whyhkjh~qhN7eBn1wP`, `96b64gwydg_jzzdrj7it`, or a 24+ char mixed-case/digit blob)
+/// rather than a human-readable filename. Recognized media/archive extensions always return `false`.
 pub fn is_obfuscated_token_segment(seg: &str) -> bool {
     let clean = seg
         .split('#')
@@ -1429,25 +1519,84 @@ pub fn is_obfuscated_token_segment(seg: &str) -> bool {
     if !extract_validated_display_ext_from_segment(clean).is_empty() {
         return false;
     }
-    if clean.contains('~') {
+    is_obfuscated_media_stem(clean)
+}
+
+/// Returns true when a filename (with or without extension) is a generic endpoint stem or
+/// obfuscated CDN token (including `<host>_get_video.mp4` and `<host>_96b64gwydg_jzzdrj7it.mp4`).
+pub fn is_generic_or_obfuscated_media_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    let bytes = clean.as_bytes();
-    if bytes.len() < 12 {
-        return false;
+    let ext = extract_validated_display_ext_from_segment(trimmed);
+    let stem = if !ext.is_empty() && trimmed.len() > ext.len() {
+        &trimmed[..trimmed.len() - ext.len()]
+    } else {
+        trimmed
+    };
+    if is_generic_media_endpoint_stem(stem) || is_obfuscated_media_stem(stem) {
+        return true;
     }
-    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
-    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
-    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
-    let all_token_chars = bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'));
-    if !all_token_chars {
-        return false;
+    // Check `<domain.tld>_<generic_or_obfuscated>` forms produced by iframe fallback naming.
+    if let Some((prefix, suffix)) = stem.split_once('_') {
+        let prefix_is_host = prefix.contains('.')
+            && !prefix.contains(' ')
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if prefix_is_host
+            && (is_generic_media_endpoint_stem(suffix) || is_obfuscated_media_stem(suffix))
+        {
+            return true;
+        }
     }
-    (has_digit && (has_lower || has_upper))
-        || (has_lower && has_upper && bytes.len() >= 16)
-        || bytes.len() >= 24
+    false
+}
+
+/// Returns a clean `<page_title>.<ext>` when `candidate_name` is generic or obfuscated and
+/// `page_title` is meaningful (non-empty and not just a bare hostname).
+pub fn resolve_preferred_media_filename(
+    candidate_name: &str,
+    page_title: Option<&str>,
+    fallback_ext: &str,
+) -> String {
+    let raw_title = page_title.map(str::trim).unwrap_or("");
+    let title_is_meaningful = !raw_title.is_empty() && {
+        let lower = raw_title.to_ascii_lowercase();
+        let stripped = lower.strip_prefix("www.").unwrap_or(&lower).trim_end_matches('/');
+        let bare_host = !stripped.contains(' ')
+            && stripped.contains('.')
+            && !stripped.contains('/')
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+        !bare_host && !is_generic_media_endpoint_stem(raw_title) && !is_obfuscated_media_stem(raw_title)
+    };
+    if title_is_meaningful && is_generic_or_obfuscated_media_filename(candidate_name) {
+        let existing_ext = extract_validated_display_ext_from_segment(candidate_name);
+        let ext = if !existing_ext.is_empty() && !existing_ext.eq_ignore_ascii_case(".bin") {
+            existing_ext
+        } else {
+            let norm = normalize_extension(fallback_ext);
+            if norm.is_empty() {
+                ".mp4".to_string()
+            } else {
+                norm
+            }
+        };
+        let mut clean_title = crate::models::sanitize_download_filename(raw_title, 128);
+        if clean_title.is_empty() {
+            return candidate_name.to_string();
+        }
+        let lower_t = clean_title.to_ascii_lowercase();
+        let lower_e = ext.to_ascii_lowercase();
+        if !lower_t.ends_with(&lower_e) {
+            clean_title.push_str(&ext);
+        }
+        return clean_title;
+    }
+    candidate_name.to_string()
 }
 
 /// Maps a normalized dot-prefixed lowercase file extension (e.g. `".mkv"`, `".jpg"`, `".zip"`)

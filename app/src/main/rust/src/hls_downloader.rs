@@ -1165,6 +1165,9 @@ async fn fetch_playlist_text(
     } else {
         let is_onion = is_onion_url(parsed_req_url.as_str());
         let mut last_resp: Option<reqwest::Response> = None;
+        let mut saw_rust_403 = false;
+        let mut prev_html_403_len: Option<usize> = None;
+        let mut fast_fail_403_html_len: Option<usize> = None;
         for retry_profile in 0u32..=3 {
             let headers = build_hls_request_headers(
                 network,
@@ -1234,6 +1237,36 @@ async fn fetch_playlist_text(
 
             let status_code = r.status().as_u16();
             if status_code == 403 && retry_profile < 3 {
+                saw_rust_403 = true;
+                let is_html_403 = r
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+                if is_html_403 && retry_profile <= 1 {
+                    let body_len = r.bytes().await.map(|b| b.len()).unwrap_or(0);
+                    if retry_profile == 0 {
+                        prev_html_403_len = Some(body_len);
+                    } else if prev_html_403_len == Some(body_len) {
+                        fast_fail_403_html_len = Some(body_len);
+                        warn!(
+                            "HLS playlist double HTTP 403 text/html (body_len={}) on profiles 0 & 1 for '{}'; skipping profiles 2 & 3",
+                            body_len,
+                            parsed_req_url.as_str()
+                        );
+                        last_resp = None;
+                        break;
+                    }
+                    warn!(
+                        "HLS playlist HTTP 403 text/html (body_len={}) with profile={} for '{}'; retrying profile={}",
+                        body_len,
+                        retry_profile,
+                        parsed_req_url.as_str(),
+                        retry_profile + 1
+                    );
+                    last_resp = None;
+                    continue;
+                }
                 warn!(
                     "HLS playlist HTTP 403 with profile={} for '{}'; retrying with fallback profile={}",
                     retry_profile,
@@ -1253,6 +1286,104 @@ async fn fetch_playlist_text(
             }
             last_resp = Some(r);
             break;
+        }
+        if last_resp.is_none() && saw_rust_403 {
+            if !is_googlevideo && !is_tor {
+                let fallback_profiles: &[u32] = if fast_fail_403_html_len.is_some() {
+                    &[0u32]
+                } else {
+                    &[0u32, 1u32, 3u32]
+                };
+                for (attempt_idx, &fb_profile) in fallback_profiles.iter().enumerate() {
+                    let fb_hdr_map = build_hls_request_headers(
+                        network,
+                        parsed_req_url.as_str(),
+                        settings,
+                        custom_headers,
+                        Some(parsed_req_url.as_str()),
+                        None,
+                        false,
+                        fb_profile,
+                        false,
+                    );
+                    let mut fb_headers: HashMap<String, String> = HashMap::new();
+                    for (k, v) in fb_hdr_map.iter() {
+                        if let Ok(val_str) = v.to_str() {
+                            fb_headers.insert(k.as_str().to_string(), val_str.to_string());
+                        }
+                    }
+                    let fb_url = parsed_req_url.as_str().to_string();
+                    let fb_res = tokio::task::spawn_blocking(move || {
+                        crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_headers, true)
+                    })
+                    .await;
+                    match fb_res {
+                        Ok(Ok(fb)) if fb.ok && fb.status == 200 && looks_like_m3u8_body(&fb.body) => {
+                            let resolved = if !fb.final_url.trim().is_empty() {
+                                Url::parse(fb.final_url.trim())
+                                    .unwrap_or_else(|_| parsed_req_url.clone())
+                            } else {
+                                parsed_req_url.clone()
+                            };
+                            info!(
+                                "HLS playlist Android Conscrypt fallback succeeded (profile={}, HTTP 200, {}B) for '{}' -> '{}'",
+                                fb_profile,
+                                fb.body.len(),
+                                parsed_req_url.as_str(),
+                                resolved.as_str()
+                            );
+                            return Ok((resolved, fb.body));
+                        }
+                        Ok(Ok(fb)) => {
+                            let matching_html_403 = fb.status == 403
+                                && fb.content_type.to_ascii_lowercase().contains("text/html")
+                                && fast_fail_403_html_len == Some(fb.body.len());
+                            let has_next = !matching_html_403
+                                && attempt_idx + 1 < fallback_profiles.len()
+                                && fb.status == 403;
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback rejected (profile={}) for '{}': ok={} status={} ct='{}' body_len={}{}",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                fb.ok,
+                                fb.status,
+                                fb.content_type,
+                                fb.body.len(),
+                                if matching_html_403 {
+                                    " (fast-fail HlsForbidden403)"
+                                } else if has_next {
+                                    " (retrying next profile)"
+                                } else {
+                                    ""
+                                }
+                            );
+                            if !has_next {
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback failed (profile={}) for '{}': {}",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                err
+                            );
+                            break;
+                        }
+                        Err(join_err) => {
+                            warn!(
+                                "HLS playlist Android Conscrypt fallback task aborted (profile={}) for '{}': {}",
+                                fb_profile,
+                                parsed_req_url.as_str(),
+                                join_err
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            record_hls_403(parsed_req_url.as_str());
+            return Err(HlsError::HttpStatus(403));
         }
         match last_resp {
             Some(r) => r,
