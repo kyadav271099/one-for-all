@@ -898,6 +898,12 @@ struct TaskState {
     yt_is_hls_or_dash: AtomicBool,
     needs_ytdlp_resolve: AtomicBool,
     yt_refreshed_from_ytdlp: AtomicBool,
+    /// Monotonic timestamp of the most recent yt-dlp metadata/URL resolution (prevents duplicate
+    /// 4-5s yt-dlp fetches within 30s of initial resolution).
+    resolved_by_ytdlp_at: Mutex<Option<Instant>>,
+    /// Flipped true when GVS rejects `&range=&rn=` query params with HTTP 403 but accepts standard
+    /// HTTP `Range: bytes=start-end` headers on the unmodified URL.
+    gvs_use_http_range_header: AtomicBool,
     serialized_gvs_pair: AtomicBool,
     total_downloaded: AtomicU64,
     /// Packet-level live received byte counter incremented immediately on every `stream.next().await`
@@ -1038,6 +1044,8 @@ impl TaskState {
             yt_is_hls_or_dash: AtomicBool::new(yt_is_hls_or_dash),
             needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
             yt_refreshed_from_ytdlp: AtomicBool::new(false),
+            resolved_by_ytdlp_at: Mutex::new(None),
+            gvs_use_http_range_header: AtomicBool::new(false),
             serialized_gvs_pair: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
@@ -1080,6 +1088,13 @@ impl TaskState {
             pinned_use_tor: AtomicBool::new(pinned_use_tor),
             mux_handoff_dispatched: AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn recently_resolved_by_ytdlp(&self) -> bool {
+        self.resolved_by_ytdlp_at
+            .lock()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
     }
 
     /// Immediately accounts incoming network packet bytes BEFORE 128 KiB disk write coalescing.
@@ -1956,9 +1971,17 @@ impl SegmentEngine {
             Arc::clone(entry.value())
         };
 
+        // Recover adaptive child linkage before taking write lock if a prior failure or restart dropped it.
+        let recovered_child_id = self.find_adaptive_child_for_parent(task_id);
         let live_tor_enabled = self.network.is_orbot_enabled();
         let (should_start_self, child_to_resume, is_gvs_parent, parent_already_done) = {
             let mut task = state.task.write();
+            if task.child_task_id.is_none() {
+                if let Some(ref cid) = recovered_child_id {
+                    task.child_task_id = Some(cid.clone());
+                    let _ = self.storage.update_existing_task(&task);
+                }
+            }
             let child_id = task.child_task_id.clone();
             let is_gvs = is_googlevideo_url(&task.url);
             let done = task.status == DownloadStatus::Completed;
@@ -2035,6 +2058,31 @@ impl SegmentEngine {
         Ok(())
     }
 
+    /// Finds an adaptive hidden audio child linked to `parent_id` across (1) the parent's in-memory
+    /// `child_task_id`, (2) in-memory tasks pointing `parent_task_id` at `parent_id`, and
+    /// (3) persisted SQLite rows (`find_child_task_id`).
+    fn find_adaptive_child_for_parent(&self, parent_id: &str) -> Option<String> {
+        if let Some(p_state) = self.tasks.get(parent_id).map(|e| Arc::clone(e.value())) {
+            if let Some(cid) = p_state.task.read().child_task_id.clone() {
+                if cid != parent_id && !cid.is_empty() {
+                    return Some(cid);
+                }
+            }
+        }
+        for entry in self.tasks.iter() {
+            let candidate_id = entry.key();
+            if candidate_id == parent_id {
+                continue;
+            }
+            if entry.value().task.read().parent_task_id.as_deref() == Some(parent_id) {
+                return Some(candidate_id.clone());
+            }
+        }
+        self.storage
+            .find_child_task_id(parent_id)
+            .filter(|cid| cid != parent_id && !cid.is_empty())
+    }
+
     /// Re-verifies partner task state from persisted task records whenever either half of an
     /// adaptive video/audio pair completes or is resumed. If both tracks are `Completed` and
     /// their staging files exist, deterministically persists `PendingMux` so `AndroidMediaMuxerBridge`
@@ -2053,6 +2101,22 @@ impl SegmentEngine {
             (completed_snap.id.clone(), cid.clone())
         } else if let Some(ref pid) = completed_snap.parent_task_id {
             (pid.clone(), completed_snap.id.clone())
+        } else if let Some(recovered_cid) = self.find_adaptive_child_for_parent(completed_task_id) {
+            if let Some(p_state) = self.tasks.get(completed_task_id).map(|e| Arc::clone(e.value()))
+            {
+                let mut task = p_state.task.write();
+                if task.child_task_id.is_none() {
+                    task.child_task_id = Some(recovered_cid.clone());
+                    let _ = self.storage.update_existing_task(&task);
+                }
+            }
+            info!(
+                "Recovered adaptive child_task_id={} for parent={} during {}",
+                recovered_cid,
+                completed_task_id,
+                if is_recovery { "recovery" } else { "completion" }
+            );
+            (completed_snap.id.clone(), recovered_cid)
         } else {
             return;
         };
@@ -2072,11 +2136,18 @@ impl SegmentEngine {
         }
 
         let child_snap_opt = self.snapshot_task_raw(&child_id);
+        let fallback_audio_staging = Path::new(parent_snap.active_disk_path())
+            .parent()
+            .map(|dir| dir.join(format!("{child_id}.audio.part")))
+            .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+            .map(|p| p.to_string_lossy().into_owned());
+        let child_ready_on_disk = child_snap_opt.is_none() && fallback_audio_staging.is_some();
+
         match (parent_snap.status, child_snap_opt.as_ref().map(|c| c.status)) {
-            (DownloadStatus::Completed, Some(DownloadStatus::Completed)) => {
-                let Some(child_snap) = child_snap_opt else {
-                    return;
-                };
+            (DownloadStatus::Completed, Some(DownloadStatus::Completed))
+            | (DownloadStatus::Completed, None)
+                if child_snap_opt.is_some() || child_ready_on_disk =>
+            {
                 let parent_state_opt = self.tasks.get(&parent_id).map(|e| Arc::clone(e.value()));
                 if let Some(ref p_state) = parent_state_opt {
                     if p_state
@@ -2088,9 +2159,22 @@ impl SegmentEngine {
                     }
                 }
                 let v_path = parent_snap.active_disk_path().to_string();
-                let a_path = child_snap.active_disk_path().to_string();
+                let mut a_path = child_snap_opt
+                    .as_ref()
+                    .map(|c| c.active_disk_path().to_string())
+                    .or_else(|| fallback_audio_staging.clone())
+                    .unwrap_or_default();
                 let v_len = std::fs::metadata(&v_path).map(|m| m.len()).unwrap_or(0);
-                let a_len = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
+                let mut a_len = std::fs::metadata(&a_path).map(|m| m.len()).unwrap_or(0);
+                if a_len == 0 {
+                    if let Some(fb_path) = fallback_audio_staging {
+                        let fb_len = std::fs::metadata(&fb_path).map(|m| m.len()).unwrap_or(0);
+                        if fb_len > 0 {
+                            a_path = fb_path;
+                            a_len = fb_len;
+                        }
+                    }
+                }
                 if v_len > 0 && a_len > 0 {
                     let non_colliding_out = if Path::new(&parent_snap.final_path).exists() {
                         resolve_non_colliding_public_path(&parent_snap.final_path)
@@ -2501,11 +2585,12 @@ impl SegmentEngine {
         crate::bump_state_version();
     }
 
-    /// Atomically cancels + `.abort()`s BOTH the visible adaptive parent and hidden child Tokio
-    /// tasks FIRST, marks BOTH `DownloadStatus::Failed` in memory AND SQLite with exact `reason`,
-    /// removes BOTH `.video.part` and `.audio.part` staging files, and deletes the hidden companion
-    /// audio child so the UI always shows **exactly 1 failed entry** and a failed parent can NEVER
-    /// resurrect seconds later.
+    /// Atomically cancels + `.abort()`s active workers on BOTH the visible adaptive parent and
+    /// hidden companion child when a track fails, marks the parent `DownloadStatus::Failed` in
+    /// memory AND SQLite with exact `reason`, and **preserves `child_task_id` plus any completed
+    /// (or partial) hidden audio child and its `.audio.part` staging file** so retrying the parent
+    /// later still triggers `AndroidMediaMuxerBridge` muxing cleanly. The hidden child stays
+    /// `internal_hidden = true`, so the UI always shows **exactly 1 failed entry**.
     pub fn fail_adaptive_parent_and_cleanup_child(
         &self,
         parent_id: &str,
@@ -2519,43 +2604,56 @@ impl SegmentEngine {
             None
         };
 
-        // 1. Immediately signal cancel + abort BOTH Tokio tasks AND embedded yt-dlp subprocesses
-        //    BEFORE touching disk/SQLite so a failed child never leaves its parent running for 20s+.
+        // 1. Immediately signal cancel + abort parent Tokio task AND embedded yt-dlp subprocess
+        //    so a failed track stops cleanly. Only cancel/pause the child if it is NOT Completed.
         if let Some(ref parent_state) = parent_state_opt {
             parent_state.trigger_cancel_and_abort();
         }
         let _ = crate::cancel_ytdlp_download_from_native(parent_id);
-        if let Some(ref child_state) = child_state_opt {
-            child_state.trigger_cancel_and_abort();
-        }
-        if child_id != parent_id && !child_id.is_empty() {
-            let _ = crate::cancel_ytdlp_download_from_native(child_id);
+
+        let child_already_completed = child_state_opt
+            .as_ref()
+            .map(|cs| cs.task.read().status == DownloadStatus::Completed)
+            .unwrap_or(false);
+        if !child_already_completed {
+            if let Some(ref child_state) = child_state_opt {
+                child_state.trigger_cancel_and_abort();
+            }
+            if child_id != parent_id && !child_id.is_empty() {
+                let _ = crate::cancel_ytdlp_download_from_native(child_id);
+            }
         }
 
-        let mut staging_paths: Vec<String> = Vec::with_capacity(4);
-
-        // 2. Atomically mark hidden child Failed in memory + SQLite before deletion
+        // 2. Preserve an already-Completed hidden audio child (row + `.audio.part`); mark any
+        //    incomplete child `Paused` (never delete) so retrying parent can resume & mux it.
         if let Some(ref child_state) = child_state_opt {
-            let snap = {
+            let maybe_snap = {
                 let mut task = child_state.task.write();
-                task.status = DownloadStatus::Failed;
-                if task.error_message.is_none() {
-                    task.error_message = Some(reason.to_string());
+                if task.status == DownloadStatus::Completed {
+                    info!(
+                        "Preserving completed adaptive audio child {} ({} bytes) for parent {} retry/mux",
+                        child_id, task.downloaded_bytes, parent_id
+                    );
+                    None
+                } else {
+                    task.status = DownloadStatus::Paused;
+                    if task.error_message.is_none() {
+                        task.error_message = Some(reason.to_string());
+                    }
+                    child_state.aggregate_speed_bps.store(0, Ordering::Release);
+                    task.speed_bps = 0;
+                    task.active_connections = 0;
+                    task.downloaded_bytes = child_state.total_downloaded.load(Ordering::Acquire);
+                    Some(task.clone())
                 }
-                child_state.aggregate_speed_bps.store(0, Ordering::Release);
-                task.speed_bps = 0;
-                if let Some(ref sp) = task.storage_path {
-                    staging_paths.push(sp.clone());
-                }
-                if !task.final_path.is_empty() && task.final_path.ends_with(".part") {
-                    staging_paths.push(task.final_path.clone());
-                }
-                task.clone()
             };
-            let _ = self.storage.update_existing_task(&snap);
+            if let Some(snap) = maybe_snap {
+                let _ = self.storage.update_existing_task(&snap);
+            }
         }
 
-        // 3. Atomically mark visible parent Failed in memory + SQLite with exact error reason
+        // 3. Atomically mark visible parent Failed in memory + SQLite while keeping child_task_id
+        //    and staging files intact for deterministic retry/mux recovery.
         if let Some(ref parent_state) = parent_state_opt {
             let (snap, newly_failed) = {
                 let mut task = parent_state.task.write();
@@ -2564,7 +2662,9 @@ impl SegmentEngine {
                 if task.error_message.is_none() {
                     task.error_message = Some(reason.to_string());
                 }
-                task.child_task_id = None;
+                if task.child_task_id.is_none() && child_id != parent_id && !child_id.is_empty() {
+                    task.child_task_id = Some(child_id.to_string());
+                }
                 parent_state.aggregate_speed_bps.store(0, Ordering::Release);
                 parent_state.record_speed_history_sample(0);
                 let dur = parent_state.current_duration_secs();
@@ -2583,17 +2683,6 @@ impl SegmentEngine {
                         s.speed_bps.store(0, Ordering::Release);
                     }
                     task.segments = slots.iter().map(|s| s.snapshot()).collect();
-                }
-                if let Some(ref sp) = task.storage_path {
-                    staging_paths.push(sp.clone());
-                }
-                if let Some(ref mux) = task.pending_mux {
-                    if !mux.video_path.is_empty() {
-                        staging_paths.push(mux.video_path.clone());
-                    }
-                    if !mux.audio_path.is_empty() {
-                        staging_paths.push(mux.audio_path.clone());
-                    }
                 }
                 (task.clone(), !was_failed)
             };
@@ -2625,16 +2714,10 @@ impl SegmentEngine {
             let _ = crate::cancel_ytdlp_download_from_native(parent_id);
             parent_state.notify_terminal(Err(reason.to_string()));
         }
-        if let Some(ref child_state) = child_state_opt {
-            child_state.notify_terminal(Err(reason.to_string()));
-        }
-
-        // 4. Delete hidden child task row and remove ALL staging `.part` files (never logs Paused)
-        if child_id != parent_id && !child_id.is_empty() {
-            let _ = self.delete_task(child_id, true);
-        }
-        for sp in staging_paths {
-            let _ = std::fs::remove_file(sp);
+        if !child_already_completed {
+            if let Some(ref child_state) = child_state_opt {
+                child_state.notify_terminal(Err(reason.to_string()));
+            }
         }
         crate::bump_state_version();
     }
@@ -4001,11 +4084,16 @@ impl SegmentEngine {
                     )
                     .await;
             }
-            let final_headers = merge_resolved_stream_headers(
+            let mut final_headers = merge_resolved_stream_headers(
                 &final_resolved_url,
                 &initial_task.custom_headers,
                 &resolved.required_headers,
                 &resolved.http_headers_json,
+            );
+            attach_youtube_session_cookie_if_needed(
+                &final_resolved_url,
+                vid_opt.as_deref(),
+                &mut final_headers,
             );
             let track_bytes = {
                 let clen_from_url = parse_gvs_clen(&final_resolved_url).unwrap_or(0);
@@ -4041,6 +4129,9 @@ impl SegmentEngine {
             state
                 .yt_refreshed_from_ytdlp
                 .store(!came_from_innertube, Ordering::Release);
+            if !came_from_innertube {
+                *state.resolved_by_ytdlp_at.lock() = Some(Instant::now());
+            }
 
             {
                 let mut task = state.task.write();
@@ -4232,48 +4323,87 @@ impl SegmentEngine {
                         if (code == StatusCode::FORBIDDEN || code == StatusCode::GONE)
                             && has_yt_context
                         {
-                            if !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
-                                warn!(
-                                    "Task {} GVS initial probe returned HTTP {}; refreshing signed URL in-place via pinned yt-dlp",
-                                    initial_task.id,
-                                    code.as_u16()
-                                );
-                                match self
-                                    .try_refresh_gvs_url_in_place(
-                                        &state,
-                                        &mut active_url,
-                                        &mut active_headers,
-                                        &cancel_rx,
+                            let mut handled_via_http_range = false;
+                            if code == StatusCode::FORBIDDEN
+                                && !state.gvs_use_http_range_header.load(Ordering::Acquire)
+                            {
+                                if let Ok(hr_resp) = self
+                                    .send_gvs_http_range_probe(
+                                        &active_url,
+                                        &settings,
+                                        &active_headers,
                                     )
                                     .await
                                 {
-                                    GvsInPlaceRefreshOutcome::Refreshed { total_bytes: nb } => {
-                                        known_clen = nb;
+                                    if hr_resp.status().is_success() {
+                                        let probe = inspect_probe_response(&hr_resp);
+                                        probe_integrity = parse_probe_integrity_headers(
+                                            hr_resp.headers(),
+                                            &active_url,
+                                        );
+                                        *state.probe_headers.write() =
+                                            Some(probe_integrity.clone());
+                                        state
+                                            .gvs_use_http_range_header
+                                            .store(true, Ordering::Release);
+                                        known_clen = probe.total_bytes;
+                                        info!(
+                                            "Task {} GVS HTTP Range header fallback succeeded (HTTP {}, total={}); switching workers to Range header mode",
+                                            initial_task.id,
+                                            hr_resp.status().as_u16(),
+                                            known_clen
+                                        );
+                                        drop(hr_resp);
+                                        handled_via_http_range = true;
                                     }
-                                    GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback => {
-                                        return self
-                                            .run_ytdlp_native_track_fallback(
-                                                &state,
-                                                initial_task.active_disk_path(),
-                                                &cancel_rx,
-                                            )
-                                            .await;
-                                    }
-                                    GvsInPlaceRefreshOutcome::Cancelled => return Ok(()),
                                 }
-                            } else {
-                                warn!(
-                                    "Task {} GVS initial probe returned HTTP {}; handing off directly to yt-dlp fallback",
-                                    initial_task.id,
-                                    code.as_u16()
-                                );
-                                return self
-                                    .run_ytdlp_native_track_fallback(
-                                        &state,
-                                        initial_task.active_disk_path(),
-                                        &cancel_rx,
-                                    )
-                                    .await;
+                            }
+                            if !handled_via_http_range {
+                                if !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
+                                    && !state.recently_resolved_by_ytdlp()
+                                {
+                                    warn!(
+                                        "Task {} GVS initial probe returned HTTP {}; refreshing signed URL in-place via pinned yt-dlp",
+                                        initial_task.id,
+                                        code.as_u16()
+                                    );
+                                    match self
+                                        .try_refresh_gvs_url_in_place(
+                                            &state,
+                                            &mut active_url,
+                                            &mut active_headers,
+                                            &cancel_rx,
+                                        )
+                                        .await
+                                    {
+                                        GvsInPlaceRefreshOutcome::Refreshed { total_bytes: nb } => {
+                                            known_clen = nb;
+                                        }
+                                        GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback => {
+                                            return self
+                                                .run_ytdlp_native_track_fallback(
+                                                    &state,
+                                                    initial_task.active_disk_path(),
+                                                    &cancel_rx,
+                                                )
+                                                .await;
+                                        }
+                                        GvsInPlaceRefreshOutcome::Cancelled => return Ok(()),
+                                    }
+                                } else {
+                                    warn!(
+                                        "Task {} GVS initial probe returned HTTP {}; handing off directly to yt-dlp fallback",
+                                        initial_task.id,
+                                        code.as_u16()
+                                    );
+                                    return self
+                                        .run_ytdlp_native_track_fallback(
+                                            &state,
+                                            initial_task.active_disk_path(),
+                                            &cancel_rx,
+                                        )
+                                        .await;
+                                }
                             }
                         } else {
                             warn!(
@@ -6454,7 +6584,7 @@ impl SegmentEngine {
     /// downloads). Live progress flows back into Rust's `SpeedEstimator` via
     /// `nativeUpdateExternalTaskProgress`, and completion hands off cleanly to `AndroidMediaMuxerBridge`.
     async fn run_ytdlp_native_track_fallback(
-        &self,
+        self: &Arc<Self>,
         state: &Arc<TaskState>,
         output_part_path: &str,
         cancel_rx: &watch::Receiver<bool>,
@@ -6679,6 +6809,11 @@ impl SegmentEngine {
             "Task {} completed via automatic yt-dlp fallback ({} bytes, path='{}')",
             task_id, final_size, output_part_path
         );
+        self.try_finalize_adaptive_pair(
+            &tokio::runtime::Handle::current(),
+            &task_id,
+            false,
+        );
         Ok(())
     }
 
@@ -6787,6 +6922,9 @@ impl SegmentEngine {
         state
             .yt_refreshed_from_ytdlp
             .store(!refreshed_from_innertube, Ordering::Release);
+        if !refreshed_from_innertube {
+            *state.resolved_by_ytdlp_at.lock() = Some(Instant::now());
+        }
         state.yt_is_hls_or_dash.store(is_hls_now, Ordering::Release);
 
         let next_fid = if is_audio {
@@ -6808,11 +6946,16 @@ impl SegmentEngine {
             return GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback;
         }
 
-        let next_headers = merge_resolved_stream_headers(
+        let mut next_headers = merge_resolved_stream_headers(
             &next_url,
             active_headers,
             &resolved.required_headers,
             &resolved.http_headers_json,
+        );
+        attach_youtube_session_cookie_if_needed(
+            &next_url,
+            vid_opt.as_deref(),
+            &mut next_headers,
         );
         let resolved_bytes = parse_gvs_clen(&next_url).unwrap_or(0).max(if is_audio {
             resolved.content_length_bytes.max(resolved.total_bytes)
@@ -6909,13 +7052,39 @@ impl SegmentEngine {
                 return Ok(GvsFallbackOutcome::Cancelled);
             }
 
+            // Before discarding a signed GVS URL or re-invoking yt-dlp, test ONE request with the
+            // unmodified URL + standard HTTP `Range: bytes=0-65535` header + exact cookies/headers.
+            if !state.gvs_use_http_range_header.load(Ordering::Acquire) {
+                if let Ok(hr_resp) = self
+                    .send_gvs_http_range_probe(active_url, settings, active_headers)
+                    .await
+                {
+                    let hr_status = hr_resp.status();
+                    drop(hr_resp);
+                    if hr_status.is_success() {
+                        state
+                            .gvs_use_http_range_header
+                            .store(true, Ordering::Release);
+                        info!(
+                            "Task {} GVS rejected &range=&rn= with 403 but accepted HTTP Range header (HTTP {}); retrying workers in Range header mode",
+                            task_id,
+                            hr_status.as_u16()
+                        );
+                        continue;
+                    }
+                }
+            }
+
             let can_use_ytdlp = state.yt_webpage_url.read().is_some()
                 || state.source_video_id.read().is_some();
 
             // Level 1.5: If the current URL came from InnerTube or browser `playerResponse` (not
-            // yet resolved by `yt-dlp` + QuickJS), evict any failing InnerTube entry and refresh
-            // the signed URL in-place with top-priority pinning, then resume parallel GVS download.
-            if can_use_ytdlp && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
+            // yet resolved by `yt-dlp` + QuickJS within the last 30s), evict any failing InnerTube
+            // entry and refresh the signed URL in-place with top-priority pinning.
+            if can_use_ytdlp
+                && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
+                && !state.recently_resolved_by_ytdlp()
+            {
                 warn!(
                     "Task {} GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place (InnerTube -> yt-dlp fallback)",
                     task_id, contiguous_resume_offset, current_total
@@ -7243,8 +7412,20 @@ impl SegmentEngine {
                             return Ok(());
                         }
                         let rn = w_rn.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-                        let req_url = set_gvs_range_rn_query(&w_base_url, offset, chunk_end, rn);
-                        match w_client.get(&req_url).headers(w_headers.clone()).send().await {
+                        let use_http_range_hdr =
+                            w_state.gvs_use_http_range_header.load(Ordering::Acquire);
+                        let req_url = if use_http_range_hdr {
+                            w_base_url.clone()
+                        } else {
+                            set_gvs_range_rn_query(&w_base_url, offset, chunk_end, rn)
+                        };
+                        let mut req_headers = w_headers.clone();
+                        if use_http_range_hdr {
+                            if let Ok(hv) = HeaderValue::from_str(&format!("bytes={offset}-{chunk_end}")) {
+                                req_headers.insert(reqwest::header::RANGE, hv);
+                            }
+                        }
+                        match w_client.get(&req_url).headers(req_headers).send().await {
                             Ok(resp) => {
                                 let code = resp.status();
                                 if (code.as_u16() == 426 || code.as_u16() == 505)
@@ -7562,7 +7743,10 @@ impl SegmentEngine {
 
         if hit_403.load(Ordering::Acquire) {
             let any_chunk_done = completed_snapshot.iter().any(|&b| b);
-            if !any_chunk_done && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire) {
+            if !any_chunk_done
+                && (!state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
+                    || !state.gvs_use_http_range_header.load(Ordering::Acquire))
+            {
                 return Ok(ParallelGvsOutcome::FallbackToYtDlp);
             }
             return Ok(ParallelGvsOutcome::DowngradeToSequential(
@@ -7744,9 +7928,22 @@ impl SegmentEngine {
                 single_slot.set_status(SegmentStatus::Connecting);
 
                 req_num = req_num.saturating_add(1);
-                let req_url = set_gvs_range_rn_query(&base_url, offset, req_end, req_num);
-                let headers =
-                    self.build_effective_headers(&req_url, settings, active_headers, None);
+                let use_http_range_hdr =
+                    state.gvs_use_http_range_header.load(Ordering::Acquire);
+                let (req_url, range_hdr_val) = if use_http_range_hdr {
+                    (base_url.clone(), Some(format!("bytes={offset}-{req_end}")))
+                } else {
+                    (
+                        set_gvs_range_rn_query(&base_url, offset, req_end, req_num),
+                        None,
+                    )
+                };
+                let headers = self.build_effective_headers(
+                    &req_url,
+                    settings,
+                    active_headers,
+                    range_hdr_val.as_deref(),
+                );
 
                 let mut attempt: u32 = 0;
                 loop {
@@ -8425,6 +8622,32 @@ impl SegmentEngine {
             return Ok(self.network.multisocket_http1_client_for_task(url, false)?);
         }
         Ok(self.network.multisocket_http1_client_for_task(url, false)?)
+    }
+
+    /// Probes a signed GVS URL once with NO `&range=` / `&rn=` query parameters and a standard
+    /// HTTP `Range: bytes=0-65535` header, strictly honoring the live Tor/Orbot switch.
+    async fn send_gvs_http_range_probe(
+        &self,
+        url: &str,
+        settings: &AppSettings,
+        custom_headers: &HashMap<String, String>,
+    ) -> Result<Response, EngineError> {
+        let target_url = strip_gvs_transient_params(url);
+        let tor_active = self.network.is_orbot_enabled();
+        let range_hdr = format!("bytes=0-{GVS_PROBE_RANGE_END}");
+        let headers = self.build_effective_headers(
+            &target_url,
+            settings,
+            custom_headers,
+            Some(&range_hdr),
+        );
+        let client = if tor_active {
+            self.network.client_for_url(&target_url)?
+        } else {
+            self.network.clearnet_client()
+        };
+        let resp = client.get(&target_url).headers(headers).send().await?;
+        Ok(resp)
     }
 
     async fn send_initial_probe(
@@ -11512,6 +11735,45 @@ fn merge_resolved_stream_headers(
         sanitize_youtube_stream_headers(url, &merged)
     } else {
         strip_poisoned_browser_headers(&merged)
+    }
+}
+
+/// Attaches the cached YouTube session `Cookie` header to resolved `WEB`/`MWEB`/`TVHTML5`/
+/// `TVHTML5_SIMPLY` GVS requests when the resolved format omitted cookies.
+fn attach_youtube_session_cookie_if_needed(
+    url: &str,
+    video_id: Option<&str>,
+    headers: &mut HashMap<String, String>,
+) {
+    if !is_googlevideo_url(url) {
+        return;
+    }
+    let lower = url.to_ascii_lowercase();
+    let needs_session_cookie = lower.contains("c=web&")
+        || lower.ends_with("c=web")
+        || lower.contains("c=mweb&")
+        || lower.ends_with("c=mweb")
+        || lower.contains("c=tvhtml5&")
+        || lower.ends_with("c=tvhtml5")
+        || lower.contains("c=tvhtml5_simply&")
+        || lower.ends_with("c=tvhtml5_simply");
+    if !needs_session_cookie {
+        return;
+    }
+    if headers.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
+        return;
+    }
+    let Some(vid) = video_id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let session = crate::youtube_innertube::get_youtube_session(vid);
+    if let Some(cookies) = session
+        .cookies
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        headers.insert("Cookie".to_string(), cookies.to_string());
     }
 }
 

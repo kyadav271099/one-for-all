@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Hub
@@ -39,10 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -59,6 +57,8 @@ import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
+import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.SettingsUiState
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 
 enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: ImageVector) {
@@ -91,12 +91,24 @@ enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: Image
  */
 @Composable
 fun SettingsHubScreen(
-  snapshot: EngineSnapshotDto,
+  settingsState: SettingsUiState,
+  onRefreshMetrics: () -> Unit,
   onSelectCategory: (SettingsCategory) -> Unit,
-  onSaveSettings: (AppSettingsDto) -> Unit = {},
+  @Suppress("UNUSED_PARAMETER") onSaveSettings: (AppSettingsDto) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(lifecycleOwner, onRefreshMetrics) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        onRefreshMetrics()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -108,39 +120,57 @@ fun SettingsHubScreen(
         ),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      item(key = "battery_opt_status_card") {
-        BatteryOptimizationStatusCard()
+      item(key = "battery_opt_status_card", contentType = "status") {
+        BatteryOptimizationStatusCard(isBatteryExempt = settingsState.isBatteryExempt)
+      }
+
+      item(key = "engine_metrics_summary_card", contentType = "metrics") {
+        EngineMetricsSummaryCard(
+          cacheDirBytes = settingsState.cacheDirBytes,
+          muxStagingBytes = settingsState.muxStagingBytes,
+          playerJsBytes = settingsState.playerJsBytes,
+          ejsBundlesBytes = settingsState.ejsBundlesBytes,
+          sqliteTaskCount = settingsState.sqliteTaskCount,
+          adblockRulesLoaded = settingsState.adblockRulesLoaded,
+          orbotEnabled = settingsState.torSocks5hEnabled,
+          orbotReachable = settingsState.orbotReachable,
+          ytDlpVersion = settingsState.ytDlpVersion,
+          isMetricsLoaded = settingsState.isMetricsLoaded,
+        )
       }
 
       SettingsCategory.entries.forEach { category ->
-        item(key = category.name) {
+        item(key = category.name, contentType = "category") {
           val badgeText =
             when (category) {
               SettingsCategory.DOWNLOAD_ENGINE ->
                 when {
-                  snapshot.settings.postChecksumEnabled ->
-                    "${snapshot.settings.defaultConnections} conn • ${
-                      snapshot.settings.postChecksumAlgo.uppercase()
+                  settingsState.settings.postChecksumEnabled ->
+                    "${settingsState.settings.defaultConnections} conn • ${
+                      settingsState.settings.postChecksumAlgo.uppercase()
                     }"
-                  snapshot.settings.adaptiveIntegrityEnabled ->
-                    "${snapshot.settings.defaultConnections} conn • Adaptive"
-                  else -> "${snapshot.settings.defaultConnections} conn"
+                  settingsState.settings.adaptiveIntegrityEnabled ->
+                    "${settingsState.settings.defaultConnections} conn • Adaptive"
+                  else -> "${settingsState.settings.defaultConnections} conn"
                 }
               SettingsCategory.NETWORK_USER_AGENT ->
-                if (snapshot.torSocks5hEnabled) "Orbot ON"
-                else if (snapshot.quicEnabled) "HTTP/3" else "Direct"
+                if (settingsState.torSocks5hEnabled) "Orbot ON"
+                else if (settingsState.quicEnabled) "HTTP/3" else "Direct"
               SettingsCategory.TORRENT_PROTOCOLS -> {
-                val subCount = snapshot.settings.torrentTrackerSubscriptions.size.coerceAtLeast(9)
+                val subCount =
+                  settingsState.settings.torrentTrackerSubscriptions.size.coerceAtLeast(9)
                 "$subCount feeds"
               }
               SettingsCategory.BROWSER_ADBLOCK ->
-                if (snapshot.settings.adblockGlobalEnabled) "Active" else "Off"
+                if (settingsState.settings.adblockGlobalEnabled) "Active" else "Off"
             }
+          val onCategoryClick =
+            remember(category, onSelectCategory) { { onSelectCategory(category) } }
 
           SettingsCategoryCard(
             category = category,
             badgeText = badgeText,
-            onClick = { onSelectCategory(category) },
+            onClick = onCategoryClick,
           )
         }
       }
@@ -149,31 +179,16 @@ fun SettingsHubScreen(
 }
 
 /**
- * Compact status card displaying live Android `PowerManager.isIgnoringBatteryOptimizations`
- * state and a one-tap exemption button when background activity is restricted.
- * Background screen-off downloads are permanently enabled at the engine/service level.
+ * Compact status card displaying pre-warmed Android `PowerManager.isIgnoringBatteryOptimizations`
+ * state (checked off the Main thread) and a one-tap exemption button when restricted.
  */
 @Composable
 fun BatteryOptimizationStatusCard(
+  isBatteryExempt: Boolean,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
-  val lifecycleOwner = LocalLifecycleOwner.current
   val spacing = LocalOneForAllSpacing.current
-
-  var isBatteryExempt by remember {
-    mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
-  }
-
-  DisposableEffect(lifecycleOwner, context) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        isBatteryExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-  }
 
   Card(
     shape = MaterialTheme.shapes.medium,
@@ -245,6 +260,92 @@ fun BatteryOptimizationStatusCard(
           Text(text = stringResource(R.string.action_allow_unrestricted_bg))
         }
       }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EngineMetricsSummaryCard(
+  cacheDirBytes: Long,
+  muxStagingBytes: Long,
+  playerJsBytes: Long,
+  ejsBundlesBytes: Long,
+  sqliteTaskCount: Long,
+  adblockRulesLoaded: Int,
+  orbotEnabled: Boolean,
+  orbotReachable: Boolean,
+  ytDlpVersion: String,
+  isMetricsLoaded: Boolean,
+  modifier: Modifier = Modifier,
+) {
+  val spacing = LocalOneForAllSpacing.current
+  val cacheLabel =
+    if (isMetricsLoaded) Formatters.formatBytes(cacheDirBytes) else "…"
+  val stagingLabel =
+    if (isMetricsLoaded) Formatters.formatBytes(muxStagingBytes) else "…"
+  val jsLabel =
+    if (isMetricsLoaded) Formatters.formatBytes(playerJsBytes + ejsBundlesBytes) else "…"
+  val orbotLabel =
+    when {
+      !orbotEnabled -> "Orbot OFF"
+      !isMetricsLoaded -> "Orbot ON"
+      orbotReachable -> "Orbot Ready"
+      else -> "Orbot Unreachable"
+    }
+
+  Card(
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    modifier = modifier.fillMaxWidth().testTag("settings_engine_metrics_card"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        SettingsMetricPill(label = "Cache", value = cacheLabel)
+        SettingsMetricPill(label = "Staging", value = stagingLabel)
+        SettingsMetricPill(label = "JS/EJS", value = jsLabel)
+        SettingsMetricPill(label = "Tasks", value = if (isMetricsLoaded) sqliteTaskCount.toString() else "…")
+        SettingsMetricPill(label = "AdBlock", value = "$adblockRulesLoaded")
+        SettingsMetricPill(label = "Tor", value = orbotLabel)
+        if (ytDlpVersion.isNotEmpty()) {
+          SettingsMetricPill(label = "yt-dlp", value = ytDlpVersion)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsMetricPill(
+  label: String,
+  value: String,
+) {
+  Surface(
+    shape = MaterialTheme.shapes.small,
+    color = MaterialTheme.colorScheme.surfaceContainer,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Text(
+        text = value,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
     }
   }
 }
@@ -330,6 +431,8 @@ private fun SettingsCategoryCard(
 fun SettingsSubScreenHost(
   category: SettingsCategory,
   snapshot: EngineSnapshotDto,
+  hasAllFilesAccess: Boolean = true,
+  onRefreshMetrics: () -> Unit = {},
   isRefreshingTrackers: Boolean,
   isRefreshingFilters: Boolean,
   onBack: () -> Unit,
@@ -344,7 +447,18 @@ fun SettingsSubScreenHost(
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   BackHandler(onBack = onBack)
+
+  DisposableEffect(lifecycleOwner, onRefreshMetrics) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        onRefreshMetrics()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   Column(modifier = modifier.fillMaxSize()) {
     Surface(
@@ -379,6 +493,7 @@ fun SettingsSubScreenHost(
       SettingsCategory.DOWNLOAD_ENGINE ->
         DownloadEngineSettingsSubScreen(
           settings = snapshot.settings,
+          hasAllFilesAccess = hasAllFilesAccess,
           onSaveSettings = onSaveSettings,
         )
       SettingsCategory.NETWORK_USER_AGENT ->

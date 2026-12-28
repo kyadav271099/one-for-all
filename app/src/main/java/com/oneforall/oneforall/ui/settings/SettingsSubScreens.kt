@@ -3,7 +3,6 @@ package com.oneforall.oneforall.ui.settings
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -146,6 +145,7 @@ private val DEFAULT_NGOSANG_SUBSCRIPTIONS =
 @Composable
 fun DownloadEngineSettingsSubScreen(
   settings: AppSettingsDto,
+  hasAllFilesAccess: Boolean = true,
   onSaveSettings: (AppSettingsDto) -> Unit,
 ) {
   val context = LocalContext.current
@@ -167,13 +167,6 @@ fun DownloadEngineSettingsSubScreen(
         14,
         1f..16f,
       )
-    }
-
-  val hasAllFilesAccess =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      Environment.isExternalStorageManager()
-    } else {
-      true
     }
 
   val folderPickerLauncher =
@@ -198,7 +191,7 @@ fun DownloadEngineSettingsSubScreen(
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
       // Save directory + SAF picker
-      item {
+      item(key = "engine_save_dir", contentType = "action") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_save_directory),
@@ -235,7 +228,7 @@ fun DownloadEngineSettingsSubScreen(
 
       // All-files access status + direct settings intent (Android 11+)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        item {
+        item(key = "engine_storage_permission", contentType = "action") {
           SettingsCard {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -283,7 +276,7 @@ fun DownloadEngineSettingsSubScreen(
       }
 
       // Connections per file (1..32, default 16) + Max concurrent downloads
-      item {
+      item(key = "engine_connection_sliders", contentType = "slider") {
         SettingsCard {
           Text(
             text =
@@ -328,7 +321,7 @@ fun DownloadEngineSettingsSubScreen(
       }
 
       // Post-Download Checksum & Auto-Repair controls (zero presets; persists exact user settings to Rust SQLite)
-      item {
+      item(key = "engine_post_checksum", contentType = "toggle") {
         val algorithms =
           listOf(
             "auto" to "Auto (In-Flight CRC32C / Server Header / BLAKE3)",
@@ -485,7 +478,7 @@ fun DownloadEngineSettingsSubScreen(
       }
 
       // Adaptive Integrity & Auto-Repair controls (persisted directly to Rust; zero presets)
-      item {
+      item(key = "engine_adaptive_integrity", contentType = "toggle") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_adaptive_integrity_section),
@@ -533,7 +526,7 @@ fun DownloadEngineSettingsSubScreen(
       }
 
       // Permanently ON In-Place Pre-Allocation indicator
-      item {
+      item(key = "engine_preallocation_badge", contentType = "header") {
         SettingsCard {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -668,7 +661,7 @@ fun NetworkUserAgentSettingsSubScreen(
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
       // HTTP/3 QUIC Toggle
-      item {
+      item(key = "network_quic_toggle", contentType = "toggle") {
         SettingsCard {
           SettingsToggleRow(
             title = stringResource(R.string.setting_quic_title),
@@ -681,7 +674,7 @@ fun NetworkUserAgentSettingsSubScreen(
       }
 
       // Tor / Orbot SOCKS5h + HTTP Proxy Ports
-      item {
+      item(key = "network_orbot_config", contentType = "toggle") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_orbot_section),
@@ -744,7 +737,7 @@ fun NetworkUserAgentSettingsSubScreen(
       }
 
       // Separate HTTP User-Agent & HTTPS User-Agent Selectors
-      item {
+      item(key = "network_ua_selectors", contentType = "action") {
         SettingsCard {
           UserAgentDropdownSelector(
             label = stringResource(R.string.setting_http_ua),
@@ -765,7 +758,7 @@ fun NetworkUserAgentSettingsSubScreen(
       }
 
       // Custom User-Agents Management
-      item {
+      item(key = "network_custom_uas", contentType = "action") {
         SettingsCard {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1000,7 +993,7 @@ fun TorrentProtocolsSettingsSubScreen(
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
       // Subscribe Tracker Header + Refresh Now + Add Custom Subscription URL
-      item {
+      item(key = "torrent_tracker_header", contentType = "header") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_subscribe_tracker_title),
@@ -1112,7 +1105,7 @@ fun TorrentProtocolsSettingsSubScreen(
       }
 
       // Custom Trackers multi-line editor
-      item {
+      item(key = "torrent_custom_trackers", contentType = "action") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_custom_trackers_title),
@@ -1139,7 +1132,7 @@ fun TorrentProtocolsSettingsSubScreen(
       }
 
       // Protocol Engines toggles: aria2, yt-dlp + ffmpeg, ed2k
-      item {
+      item(key = "torrent_protocol_toggles", contentType = "toggle") {
         SettingsCard {
           Text(
             text = stringResource(R.string.setting_protocols_section),
@@ -1238,7 +1231,7 @@ fun BrowserAdblockSettingsSubScreen(
       contentPadding = PaddingValues(spacing.screenHorizontal),
       verticalArrangement = Arrangement.spacedBy(spacing.itemGap),
     ) {
-      item {
+      item(key = "adblock_global_card", contentType = "toggle") {
         SettingsCard {
           SettingsToggleRow(
             title = stringResource(R.string.setting_adblock_global),
@@ -1268,7 +1261,7 @@ fun BrowserAdblockSettingsSubScreen(
         }
       }
 
-      item {
+      item(key = "adblock_disabled_sites_card", contentType = "action") {
         SettingsCard {
           Row(
             modifier = Modifier.fillMaxWidth(),

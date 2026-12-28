@@ -214,13 +214,13 @@ fun AppScaffold(
               transitionSpec = {
                 val movingForward = targetState.ordinal > initialState.ordinal
                 val offsetSign = if (movingForward) 1 else -1
-                (fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)) +
-                  slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) {
-                    offsetSign * (it / 16)
+                (fadeIn(animationSpec = tween(150, easing = FastOutSlowInEasing)) +
+                  slideInHorizontally(animationSpec = tween(150, easing = FastOutSlowInEasing)) {
+                    offsetSign * (it / 24)
                   }) togetherWith
-                  (fadeOut(animationSpec = tween(160, easing = FastOutSlowInEasing)) +
-                    slideOutHorizontally(animationSpec = tween(160, easing = FastOutSlowInEasing)) {
-                      -offsetSign * (it / 16)
+                  (fadeOut(animationSpec = tween(120, easing = FastOutSlowInEasing)) +
+                    slideOutHorizontally(animationSpec = tween(120, easing = FastOutSlowInEasing)) {
+                      -offsetSign * (it / 24)
                     })
               },
               label = "root_destination_transition",
@@ -406,10 +406,15 @@ private fun SettingsTabHost(
   viewModel: OneForAllViewModel,
   onSelectCategory: (SettingsCategory) -> Unit,
 ) {
-  val snapshot by viewModel.settingsSnapshot.collectAsStateWithLifecycle()
+  val settingsState by viewModel.settingsUiState.collectAsStateWithLifecycle()
+
+  LaunchedEffect(viewModel) {
+    viewModel.refreshSettingsMetricsAsync()
+  }
 
   SettingsHubScreen(
-    snapshot = snapshot,
+    settingsState = settingsState,
+    onRefreshMetrics = viewModel::refreshSettingsMetricsAsync,
     onSelectCategory = onSelectCategory,
     onSaveSettings = viewModel::saveSettings,
   )
@@ -457,12 +462,15 @@ private fun SettingsSubScreenLeafHost(
   onBack: () -> Unit,
 ) {
   val snapshot by viewModel.settingsSnapshot.collectAsStateWithLifecycle()
+  val settingsState by viewModel.settingsUiState.collectAsStateWithLifecycle()
   val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
   val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
 
   SettingsSubScreenHost(
     category = category,
     snapshot = snapshot,
+    hasAllFilesAccess = settingsState.hasAllFilesAccess,
+    onRefreshMetrics = viewModel::refreshSettingsMetricsAsync,
     isRefreshingTrackers = isRefreshingTrackers,
     isRefreshingFilters = isRefreshingFilters,
     onBack = onBack,

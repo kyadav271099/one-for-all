@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Environment
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
@@ -24,6 +25,7 @@ import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.nativebridge.NativeSnapshotReader
 import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
+import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.service.DownloadForegroundService
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import java.io.File
@@ -126,6 +128,29 @@ data class BrowserSettingsSlice(
   val torSocks5hEnabled: Boolean = false,
   val quicEnabled: Boolean = false,
   val adblockRulesLoaded: Int = 0,
+)
+
+/**
+ * `@Immutable` pre-warmed Settings UI state rendered instantaneously on Frame 1 when opening
+ * Settings. All directory size calculations, SQLite task counts, Orbot reachability checks,
+ * Binder permission checks, and cached `yt-dlp` version reads execute off the Main thread.
+ */
+@Immutable
+data class SettingsUiState(
+  val settings: AppSettingsDto = AppSettingsDto(),
+  val quicEnabled: Boolean = false,
+  val torSocks5hEnabled: Boolean = false,
+  val orbotReachable: Boolean = false,
+  val adblockRulesLoaded: Int = 0,
+  val muxStagingBytes: Long = 0L,
+  val playerJsBytes: Long = 0L,
+  val ejsBundlesBytes: Long = 0L,
+  val cacheDirBytes: Long = 0L,
+  val sqliteTaskCount: Long = 0L,
+  val ytDlpVersion: String = "",
+  val isBatteryExempt: Boolean = true,
+  val hasAllFilesAccess: Boolean = true,
+  val isMetricsLoaded: Boolean = false,
 )
 
 @Immutable
@@ -249,6 +274,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val _settingsSnapshot = MutableStateFlow(EngineSnapshotDto())
   val settingsSnapshot: StateFlow<EngineSnapshotDto> = _settingsSnapshot.asStateFlow()
+
+  private val _settingsUiState = MutableStateFlow(SettingsUiState())
+  val settingsUiState: StateFlow<SettingsUiState> = _settingsUiState.asStateFlow()
+  private val settingsMetricsRefreshing = AtomicBoolean(false)
 
   // Pre-partitioned off Main on Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
   val categorizedDownloads: StateFlow<CategorizedDownloadsUi> =
@@ -1204,6 +1233,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           adblockRulesLoaded = locked.adblockRulesLoaded,
           settings = locked.settings,
         )
+      _settingsUiState.update { prev ->
+        prev.copy(
+          settings = locked.settings,
+          quicEnabled = locked.quicEnabled,
+          torSocks5hEnabled = locked.torSocks5hEnabled,
+          adblockRulesLoaded = locked.adblockRulesLoaded,
+        )
+      }
     }
     _snapshot.value = locked
     _uiState.update { prev ->
@@ -1321,6 +1358,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             syncForegroundService(hasActiveDownloads(initialSnap))
             triggerPendingMuxTasksIfAny(initialSnap.tasks)
           }
+          // Pre-warm Settings metrics off Main after first snapshot settles so opening Settings
+          // renders full cache/storage/engine info with zero delay on Frame 1.
+          refreshSettingsMetricsAsync()
         }
       }
 
@@ -1981,6 +2021,71 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun setContinueDownloadsScreenOff(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
     saveSettings(_snapshot.value.settings.copy(continueDownloadsScreenOff = true))
+  }
+
+  /**
+   * Asynchronously refreshes all Settings screen metrics (directory sizes, SQLite task count,
+   * AdBlock rules, Orbot reachability, `yt-dlp` cached version, battery optimization exemption,
+   * and all-files storage access) strictly on [Dispatchers.IO].
+   */
+  fun refreshSettingsMetricsAsync() {
+    if (!settingsMetricsRefreshing.compareAndSet(false, true)) return
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val app = getApplication<Application>()
+        val isBatteryExempt =
+          runCatching { BatteryOptimizationHelper.isIgnoringBatteryOptimizations(app) }
+            .getOrDefault(true)
+        val hasAllFilesAccess =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+          } else {
+            true
+          }
+        val ytDlpVersion =
+          runCatching { YtDlpEngineBridge.readCachedVersionForUi(app) }.getOrDefault("")
+        val rawJson = NativeRustBridge.safeGetSettingsSnapshotJson(refreshBlocking = true)
+        val jsonObj =
+          if (!rawJson.isNullOrBlank()) {
+            runCatching { JSONObject(rawJson) }.getOrNull()
+          } else {
+            null
+          }
+        _settingsUiState.update { prev ->
+          if (jsonObj != null) {
+            prev.copy(
+              quicEnabled = jsonObj.optBoolean("quic_enabled", prev.quicEnabled),
+              torSocks5hEnabled =
+                jsonObj.optBoolean("tor_socks5h_enabled", prev.torSocks5hEnabled),
+              orbotReachable = jsonObj.optBoolean("orbot_reachable", prev.orbotReachable),
+              adblockRulesLoaded =
+                jsonObj.optInt("adblock_rules_loaded", prev.adblockRulesLoaded),
+              muxStagingBytes = jsonObj.optLong("mux_staging_bytes", prev.muxStagingBytes),
+              playerJsBytes = jsonObj.optLong("player_js_bytes", prev.playerJsBytes),
+              ejsBundlesBytes = jsonObj.optLong("ejs_bundles_bytes", prev.ejsBundlesBytes),
+              cacheDirBytes = jsonObj.optLong("cache_dir_bytes", prev.cacheDirBytes),
+              sqliteTaskCount = jsonObj.optLong("sqlite_task_count", prev.sqliteTaskCount),
+              ytDlpVersion = ytDlpVersion.ifEmpty { prev.ytDlpVersion },
+              isBatteryExempt = isBatteryExempt,
+              hasAllFilesAccess = hasAllFilesAccess,
+              isMetricsLoaded = true,
+            )
+          } else {
+            prev.copy(
+              ytDlpVersion = ytDlpVersion.ifEmpty { prev.ytDlpVersion },
+              isBatteryExempt = isBatteryExempt,
+              hasAllFilesAccess = hasAllFilesAccess,
+            )
+          }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (t: Throwable) {
+        Log.w(TAG, "refreshSettingsMetricsAsync failed: ${t.message}")
+      } finally {
+        settingsMetricsRefreshing.set(false)
+      }
+    }
   }
 
   fun saveSettings(updated: AppSettingsDto) {

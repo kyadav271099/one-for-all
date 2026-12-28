@@ -72,7 +72,7 @@ object YtDlpEngineBridge {
   private const val MAX_PINNED_SLOTS = 2
   private const val PINNED_SLOT_WAIT_MS = 90_000L
   private const val WARM_WORKER_READY_TIMEOUT_MS = 20_000L
-  private const val WARM_WORKER_REQ_TIMEOUT_MS = 65_000L
+  private const val WARM_WORKER_REQ_TIMEOUT_MS = 30_000L
   private const val WARM_WORKER_STDERR_RING_MAX = 12
   private const val MIN_YTDLP_VERSION = "2026.01.01"
   private const val PREFS_NAME = "oneforall_ytdlp_meta"
@@ -258,13 +258,20 @@ def _atomic_write_text(path, content):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = path + ".tmp." + str(os.getpid())
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, path)
-    return True
+    tmp_path = path + ".tmp." + str(os.getpid()) + "." + str(time.time_ns())
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
 
 
 def _ejs_bundle_dirs():
@@ -389,6 +396,25 @@ def _load_ejs_bundle(*keys):
                 except Exception:
                     continue
     return None, ""
+
+
+def _ejs_bundle_exists_on_disk(*keys):
+    for raw_key in keys:
+        key = str(raw_key or "").strip().lower()
+        if not key:
+            continue
+        if key in _PREPROCESSED_CACHE:
+            return True
+        for d in _ejs_bundle_dirs():
+            if os.path.isfile(os.path.join(d, "oneforall_ejs_bundle_" + key + ".json")):
+                return True
+            idx = _read_ejs_bundle_index(d)
+            mapped = idx.get("by_key", {}).get(key)
+            if isinstance(mapped, dict):
+                mapped_json = str(mapped.get("json") or "").strip()
+                if mapped_json and os.path.isfile(os.path.join(d, mapped_json)):
+                    return True
+    return False
 
 
 def _store_ejs_bundle(player_hash, sha256_key, pre_js, preamble, suffix):
@@ -738,7 +764,7 @@ def _rewrite_qjs_input(raw_input, cmd_args):
             _REQ_EJS_STATE["cache"] = "hit"
         if pre_len > _REQ_EJS_STATE["bundle_bytes"]:
             _REQ_EJS_STATE["bundle_bytes"] = pre_len
-        if pre_len >= 64:
+        if pre_len >= 64 and not _ejs_bundle_exists_on_disk(p_hash, sha_key):
             effective_preamble = preamble if len(preamble.strip()) >= 64 else _read_preamble_from_args(cmd_args)
             if effective_preamble or suffix:
                 _store_ejs_bundle(p_hash, sha_key, pre_js, effective_preamble, suffix)
@@ -1051,6 +1077,7 @@ def _install_cache_and_ejs_hooks():
                     or _LAST_URL_PLAYER_HASH
                     or "global"
                 )
+                qjs_timeout = min(timeout, 20) if timeout is not None else 20
                 try:
                     with _ejs_preprocess_lock(lock_key):
                         if input is not None:
@@ -1072,7 +1099,16 @@ def _install_cache_and_ejs_hooks():
                                     (cached_json.encode("utf-8") if is_bytes else cached_json),
                                     (b"" if is_bytes else ""),
                                 )
-                            out, err = _orig_comm(self, input=patched_input, timeout=timeout)
+                            try:
+                                out, err = _orig_comm(self, input=patched_input, timeout=qjs_timeout)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    self.kill()
+                                    self.wait(timeout=1)
+                                except Exception:
+                                    pass
+                                is_bytes = isinstance(input, (bytes, bytearray))
+                                return (b"" if is_bytes else ""), (b"qjs_timeout" if is_bytes else "qjs_timeout")
                             _capture_qjs_output(out, meta)
                             return out, err
                         # Double-check shared disk cache inside flock for script-file invocations so
@@ -1104,24 +1140,37 @@ def _install_cache_and_ejs_hooks():
                                                 ffh.write(re_patched)
                                             run_args = list(saved_args)
                                             run_args[fast_idx] = fast_js
-                                            proc = subprocess.run(
-                                                run_args,
-                                                capture_output=True,
-                                                text=is_text,
-                                                timeout=timeout,
-                                                cwd=getattr(self, "_ofa_qjs_cwd", None) or (_CACHE_DIR if os.path.isdir(_CACHE_DIR) else None),
-                                                env=getattr(self, "_ofa_qjs_env", None),
-                                            )
-                                            self.returncode = proc.returncode
-                                            _capture_qjs_output(proc.stdout, re_meta)
-                                            return proc.stdout, proc.stderr
+                                            try:
+                                                proc = subprocess.run(
+                                                    run_args,
+                                                    capture_output=True,
+                                                    text=is_text,
+                                                    timeout=qjs_timeout,
+                                                    cwd=getattr(self, "_ofa_qjs_cwd", None) or (_CACHE_DIR if os.path.isdir(_CACHE_DIR) else None),
+                                                    env=getattr(self, "_ofa_qjs_env", None),
+                                                )
+                                                self.returncode = proc.returncode
+                                                _capture_qjs_output(proc.stdout, re_meta)
+                                                return proc.stdout, proc.stderr
+                                            except subprocess.TimeoutExpired:
+                                                self.returncode = -9
+                                                return ("" if is_text else b""), ("qjs_timeout" if is_text else b"qjs_timeout")
                                         finally:
                                             if fast_js:
                                                 try:
                                                     os.unlink(fast_js)
                                                 except Exception:
                                                     pass
-                        out, err = _orig_comm(self, input=None, timeout=timeout)
+                        try:
+                            out, err = _orig_comm(self, input=None, timeout=qjs_timeout)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                self.kill()
+                                self.wait(timeout=1)
+                            except Exception:
+                                pass
+                            is_text = bool(getattr(self, "text_mode", False))
+                            return ("" if is_text else b""), ("qjs_timeout" if is_text else b"qjs_timeout")
                         _capture_qjs_output(out, file_meta)
                         return out, err
                 finally:
@@ -1327,12 +1376,13 @@ def _handle_prewarm_ejs(req):
             [qjs_path, "--script", tmp_path],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=20,
             cwd=(_CACHE_DIR if _CACHE_DIR and os.path.isdir(_CACHE_DIR) else None),
             env={
                 "PATH": _SAFE_MIN_PATH,
                 "HOME": _CACHE_DIR or "",
                 "TMPDIR": _CACHE_DIR or "",
+                "XDG_CACHE_HOME": _CACHE_DIR or "",
             },
         )
         out_obj = _extract_json_object_from_stdout(proc.stdout or "")
@@ -2379,6 +2429,24 @@ if __name__ == "__main__":
     return null
   }
 
+  private fun findYtDlpZipShallow(root: File, maxDepth: Int): File? {
+    if (!root.isDirectory || maxDepth < 0) return null
+    val children = root.listFiles() ?: return null
+    for (child in children) {
+      if (child.isFile && child.name.equals("yt-dlp", ignoreCase = true) && child.length() > 64_000L) {
+        return child
+      }
+    }
+    if (maxDepth == 0) return null
+    for (child in children) {
+      if (child.isDirectory) {
+        val found = findYtDlpZipShallow(child, maxDepth - 1)
+        if (found != null) return found
+      }
+    }
+    return null
+  }
+
   private fun saveCachedYtDlpVersion(ctx: Context, version: String, updateTimestamp: Boolean) {
     val clean = version.trim()
     if (clean.isEmpty() || clean.equals("unknown", ignoreCase = true)) return
@@ -2422,6 +2490,16 @@ if __name__ == "__main__":
         return zipVer to src
       }
     }
+    for ((root, src) in listOf(noBackupBase to "nobackup_scan_zip", filesBase to "files_scan_zip")) {
+      val scannedZip = findYtDlpZipShallow(root, maxDepth = 3)
+      if (scannedZip != null) {
+        val zipVer = readVersionFromYtDlpZip(scannedZip)
+        if (zipVer.isNotEmpty()) {
+          saveCachedYtDlpVersion(ctx, zipVer, updateTimestamp = false)
+          return zipVer to src
+        }
+      }
+    }
     for ((root, src) in listOf(noBackupBase to "nobackup_unpacked_py", filesBase to "files_unpacked_py")) {
       val unpackedFile = findVersionPyShallow(root, maxDepth = 4)
       if (unpackedFile != null) {
@@ -2443,6 +2521,20 @@ if __name__ == "__main__":
 
   private fun readInstalledYtDlpVersion(ctx: Context): String =
     readInstalledYtDlpVersionWithSource(ctx).first
+
+  /**
+   * Fast SharedPreferences-only lookup for the Settings summary card. Never calls
+   * `YoutubeDL.version()` or scans zip files on disk. Invoke from `Dispatchers.IO`.
+   */
+  fun readCachedVersionForUi(ctx: Context): String {
+    val prefs = runCatching { ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
+    val prefVer = prefs?.getString(PREF_KEY_VERSION, "").orEmpty().trim()
+    return if (prefVer.isNotEmpty() && !prefVer.equals("unknown", ignoreCase = true)) {
+      prefVer
+    } else {
+      ""
+    }
+  }
 
   private fun shouldTriggerStartupUpdate(ctx: Context, version: String?): Boolean {
     if (isYtDlpVersionOutdated(version)) {
@@ -3521,13 +3613,24 @@ if __name__ == "__main__":
       )
       return "__ERR__:$cleanErr"
     }
+    val totalDeadlineMs = warmStartMs + 40_000L
+    val remainingForColdMs = totalDeadlineMs - SystemClock.elapsedRealtime()
+    if (remainingForColdMs < 8_000L) {
+      Log.w(
+        TAG,
+        "Warm worker slot=${slot.slotId} strategy=$strategy failed after ${warmElapsedMs}ms " +
+          "(remainingMs=${remainingForColdMs} < 8000; skipping cold YoutubeDL.execute): ${warmOutcome.error.take(240)}",
+      )
+      return "__ERR__:__YTDLP_LOCAL_TIMEOUT__"
+    }
     Log.w(
       TAG,
       "Warm worker slot=${slot.slotId} strategy=$strategy fell back to cold YoutubeDL.execute in ${warmElapsedMs}ms " +
-        "(daemonFailed=true): ${warmOutcome.error.take(240)}",
+        "(daemonFailed=true, remainingMs=${remainingForColdMs}): ${warmOutcome.error.take(240)}",
     )
 
-    // Cold fallback strictly when the persistent warm Python worker failed/crashed/timed out.
+    // Cold fallback strictly when the persistent warm Python worker failed/crashed/timed out
+    // AND sufficient caller deadline remains.
     val useSlimPrint = strategy == 0
     var (firstResult, shouldRetryWithDumpJson) =
       executeMetadataInvocation(

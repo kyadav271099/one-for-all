@@ -878,12 +878,13 @@ class BrowserTabManager {
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
-    if (pendingBackgroundPauseRef.get() != null) return
-    if (!isPausedState) {
+    val activeIds =
+      _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
+        .mapTo(HashSet()) { it.id }
+    // Always dispatch a lightweight JS pause when switching away from Browser so no active
+    // AV1/VP9 decoder continues pushing frames behind Settings or Downloads.
+    if (!isPausedState || activeIds.isNotEmpty()) {
       isPausedState = true
-      val activeIds =
-        _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
-          .mapTo(HashSet()) { it.id }
       webViews.forEach { (id, wv) ->
         if (id in activeIds) {
           runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
@@ -3171,7 +3172,7 @@ class BrowserTabManager {
         }
         function pauseActiveVideos(){
           try {
-            var vids = document.querySelectorAll('video');
+            var vids = document.querySelectorAll('video,audio');
             for (var i = 0; i < vids.length; i++) {
               try { vids[i].pause(); } catch (_vp) {}
             }
@@ -3241,11 +3242,15 @@ class BrowserTabManager {
         } catch (_h) {}
         if (!window.__ofaYtPauseHooked) {
           window.__ofaYtPauseHooked = true;
+          var onVisChange = function(){
+            if (document.hidden) pauseActiveVideos();
+          };
           window.addEventListener('yt-navigate-start', pauseActiveVideos, true);
           document.addEventListener('yt-navigate-start', pauseActiveVideos, true);
           window.addEventListener('yt-navigate-action', pauseActiveVideos, true);
           document.addEventListener('yt-navigate-action', pauseActiveVideos, true);
           window.addEventListener('pagehide', pauseActiveVideos, true);
+          document.addEventListener('visibilitychange', onVisChange, true);
         }
         window.addEventListener('popstate', notify, true);
         window.addEventListener('hashchange', notify, true);
@@ -4377,17 +4382,21 @@ class BrowserTabManager {
             window.__ofaYtPauseHooked = true;
             var pauseYtVideos = function(){
               try {
-                var vids = document.querySelectorAll('video');
+                var vids = document.querySelectorAll('video,audio');
                 for (var vi = 0; vi < vids.length; vi++) {
                   try { vids[vi].pause(); } catch (_vp) {}
                 }
               } catch (_vpe) {}
+            };
+            var onYtVisChange = function(){
+              if (document.hidden) pauseYtVideos();
             };
             window.addEventListener('yt-navigate-start', pauseYtVideos, true);
             document.addEventListener('yt-navigate-start', pauseYtVideos, true);
             window.addEventListener('yt-navigate-action', pauseYtVideos, true);
             document.addEventListener('yt-navigate-action', pauseYtVideos, true);
             window.addEventListener('pagehide', pauseYtVideos, true);
+            document.addEventListener('visibilitychange', onYtVisChange, true);
           }
           window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);

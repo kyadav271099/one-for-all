@@ -1502,9 +1502,9 @@ const TV_SAMSUNG_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     os_version: "",
     user_agent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
     strategy_id: -15,
-    append_pot_to_url: true,
+    append_pot_to_url: false,
     send_cookies: false,
-    send_pot: true,
+    send_pot: false,
     send_sts: true,
     origin: "https://www.youtube.com",
     referer: "https://www.youtube.com/tv",
@@ -3251,6 +3251,7 @@ async fn solve_with_ejs_bundle_qjs(
             .env("HOME", &cache_dir)
             .env("TMPDIR", &cache_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
+            .env("PATH", "/system/bin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -4428,6 +4429,7 @@ if(typeof print==='function'){{print(out);}}else if(typeof std!=='undefined'&&st
             .env("HOME", &cache_dir)
             .env("TMPDIR", &cache_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
+            .env("PATH", "/system/bin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -4996,8 +4998,10 @@ async fn send_single_preflight_probe_with_pot_retry(
     range_start: u64,
     range_end: u64,
 ) -> (Result<(u64, u64, u16), (u64, u64, u16)>, bool) {
-    let initial_append_pot = profile.append_pot_to_url
-        || (profile.send_pot && profile.client_name != TVHTML5_SIMPLY_PROFILE.client_name);
+    // Never append a WebView WEB-minted poToken to TVHTML5 / TVHTML5_SIMPLY / TV_SAMSUNG GVS URLs
+    // (YouTube's TV clients reject WEB-scoped `pot` tokens with HTTP 403).
+    let is_tv_profile = matches!(profile.client_name, "TVHTML5" | "TVHTML5_SIMPLY");
+    let initial_append_pot = !is_tv_profile && (profile.append_pot_to_url || profile.send_pot);
     let mut first = send_single_preflight_probe(
         client,
         sample,
@@ -5024,6 +5028,7 @@ async fn send_single_preflight_probe_with_pot_retry(
         .await;
     }
     if matches!(first, Err((_, _, 403)))
+        && !is_tv_profile
         && !initial_append_pot
         && session.po_token.is_some()
         && !sample.url.contains("pot=")
@@ -5755,11 +5760,11 @@ async fn resolve_single_client_profile(
 ) -> Result<InnerTubeResolved, InnerTubeError> {
     let started = Instant::now();
     // TVHTML5 and TVHTML5_SIMPLY reuse WebView visitorData when available (avoiding HTTP 400).
-    // Only TVHTML5 runs strictly cookieless; TVHTML5_SIMPLY sends WebView cookies when present.
+    // Preserve cookies on TVHTML5 only when authenticated with SAPISID; keep anonymous sessions cookieless.
     if profile.client_name == "TVHTML5" || profile.client_name == "TVHTML5_SIMPLY" {
         session.visitor_data =
             ensure_tv_visitor_data(&client, session.visitor_data.as_deref()).await;
-        if profile.client_name == "TVHTML5" {
+        if profile.client_name == "TVHTML5" && !has_sapisid_cookie(&session) {
             session.cookies = None;
         }
     }

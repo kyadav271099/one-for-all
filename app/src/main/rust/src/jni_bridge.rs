@@ -269,6 +269,11 @@ fn register_all_native_methods(
             crate::native_get_settings_json_jni
         ),
         native_method!(
+            "nativeGetSettingsSnapshotJson",
+            "(Z)[B",
+            crate::native_get_settings_snapshot_json_jni
+        ),
+        native_method!(
             "nativeSaveSettingsJson",
             "(Ljava/lang/String;)I",
             crate::native_save_settings_json_jni

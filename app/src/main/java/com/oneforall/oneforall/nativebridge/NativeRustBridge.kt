@@ -153,6 +153,8 @@ object NativeRustBridge {
 
   @JvmStatic external fun nativeGetSettingsJson(): ByteArray?
 
+  @JvmStatic external fun nativeGetSettingsSnapshotJson(refreshBlocking: Boolean): ByteArray?
+
   @JvmStatic external fun nativeSaveSettingsJson(settingsJson: String): Int
 
   @JvmStatic external fun nativeUpdateSettingsJson(settingsJson: String): Int
@@ -374,6 +376,17 @@ object NativeRustBridge {
       val bytes = nativeGetSettingsJson() ?: return AppSettingsDto()
       json.decodeFromString<AppSettingsDto>(bytes.decodeToString())
     }.getOrDefault(AppSettingsDto())
+  }
+
+  /**
+   * Reads the batched Rust Settings snapshot (settings + cache/storage sizes + AdBlock rule count
+   * + SQLite task count + Orbot reachability). Pass `refreshBlocking = true` ONLY on `Dispatchers.IO`.
+   */
+  fun safeGetSettingsSnapshotJson(refreshBlocking: Boolean): String? {
+    if (!isLoaded) return null
+    return runCatching {
+      nativeGetSettingsSnapshotJson(refreshBlocking)?.decodeToString()
+    }.getOrNull()
   }
 
   fun safeSaveSettings(settings: AppSettingsDto): Int {

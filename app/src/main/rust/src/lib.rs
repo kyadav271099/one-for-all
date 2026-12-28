@@ -14,7 +14,8 @@ pub mod youtube_innertube;
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jni::objects::{JClass, JString};
@@ -22,7 +23,7 @@ use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{error, info, warn, LevelFilter};
 use parking_lot::RwLock;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 use crate::adblock_engine::AdblockManager;
@@ -55,6 +56,24 @@ use crate::storage::{
 };
 use crate::torrent_trackers::TrackerManager;
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CachedSettingsMetrics {
+    pub settings: AppSettings,
+    pub quic_enabled: bool,
+    pub tor_socks5h_enabled: bool,
+    pub orbot_reachable: bool,
+    pub adblock_rules_loaded: u32,
+    pub mux_staging_bytes: u64,
+    pub player_js_bytes: u64,
+    pub ejs_bundles_bytes: u64,
+    pub cache_dir_bytes: u64,
+    pub sqlite_task_count: u64,
+    pub metrics_updated_at_epoch: u64,
+}
+
+const SETTINGS_METRICS_TTL_SECS: u64 = 10;
+const SETTINGS_DIR_WALK_MAX_ENTRIES: usize = 4096;
+
 pub struct AppEngine {
     runtime: Runtime,
     storage: Arc<StorageDb>,
@@ -65,9 +84,109 @@ pub struct AppEngine {
     media_fetcher: Arc<MediaFetcher>,
     aria2: Arc<Aria2RpcClient>,
     settings: Arc<RwLock<AppSettings>>,
+    settings_metrics_cache: Arc<RwLock<CachedSettingsMetrics>>,
+    settings_metrics_refreshing: Arc<AtomicBool>,
     cache_dir: PathBuf,
     tools_dir: PathBuf,
     mux_staging_dir: PathBuf,
+}
+
+fn compute_dir_size_bounded(root: &Path, max_entries: usize) -> u64 {
+    if !root.exists() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let mut seen: usize = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if seen >= max_entries {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if seen >= max_entries {
+                break;
+            }
+            seen += 1;
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+impl AppEngine {
+    fn refresh_settings_metrics_sync(&self) -> CachedSettingsMetrics {
+        let mux_staging_bytes =
+            compute_dir_size_bounded(&self.mux_staging_dir, SETTINGS_DIR_WALK_MAX_ENTRIES);
+        let player_js_cache = self.cache_dir.join("yt_player_js");
+        let player_js_tmp = std::env::temp_dir().join("oneforall_yt_player_js");
+        let player_js_bytes = compute_dir_size_bounded(
+            &player_js_cache,
+            SETTINGS_DIR_WALK_MAX_ENTRIES,
+        )
+        .saturating_add(if player_js_tmp != player_js_cache {
+            compute_dir_size_bounded(&player_js_tmp, SETTINGS_DIR_WALK_MAX_ENTRIES)
+        } else {
+            0
+        });
+        let ejs_bundles_bytes = compute_dir_size_bounded(
+            &self.cache_dir.join("ytdlp_ejs_bundles"),
+            SETTINGS_DIR_WALK_MAX_ENTRIES,
+        );
+        let cache_dir_bytes =
+            compute_dir_size_bounded(&self.cache_dir, SETTINGS_DIR_WALK_MAX_ENTRIES);
+        let sqlite_task_count = self.storage.count_visible_tasks();
+        let orbot_reachable = self.network.is_orbot_reachable();
+        let mut settings = self.settings.read().clone();
+        settings.continue_downloads_screen_off = true;
+        let fresh = CachedSettingsMetrics {
+            settings,
+            quic_enabled: self.network.is_quic_available(),
+            tor_socks5h_enabled: self.network.is_orbot_enabled(),
+            orbot_reachable,
+            adblock_rules_loaded: self.adblock.rules_count(),
+            mux_staging_bytes,
+            player_js_bytes,
+            ejs_bundles_bytes,
+            cache_dir_bytes,
+            sqlite_task_count,
+            metrics_updated_at_epoch: now_epoch_secs(),
+        };
+        *self.settings_metrics_cache.write() = fresh.clone();
+        fresh
+    }
+
+    fn spawn_settings_metrics_refresh_if_idle(&self) {
+        if self
+            .settings_metrics_refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let flag = Arc::clone(&self.settings_metrics_refreshing);
+        self.runtime.spawn_blocking(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(app) = ENGINE.get() {
+                    let _ = app.refresh_settings_metrics_sync();
+                }
+            }));
+            flag.store(false, Ordering::Release);
+        });
+    }
 }
 
 pub(crate) static ENGINE: OnceLock<AppEngine> = OnceLock::new();
@@ -318,6 +437,17 @@ pub(crate) extern "system" fn native_init_jni(
         );
         let aria2 = Arc::new(Aria2RpcClient::new(DEFAULT_ARIA2_RPC_PORT, None));
 
+        let initial_metrics = CachedSettingsMetrics {
+            settings: loaded_settings.clone(),
+            quic_enabled: network.is_quic_available(),
+            tor_socks5h_enabled: network.is_orbot_enabled(),
+            orbot_reachable: false,
+            adblock_rules_loaded: adblock.rules_count(),
+            ..CachedSettingsMetrics::default()
+        };
+        let settings_metrics_cache = Arc::new(RwLock::new(initial_metrics));
+        let settings_metrics_refreshing = Arc::new(AtomicBool::new(false));
+
         let app_engine = AppEngine {
             runtime,
             storage,
@@ -328,6 +458,8 @@ pub(crate) extern "system" fn native_init_jni(
             media_fetcher,
             aria2,
             settings: settings_lock,
+            settings_metrics_cache,
+            settings_metrics_refreshing,
             cache_dir: cache_pb,
             tools_dir: tools_pb,
             mux_staging_dir,
@@ -2055,6 +2187,11 @@ pub(crate) extern "system" fn native_set_orbot_enabled_jni(
         if app.network.apply_settings(&updated).is_err() {
             return -3;
         }
+        {
+            let mut cache = app.settings_metrics_cache.write();
+            cache.settings = updated;
+            cache.tor_socks5h_enabled = flag;
+        }
         bump_state_version();
         info!("Orbot SOCKS5h routing set to enabled={flag}");
         0
@@ -2162,6 +2299,50 @@ pub(crate) extern "system" fn native_get_settings_json_jni(
     result.unwrap_or(std::ptr::null_mut())
 }
 
+/// Batched Settings + storage/cache/AdBlock/Orbot snapshot for instant Frame-1 Settings rendering.
+/// When `refresh_blocking == JNI_FALSE`, returns the in-memory cached metrics immediately with zero
+/// disk/socket I/O and triggers a single-flight background refresh if stale (> 10s).
+/// When `refresh_blocking == JNI_TRUE`, MUST be invoked on a background IO thread (`Dispatchers.IO`).
+pub(crate) extern "system" fn native_get_settings_snapshot_json_jni(
+    env: JNIEnv,
+    _class: JClass,
+    refresh_blocking: jboolean,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            let empty = CachedSettingsMetrics::default();
+            return match serde_json::to_vec(&empty) {
+                Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+                Err(_) => std::ptr::null_mut(),
+            };
+        };
+
+        let snapshot = if refresh_blocking == JNI_TRUE {
+            app.refresh_settings_metrics_sync()
+        } else {
+            let mut cached = app.settings_metrics_cache.read().clone();
+            let mut live_settings = app.settings.read().clone();
+            live_settings.continue_downloads_screen_off = true;
+            cached.settings = live_settings;
+            cached.quic_enabled = app.network.is_quic_available();
+            cached.tor_socks5h_enabled = app.network.is_orbot_enabled();
+            cached.adblock_rules_loaded = app.adblock.rules_count();
+            let age = now_epoch_secs().saturating_sub(cached.metrics_updated_at_epoch);
+            if cached.metrics_updated_at_epoch == 0 || age >= SETTINGS_METRICS_TTL_SECS {
+                app.spawn_settings_metrics_refresh_if_idle();
+            }
+            cached
+        };
+
+        match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => vec_to_jbyte_array(&env, &bytes),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
+}
+
 fn apply_settings_json_impl(mut env: JNIEnv, settings_json: JString) -> i32 {
     let Some(app) = ENGINE.get() else {
         return -1;
@@ -2188,6 +2369,13 @@ fn apply_settings_json_impl(mut env: JNIEnv, settings_json: JString) -> i32 {
         .set_global_enabled(parsed.adblock_global_enabled);
     app.adblock
         .sync_whitelist_from_settings(&parsed.adblock_disabled_domains);
+    {
+        let mut cache = app.settings_metrics_cache.write();
+        cache.settings = parsed.clone();
+        cache.quic_enabled = app.network.is_quic_available();
+        cache.tor_socks5h_enabled = app.network.is_orbot_enabled();
+        cache.adblock_rules_loaded = app.adblock.rules_count();
+    }
     *app.settings.write() = parsed;
     bump_state_version();
     0

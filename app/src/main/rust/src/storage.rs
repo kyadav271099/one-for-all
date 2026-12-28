@@ -2526,6 +2526,19 @@ impl StorageDb {
         Ok(())
     }
 
+    /// Looks up the paired hidden audio child task ID for an adaptive parent row in SQLite.
+    pub fn find_child_task_id(&self, parent_id: &str) -> Option<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id FROM download_tasks WHERE parent_task_id = ?1 ORDER BY created_at_epoch DESC LIMIT 1",
+            params![parent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn load_all_tasks(&self) -> Result<Vec<DownloadTask>, StorageError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2651,6 +2664,18 @@ impl StorageDb {
         }
 
         Ok(tasks)
+    }
+
+    /// Fast count of user-visible download tasks for the batched background Settings snapshot.
+    pub fn count_visible_tasks(&self) -> u64 {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM download_tasks WHERE internal_hidden = 0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as u64)
+        .unwrap_or(0)
     }
 
     pub fn set_adblock_domain_disabled(
