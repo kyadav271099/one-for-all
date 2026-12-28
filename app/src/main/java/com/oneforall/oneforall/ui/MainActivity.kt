@@ -34,6 +34,8 @@ import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.ui.theme.OneForAllTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -169,6 +171,10 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ReportStartupDrawn(viewModel: OneForAllViewModel) {
-  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-  ReportDrawnWhen { uiState.isInitialized }
+  val isInitializedFlow =
+    remember(viewModel) {
+      viewModel.uiState.map { it.isInitialized }.distinctUntilChanged()
+    }
+  val isInitialized by isInitializedFlow.collectAsStateWithLifecycle(initialValue = viewModel.uiState.value.isInitialized)
+  ReportDrawnWhen { isInitialized }
 }

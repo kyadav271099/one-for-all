@@ -116,24 +116,6 @@ internal fun BrowserTopAddressBar(
   onOpenTabSwitcher: () -> Unit,
 ) {
   val spacing = LocalOneForAllSpacing.current
-  val targetProgress =
-    when {
-      isLoading && loadProgress > 0 -> (loadProgress / 100f).coerceIn(0.05f, 1f)
-      isLoading -> 0.08f
-      else -> 1f
-    }
-  val animatedProgress by
-    animateFloatAsState(
-      targetValue = targetProgress,
-      animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-      label = "browser_load_progress",
-    )
-  val barAlpha by
-    animateFloatAsState(
-      targetValue = if (isLoading && loadProgress in 0..99) 1f else 0f,
-      animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-      label = "browser_load_bar_alpha",
-    )
 
   Surface(
     color = MaterialTheme.colorScheme.surface,
@@ -284,16 +266,42 @@ internal fun BrowserTopAddressBar(
         }
       }
 
-      // Slim 2.5dp animated progress bar fading cleanly to alpha=0 upon page finish
-      LinearProgressIndicator(
-        progress = { animatedProgress },
-        modifier =
-          Modifier.fillMaxWidth()
-            .height(2.5.dp)
-            .graphicsLayer { alpha = barAlpha },
-      )
+      // Isolated leaf so 1% WebView load progress updates only redraw the 2.5dp bar
+      BrowserLoadProgressLeaf(isLoading = isLoading, loadProgress = loadProgress)
     }
   }
+}
+
+@Composable
+private fun BrowserLoadProgressLeaf(
+  isLoading: Boolean,
+  loadProgress: Int,
+) {
+  val targetProgress =
+    when {
+      isLoading && loadProgress > 0 -> (loadProgress / 100f).coerceIn(0.05f, 1f)
+      isLoading -> 0.08f
+      else -> 1f
+    }
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = targetProgress,
+      animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+      label = "browser_load_progress",
+    )
+  val barAlpha by
+    animateFloatAsState(
+      targetValue = if (isLoading && loadProgress in 0..99) 1f else 0f,
+      animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+      label = "browser_load_bar_alpha",
+    )
+  LinearProgressIndicator(
+    progress = { animatedProgress },
+    modifier =
+      Modifier.fillMaxWidth()
+        .height(2.5.dp)
+        .graphicsLayer { alpha = barAlpha },
+  )
 }
 
 /**
@@ -403,7 +411,7 @@ internal fun BrowserFloatingDownloadPill(
               contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
               tonalElevation = 3.dp,
-              shadowElevation = 2.dp,
+              shadowElevation = 0.dp,
               modifier =
                 Modifier.minimumInteractiveComponentSize()
                   .testTag("browser_fab_format_card"),
@@ -428,7 +436,7 @@ internal fun BrowserFloatingDownloadPill(
               contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
               border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
               tonalElevation = 3.dp,
-              shadowElevation = 2.dp,
+              shadowElevation = 0.dp,
               modifier =
                 Modifier.minimumInteractiveComponentSize()
                   .testTag("browser_fab_size_card"),

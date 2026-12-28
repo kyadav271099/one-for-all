@@ -87,7 +87,7 @@ pub(crate) fn attach_worker_thread_permanently() {
     }
 }
 
-fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
+fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<usize> {
     let fetch_ytdlp_info_json = env.get_static_method_id(
         bridge_class,
         "fetchYtDlpInfoJsonFromNative",
@@ -96,7 +96,7 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
     let run_ytdlp_track_download = env.get_static_method_id(
         bridge_class,
         "runYtDlpTrackDownloadFromNative",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Ljava/lang/String;",
     )?;
     let cancel_ytdlp_process = env.get_static_method_id(
         bridge_class,
@@ -135,6 +135,10 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         warn!("Optional NativeRustBridge.prewarmEjsBundleFromNative callback unavailable");
     }
 
+    let cached_count = 4
+        + usize::from(fetch_url_via_android_http.is_some())
+        + usize::from(prewarm_ejs_bundle.is_some());
+
     let _ = CACHED_CALLBACKS.set(CachedJavaCallbacks {
         fetch_ytdlp_info_json,
         run_ytdlp_track_download,
@@ -143,7 +147,7 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         fetch_url_via_android_http,
         prewarm_ejs_bundle,
     });
-    Ok(())
+    Ok(cached_count)
 }
 
 /// Helper macro constructing a `jni::NativeMethod` entry without repeating casts.
@@ -157,7 +161,10 @@ macro_rules! native_method {
     };
 }
 
-fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors::Result<()> {
+fn register_all_native_methods(
+    env: &mut JNIEnv,
+    bridge_class: &JClass,
+) -> jni::errors::Result<usize> {
     let methods = [
         // Zero-overhead snapshot & AdBlock fast paths
         native_method!(
@@ -394,7 +401,8 @@ fn register_all_native_methods(env: &mut JNIEnv, bridge_class: &JClass) -> jni::
         native_method!("nativeShutdown", "()I", crate::native_shutdown_jni),
     ];
 
-    env.register_native_methods(bridge_class, &methods)
+    env.register_native_methods(bridge_class, &methods)?;
+    Ok(methods.len())
 }
 
 /// Primary ELF entry point invoked by ART immediately after `System.loadLibrary("oneforall_rust")`.
@@ -443,24 +451,32 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_v
             return -5;
         }
 
-        if let Err(err) = cache_java_callbacks(&mut env, &local_class) {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+        let callback_count = match cache_java_callbacks(&mut env, &local_class) {
+            Ok(count) => count,
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                error!("JNI_OnLoad: caching Java callback method IDs failed: {err}");
+                return -6;
             }
-            error!("JNI_OnLoad: caching Java callback method IDs failed: {err}");
-            return -6;
-        }
+        };
 
-        if let Err(err) = register_all_native_methods(&mut env, &local_class) {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+        let registered_count = match register_all_native_methods(&mut env, &local_class) {
+            Ok(count) => count,
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                error!("JNI_OnLoad: RegisterNatives failed: {err}");
+                return -7;
             }
-            error!("JNI_OnLoad: RegisterNatives failed: {err}");
-            return -7;
-        }
+        };
 
         let _ = JAVA_VM.set(java_vm);
-        info!("JNI_OnLoad: registered 45 NativeRustBridge methods and cached 4 callback IDs");
+        info!(
+            "JNI_OnLoad: registered {registered_count} NativeRustBridge methods and cached {callback_count} callback IDs"
+        );
         JNI_VERSION_1_6
     }));
 
@@ -626,12 +642,16 @@ extern "system" fn native_should_block_url_fast(
         let Some(req_url) = extract_jstring_utf8_into(&mut env, &url, &mut url_buf) else {
             return JNI_FALSE;
         };
-        if req_url.is_empty() {
+        if req_url.is_empty() || !crate::adblock_engine::is_network_scheme(req_url.as_ref()) {
             return JNI_FALSE;
         }
         let mut src_buf = [0u8; ADBLOCK_STACK_BUF_CAP];
-        let src_url = extract_jstring_utf8_into(&mut env, &source_url, &mut src_buf)
-            .unwrap_or(Cow::Borrowed(""));
+        let src_url = if source_url.is_null() {
+            Cow::Borrowed("")
+        } else {
+            extract_jstring_utf8_into(&mut env, &source_url, &mut src_buf)
+                .unwrap_or(Cow::Borrowed(""))
+        };
         let blocked = app.adblock.try_should_block_request_fast(
             req_url.as_ref(),
             src_url.as_ref(),
@@ -778,7 +798,7 @@ pub fn run_ytdlp_track_download_from_native(
             env.call_static_method_unchecked(
                 &bridge_class,
                 callbacks.run_ytdlp_track_download,
-                ReturnType::Primitive(Primitive::Boolean),
+                ReturnType::Object,
                 &args,
             )
         };
@@ -792,10 +812,23 @@ pub fn run_ytdlp_track_download_from_native(
             Ok(v) => v,
             Err(err) => return Ok(Err(format!("JNI static call failed: {err}"))),
         };
-        match val.z() {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(Err("yt-dlp track fallback returned false".to_string())),
-            Err(err) => Ok(Err(format!("JNI boolean cast failed: {err}"))),
+        let obj: JObject = match val.l() {
+            Ok(o) => o,
+            Err(err) => return Ok(Err(format!("JNI result cast failed: {err}"))),
+        };
+        if obj.is_null() {
+            return Ok(Ok(()));
+        }
+        let jstr = JString::from(obj);
+        let msg: String = env
+            .get_string(&jstr)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            Ok(Err("yt-dlp track fallback failed".to_string()))
+        } else {
+            Ok(Err(trimmed.to_string()))
         }
     });
 

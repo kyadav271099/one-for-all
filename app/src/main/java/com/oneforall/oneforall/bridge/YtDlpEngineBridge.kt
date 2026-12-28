@@ -203,7 +203,10 @@ _EJS_TYPE_RE = re.compile(r'"type"\s*:\s*"(?:player|preprocessed)"')
 _QJS_BASENAMES = ("libqjs.so", "qjs")
 _EJS_MAX_SCRIPT_FILE_BYTES = 12 * 1024 * 1024
 _EJS_INDEX_FILENAME = "ejs_bundle_index.json"
-_EJS_LOCK_DIR = _CACHE_DIR or _APP_CACHE_DIR or tempfile.gettempdir()
+_EJS_SHARED_DIR = os.path.join(_APP_CACHE_DIR, "ytdlp_ejs_bundles") if _APP_CACHE_DIR else ""
+_EJS_LOCK_DIR = _EJS_SHARED_DIR or _CACHE_DIR or _APP_CACHE_DIR or tempfile.gettempdir()
+_EJS_BUNDLE_MAX_AGE_SECS = 14 * 24 * 60 * 60
+_EJS_BUNDLE_KEEP_NEWEST = 4
 
 
 def _log_cache_once(event_key, message):
@@ -266,10 +269,49 @@ def _atomic_write_text(path, content):
 
 def _ejs_bundle_dirs():
     dirs = []
-    for d in (_CACHE_DIR, _APP_CACHE_DIR):
+    for d in (_EJS_SHARED_DIR, _APP_CACHE_DIR, _CACHE_DIR):
         if d and d not in dirs:
             dirs.append(d)
     return dirs
+
+
+def _evict_old_ejs_bundles(directory):
+    if not directory or not os.path.isdir(directory):
+        return
+    try:
+        now = time.time()
+        groups = {}
+        for fn in os.listdir(directory):
+            if fn == _EJS_INDEX_FILENAME or fn.startswith(".ofa_ejs_") or fn.endswith(".lock"):
+                continue
+            key = ""
+            if fn.startswith("oneforall_ejs_bundle_") and fn.endswith(".json"):
+                key = fn[len("oneforall_ejs_bundle_"):-len(".json")]
+            elif fn.startswith("ejs_bundle_") and fn.endswith(".js"):
+                key = fn[len("ejs_bundle_"):-len(".js")]
+            if not key:
+                continue
+            full = os.path.join(directory, fn)
+            try:
+                mt = os.path.getmtime(full)
+            except Exception:
+                continue
+            entry = groups.setdefault(key, {"mtime": mt, "paths": []})
+            if mt > entry["mtime"]:
+                entry["mtime"] = mt
+            entry["paths"].append(full)
+        ordered = sorted(groups.items(), key=lambda item: item[1]["mtime"], reverse=True)
+        for idx, (_key, info) in enumerate(ordered):
+            if idx < _EJS_BUNDLE_KEEP_NEWEST:
+                continue
+            if (now - info["mtime"]) >= _EJS_BUNDLE_MAX_AGE_SECS or idx >= (_EJS_BUNDLE_KEEP_NEWEST * 3):
+                for p in info["paths"]:
+                    try:
+                        os.unlink(p)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
 
 
 def _read_ejs_bundle_index(directory):
@@ -382,6 +424,11 @@ def _store_ejs_bundle(player_hash, sha256_key, pre_js, preamble, suffix):
             _PREPROCESSED_CACHE.pop(next(iter(_PREPROCESSED_CACHE)), None)
         _PREPROCESSED_CACHE[alias] = bundle
     for d in _ejs_bundle_dirs():
+        if d == _EJS_SHARED_DIR and d:
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                continue
         if not os.path.isdir(d):
             continue
         for alias in aliases:
@@ -396,6 +443,8 @@ def _store_ejs_bundle(player_hash, sha256_key, pre_js, preamble, suffix):
             except Exception:
                 pass
         _update_ejs_bundle_index(d, aliases, primary_key, clean_sha, primary_json_name, primary_js_name)
+        if d == _EJS_SHARED_DIR:
+            _evict_old_ejs_bundles(d)
     _log_cache_once(
         ("ejs_bundle_store", primary_key),
         "ejs_bundle_store player=" + primary_key + " bytes=" + str(len(pre_js)) + " preamble=" + str(len(preamble or "")),
@@ -920,6 +969,9 @@ def _install_cache_and_ejs_hooks():
             def _ofa_init(self, args, *pargs, **kwargs):
                 temp_patched_js = None
                 file_meta = None
+                raw_script_saved = None
+                script_was_cold = False
+                qjs_cmd_args = None
                 if _is_qjs_invocation(args):
                     env_arg = kwargs.get("env")
                     clean_env = dict(os.environ if env_arg is None else env_arg)
@@ -933,13 +985,19 @@ def _install_cache_and_ejs_hooks():
                         clean_env["TMPDIR"] = _CACHE_DIR
                         clean_env["XDG_CACHE_HOME"] = _CACHE_DIR
                     kwargs["env"] = clean_env
+                    if not kwargs.get("cwd") and _CACHE_DIR and os.path.isdir(_CACHE_DIR):
+                        kwargs["cwd"] = _CACHE_DIR
                     if isinstance(args, (list, tuple)):
+                        qjs_cmd_args = list(args)
                         arg_idx, script_file = _find_qjs_script_file_arg(args)
                         if arg_idx >= 1 and script_file:
                             try:
                                 with open(script_file, "r", encoding="utf-8", errors="ignore") as sfh:
                                     raw_script = sfh.read()
                                 patched_script, file_meta, _ = _rewrite_qjs_input(raw_script, args)
+                                if _REQ_EJS_STATE["cache"] == "miss":
+                                    script_was_cold = True
+                                    raw_script_saved = raw_script
                                 if patched_script != raw_script and _CACHE_DIR:
                                     fd, tmp_js = tempfile.mkstemp(prefix="ofa_qjs_", suffix=".js", dir=_CACHE_DIR)
                                     try:
@@ -955,10 +1013,18 @@ def _install_cache_and_ejs_hooks():
                                     new_args = list(args)
                                     new_args[arg_idx] = tmp_js
                                     args = new_args if isinstance(args, list) else tuple(new_args)
+                                    qjs_cmd_args = list(new_args)
                             except Exception:
                                 file_meta = None
+                                raw_script_saved = None
+                                script_was_cold = False
                 self._ofa_file_meta = file_meta
                 self._ofa_temp_js = temp_patched_js
+                self._ofa_raw_script = raw_script_saved
+                self._ofa_script_was_cold = script_was_cold
+                self._ofa_qjs_cmd_args = qjs_cmd_args
+                self._ofa_qjs_env = kwargs.get("env")
+                self._ofa_qjs_cwd = kwargs.get("cwd")
                 try:
                     _orig_init(self, args, *pargs, **kwargs)
                 except Exception:
@@ -1009,6 +1075,52 @@ def _install_cache_and_ejs_hooks():
                             out, err = _orig_comm(self, input=patched_input, timeout=timeout)
                             _capture_qjs_output(out, meta)
                             return out, err
+                        # Double-check shared disk cache inside flock for script-file invocations so
+                        # slot=1 reuses the bundle slot=0 just finished compiling instead of spending ~22s again.
+                        if getattr(self, "_ofa_script_was_cold", False):
+                            saved_raw = getattr(self, "_ofa_raw_script", None)
+                            saved_args = getattr(self, "_ofa_qjs_cmd_args", None)
+                            if saved_raw and saved_args:
+                                re_patched, re_meta, re_cached = _rewrite_qjs_input(saved_raw, saved_args)
+                                if _REQ_EJS_STATE["cache"] == "hit":
+                                    is_text = bool(getattr(self, "text_mode", False))
+                                    try:
+                                        self.terminate()
+                                        self.wait(timeout=1)
+                                    except Exception:
+                                        pass
+                                    if re_cached is not None:
+                                        cached_json = json.dumps(re_cached, ensure_ascii=False, separators=(",", ":")) + "\n"
+                                        return (
+                                            (cached_json if is_text else cached_json.encode("utf-8")),
+                                            ("" if is_text else b""),
+                                        )
+                                    fast_idx, _ = _find_qjs_script_file_arg(saved_args)
+                                    if fast_idx >= 1 and _CACHE_DIR:
+                                        fast_js = None
+                                        try:
+                                            fd, fast_js = tempfile.mkstemp(prefix="ofa_qjs_hit_", suffix=".js", dir=_CACHE_DIR)
+                                            with os.fdopen(fd, "w", encoding="utf-8") as ffh:
+                                                ffh.write(re_patched)
+                                            run_args = list(saved_args)
+                                            run_args[fast_idx] = fast_js
+                                            proc = subprocess.run(
+                                                run_args,
+                                                capture_output=True,
+                                                text=is_text,
+                                                timeout=timeout,
+                                                cwd=getattr(self, "_ofa_qjs_cwd", None) or (_CACHE_DIR if os.path.isdir(_CACHE_DIR) else None),
+                                                env=getattr(self, "_ofa_qjs_env", None),
+                                            )
+                                            self.returncode = proc.returncode
+                                            _capture_qjs_output(proc.stdout, re_meta)
+                                            return proc.stdout, proc.stderr
+                                        finally:
+                                            if fast_js:
+                                                try:
+                                                    os.unlink(fast_js)
+                                                except Exception:
+                                                    pass
                         out, err = _orig_comm(self, input=None, timeout=timeout)
                         _capture_qjs_output(out, file_meta)
                         return out, err
@@ -1019,6 +1131,8 @@ def _install_cache_and_ejs_hooks():
                         except Exception:
                             pass
                         self._ofa_temp_js = None
+                    self._ofa_raw_script = None
+                    self._ofa_script_was_cold = False
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     _REQ_EJS_STATE["qjs_calls"] += 1
                     _REQ_EJS_STATE["qjs_ms"] += elapsed_ms
@@ -1143,17 +1257,18 @@ def _handle_prewarm_ejs(req):
                         preamble_parts.append(_val)
         except Exception:
             pass
-    if not "".join(preamble_parts).strip() and _CACHE_DIR:
+    if not "".join(preamble_parts).strip() and (_CACHE_DIR or _APP_CACHE_DIR):
         try:
-            _ejs_roots = [
-                os.path.join(_CACHE_DIR, "youtube-ejs"),
-                os.path.join(_CACHE_DIR, "ejs"),
-            ]
-            if _APP_CACHE_DIR and _APP_CACHE_DIR != _CACHE_DIR:
-                _ejs_roots.extend([
-                    os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "youtube-ejs"),
-                    os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "ejs"),
-                ])
+            _ejs_roots = []
+            for _cand_root in (
+                _EJS_SHARED_DIR,
+                os.path.join(_CACHE_DIR, "youtube-ejs") if _CACHE_DIR else "",
+                os.path.join(_CACHE_DIR, "ejs") if _CACHE_DIR else "",
+                os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "youtube-ejs") if _APP_CACHE_DIR else "",
+                os.path.join(_APP_CACHE_DIR, "ytdlp_cache", "ejs") if _APP_CACHE_DIR else "",
+            ):
+                if _cand_root and _cand_root not in _ejs_roots:
+                    _ejs_roots.append(_cand_root)
             _seen_js = set()
             _lib_chunks = []
             _core_chunks = []
@@ -1192,7 +1307,7 @@ def _handle_prewarm_ejs(req):
             pass
     preamble = "\n".join(p for p in preamble_parts if p and p.strip())
     if len(preamble.strip()) < 64:
-        _write_line("__OFA_ERR__:" + req_id + ":yt_dlp_ejs_unavailable")
+        _write_line("__OFA_ERR__:" + req_id + ":yt_dlp_ejs_pending")
         return
     req_obj = {
         "type": "player",
@@ -1717,6 +1832,8 @@ if __name__ == "__main__":
                   if (ejsUnavailableInSession.compareAndSet(false, true)) {
                     Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): $errDetail (deduplicated for session)")
                   }
+                } else if (errDetail.contains("yt_dlp_ejs_pending", ignoreCase = true)) {
+                  Log.i(TAG, "Background EJS pre-warm slot=$slotId deferred ($playerHash): solver assets not cached yet")
                 } else {
                   Log.i(TAG, "Background EJS pre-warm slot=$slotId skipped ($playerHash): $errDetail")
                 }
@@ -1968,11 +2085,17 @@ if __name__ == "__main__":
   }
 
   private fun launchBothWarmWorkersParallel(ctx: Context) {
-    slots.forEach { slot ->
-      if (slot.warmWorker.isAlive()) return@forEach
-      bgScope.launch {
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
-        slot.warmWorker.prewarm(ctx)
+    val first = slots.firstOrNull() ?: return
+    val secondary = slots.drop(1)
+    bgScope.launch {
+      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+      if (!first.warmWorker.isAlive()) {
+        first.warmWorker.prewarm(ctx)
+      }
+      for (slot in secondary) {
+        if (!slot.warmWorker.isAlive()) {
+          slot.warmWorker.prewarm(ctx)
+        }
       }
     }
   }
@@ -1995,9 +2118,10 @@ if __name__ == "__main__":
     if (!initialized || updateInProgress.get() || ejsUnavailableInSession.get()) {
       return
     }
+    val bundleInSharedDir = File(ctx.cacheDir, "ytdlp_ejs_bundles/oneforall_ejs_bundle_$cleanHash.json")
     val bundleInAppCache = File(ctx.cacheDir, "oneforall_ejs_bundle_$cleanHash.json")
     val bundleInYtdlpCache = File(resolveYtDlpCacheDir(ctx), "oneforall_ejs_bundle_$cleanHash.json")
-    if (bundleInAppCache.isFile || bundleInYtdlpCache.isFile) {
+    if (bundleInSharedDir.isFile || bundleInAppCache.isFile || bundleInYtdlpCache.isFile) {
       return
     }
     if (!ejsPrewarmedHashes.add(cleanHash)) {
@@ -3347,7 +3471,12 @@ if __name__ == "__main__":
     poToken: String = "",
     visitorData: String = "",
   ): String {
-    val activeProxy = resolveProxyForUrl(cleanUrl = cleanUrl, forceDirect = false)
+    val activeProxy =
+      try {
+        resolveProxyForUrl(cleanUrl = cleanUrl, forceDirect = false)
+      } catch (e: IllegalStateException) {
+        return "__ERR__:${e.message}"
+      }
 
     // Fast path: persistent warm Python yt_dlp daemon for this slot (zero cold-import penalty).
     val warmStartMs = SystemClock.elapsedRealtime()
@@ -3453,68 +3582,7 @@ if __name__ == "__main__":
       shouldRetryWithDumpJson = updatedPair.second
     }
 
-    if (
-      activeProxy != null &&
-      !isOnionUrl(cleanUrl) &&
-      firstResult.startsWith("__ERR__:") &&
-      isProxyOrBotBlockError(firstResult) &&
-      !fetchState.cancelled.get()
-    ) {
-      val directProcId = "${processId}_direct"
-      synchronized(slotLock) {
-        if (fetchState.cancelled.get()) {
-          return "__YTDLP_CANCELLED__"
-        }
-        fetchState.processId = directProcId
-      }
-      Log.i(
-        TAG,
-        "Retrying yt-dlp slot=${slot.slotId} strategy=$strategy directly without --proxy after Tor/proxy block for $cleanUrl",
-      )
-      val (directResult, directRetryDump) =
-        executeMetadataInvocation(
-          cleanUrl = cleanUrl,
-          fetchState = fetchState,
-          processId = directProcId,
-          strategy = strategy,
-          clientLabel = clientLabel,
-          cacheDir = cacheDir,
-          useNoCacheDir = useNoCacheDir,
-          qjsFile = qjsFile,
-          cookiesFile = cookiesFile,
-          extractorArgs = extractorArgs,
-          activeProxy = null,
-          useSlimPrint = useSlimPrint,
-          modeLabel = if (useSlimPrint) "print_slim_direct" else "dump_single_json_direct",
-        )
-      if (!directRetryDump || fetchState.cancelled.get()) {
-        return directResult
-      }
-      val directDumpProcId = "${directProcId}_j"
-      synchronized(slotLock) {
-        if (fetchState.cancelled.get()) {
-          return "__YTDLP_CANCELLED__"
-        }
-        fetchState.processId = directDumpProcId
-      }
-      val (directDumpResult, _) =
-        executeMetadataInvocation(
-          cleanUrl = cleanUrl,
-          fetchState = fetchState,
-          processId = directDumpProcId,
-          strategy = strategy,
-          clientLabel = clientLabel,
-          cacheDir = cacheDir,
-          useNoCacheDir = useNoCacheDir,
-          qjsFile = qjsFile,
-          cookiesFile = cookiesFile,
-          extractorArgs = extractorArgs,
-          activeProxy = null,
-          useSlimPrint = false,
-          modeLabel = "dump_single_json_direct_fallback",
-        )
-      return directDumpResult
-    }
+    // Never silently retry directly without --proxy when the top Tor/Orbot switch is ON.
     if (!shouldRetryWithDumpJson || fetchState.cancelled.get()) {
       return firstResult
     }
@@ -3557,7 +3625,28 @@ if __name__ == "__main__":
     outputPartPath: String,
     isAudio: Boolean,
     headers: Map<String, String> = emptyMap(),
-  ): Boolean {
+  ): Boolean =
+    downloadTrackFallbackWithError(
+      taskId = taskId,
+      webpageUrl = webpageUrl,
+      formatId = formatId,
+      outputPartPath = outputPartPath,
+      isAudio = isAudio,
+      headers = headers,
+    ) == null
+
+  /**
+   * Returns `null` on success, or a structured error string on failure (`UNSUPPORTED_URL:<msg>`,
+   * `TOR_UNREACHABLE:<msg>`, `HTTP_403:<msg>`, or the actual `yt-dlp` error summary).
+   */
+  fun downloadTrackFallbackWithError(
+    taskId: String,
+    webpageUrl: String,
+    formatId: String,
+    outputPartPath: String,
+    isAudio: Boolean,
+    headers: Map<String, String> = emptyMap(),
+  ): String? {
     val cleanTaskId = taskId.trim()
     val cleanUrl = webpageUrl.trim()
     val rawFormat = formatId.trim()
@@ -3569,11 +3658,11 @@ if __name__ == "__main__":
         cleanOutput.startsWith("-")
     ) {
       Log.w(TAG, "Rejected invalid yt-dlp fallback arguments for task=$cleanTaskId")
-      return false
+      return "Invalid yt-dlp fallback arguments"
     }
-    val ctx = appContext ?: return false
+    val ctx = appContext ?: return "yt-dlp engine context unavailable"
     if (!ensureInitializedBlocking(ctx)) {
-      return false
+      return "yt-dlp engine failed to initialize"
     }
 
     val taskKey = cleanTaskId.removePrefix("dl_").ifEmpty { cleanTaskId }
@@ -3597,7 +3686,7 @@ if __name__ == "__main__":
       }
     if (!formatAllowed) {
       Log.w(TAG, "Rejected invalid yt-dlp format selector='$cleanFormat' for task=$cleanTaskId")
-      return false
+      return "Invalid yt-dlp format selector '$cleanFormat'"
     }
     val baseHeaders =
       LinkedHashMap(sanitizeForwardHeaders(headers)).apply {
@@ -3651,8 +3740,16 @@ if __name__ == "__main__":
       } else {
         sanitizedHeaders
       }
-    val initialForceDirect = isYouTubeTarget && !isOnionUrl(effectiveUrl)
-    val initialProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = initialForceDirect)
+    val initialProxy =
+      try {
+        resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = false)
+      } catch (e: IllegalStateException) {
+        val msg =
+          e.message?.takeIf { it.isNotBlank() }
+            ?: "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch"
+        Log.w(TAG, "Aborting yt-dlp track fallback (task=$cleanTaskId): $msg")
+        return "TOR_UNREACHABLE:$msg"
+      }
     val tempGenericCookieJar =
       if (!isYouTubeTarget) {
         exportCookiesForUrl(
@@ -3680,7 +3777,7 @@ if __name__ == "__main__":
           "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}, " +
           "origin=${!sanitizedHeaders["Origin"].isNullOrBlank()})",
       )
-      var lastAttempt =
+      val attempt1 =
         executeDownloadTrackAttempt(
           cleanTaskId = cleanTaskId,
           taskKey = taskKey,
@@ -3697,73 +3794,50 @@ if __name__ == "__main__":
           isAudio = isAudio,
           headers = sanitizedHeaders,
         )
-      if (lastAttempt.succeeded) {
-        return true
+      if (attempt1.succeeded) {
+        return null
       }
-      if (lastAttempt.cancelled) {
-        return false
+      if (attempt1.cancelled) {
+        return "yt-dlp fallback cancelled"
       }
-      if (lastAttempt.errorText.contains("unsupported url", ignoreCase = true)) {
+      if (attempt1.errorText.contains("unsupported url", ignoreCase = true)) {
+        val reason = attempt1.errorText.ifBlank { "Unsupported URL" }
         Log.w(
           TAG,
-          "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): ${lastAttempt.errorText}",
+          "Aborting yt-dlp track fallback immediately for unsupported URL (task=$cleanTaskId): $reason",
         )
-        return false
+        return "UNSUPPORTED_URL:$reason"
       }
-      if (isDirectPlaylist && isHttp403Error(lastAttempt.errorText)) {
+      if (isDirectPlaylist && isHttp403Error(attempt1.errorText)) {
+        val reason = attempt1.errorText.ifBlank { "HTTP Error 403: Forbidden" }
         Log.w(
           TAG,
           "Aborting generic playlist fallback immediately after attempt=1 HTTP 403 " +
             "(task=$cleanTaskId, cookies=${fullCookiesFile != null && fullCookiesFile.isFile}, " +
-            "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}): ${lastAttempt.errorText}",
+            "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}): $reason",
         )
-        return false
+        return "HTTP_403:$reason"
       }
 
-      if (
-        initialProxy != null &&
-        !isOnionUrl(effectiveUrl) &&
-        isProxyOrBotBlockError(lastAttempt.errorText)
-      ) {
-        val directProcId = allocateDownloadProcessId(taskKey)
-        Log.i(
-          TAG,
-          "Retrying yt-dlp single-track fallback directly without --proxy " +
-            "(task=$cleanTaskId, proc=$directProcId, origFormat=$cleanFormat)",
-        )
-        lastAttempt =
-          executeDownloadTrackAttempt(
-            cleanTaskId = cleanTaskId,
-            taskKey = taskKey,
-            processId = directProcId,
-            attemptIndex = 1,
-            cleanUrl = effectiveUrl,
-            formatSelector = cleanFormat,
-            outFile = outFile,
-            cacheDir = cacheDir,
-            qjsFile = qjsFile,
-            cookiesFile = fullCookiesFile,
-            extractorArgs = null,
-            activeProxy = null,
-            isAudio = isAudio,
-            headers = sanitizedHeaders,
-          )
-        if (lastAttempt.succeeded) {
-          return true
-        }
-        if (lastAttempt.cancelled) {
-          return false
-        }
-      }
+      // Never silently retry directly without --proxy when the top Tor/Orbot switch is ON.
 
       if (isYouTubeTarget) {
         ensureUpToDateOn403(ctx)
-        if (isCacheInvalidationError(lastAttempt.errorText)) {
+        if (isCacheInvalidationError(attempt1.errorText)) {
           clearSlotCacheDir(ctx, 0)
         }
       }
 
-      val retryProxy = resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = !isOnionUrl(effectiveUrl))
+      val retryProxy =
+        try {
+          resolveProxyForUrl(cleanUrl = effectiveUrl, forceDirect = false)
+        } catch (e: IllegalStateException) {
+          val msg =
+            e.message?.takeIf { it.isNotBlank() }
+              ?: "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch"
+          Log.w(TAG, "Aborting yt-dlp retry (task=$cleanTaskId): $msg")
+          return "TOR_UNREACHABLE:$msg"
+        }
       val retrySelector =
         if (isAudio) {
           AUDIO_RETRY_FORMAT_SELECTOR
@@ -3798,13 +3872,13 @@ if __name__ == "__main__":
           headers = retryHeaders,
         )
       if (attempt2.succeeded) {
-        return true
+        return null
       }
       if (attempt2.cancelled) {
-        return false
+        return "yt-dlp fallback cancelled"
       }
       if (attempt2.errorText.contains("unsupported url", ignoreCase = true)) {
-        return false
+        return "UNSUPPORTED_URL:${attempt2.errorText.ifBlank { "Unsupported URL" }}"
       }
 
       // Never wipe shared YouTube ytdlp_cache on generic non-YouTube HLS 403 retries.
@@ -3826,22 +3900,38 @@ if __name__ == "__main__":
         "Retrying yt-dlp track fallback (${if (isYouTubeTarget) "cookieless after slot cache reset" else "preserving headers/cookies"}) with selector='$attempt3Selector' " +
           "(task=$cleanTaskId, proc=$attempt3ProcId, origFormat=$cleanFormat, proxy=${retryProxy ?: "direct"}, cookies=${attempt3Cookies != null})",
       )
-      return executeDownloadTrackAttempt(
-        cleanTaskId = cleanTaskId,
-        taskKey = taskKey,
-        processId = attempt3ProcId,
-        attemptIndex = 3,
-        cleanUrl = effectiveUrl,
-        formatSelector = attempt3Selector,
-        outFile = outFile,
-        cacheDir = resolveSlotCacheDir(ctx, 0),
-        qjsFile = qjsFile,
-        cookiesFile = attempt3Cookies,
-        extractorArgs = null,
-        activeProxy = retryProxy,
-        isAudio = isAudio,
-        headers = retryHeaders,
-      ).succeeded
+      val attempt3 =
+        executeDownloadTrackAttempt(
+          cleanTaskId = cleanTaskId,
+          taskKey = taskKey,
+          processId = attempt3ProcId,
+          attemptIndex = 3,
+          cleanUrl = effectiveUrl,
+          formatSelector = attempt3Selector,
+          outFile = outFile,
+          cacheDir = resolveSlotCacheDir(ctx, 0),
+          qjsFile = qjsFile,
+          cookiesFile = attempt3Cookies,
+          extractorArgs = null,
+          activeProxy = retryProxy,
+          isAudio = isAudio,
+          headers = retryHeaders,
+        )
+      if (attempt3.succeeded) {
+        return null
+      }
+      if (attempt3.cancelled) {
+        return "yt-dlp fallback cancelled"
+      }
+      val finalErr = attempt3.errorText.ifBlank { attempt2.errorText }.ifBlank { attempt1.errorText }
+      return when {
+        finalErr.contains("unsupported url", ignoreCase = true) ->
+          "UNSUPPORTED_URL:$finalErr"
+        isHttp403Error(finalErr) ->
+          "HTTP_403:$finalErr"
+        finalErr.isNotBlank() -> finalErr
+        else -> "yt-dlp failed to download stream"
+      }
     } finally {
       if (tempGenericCookieJar != null) {
         runCatching { tempGenericCookieJar.delete() }
@@ -4180,17 +4270,6 @@ if __name__ == "__main__":
     return lower.contains("403") || lower.contains("forbidden")
   }
 
-  private fun isProxyOrBotBlockError(errorText: String): Boolean {
-    val lower = errorText.lowercase(Locale.US)
-    return isAuthOrBotError(errorText) ||
-      lower.contains("403") ||
-      lower.contains("forbidden") ||
-      lower.contains("proxy") ||
-      lower.contains("socks") ||
-      lower.contains("connection refused") ||
-      lower.contains("timed out")
-  }
-
   private fun buildRetryVideoSelector(origFormat: String): String {
     val normalized = origFormat.trim().lowercase(Locale.US)
     return when {
@@ -4204,21 +4283,27 @@ if __name__ == "__main__":
   }
 
   private fun resolveProxyForUrl(cleanUrl: String, forceDirect: Boolean): String? {
-    if (forceDirect) return null
+    val configuredProxy = orbotProxyUrl.get()
     val isOnion = isOnionUrl(cleanUrl)
-    if (!isOnion && isYouTubeUrl(cleanUrl)) {
+    if (configuredProxy.isNullOrBlank()) {
+      if (isOnion) {
+        throw IllegalStateException(
+          "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links",
+        )
+      }
       return null
     }
-    val configuredProxy = orbotProxyUrl.get()
-    if (configuredProxy.isNullOrBlank()) {
-      return null
+    if (forceDirect) {
+      throw IllegalStateException(
+        "Tor/Orbot switch is ON — refusing direct clearnet bypass",
+      )
     }
     return if (NativeRustBridge.safeIsOrbotReachable()) {
       configuredProxy
     } else {
-      orbotProxyUrl.compareAndSet(configuredProxy, null)
-      Log.i(TAG, "Skipping yt-dlp --proxy because Orbot is not reachable")
-      null
+      throw IllegalStateException(
+        "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch",
+      )
     }
   }
 

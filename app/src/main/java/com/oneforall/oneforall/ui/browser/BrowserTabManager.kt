@@ -26,6 +26,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.Keep
+import androidx.compose.runtime.Immutable
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.ServiceWorkerClientCompat
@@ -70,6 +71,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+@Immutable
 data class BrowserTabState(
   val id: String,
   val title: String = "New Tab",
@@ -91,6 +93,7 @@ data class BrowserTabState(
   val detectedDownloadHeaders: Map<String, String> = emptyMap(),
 )
 
+@Immutable
 data class BrowserTabsUiState(
   val initialized: Boolean = false,
   val tabs: List<BrowserTabState> = emptyList(),
@@ -100,6 +103,7 @@ data class BrowserTabsUiState(
     get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
 }
 
+@Immutable
 data class YouTubePlayerCapture(
   val videoId: String,
   val webpageUrl: String,
@@ -107,6 +111,7 @@ data class YouTubePlayerCapture(
   val ingestedPreview: MediaFetchResultDto? = null,
 )
 
+@Immutable
 data class YoutubeSessionSnapshot(
   val videoId: String,
   val visitorData: String,
@@ -114,6 +119,7 @@ data class YoutubeSessionSnapshot(
   val cookies: String,
 )
 
+@Immutable
 data class SniffedBrowserAsset(
   val url: String,
   val referer: String,
@@ -3002,18 +3008,31 @@ class BrowserTabManager {
   private fun updateTab(tabId: String, transform: (BrowserTabState) -> BrowserTabState) {
     val cur = _state.value
     var changed = false
+    var urlOrVideoChanged = false
     val nextTabs =
       cur.tabs.map { tab ->
         if (tab.id == tabId) {
-          changed = true
-          transform(tab)
+          val updated = transform(tab)
+          if (updated != tab) {
+            changed = true
+            if (
+              updated.url != tab.url ||
+                updated.isHomePage != tab.isHomePage ||
+                updated.youtubeVideoId != tab.youtubeVideoId
+            ) {
+              urlOrVideoChanged = true
+            }
+            updated
+          } else {
+            tab
+          }
         } else {
           tab
         }
       }
     if (changed) {
       _state.value = cur.copy(tabs = nextTabs)
-      if (cur.activeTabId == tabId) {
+      if (urlOrVideoChanged && cur.activeTabId == tabId) {
         syncActiveYouTubeFlows()
       }
     }
@@ -3177,10 +3196,32 @@ class BrowserTabManager {
             }
           } catch (_e) {}
         }
+        function extractNavKey(rawUrl){
+          try {
+            var u = new URL(String(rawUrl || ''), location.href);
+            var v = u.searchParams ? (u.searchParams.get('v') || '') : '';
+            return u.origin + u.pathname + (v ? ('?v=' + v) : '');
+          } catch (_e) {
+            return stripHash(rawUrl);
+          }
+        }
+        function pauseBeforeNav(nextUrl){
+          try {
+            if (!nextUrl) return;
+            var curKey = extractNavKey(location && location.href ? location.href : '');
+            var nextKey = extractNavKey(nextUrl);
+            if (curKey && nextKey && curKey !== nextKey) {
+              pauseActiveVideos();
+            }
+          } catch (_e) {}
+        }
         try {
           var origPush = history.pushState;
           if (typeof origPush === 'function') {
             history.pushState = function(){
+              if (arguments.length >= 3 && arguments[2] != null) {
+                pauseBeforeNav(arguments[2]);
+              }
               var r = origPush.apply(this, arguments);
               notify();
               return r;
@@ -3189,6 +3230,9 @@ class BrowserTabManager {
           var origReplace = history.replaceState;
           if (typeof origReplace === 'function') {
             history.replaceState = function(){
+              if (arguments.length >= 3 && arguments[2] != null) {
+                pauseBeforeNav(arguments[2]);
+              }
               var r = origReplace.apply(this, arguments);
               notify();
               return r;
@@ -3199,6 +3243,9 @@ class BrowserTabManager {
           window.__ofaYtPauseHooked = true;
           window.addEventListener('yt-navigate-start', pauseActiveVideos, true);
           document.addEventListener('yt-navigate-start', pauseActiveVideos, true);
+          window.addEventListener('yt-navigate-action', pauseActiveVideos, true);
+          document.addEventListener('yt-navigate-action', pauseActiveVideos, true);
+          window.addEventListener('pagehide', pauseActiveVideos, true);
         }
         window.addEventListener('popstate', notify, true);
         window.addEventListener('hashchange', notify, true);
@@ -4338,6 +4385,9 @@ class BrowserTabManager {
             };
             window.addEventListener('yt-navigate-start', pauseYtVideos, true);
             document.addEventListener('yt-navigate-start', pauseYtVideos, true);
+            window.addEventListener('yt-navigate-action', pauseYtVideos, true);
+            document.addEventListener('yt-navigate-action', pauseYtVideos, true);
+            window.addEventListener('pagehide', pauseYtVideos, true);
           }
           window.addEventListener('yt-navigate-finish', scheduleYtInspect, true);
           document.addEventListener('yt-navigate-finish', scheduleYtInspect, true);

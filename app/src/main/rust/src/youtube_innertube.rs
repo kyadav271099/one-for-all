@@ -1484,8 +1484,8 @@ const VISIONOS_PROFILE: InnerTubeClientProfile = InnerTubeClientProfile {
     send_cookies: false,
     send_pot: false,
     send_sts: false,
-    origin: "https://www.youtube.com",
-    referer: "https://www.youtube.com/",
+    origin: "",
+    referer: "",
     referer_watch_page: false,
     use_sapisidhash: false,
 };
@@ -3022,11 +3022,12 @@ fn oneforall_ejs_bundle_candidates(key: &str) -> Vec<PathBuf> {
     let Some(clean_key) = sanitize_player_hash(key) else {
         return Vec::new();
     };
-    let mut paths = Vec::with_capacity(4);
+    let mut paths = Vec::with_capacity(6);
     if let Some(app_cache) = discover_app_cache_dir() {
+        let shared_ejs_dir = app_cache.join("ytdlp_ejs_bundles");
         let ytdlp_cache = app_cache.join("ytdlp_cache");
         let file_name = format!("oneforall_ejs_bundle_{clean_key}.json");
-        for dir in [&app_cache, &ytdlp_cache] {
+        for dir in [&shared_ejs_dir, &app_cache, &ytdlp_cache] {
             if let Some(indexed_name) = lookup_ejs_bundle_index_json_name(dir, &clean_key) {
                 push_unique_path(&mut paths, dir.join(indexed_name));
             }
@@ -4856,6 +4857,9 @@ fn build_preflight_url(clean_url: &str, start: u64, end: u64) -> String {
     format!("{clean_url}{sep}range={start}-{end}&rn=3&rbuf=0")
 }
 
+const PREFLIGHT_MID_RANGE_OFFSET: u64 = 1_048_576;
+const PREFLIGHT_MID_RANGE_MIN_TOTAL: u64 = 2 * 1024 * 1024;
+
 fn compute_video_mid_probe_range(total_bytes: u64) -> (u64, u64) {
     if total_bytes == 0 {
         return (0, PREFLIGHT_INITIAL_RANGE_END);
@@ -4870,6 +4874,17 @@ fn compute_audio_probe_range(total_bytes: u64) -> (u64, u64) {
     }
     let end = PREFLIGHT_INITIAL_RANGE_END.min(total_bytes.saturating_sub(1));
     (0, end)
+}
+
+fn compute_chunk2_probe_range(total_bytes: u64) -> Option<(u64, u64)> {
+    if total_bytes <= PREFLIGHT_MID_RANGE_MIN_TOTAL {
+        return None;
+    }
+    let start = PREFLIGHT_MID_RANGE_OFFSET;
+    let end = start
+        .saturating_add(PREFLIGHT_INITIAL_RANGE_END)
+        .min(total_bytes.saturating_sub(1));
+    (end >= start).then_some((start, end))
 }
 
 async fn send_single_preflight_probe(
@@ -4893,6 +4908,7 @@ async fn send_single_preflight_probe(
         .header(ACCEPT, "*/*")
         .header(ACCEPT_ENCODING, "identity");
 
+    let is_visionos = profile.client_name == VISIONOS_PROFILE.client_name;
     let mut has_ua = false;
     let mut has_origin = false;
     let mut has_referer = false;
@@ -4908,15 +4924,15 @@ async fn send_single_preflight_probe(
                 has_ua = true;
                 req = req.header(USER_AGENT, vt);
             }
-            "origin" => {
+            "origin" if !is_visionos => {
                 has_origin = true;
                 req = req.header(ORIGIN, vt);
             }
-            "referer" => {
+            "referer" if !is_visionos => {
                 has_referer = true;
                 req = req.header(REFERER, vt);
             }
-            "cookie" => {
+            "cookie" if !is_visionos => {
                 has_cookie = true;
                 req = req.header(COOKIE, vt);
             }
@@ -4926,13 +4942,13 @@ async fn send_single_preflight_probe(
     if !has_ua {
         req = req.header(USER_AGENT, profile.user_agent);
     }
-    if !has_origin && !profile.origin.is_empty() {
+    if !is_visionos && !has_origin && !profile.origin.is_empty() {
         req = req.header(ORIGIN, profile.origin);
     }
-    if !has_referer && !profile.referer.is_empty() {
+    if !is_visionos && !has_referer && !profile.referer.is_empty() {
         req = req.header(REFERER, profile.referer);
     }
-    if !has_cookie && profile.send_cookies {
+    if !is_visionos && !has_cookie && profile.send_cookies {
         if let Some(ref cookie) = session.cookies {
             let attach_cookie = if profile.use_sapisidhash {
                 compute_sapisidhash_header(cookie.as_str(), profile.origin).is_some()
@@ -5063,7 +5079,7 @@ async fn verify_dual_preflight(
 
     let started = Instant::now();
 
-    let (video_pair, audio_pair) = tokio::join!(
+    let (video_pair, video_mid_pair, audio_pair, audio_mid_pair) = tokio::join!(
         async {
             if let Some(vs) = video_sample {
                 let (s, e) = compute_video_mid_probe_range(vs.total_bytes);
@@ -5077,6 +5093,18 @@ async fn verify_dual_preflight(
             }
         },
         async {
+            if let Some(vs) = video_sample {
+                if let Some((s, e)) = compute_chunk2_probe_range(vs.total_bytes) {
+                    let (r, p) = send_single_preflight_probe_with_pot_retry(
+                        client, vs, profile, session, s, e,
+                    )
+                    .await;
+                    return (Some(r), p);
+                }
+            }
+            (None, false)
+        },
+        async {
             if let Some(aus) = audio_sample {
                 let (s, e) = compute_audio_probe_range(aus.total_bytes);
                 let (r, p) = send_single_preflight_probe_with_pot_retry(
@@ -5088,11 +5116,38 @@ async fn verify_dual_preflight(
                 (None, false)
             }
         },
+        async {
+            if let Some(aus) = audio_sample {
+                if let Some((s, e)) = compute_chunk2_probe_range(aus.total_bytes) {
+                    let (r, p) = send_single_preflight_probe_with_pot_retry(
+                        client, aus, profile, session, s, e,
+                    )
+                    .await;
+                    return (Some(r), p);
+                }
+            }
+            (None, false)
+        },
     );
 
-    let (video_res, video_pot_url) = video_pair;
-    let (audio_res, audio_pot_url) = audio_pair;
-    let pot_url_appended = video_pot_url || audio_pot_url;
+    let (video_init_res, video_pot_url) = video_pair;
+    let (video_mid_res, video_mid_pot_url) = video_mid_pair;
+    let (audio_init_res, audio_pot_url) = audio_pair;
+    let (audio_mid_res, audio_mid_pot_url) = audio_mid_pair;
+    let video_res = match (video_init_res, video_mid_res) {
+        (Some(Err(e)), _) => Some(Err(e)),
+        (_, Some(Err(e))) => Some(Err(e)),
+        (Some(Ok(ok)), _) => Some(Ok(ok)),
+        (None, mid) => mid,
+    };
+    let audio_res = match (audio_init_res, audio_mid_res) {
+        (Some(Err(e)), _) => Some(Err(e)),
+        (_, Some(Err(e))) => Some(Err(e)),
+        (Some(Ok(ok)), _) => Some(Ok(ok)),
+        (None, mid) => mid,
+    };
+    let pot_url_appended =
+        video_pot_url || video_mid_pot_url || audio_pot_url || audio_mid_pot_url;
     let pot_used = (profile.send_pot && session.po_token.is_some()) || pot_url_appended;
 
     let video_ok = video_res.as_ref().map_or(true, Result::is_ok);

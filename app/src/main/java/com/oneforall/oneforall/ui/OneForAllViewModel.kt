@@ -36,10 +36,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -114,6 +118,36 @@ data class BrowserDownloadBannerState(
   val fileName: String,
   val detailText: String,
   val isAudioOnly: Boolean = false,
+)
+
+@Immutable
+data class BrowserSettingsSlice(
+  val settings: AppSettingsDto = AppSettingsDto(),
+  val torSocks5hEnabled: Boolean = false,
+  val quicEnabled: Boolean = false,
+  val adblockRulesLoaded: Int = 0,
+)
+
+@Immutable
+data class CategorizedDownloadsUi(
+  val downloading: List<DownloadTaskDto> = emptyList(),
+  val completed: List<DownloadTaskDto> = emptyList(),
+  val failed: List<DownloadTaskDto> = emptyList(),
+  val hasActive: Boolean = false,
+)
+
+private data class TabBadgeInput(
+  val tabId: String,
+  val url: String,
+  val isHomePage: Boolean,
+  val youtubeVideoId: String?,
+  val detectedDownloadUrl: String?,
+  val detectedDownloadFileName: String?,
+  val detectedDownloadMimeType: String?,
+  val detectedDownloadContentLength: Long,
+  val detectedDownloadHeaders: Map<String, String>,
+  val sniffedMediaCount: Int,
+  val sniffedRevision: Int,
 )
 
 private data class PendingBannerInfo(
@@ -209,6 +243,44 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val _snapshot = MutableStateFlow(EngineSnapshotDto())
   val snapshot: StateFlow<EngineSnapshotDto> = _snapshot.asStateFlow()
+
+  private val _browserSettingsSlice = MutableStateFlow(BrowserSettingsSlice())
+  val browserSettingsSlice: StateFlow<BrowserSettingsSlice> = _browserSettingsSlice.asStateFlow()
+
+  private val _settingsSnapshot = MutableStateFlow(EngineSnapshotDto())
+  val settingsSnapshot: StateFlow<EngineSnapshotDto> = _settingsSnapshot.asStateFlow()
+
+  // Pre-partitioned off Main on Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
+  val categorizedDownloads: StateFlow<CategorizedDownloadsUi> =
+    _snapshot
+      .map { snap ->
+        val downloading = ArrayList<DownloadTaskDto>()
+        val completed = ArrayList<DownloadTaskDto>()
+        val failed = ArrayList<DownloadTaskDto>()
+        var hasActive = false
+        for (t in snap.tasks) {
+          if (t.internalHidden) continue
+          when {
+            t.isActive || t.isPaused -> {
+              downloading.add(t)
+              if (t.isActive || t.isMuxing) hasActive = true
+            }
+            t.isCompleted -> completed.add(t)
+            t.isFailed -> failed.add(t)
+          }
+        }
+        CategorizedDownloadsUi(
+          downloading = downloading,
+          completed = completed,
+          failed = failed,
+          hasActive = hasActive,
+        )
+      }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+      .stateIn(viewModelScope, SharingStarted.Eagerly, CategorizedDownloadsUi())
+
+  @Volatile private var lastAppliedOrbotProxyKey: String = ""
 
   private val _isRefreshingTrackers = MutableStateFlow(false)
   val isRefreshingTrackers: StateFlow<Boolean> = _isRefreshingTrackers.asStateFlow()
@@ -433,10 +505,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               null
             }
           if (live != null) {
-            _observedTaskStats.value = live
+            if (_observedTaskStats.value != live) {
+              _observedTaskStats.value = live
+            }
           } else {
             _snapshot.value.tasks.firstOrNull { it.id == cleanId }?.let { fallbackTask ->
-              _observedTaskStats.value = buildFallbackLiveStats(fallbackTask)
+              val fallback = buildFallbackLiveStats(fallbackTask)
+              if (_observedTaskStats.value != fallback) {
+                _observedTaskStats.value = fallback
+              }
             }
           }
           val pollDelay =
@@ -474,7 +551,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private fun startYouTubeBrowserObserver(manager: BrowserTabManager) {
     ytObserverJob?.cancel()
     ytObserverJob =
-      viewModelScope.launch {
+      viewModelScope.launch(Dispatchers.Default) {
         manager.currentYouTubeUrl
           .map { ytUrl -> ytUrl?.let(BrowserTabManager::extractYouTubeVideoId)?.trim()?.takeIf(String::isNotEmpty) }
           .distinctUntilChanged()
@@ -613,20 +690,38 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private fun startBrowserTabBadgeObserver(manager: BrowserTabManager) {
     tabBadgeObserverJob?.cancel()
     tabBadgeObserverJob =
-      viewModelScope.launch {
-        manager.state.collect { tabsState ->
-          val activeTab = tabsState.activeTab
-          if (activeTab == null || activeTab.isHomePage || activeTab.url.isBlank()) {
-            directFileProbeJob?.cancel()
-            lastDirectProbeKey = ""
-            if (activeTab != null) {
-              fabBadgeByTab.remove(activeTab.id)
-            }
-            _browserFabBadgeState.value = BrowserFabBadgeUiState(tabId = activeTab?.id)
-            return@collect
+      viewModelScope.launch(Dispatchers.IO) {
+        manager.state
+          .map { tabsState ->
+            val activeTab = tabsState.activeTab ?: return@map null
+            TabBadgeInput(
+              tabId = activeTab.id,
+              url = activeTab.url,
+              isHomePage = activeTab.isHomePage,
+              youtubeVideoId = activeTab.youtubeVideoId,
+              detectedDownloadUrl = activeTab.detectedDownloadUrl,
+              detectedDownloadFileName = activeTab.detectedDownloadFileName,
+              detectedDownloadMimeType = activeTab.detectedDownloadMimeType,
+              detectedDownloadContentLength = activeTab.detectedDownloadContentLength,
+              detectedDownloadHeaders = activeTab.detectedDownloadHeaders,
+              sniffedMediaCount = activeTab.sniffedMediaCount,
+              sniffedRevision = activeTab.sniffedRevision,
+            )
           }
+          .distinctUntilChanged()
+          .conflate()
+          .collect { activeTab ->
+            if (activeTab == null || activeTab.isHomePage || activeTab.url.isBlank()) {
+              directFileProbeJob?.cancel()
+              lastDirectProbeKey = ""
+              if (activeTab != null) {
+                fabBadgeByTab.remove(activeTab.tabId)
+              }
+              _browserFabBadgeState.value = BrowserFabBadgeUiState(tabId = activeTab?.tabId)
+              return@collect
+            }
 
-          val tabId = activeTab.id
+          val tabId = activeTab.tabId
           val pageUrl = activeTab.url
           if (
             !pageUrl.startsWith("http://", ignoreCase = true) &&
@@ -1082,17 +1177,39 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun publishSnapshot(next: EngineSnapshotDto, markInitialized: Boolean = true) {
     val locked = next.copy(settings = next.settings.copy(continueDownloadsScreenOff = true))
-    YtDlpEngineBridge.setOrbotProxy(
-      enabled = locked.torSocks5hEnabled,
-      host = locked.settings.orbotSocksHost,
-      socksPort = locked.settings.orbotSocksPort,
-    )
+    val proxyKey =
+      "${locked.torSocks5hEnabled}|${locked.settings.orbotSocksHost}|${locked.settings.orbotSocksPort}"
+    if (proxyKey != lastAppliedOrbotProxyKey) {
+      lastAppliedOrbotProxyKey = proxyKey
+      YtDlpEngineBridge.setOrbotProxy(
+        enabled = locked.torSocks5hEnabled,
+        host = locked.settings.orbotSocksHost,
+        socksPort = locked.settings.orbotSocksPort,
+      )
+    }
+    val nextBrowserSlice =
+      BrowserSettingsSlice(
+        settings = locked.settings,
+        torSocks5hEnabled = locked.torSocks5hEnabled,
+        quicEnabled = locked.quicEnabled,
+        adblockRulesLoaded = locked.adblockRulesLoaded,
+      )
+    if (_browserSettingsSlice.value != nextBrowserSlice) {
+      _browserSettingsSlice.value = nextBrowserSlice
+      _settingsSnapshot.value =
+        EngineSnapshotDto(
+          initialized = locked.initialized,
+          quicEnabled = locked.quicEnabled,
+          torSocks5hEnabled = locked.torSocks5hEnabled,
+          adblockRulesLoaded = locked.adblockRulesLoaded,
+          settings = locked.settings,
+        )
+    }
     _snapshot.value = locked
     _uiState.update { prev ->
-      prev.copy(
-        isInitialized = prev.isInitialized || markInitialized || locked.initialized,
-        snapshot = locked,
-      )
+      val nextInit = prev.isInitialized || markInitialized || locked.initialized
+      if (prev.isInitialized == nextInit && prev.snapshot === locked) prev
+      else prev.copy(isInitialized = nextInit, snapshot = locked)
     }
   }
 
@@ -1191,17 +1308,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           ) {
             Log.w(
               TAG,
-              "Persisted orbotEnabled=true at startup but Orbot is unreachable; clearing proxy override",
+              "Persisted orbotEnabled=true at startup but Orbot is unreachable; keeping switch ON without silent clearnet fallback",
             )
-            NativeRustBridge.safeSetOrbotEnabled(false)
-            YtDlpEngineBridge.setOrbotProxy(enabled = false)
-            browserTabManager?.applyOrbotProxy(
-              enabled = false,
-              host = initialSnap.settings.orbotSocksHost,
-              socksPort = initialSnap.settings.orbotSocksPort,
-              httpPort = initialSnap.settings.orbotHttpPort,
-            )
-            publishToast("Orbot not running — using direct connection")
+            publishToast("Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch")
             fetchAndPublishSnapshot(syncService = true, checkMux = true)
           } else {
             if (initialVersion > 0L) {
@@ -1443,6 +1552,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     etag: String? = null,
     lastModified: String? = null,
     fromBrowser: Boolean = false,
+    enrichBrowserHeaders: Boolean = false,
+    preferActiveTabReferer: Boolean = false,
   ) {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return
@@ -1495,7 +1606,13 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       } else {
         null
       }
-    dispatchEnqueue(request, displayName = display, browserBanner = bannerInfo)
+    dispatchEnqueue(
+      request = request,
+      displayName = display,
+      browserBanner = bannerInfo,
+      enrichBrowserHeaders = enrichBrowserHeaders,
+      preferActiveTabReferer = preferActiveTabReferer,
+    )
   }
 
   /**
@@ -1511,6 +1628,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     originalExt: String? = null,
     fromBrowser: Boolean = false,
     extraHeaders: Map<String, String> = emptyMap(),
+    enrichBrowserHeaders: Boolean = false,
+    preferActiveTabReferer: Boolean = false,
   ) {
     val trimmedUrl = format.url.trim().ifEmpty { format.videoUrl?.trim().orEmpty() }
     val cleanVideoId = videoId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1621,26 +1740,59 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       } else {
         null
       }
-    dispatchEnqueue(request, displayName = display, browserBanner = bannerInfo)
+    dispatchEnqueue(
+      request = request,
+      displayName = display,
+      browserBanner = bannerInfo,
+      enrichBrowserHeaders = enrichBrowserHeaders,
+      preferActiveTabReferer = preferActiveTabReferer,
+    )
   }
 
   private fun dispatchEnqueue(
     request: EnqueueDownloadRequestDto,
     displayName: String,
     browserBanner: PendingBannerInfo? = null,
+    enrichBrowserHeaders: Boolean = false,
+    preferActiveTabReferer: Boolean = false,
   ) {
     val optimisticBannerId =
       if (browserBanner != null) publishBrowserDownloadBanner(browserBanner) else null
     viewModelScope.launch(Dispatchers.IO) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
+      val finalRequest =
+        if (enrichBrowserHeaders) {
+          val headerTarget =
+            request.url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+              ?: request.ytWebpageUrl.orEmpty()
+          if (headerTarget.isNotBlank()) {
+            val baseHeaders =
+              if (request.requiredHeaders.isNotEmpty()) request.requiredHeaders else request.customHeaders
+            val enriched =
+              buildBrowserContextHeaders(
+                targetUrl = headerTarget,
+                existingHeaders = baseHeaders,
+                preferActiveTabReferer = preferActiveTabReferer,
+              )
+            if (request.requiredHeaders.isNotEmpty()) {
+              request.copy(customHeaders = enriched, requiredHeaders = enriched)
+            } else {
+              request.copy(customHeaders = enriched)
+            }
+          } else {
+            request
+          }
+        } else {
+          request
+        }
       val activeIdsBefore =
         _snapshot.value.tasks
           .asSequence()
           .filter { it.isActive }
           .map { it.id }
           .toHashSet()
-      val response = NativeRustBridge.safeEnqueueDownload(request)
+      val response = NativeRustBridge.safeEnqueueDownload(finalRequest)
       if (response.ok) {
         val wasDeduplicated = response.taskId != null && response.taskId in activeIdsBefore
         if (wasDeduplicated) {
@@ -1686,16 +1838,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       val currentSnap = _snapshot.value
       val torOn = currentSnap.torSocks5hEnabled || currentSnap.settings.orbotEnabled
       if (!torOn) {
-        val reachable = NativeRustBridge.safeIsOrbotReachable()
-        if (!reachable) {
-          publishToast(getApplication<Application>().getString(com.oneforall.oneforall.R.string.error_orbot_required_retry))
-          return
-        }
-        NativeRustBridge.safeSetOrbotEnabled(true)
-        val updatedSettings = currentSnap.settings.copy(orbotEnabled = true)
-        withContext(Dispatchers.Main.immediate) {
-          browserTabManager?.syncSettings(updatedSettings)
-        }
+        publishToast("Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links")
+        return
+      }
+      if (!NativeRustBridge.safeIsOrbotReachable()) {
+        publishToast("Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch")
+        return
       }
     }
 

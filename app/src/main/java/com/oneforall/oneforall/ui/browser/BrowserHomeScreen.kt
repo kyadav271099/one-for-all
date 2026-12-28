@@ -42,11 +42,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -59,6 +61,8 @@ import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.BrowserFavoriteDto
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Customizable Browser Home Screen with favorites grid, "+ Add Shortcut" dialog,
@@ -176,7 +180,11 @@ fun BrowserHomeScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize().testTag("browser_favorites_grid"),
       ) {
-        items(items = favorites, key = { it.id.ifBlank { it.url } }) { fav ->
+        items(
+          items = favorites,
+          key = { it.id.ifBlank { it.url } },
+          contentType = { "favorite_tile" },
+        ) { fav ->
           FavoriteShortcutTile(
             favorite = fav,
             onClick = { onOpenUrl(fav.url) },
@@ -185,7 +193,7 @@ fun BrowserHomeScreen(
           )
         }
 
-        item(key = "__add_shortcut__") {
+        item(key = "__add_shortcut__", contentType = "add_shortcut") {
           Card(
             shape = MaterialTheme.shapes.medium,
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
@@ -261,14 +269,21 @@ private fun FavoriteShortcutTile(
 ) {
   var showMenu by remember { mutableStateOf(false) }
 
-  val cachedBitmap =
-    remember(favorite.faviconPath) {
+  val cachedBitmap by
+    produceState<ImageBitmap?>(initialValue = null, key1 = favorite.faviconPath) {
       val path = favorite.faviconPath
-      if (!path.isNullOrBlank() && File(path).isFile) {
-        runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-      } else {
-        null
-      }
+      value =
+        if (!path.isNullOrBlank()) {
+          withContext(Dispatchers.IO) {
+            if (File(path).isFile) {
+              runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            } else {
+              null
+            }
+          }
+        } else {
+          null
+        }
     }
 
   Box {
@@ -289,9 +304,10 @@ private fun FavoriteShortcutTile(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
       ) {
-        if (cachedBitmap != null) {
+        val bmp = cachedBitmap
+        if (bmp != null) {
           Image(
-            bitmap = cachedBitmap,
+            bitmap = bmp,
             contentDescription = favorite.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier.size(40.dp).clip(CircleShape),

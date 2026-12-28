@@ -284,6 +284,7 @@ pub(crate) extern "system" fn native_init_jni(
 
         let settings_lock = Arc::new(RwLock::new(loaded_settings.clone()));
         let media_fetcher = MediaFetcher::new(Arc::clone(&network), &tools_pb);
+        media_fetcher.attach_storage(Arc::clone(&storage));
         let segment_engine = match SegmentEngine::new(
             Arc::clone(&storage),
             Arc::clone(&network),
@@ -1574,6 +1575,23 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             cached_probe = app.media_fetcher.lookup_probed_metadata(&effective_single_url);
         }
         let is_onion_single = is_onion_url(url_trimmed) || is_onion_url(&effective_single_url);
+        let tor_enabled_now = app.network.is_orbot_enabled();
+        if is_onion_single && !tor_enabled_now {
+            return encode_enqueue_response(
+                &env,
+                EnqueueResponse::failure(
+                    "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links",
+                ),
+            );
+        }
+        if tor_enabled_now && !app.network.is_orbot_reachable() {
+            return encode_enqueue_response(
+                &env,
+                EnqueueResponse::failure(
+                    "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch",
+                ),
+            );
+        }
         let effective_mime = effective_incoming_mime.or_else(|| {
             cached_probe
                 .as_ref()
@@ -1788,8 +1806,9 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                 };
                 if resumed_ok {
                     info!(
-                        "nativeEnqueueDownload auto-resumed .onion task_id={} force_tor=true ({}/{} bytes preserved) url='{}'",
+                        "nativeEnqueueDownload auto-resumed .onion task_id={} force_tor={} ({}/{} bytes preserved) url='{}'",
                         existing.id,
+                        tor_enabled_now,
                         existing.downloaded_bytes,
                         existing.total_bytes,
                         truncate_url_for_log(&effective_single_url)
@@ -1832,13 +1851,13 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             .create_and_start_task(app.runtime.handle(), req)
         {
             Ok(task) => {
-                let forced_tor = is_onion_single || is_onion_url(&task.url);
+                let forced_tor = app.network.is_orbot_enabled();
                 info!(
                     "nativeEnqueueDownload started task_id={} protocol={:?} conns={} onion={} force_tor={} known_bytes={} range={} final_path='{}' url='{}'",
                     task.id,
                     task.protocol,
                     task.max_connections,
-                    forced_tor,
+                    is_onion_url(&task.url),
                     forced_tor,
                     task.total_bytes,
                     task.supports_range,
@@ -1882,6 +1901,7 @@ pub(crate) extern "system" fn native_pause_resume_jni(
             }
             DownloadStatus::Paused | DownloadStatus::Failed => {
                 let is_onion_task = is_onion_url(&task.url);
+                let live_tor = app.network.is_orbot_enabled();
                 let staging_bytes = std::fs::metadata(task.active_disk_path())
                     .map(|m| m.len())
                     .unwrap_or(0);
@@ -1890,7 +1910,7 @@ pub(crate) extern "system" fn native_pause_resume_jni(
                     id,
                     task.child_task_id,
                     is_onion_task,
-                    is_onion_task,
+                    live_tor,
                     task.downloaded_bytes,
                     task.total_bytes,
                     staging_bytes,

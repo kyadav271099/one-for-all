@@ -357,14 +357,20 @@ impl AdblockManager {
     }
 
     pub fn sync_whitelist_from_settings(&self, disabled_domains: &[String]) {
-        self.whitelisted_domains.clear();
         let mut snap = Vec::with_capacity(disabled_domains.len());
         for d in disabled_domains {
             let norm = normalize_domain(d);
-            if !norm.is_empty() && self.whitelisted_domains.insert(norm.clone()) {
+            if !norm.is_empty() && !snap.iter().any(|existing| existing == &norm) {
                 snap.push(norm);
             }
         }
+        // Insert new entries before pruning removed ones so concurrent checks never observe
+        // a transient empty whitelist window during settings updates.
+        for norm in &snap {
+            self.whitelisted_domains.insert(norm.clone());
+        }
+        self.whitelisted_domains
+            .retain(|existing| snap.iter().any(|d| d == existing));
         *self.whitelisted_snapshot.write() = snap;
     }
 
@@ -415,7 +421,7 @@ impl AdblockManager {
         source_url: &str,
         resource_type: &str,
     ) -> bool {
-        if !global_enabled {
+        if !global_enabled || !is_network_scheme(url) {
             return false;
         }
         if !source_url.is_empty() && self.is_domain_whitelisted(source_url) {
@@ -441,7 +447,7 @@ impl AdblockManager {
         source_url: &str,
         resource_type_code: i32,
     ) -> bool {
-        if !self.global_enabled.load(Ordering::Acquire) {
+        if !self.global_enabled.load(Ordering::Acquire) || !is_network_scheme(url) {
             return false;
         }
         let Some(wl_guard) = self.whitelisted_snapshot.try_read() else {
@@ -668,6 +674,35 @@ fn map_resource_type_code(code: i32) -> &'static str {
         10 => "object",
         _ => "other",
     }
+}
+
+/// O(1), zero-allocation network scheme gate for WebView `shouldInterceptRequest`.
+/// Immediately rejects `data:`, `blob:`, `about:`, `chrome:`, `javascript:`, `file:`, and
+/// `content:` requests before touching locks, whitelist snapshots, or `adblock::Request::new`.
+#[inline]
+pub fn is_network_scheme(url: &str) -> bool {
+    let bytes = url.trim_start().as_bytes();
+    if bytes.len() >= 8 {
+        if bytes[..8].eq_ignore_ascii_case(b"https://") {
+            return true;
+        }
+    }
+    if bytes.len() >= 7 {
+        if bytes[..7].eq_ignore_ascii_case(b"http://") {
+            return true;
+        }
+    }
+    if bytes.len() >= 6 {
+        if bytes[..6].eq_ignore_ascii_case(b"wss://") {
+            return true;
+        }
+    }
+    if bytes.len() >= 5 {
+        if bytes[..5].eq_ignore_ascii_case(b"ws://") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Zero-allocation host slice extractor for the `@FastNative` AdBlock fast path.

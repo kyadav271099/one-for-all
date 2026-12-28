@@ -611,9 +611,9 @@ object NativeRustBridge {
     outputPartPath: String,
     isAudio: Boolean,
     headersJson: String,
-  ): Boolean {
+  ): String? {
     val parsedHeaders = parseHeaderMapFromJson(headersJson)
-    return YtDlpEngineBridge.downloadTrackFallback(
+    return YtDlpEngineBridge.downloadTrackFallbackWithError(
       taskId = taskId,
       webpageUrl = webpageUrl,
       formatId = formatId,

@@ -60,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -187,16 +188,20 @@ fun MediaFetcherBottomSheet(
 
   LaunchedEffect(Unit) { sheetVisible = true }
 
-  val dismissWithAnimation: () -> Unit = {
-    if (!isDismissing) {
-      isDismissing = true
-      sheetVisible = false
-      coroutineScope.launch {
-        delay(170L)
-        actions.onDismiss()
+  val latestOnDismiss by rememberUpdatedState(actions.onDismiss)
+  val dismissWithAnimation: () -> Unit =
+    remember(coroutineScope) {
+      {
+        if (!isDismissing) {
+          isDismissing = true
+          sheetVisible = false
+          coroutineScope.launch {
+            delay(170L)
+            latestOnDismiss()
+          }
+        }
       }
     }
-  }
 
   BackHandler(enabled = sheetVisible && !isDismissing) {
     dismissWithAnimation()
@@ -794,7 +799,7 @@ private fun MediaFormatsLazyList(
         .testTag("media_fetcher_formats_list"),
   ) {
     if (filteredVideoFormats.isNotEmpty()) {
-      item(key = "hdr_video") {
+      item(key = "hdr_video", contentType = "media_section_header") {
         MediaSectionHeader(
           icon = Icons.Filled.Movie,
           tint = MaterialTheme.colorScheme.primary,
@@ -805,8 +810,9 @@ private fun MediaFormatsLazyList(
       items(
         items = filteredVideoFormats,
         key = { "v_${formatSelectionKey(it)}" },
+        contentType = { "media_video_format" },
       ) { fmt ->
-        val key = formatSelectionKey(fmt)
+        val key = remember(fmt) { formatSelectionKey(fmt) }
         MediaFormatRowItem(
           format = fmt,
           isAudio = false,
@@ -818,7 +824,7 @@ private fun MediaFormatsLazyList(
       }
     }
     if (filteredAudioFormats.isNotEmpty()) {
-      item(key = "hdr_audio") {
+      item(key = "hdr_audio", contentType = "media_section_header") {
         MediaSectionHeader(
           icon = Icons.Filled.Audiotrack,
           tint = MaterialTheme.colorScheme.secondary,
@@ -829,8 +835,9 @@ private fun MediaFormatsLazyList(
       items(
         items = filteredAudioFormats,
         key = { "a_${formatSelectionKey(it)}" },
+        contentType = { "media_audio_format" },
       ) { fmt ->
-        val key = formatSelectionKey(fmt)
+        val key = remember(fmt) { formatSelectionKey(fmt) }
         MediaFormatRowItem(
           format = fmt,
           isAudio = true,
@@ -910,41 +917,51 @@ private fun MediaFormatRowItem(
   onQuickDownload: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val totalBytes =
-    when {
-      !isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L ->
-        format.contentLengthBytes + format.pairedAudioBytes
-      format.totalBytes > 0L -> format.totalBytes
-      else -> format.contentLengthBytes
-    }
   val sizeText =
-    when {
-      totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
-      format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
-      else -> "Stream"
-    }
-  val dotExt = Formatters.resolveFormatDotExtension(format)
-  val codecChip = Formatters.formatCodecDisplayBadge(format.codec, isAudio)
-  val primaryLabel =
-    format.qualityLabel.ifBlank {
+    remember(format, isAudio) {
+      val totalBytes =
+        when {
+          !isAudio && format.pairedAudioBytes > 0L && format.contentLengthBytes > 0L ->
+            format.contentLengthBytes + format.pairedAudioBytes
+          format.totalBytes > 0L -> format.totalBytes
+          else -> format.contentLengthBytes
+        }
       when {
-        isAudio -> "Audio · ${dotExt.trimStart('.').uppercase(Locale.US)}"
-        (format.height ?: 0) >= 2160 -> "2160p 4K"
-        (format.height ?: 0) >= 1440 -> "1440p 2K"
-        (format.height ?: 0) > 0 -> "${format.height}p"
-        else -> "Video"
+        totalBytes > 0L -> Formatters.formatMegabytesOrGigabytes(totalBytes)
+        format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
+        else -> "Stream"
+      }
+    }
+  val dotExt = remember(format) { Formatters.resolveFormatDotExtension(format) }
+  val codecChip =
+    remember(format.codec, isAudio) { Formatters.formatCodecDisplayBadge(format.codec, isAudio) }
+  val primaryLabel =
+    remember(format.qualityLabel, format.height, isAudio, dotExt) {
+      format.qualityLabel.ifBlank {
+        when {
+          isAudio -> "Audio · ${dotExt.trimStart('.').uppercase(Locale.US)}"
+          (format.height ?: 0) >= 2160 -> "2160p 4K"
+          (format.height ?: 0) >= 1440 -> "1440p 2K"
+          (format.height ?: 0) > 0 -> "${format.height}p"
+          else -> "Video"
+        }
       }
     }
   val extraMeta =
-    buildList {
-      if (!isAudio && format.fps != null && format.fps > 30 && !primaryLabel.contains("${format.fps}")) {
-        add("${format.fps}fps")
-      }
-      if (isAudio && format.bitrateBps > 0L) {
-        add("${format.bitrateBps / 1000L} kbps")
-      }
-    }.joinToString(" • ")
-  val isHlsFormat = format.isHls || format.protocol.equals("hls", ignoreCase = true)
+    remember(format.fps, format.bitrateBps, isAudio, primaryLabel) {
+      buildList {
+        if (!isAudio && format.fps != null && format.fps > 30 && !primaryLabel.contains("${format.fps}")) {
+          add("${format.fps}fps")
+        }
+        if (isAudio && format.bitrateBps > 0L) {
+          add("${format.bitrateBps / 1000L} kbps")
+        }
+      }.joinToString(" • ")
+    }
+  val isHlsFormat =
+    remember(format.isHls, format.protocol) {
+      format.isHls || format.protocol.equals("hls", ignoreCase = true)
+    }
 
   Card(
     shape = MaterialTheme.shapes.small,

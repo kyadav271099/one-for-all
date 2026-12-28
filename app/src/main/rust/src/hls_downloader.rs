@@ -1019,45 +1019,55 @@ fn build_hls_request_headers(
     hmap
 }
 
-/// Resolves the best HTTP client for clearnet or `.onion` HLS requests.
-/// `.onion` destinations ALWAYS route via `network::get_tor_http1_client()` (remote DNS inside Tor).
+/// Resolves the best HTTP client for HLS requests strictly obeying the task's snapshotted
+/// Tor/Orbot mode (`task_use_tor`) so mid-flight toggle changes never corrupt running tasks:
+/// - `task_use_tor == false` + `.onion`: fails fast with `NetworkError::OnionRequiresOrbot`.
+/// - `task_use_tor == true`: always routes through Orbot SOCKS5h (never leaks to clearnet).
+/// - `task_use_tor == false` + clearnet: always routes direct clearnet.
 async fn resolve_hls_client(
     network: &NetworkManager,
     url_str: &str,
     prefer_h2: bool,
     fresh_socket: bool,
+    task_use_tor: bool,
 ) -> Result<reqwest::Client, HlsError> {
-    if is_onion_url(url_str) {
-        let (tor_client, proxy_url) = get_tor_http1_client()
-            .await
-            .map_err(HlsError::InvalidPlaylist)?;
-        network.sync_active_orbot_proxy(&proxy_url, &tor_client);
-        if fresh_socket {
-            return network
-                .fresh_tor_single_socket_client(&proxy_url)
-                .map_err(HlsError::Network);
-        }
-        return Ok(tor_client);
+    let is_onion = is_onion_url(url_str);
+    if is_onion && !task_use_tor {
+        return Err(HlsError::Network(NetworkError::OnionRequiresOrbot));
     }
-    if network.is_orbot_enabled() {
+    if task_use_tor {
+        if is_onion {
+            let (tor_client, proxy_url) = get_tor_http1_client()
+                .await
+                .map_err(|e| HlsError::Network(NetworkError::OrbotUnavailable(e)))?;
+            network.sync_active_orbot_proxy(&proxy_url, &tor_client);
+            if fresh_socket {
+                return network
+                    .fresh_tor_single_socket_client(&proxy_url)
+                    .map_err(HlsError::Network);
+            }
+            return Ok(tor_client);
+        }
         if fresh_socket {
             return network
-                .fresh_single_socket_client(url_str)
+                .fresh_single_socket_client_for_task(url_str, true)
                 .map_err(HlsError::Network);
         }
         return network
-            .multisocket_http1_client(url_str)
+            .multisocket_http1_client_for_task(url_str, true)
             .map_err(HlsError::Network);
     }
     if prefer_h2 {
-        network.client_for_url(url_str).map_err(HlsError::Network)
+        network
+            .client_for_task(url_str, false)
+            .map_err(HlsError::Network)
     } else if fresh_socket {
         network
-            .fresh_single_socket_client(url_str)
+            .fresh_single_socket_client_for_task(url_str, false)
             .map_err(HlsError::Network)
     } else {
         network
-            .multisocket_http1_client(url_str)
+            .multisocket_http1_client_for_task(url_str, false)
             .map_err(HlsError::Network)
     }
 }
@@ -1134,10 +1144,10 @@ async fn fetch_playlist_text(
         })
         .unwrap_or(false);
 
-    let is_tor = settings.orbot_enabled || is_onion_url(parsed_req_url.as_str());
+    let is_tor = settings.orbot_enabled;
     let playlist_timeout = Duration::from_secs(if is_tor { 40 } else { PLAYLIST_TIMEOUT_SECS });
 
-    // For YouTube/googlevideo.com HLS manifests, ALWAYS use HTTP/2+ (`client_for_url`) first
+    // For YouTube/googlevideo.com HLS manifests, ALWAYS use HTTP/2+ (`client_for_task`) first
     // to match mobile/Safari TLS & HTTP/2 fingerprints; keep multi-socket HTTP/1.1 first for
     // non-YouTube HLS origins (e.g. Vidara) and `.onion` via `get_tor_http1_client()`.
     let mut resp = if is_googlevideo {
@@ -1152,7 +1162,8 @@ async fn fetch_playlist_text(
             0,
             false,
         );
-        let h2_client = resolve_hls_client(network, parsed_req_url.as_str(), true, false).await?;
+        let h2_client =
+            resolve_hls_client(network, parsed_req_url.as_str(), true, false, is_tor).await?;
         tokio::time::timeout(
             playlist_timeout,
             h2_client
@@ -1182,9 +1193,14 @@ async fn fetch_playlist_text(
             );
             let prefer_h2 = !is_onion && retry_profile >= 2;
             let fresh_socket = retry_profile >= 3;
-            let primary_client =
-                resolve_hls_client(network, parsed_req_url.as_str(), prefer_h2, fresh_socket)
-                    .await?;
+            let primary_client = resolve_hls_client(
+                network,
+                parsed_req_url.as_str(),
+                prefer_h2,
+                fresh_socket,
+                is_tor,
+            )
+            .await?;
             let primary_resp = tokio::time::timeout(
                 playlist_timeout,
                 primary_client
@@ -1199,7 +1215,8 @@ async fn fetch_playlist_text(
                 Ok(Ok(_)) | Ok(Err(_)) if !is_onion && !prefer_h2 => {
                     // Fallback to HTTP/2 + HTTP/3 client if clearnet origin strictly requires HTTP/2+
                     let fallback_client =
-                        resolve_hls_client(network, parsed_req_url.as_str(), true, false).await?;
+                        resolve_hls_client(network, parsed_req_url.as_str(), true, false, is_tor)
+                            .await?;
                     tokio::time::timeout(
                         playlist_timeout,
                         fallback_client
@@ -1833,12 +1850,12 @@ async fn fetch_hls_aes_key(
             l == "googlevideo.com" || l.ends_with(".googlevideo.com")
         })
         .unwrap_or(false);
-    let is_tor = settings.orbot_enabled || is_onion_url(key_uri);
+    let is_tor = settings.orbot_enabled;
     let timeout_secs = if is_tor { 40 } else { HLS_CONNECT_TIMEOUT_SECS };
 
     for attempt in 0..2u32 {
         let client =
-            resolve_hls_client(network, key_uri, is_googlevideo, attempt > 0).await?;
+            resolve_hls_client(network, key_uri, is_googlevideo, attempt > 0, is_tor).await?;
         let headers = build_hls_request_headers(
             network,
             key_uri,
@@ -2831,11 +2848,13 @@ async fn fetch_hls_segment_once(
     // Primary path for non-YouTube HLS (e.g. Vidara & .onion): multi-socket HTTP/1.1 client so
     // every worker opens an independent TCP socket; retries use zero-pool fresh TCP connection.
     // YouTube/googlevideo.com HLS segments use HTTP/2+ (`client_for_url`).
+    let task_use_tor = settings.orbot_enabled;
     let client = resolve_hls_client(
         network,
         &job.url,
         !is_onion && (is_googlevideo || use_http2_fallback),
         attempt > 0,
+        task_use_tor,
     )
     .await
     .map_err(|err| SegmentAttemptError::Fatal {
@@ -2860,7 +2879,7 @@ async fn fetch_hls_segment_once(
         attempt > 0 && !use_http2_fallback,
     );
 
-    let connect_timeout_secs = if settings.orbot_enabled || is_onion {
+    let connect_timeout_secs = if task_use_tor {
         40
     } else {
         HLS_CONNECT_TIMEOUT_SECS
@@ -2942,7 +2961,7 @@ async fn fetch_hls_segment_once(
         }
     }
 
-    let idle_timeout_secs = if settings.orbot_enabled || is_onion {
+    let idle_timeout_secs = if task_use_tor {
         40
     } else {
         HLS_CHUNK_IDLE_TIMEOUT_SECS

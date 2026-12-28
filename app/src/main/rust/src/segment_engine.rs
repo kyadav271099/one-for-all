@@ -66,15 +66,24 @@ const ONION_STEAL_STALL_SECS: u64 = 15;
 const ONION_STEAL_LARGE_REMAINING_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
 /// Per-worker reusable write-coalescing buffer reducing pwrite64 syscalls on 4–16 KB TLS frames.
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB
-/// Lock-free atomic speed/progress tick interval (250ms); SQLite commits batch every 8 ticks (2.0s).
-const TELEMETRY_TICK_MS: u64 = 250;
-const SQLITE_CHECKPOINT_TICKS: u32 = 8;
-/// 2.0-second sliding window ring buffer (8 intervals @ 250ms) blended with EWMA (alpha = 0.35).
-const SPEED_WINDOW_MAX_SAMPLES: usize = 9;
+/// Lock-free atomic speed/progress tick interval (125ms = 8 Hz); SQLite commits batch every 16 ticks (2.0s).
+const TELEMETRY_TICK_MS: u64 = 125;
+const SQLITE_CHECKPOINT_TICKS: u32 = 16;
+/// Minimum interval (ms) between non-terminal `yt-dlp` external progress snapshot bumps.
+const EXTERNAL_PROGRESS_COALESCE_MS: u64 = 120;
+/// 2.0-second sliding window ring buffer (16 intervals @ 125ms + 1) blended with EWMA (alpha = 0.35).
+const SPEED_WINDOW_MAX_SAMPLES: usize = 17;
 const SPEED_WINDOW_SECS: f64 = 2.0;
 const SPEED_EWMA_ALPHA: f64 = 0.35;
-/// Rolling 60-sample (15s @ 250ms) aggregate speed ring buffer for live Statistics graphs.
-const SPEED_HISTORY_MAX_SAMPLES: usize = 60;
+/// Rolling 120-sample (15s @ 125ms) aggregate speed ring buffer for live Statistics graphs.
+const SPEED_HISTORY_MAX_SAMPLES: usize = 120;
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
 const ETA_NONE_SENTINEL: u64 = u64::MAX;
 const MAX_SEGMENT_RETRIES: u32 = 6;
 /// Progress threshold (32 KiB) that resets consecutive per-range retry attempts to 0.
@@ -171,7 +180,10 @@ fn truncate_url_for_log(url: &str) -> String {
 const SMALL_FILE_SINGLE_CONN_THRESHOLD: u64 = 1_048_576; // 1 MiB
 const SMALL_FILE_DUAL_CONN_THRESHOLD: u64 = 4 * 1_048_576; // 4 MiB
 const HOST_CAP_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const HLS_FORBIDDEN_USER_ERROR: &str = "HLS mirror returned HTTP 403 Forbidden (geo-blocked or expired token) — switch video mirror or enable Orbot/Tor";
+const HLS_FORBIDDEN_USER_ERROR: &str = "HTTP 403 Forbidden (geo-blocked or expired mirror) — switch mirror or turn ON the top Tor/Orbot switch and retry";
+const TLS_CLOSE_NOTIFY_SWITCH_OFF_ERROR: &str = "Blocked by network/ISP TLS reset (CloseNotify) — turn ON the top Tor/Orbot switch and retry";
+const TOR_SWITCH_OFF_ONION_ERROR: &str = "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links";
+const TOR_SWITCH_ON_UNREACHABLE_ERROR: &str = "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch";
 
 fn learned_host_concurrency_cache() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (usize, Instant)>>> = OnceLock::new();
@@ -206,33 +218,6 @@ fn extract_shared_cdn_wildcard_key(host: &str) -> Option<String> {
         return None;
     }
     Some(format!("*.{}", parts[1..].join(".")))
-}
-
-fn dpi_tls_blocked_hosts() -> &'static Mutex<HashMap<String, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn is_host_dpi_tls_blocked(url: &str) -> bool {
-    let Some(host) = extract_normalized_host(url) else {
-        return false;
-    };
-    let now = Instant::now();
-    let mut cache = dpi_tls_blocked_hosts().lock();
-    cache.retain(|_, ts| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
-    cache.contains_key(&host)
-}
-
-fn record_host_dpi_tls_blocked(url: &str) {
-    let Some(host) = extract_normalized_host(url) else {
-        return;
-    };
-    let now = Instant::now();
-    let mut cache = dpi_tls_blocked_hosts().lock();
-    if cache.len() >= 128 && !cache.contains_key(&host) {
-        cache.retain(|_, ts| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
-    }
-    cache.insert(host, now);
 }
 
 fn get_cached_host_concurrency_cap(url: &str) -> Option<usize> {
@@ -924,10 +909,14 @@ struct TaskState {
     avg_speed_bps: AtomicU64,
     eta_seconds: AtomicU64,
     speed_estimator: Mutex<SpeedEstimator>,
-    /// Rolling 60-sample aggregate throughput ring buffer (updated strictly on 250ms ticks).
+    /// Rolling 120-sample aggregate throughput ring buffer (updated strictly on 125ms ticks).
     speed_history_bps: Mutex<VecDeque<u64>>,
     /// Compact FNV-1a digest of worker statuses/ranges/retries to detect structural updates.
     last_slot_telemetry_digest: AtomicU64,
+    /// Last live byte count emitted via `bump_state_version()` (suppresses idle no-op ticks).
+    last_published_live_bytes: AtomicU64,
+    /// Last monotonic timestamp (ms) an external `yt-dlp` progress update bumped state version.
+    last_external_progress_bump_ms: AtomicU64,
     base_duration_secs: AtomicU64,
     started_at: RwLock<Option<Instant>>,
     is_running: AtomicBool,
@@ -1060,6 +1049,8 @@ impl TaskState {
             speed_estimator: Mutex::new(SpeedEstimator::new(downloaded)),
             speed_history_bps: Mutex::new(VecDeque::with_capacity(SPEED_HISTORY_MAX_SAMPLES)),
             last_slot_telemetry_digest: AtomicU64::new(0),
+            last_published_live_bytes: AtomicU64::new(downloaded),
+            last_external_progress_bump_ms: AtomicU64::new(0),
             base_duration_secs: AtomicU64::new(duration),
             started_at: RwLock::new(None),
             is_running: AtomicBool::new(false),
@@ -1412,6 +1403,13 @@ impl SegmentEngine {
         let url_trimmed = req.url.trim();
         let is_gvs = is_googlevideo_url(url_trimmed);
         let is_onion = is_onion_url(url_trimmed);
+        let live_tor_enabled = self.network.is_orbot_enabled();
+        if is_onion && !live_tor_enabled {
+            return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
+        }
+        if live_tor_enabled && !self.network.is_orbot_reachable() {
+            return Err(EngineError::InvalidState(TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string()));
+        }
         let clean_url = if is_gvs {
             strip_gvs_transient_params(url_trimmed)
         } else {
@@ -1959,6 +1957,7 @@ impl SegmentEngine {
             Arc::clone(entry.value())
         };
 
+        let live_tor_enabled = self.network.is_orbot_enabled();
         let (should_start_self, child_to_resume, is_gvs_parent, parent_already_done) = {
             let mut task = state.task.write();
             let child_id = task.child_task_id.clone();
@@ -1967,6 +1966,20 @@ impl SegmentEngine {
             if state.is_running.load(Ordering::Acquire) || done {
                 (false, child_id, is_gvs, done)
             } else {
+                if is_onion_url(&task.url) && !live_tor_enabled {
+                    task.status = DownloadStatus::Failed;
+                    task.error_message = Some(TOR_SWITCH_OFF_ONION_ERROR.to_string());
+                    let _ = self.storage.upsert_task(&task);
+                    return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
+                }
+                if live_tor_enabled && !self.network.is_orbot_reachable() {
+                    task.status = DownloadStatus::Failed;
+                    task.error_message = Some(TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string());
+                    let _ = self.storage.upsert_task(&task);
+                    return Err(EngineError::InvalidState(TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string()));
+                }
+                // Always sync routing mode strictly from the live top Tor/Orbot switch on resume.
+                state.pinned_use_tor.store(live_tor_enabled, Ordering::Release);
                 task.status = DownloadStatus::Downloading;
                 task.error_message = None;
                 let _ = self.storage.upsert_task(&task);
@@ -2411,14 +2424,16 @@ impl SegmentEngine {
         if state.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let prev_total = state.estimated_total_bytes.load(Ordering::Relaxed);
         let effective_total = if total_bytes > 0 {
             state
                 .estimated_total_bytes
                 .store(total_bytes, Ordering::Relaxed);
             total_bytes
         } else {
-            state.estimated_total_bytes.load(Ordering::Relaxed)
+            prev_total
         };
+        let total_changed = effective_total != prev_total;
         let prev_dl = state.live_downloaded_bytes.load(Ordering::Acquire);
         let raw_mono = downloaded_bytes.max(prev_dl);
         let clamped_dl = if effective_total > 0 {
@@ -2430,6 +2445,24 @@ impl SegmentEngine {
             .live_downloaded_bytes
             .store(clamped_dl, Ordering::Release);
         state.total_downloaded.store(clamped_dl, Ordering::Release);
+
+        let is_complete = effective_total > 0 && clamped_dl >= effective_total;
+        if clamped_dl == prev_dl && !total_changed {
+            return;
+        }
+
+        let now_ms = monotonic_ms();
+        let last_bump_ms = state.last_external_progress_bump_ms.load(Ordering::Acquire);
+        let should_publish = prev_dl == 0
+            || total_changed
+            || is_complete
+            || now_ms.saturating_sub(last_bump_ms) >= EXTERNAL_PROGRESS_COALESCE_MS;
+        if !should_publish {
+            return;
+        }
+        state
+            .last_external_progress_bump_ms
+            .store(now_ms, Ordering::Release);
 
         let speed_bps = state.speed_estimator.lock().sample(clamped_dl);
         state
@@ -2463,6 +2496,9 @@ impl SegmentEngine {
                 first_file.downloaded_bytes = clamped_dl;
             }
         }
+        state
+            .last_published_live_bytes
+            .store(clamped_dl, Ordering::Relaxed);
         crate::bump_state_version();
     }
 
@@ -4154,8 +4190,7 @@ impl SegmentEngine {
             // If clen is missing from URL/state, send a tiny 64 KiB `&range=0-65535` probe ONLY to
             // learn Content-Range/Content-Length (or detect HLS), then enter explicit ranged chunks.
             if known_clen == 0 {
-                let task_use_tor =
-                    is_onion_url(&active_url) || state.pinned_use_tor.load(Ordering::Acquire);
+                let task_use_tor = self.network.is_orbot_enabled();
                 match self
                     .send_initial_probe(
                         &active_url,
@@ -4410,23 +4445,15 @@ impl SegmentEngine {
                 )
             } else {
                 // Fast Path B: launch Connection #0 immediately at t = 0ms with a real payload
-                // `GET Range: bytes=0-` (NEVER a throwaway HEAD or bytes=0-0!). On 206 we keep
-                // Connection #0's live body stream for chunk 0 and spawn Connections 1..N at 0ms
-                // stagger in the same millisecond. On 200 OK we stream Connection #0 to EOF (1/1).
-                let dpi_auto_tor = !is_googlevideo_url(&active_url)
-                    && is_host_dpi_tls_blocked(&active_url)
-                    && self.network.is_orbot_reachable();
-                if dpi_auto_tor {
-                    info!(
-                        "Task {} routing '{}' directly over Orbot (30m DPI TLS CloseNotify cache)",
-                        initial_task.id,
-                        truncate_url_for_log(&active_url)
-                    );
-                    state.pinned_use_tor.store(true, Ordering::Release);
+                // `GET Range: bytes=0-`. Strictly obey the top Tor/Orbot switch (never auto-route).
+                let task_use_tor = self.network.is_orbot_enabled();
+                if is_onion_url(&active_url) && !task_use_tor {
+                    return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
                 }
-                let task_use_tor = is_onion_url(&active_url)
-                    || state.pinned_use_tor.load(Ordering::Acquire)
-                    || dpi_auto_tor;
+                if task_use_tor && !self.network.is_orbot_reachable() {
+                    return Err(EngineError::InvalidState(TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string()));
+                }
+                state.pinned_use_tor.store(task_use_tor, Ordering::Release);
                 let resp = match self
                     .send_initial_probe(
                         &active_url,
@@ -4526,53 +4553,18 @@ impl SegmentEngine {
                                 r
                             } else {
                                 // Both direct Rust TLS and Android BoringSSL hit CloseNotify / handshake alert.
-                                // Record host for 30m so subsequent requests auto-route over Orbot when reachable.
-                                record_host_dpi_tls_blocked(&active_url);
-                                let socks_host = settings.orbot_socks_host.trim().to_string();
-                                let socks_port = settings.orbot_socks_port;
-                                let tor_reachable = self.network.is_orbot_reachable()
-                                    || tokio::time::timeout(
-                                        Duration::from_millis(300),
-                                        tokio::net::TcpStream::connect((
-                                            socks_host.as_str(),
-                                            socks_port,
-                                        )),
-                                    )
-                                    .await
-                                    .is_ok_and(|res| res.is_ok());
-
-                                if tor_reachable {
+                                // Never silently switch to Orbot — fail cleanly with actionable switch hint.
+                                if let Some(ref detail) = redirect_retry_err_msg {
                                     warn!(
-                                        "Task {} TLS CloseNotify on '{}'; local Tor SOCKS5 {}:{} reachable — automatically retrying via Tor fallback (onion=true) and caching host for 30m",
+                                        "Task {} TLS CloseNotify persisted after BoringSSL redirect on {}: {}",
                                         initial_task.id,
                                         truncate_url_for_log(&active_url),
-                                        socks_host,
-                                        socks_port
+                                        detail
                                     );
-                                    state.pinned_use_tor.store(true, Ordering::Release);
-                                    self.send_initial_probe(
-                                        &active_url,
-                                        &settings,
-                                        &active_headers,
-                                        false,
-                                        true,
-                                    )
-                                    .await?
-                                } else {
-                                    let host = Url::parse(&active_url)
-                                        .ok()
-                                        .and_then(|u| u.host_str().map(str::to_string))
-                                        .unwrap_or_else(|| "remote host".to_string());
-                                    if let Some(ref detail) = redirect_retry_err_msg {
-                                        warn!(
-                                            "Task {} TLS CloseNotify persisted after BoringSSL redirect on {}: {}",
-                                            initial_task.id, host, detail
-                                        );
-                                    }
-                                    return Err(EngineError::InvalidState(format!(
-                                        "Blocked by network/ISP TLS reset (CloseNotify) on {host} — enable Orbot/Tor or VPN and retry"
-                                    )));
                                 }
+                                return Err(EngineError::InvalidState(
+                                    TLS_CLOSE_NOTIFY_SWITCH_OFF_ERROR.to_string(),
+                                ));
                             }
                         } else {
                             return Err(probe_err);
@@ -4588,7 +4580,6 @@ impl SegmentEngine {
                 //   (e) Single automatic retry over Orbot SOCKS5h if reachable (onion=true)
                 let mut resp = resp;
                 let mut conscrypt_saw_success = false;
-                let mut orbot_attempted = false;
                 if resp.status() == StatusCode::FORBIDDEN
                     && !task_use_tor
                     && !is_googlevideo_url(&active_url)
@@ -4743,42 +4734,6 @@ impl SegmentEngine {
                             }
                         }
                     }
-
-                    // (e) Single automatic retry over Orbot SOCKS5h if already running/reachable
-                    if !recovered && self.network.is_orbot_reachable() {
-                        orbot_attempted = true;
-                        warn!(
-                            "Task {} HTTP 403 persisted on clearnet for '{}'; Orbot reachable — retrying once over SOCKS5h (onion=true)",
-                            initial_task.id,
-                            truncate_url_for_log(&active_url)
-                        );
-                        state.pinned_use_tor.store(true, Ordering::Release);
-                        let mut tor_ok = false;
-                        if let Ok(r_tor) = self
-                            .send_initial_probe(
-                                &active_url,
-                                &settings,
-                                &active_headers,
-                                false,
-                                true,
-                            )
-                            .await
-                        {
-                            info!(
-                                "Task {} Orbot SOCKS5h 403 retry -> HTTP {} (onion=true) for {}",
-                                initial_task.id,
-                                r_tor.status().as_u16(),
-                                truncate_url_for_log(&active_url)
-                            );
-                            if r_tor.status().is_success() {
-                                resp = r_tor;
-                                tor_ok = true;
-                            }
-                        }
-                        if !tor_ok {
-                            state.pinned_use_tor.store(false, Ordering::Release);
-                        }
-                    }
                 }
 
                 let status = resp.status();
@@ -4797,21 +4752,18 @@ impl SegmentEngine {
                     );
                     let detail = match status {
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                            if conscrypt_saw_success {
+                            if task_use_tor {
                                 format!(
-                                    "Server blocked native TLS fingerprint (HTTP {}) — Android Conscrypt succeeded; try refreshing the link or enabling Orbot/Tor",
+                                    "Mirror expired or rejected even over Orbot/Tor (HTTP {}) — switch mirror and retry",
                                     status.as_u16()
                                 )
-                            } else if orbot_attempted {
+                            } else if conscrypt_saw_success {
                                 format!(
-                                    "Mirror expired or rejected even over Orbot/Tor (HTTP {}) — refresh page and select another mirror",
+                                    "HTTP {} Forbidden (native TLS fingerprint blocked) — switch mirror or turn ON the top Tor/Orbot switch and retry",
                                     status.as_u16()
                                 )
                             } else {
-                                format!(
-                                    "Mirror expired or geo-blocked (HTTP {}) — refresh page, pick another mirror, or enable Orbot/Tor",
-                                    status.as_u16()
-                                )
+                                "HTTP 403 Forbidden (geo-blocked or expired mirror) — switch mirror or turn ON the top Tor/Orbot switch and retry".to_string()
                             }
                         }
                         StatusCode::NOT_FOUND | StatusCode::GONE => {
@@ -5633,7 +5585,7 @@ impl SegmentEngine {
         };
 
         let expected_total_for_verify = state.task.read().total_bytes;
-        let task_use_tor = is_onion_task || state.pinned_use_tor.load(Ordering::Acquire);
+        let task_use_tor = self.network.is_orbot_enabled();
         let mut origin_match_verified = false;
         let mut origin_byte_exact_verified = false;
         let mut repaired_container_verified = false;
@@ -6242,7 +6194,16 @@ impl SegmentEngine {
         );
         let hint_height = extract_height_hint_from_name(&initial_task.name);
 
-        let orbot_enabled = settings.orbot_enabled;
+        let mut settings = settings;
+        let tor_enabled = self.network.is_orbot_enabled();
+        settings.orbot_enabled = tor_enabled;
+        if is_onion_url(&initial_task.url) && !tor_enabled {
+            return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
+        }
+        if tor_enabled && !self.network.is_orbot_reachable() {
+            return Err(EngineError::InvalidState(TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string()));
+        }
+        state.pinned_use_tor.store(tor_enabled, Ordering::Release);
         let hls_res = run_hls_download_with_context(
             Arc::clone(&self.network),
             settings,
@@ -6296,64 +6257,11 @@ impl SegmentEngine {
                 });
 
                 if is_fresh_403 {
-                    // 1) Try local Orbot/Tor SOCKS5h FIRST before touching yt-dlp.
-                    if !orbot_enabled && self.network.is_orbot_reachable() {
-                        info!(
-                            "HLS task {} direct returned HTTP 403; local Orbot/Tor detected, retrying once over Tor before yt-dlp",
-                            initial_task.id
-                        );
-                        clear_hls_403_cooldown(&initial_task.url);
-                        state.pinned_use_tor.store(true, Ordering::Release);
-                        let mut tor_settings = self.settings.read().clone();
-                        tor_settings.orbot_enabled = true;
-                        let tor_file_handle = Arc::new(self.open_output_file_with_fallback(
-                            &state,
-                            &initial_task.final_path,
-                            0,
-                        )?);
-                        let tor_sink = Arc::new(SegmentHlsSink {
-                            state: Arc::clone(&state),
-                            storage: Arc::clone(&self.storage),
-                        });
-                        let tor_hls_headers = synthesize_hls_task_headers(
-                            &initial_task.url,
-                            yt_webpage_url_opt.as_deref(),
-                            &initial_task.custom_headers,
-                        );
-                        let tor_res = run_hls_download_with_context(
-                            Arc::clone(&self.network),
-                            tor_settings,
-                            &initial_task.url,
-                            tor_hls_headers,
-                            Arc::clone(&tor_file_handle),
-                            hls_conns,
-                            hint_height,
-                            cancel_rx.clone(),
-                            tor_sink,
-                        )
-                        .await;
-                        let _ = tor_file_handle.fsync();
-                        self.record_telemetry_tick(&state, 1000, true);
-                        let _ = tor_file_handle.close();
-                        if *cancel_rx.borrow() {
-                            return Ok(());
-                        }
-                        match tor_res {
-                            Ok(tor_summary) => tor_summary,
-                            Err(tor_err) => {
-                                warn!(
-                                    "HLS task {} Tor fallback retry also failed: {tor_err}",
-                                    initial_task.id
-                                );
-                                return Err(EngineError::InvalidState(
-                                    HLS_FORBIDDEN_USER_ERROR.to_string(),
-                                ));
-                            }
-                        }
-                    } else if !has_distinct_non_hls_webpage {
-                        // 2) Skip spawning cold 6s yt-dlp on an already-403 raw .m3u8 URL.
+                    // Never automatically route over Orbot/Tor when the top switch is OFF.
+                    if !has_distinct_non_hls_webpage {
+                        // Skip spawning cold 6s yt-dlp on an already-403 raw .m3u8 URL.
                         warn!(
-                            "HLS task {} returned HTTP 403 with no distinct webpage URL and no reachable Orbot; failing fast (skipping yt-dlp)",
+                            "HLS task {} returned HTTP 403 with no distinct webpage URL; failing fast (skipping yt-dlp, no auto-Orbot)",
                             initial_task.id
                         );
                         return Err(EngineError::InvalidState(
@@ -6364,7 +6272,7 @@ impl SegmentEngine {
                         .is_some_and(|wp| self.media_fetcher.is_ytdlp_host_unsupported(wp))
                     {
                         info!(
-                            "HLS task {} skipped yt-dlp in 0ms (host cached unsupported for 24h)",
+                            "HLS task {} skipped yt-dlp in 0ms (host cached unsupported for 7d)",
                             initial_task.id
                         );
                         return Err(EngineError::InvalidState(
@@ -6385,11 +6293,41 @@ impl SegmentEngine {
                         if ytdlp_res.is_ok() {
                             return Ok(());
                         }
+                        if let Err(EngineError::InvalidState(ref msg)) = ytdlp_res {
+                            if msg.contains("Orbot is not running/reachable") {
+                                return ytdlp_res;
+                            }
+                        }
                         return Err(EngineError::InvalidState(
                             HLS_FORBIDDEN_USER_ERROR.to_string(),
                         ));
                     }
                 } else {
+                    let err_lower = err.to_string().to_ascii_lowercase();
+                    if tor_enabled
+                        && (!self.network.is_orbot_reachable()
+                            || is_orbot_unreachable_error(&err_lower))
+                    {
+                        warn!(
+                            "HLS task {} aborted immediately (Tor switch ON and Orbot unreachable; skipping yt-dlp fallback)",
+                            initial_task.id
+                        );
+                        return Err(EngineError::InvalidState(
+                            TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string(),
+                        ));
+                    }
+                    let fallback_target = yt_webpage_url_opt
+                        .as_deref()
+                        .unwrap_or(initial_task.url.as_str());
+                    if self.media_fetcher.is_ytdlp_host_unsupported(fallback_target) {
+                        info!(
+                            "HLS task {} skipped yt-dlp generic fallback in 0ms (host cached unsupported for 7d)",
+                            initial_task.id
+                        );
+                        return Err(EngineError::InvalidState(format!(
+                            "{err} (yt-dlp fallback unavailable: host unsupported)"
+                        )));
+                    }
                     warn!(
                         "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback",
                         initial_task.id
@@ -6582,7 +6520,7 @@ impl SegmentEngine {
             && self.media_fetcher.is_ytdlp_host_unsupported(&webpage_url)
         {
             info!(
-                "Task {} skipped yt-dlp track fallback in 0ms (unsupported host cached for 24h)",
+                "Task {} skipped yt-dlp track fallback in 0ms (unsupported host cached for 7d)",
                 task_id
             );
             return Err(EngineError::InvalidState(
@@ -6674,8 +6612,38 @@ impl SegmentEngine {
         }
 
         if let Err(ref msg) = fallback_res {
-            if msg.to_ascii_lowercase().contains("unsupported url") {
-                self.media_fetcher.mark_ytdlp_host_unsupported(&webpage_url);
+            let trimmed = msg.trim();
+            if let Some(detail) = trimmed.strip_prefix("TOR_UNREACHABLE:") {
+                let clean = detail.trim();
+                return Err(EngineError::InvalidState(if clean.is_empty() {
+                    TOR_SWITCH_ON_UNREACHABLE_ERROR.to_string()
+                } else {
+                    clean.to_string()
+                }));
+            }
+            if let Some(detail) = trimmed.strip_prefix("UNSUPPORTED_URL:") {
+                if !is_youtube_or_googlevideo_host(&webpage_url) {
+                    self.media_fetcher.mark_ytdlp_host_unsupported(&webpage_url);
+                }
+                let clean = detail.trim();
+                return Err(EngineError::InvalidState(if clean.is_empty() {
+                    "Unsupported site for yt-dlp fallback".to_string()
+                } else {
+                    format!("Unsupported site for yt-dlp fallback: {clean}")
+                }));
+            }
+            if let Some(detail) = trimmed.strip_prefix("HTTP_403:") {
+                let clean = detail.trim();
+                return Err(EngineError::InvalidState(if clean.is_empty() {
+                    HLS_FORBIDDEN_USER_ERROR.to_string()
+                } else {
+                    format!("{HLS_FORBIDDEN_USER_ERROR} ({clean})")
+                }));
+            }
+            if trimmed.to_ascii_lowercase().contains("unsupported url") {
+                if !is_youtube_or_googlevideo_host(&webpage_url) {
+                    self.media_fetcher.mark_ytdlp_host_unsupported(&webpage_url);
+                }
             }
         }
         fallback_res.map_err(|msg| EngineError::InvalidState(format!("yt-dlp fallback failed: {msg}")))?;
@@ -7174,7 +7142,7 @@ impl SegmentEngine {
         );
 
         let base_url = strip_gvs_transient_params(active_url);
-        let use_tor = is_onion_url(&base_url) || state.pinned_use_tor.load(Ordering::Acquire);
+        let use_tor = self.network.is_orbot_enabled();
         let (h1_client, h2_client) = if use_tor {
             (
                 self.network.multisocket_http1_client(&base_url)?,
@@ -7731,7 +7699,7 @@ impl SegmentEngine {
         }
         crate::bump_state_version();
 
-        let use_tor = is_onion_url(&base_url) || state.pinned_use_tor.load(Ordering::Acquire);
+        let use_tor = self.network.is_orbot_enabled();
         let (mut client, h2_client) = if use_tor {
             (
                 self.network.multisocket_http1_client(&base_url)?,
@@ -8187,7 +8155,14 @@ impl SegmentEngine {
             return OriginSpotCheckResult::Unavailable(format!("local read failed: {err}"));
         }
 
-        let tor_active = is_onion_url(active_url) || use_tor;
+        let _ = use_tor;
+        let tor_active = self.network.is_orbot_enabled();
+        if is_onion_url(active_url) && !tor_active {
+            return OriginSpotCheckResult::Unavailable(
+                "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links"
+                    .to_string(),
+            );
+        }
         let range_spec = format!("bytes={check_start}-{check_end}");
         let mut headers = self.build_effective_headers(
             active_url,
@@ -8329,7 +8304,14 @@ impl SegmentEngine {
             .and_then(|d| d.checked_add(1))
             .ok_or_else(|| "repair window overflow".to_string())? as usize;
 
-        let tor_active = is_onion_url(active_url) || use_tor;
+        let _ = use_tor;
+        let tor_active = self.network.is_orbot_enabled();
+        if is_onion_url(active_url) && !tor_active {
+            return Err(
+                "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links"
+                    .to_string(),
+            );
+        }
         let range_spec = format!("bytes={win_start}-{win_end}");
         let mut headers = self.build_effective_headers(
             active_url,
@@ -8425,25 +8407,26 @@ impl SegmentEngine {
         use_tor: bool,
     ) -> Result<reqwest::Client, EngineError> {
         let is_onion = is_onion_url(url);
-        let tor_active = is_onion || use_tor;
-        // NEVER route .onion or Tor traffic onto HTTP/2+HTTP/3 or clearnet clients.
-        if tor_active {
-            if force_fresh_socket {
-                return Ok(self.network.fresh_single_socket_client(url)?);
-            }
-            return Ok(self.network.multisocket_http1_client(url)?);
+        if is_onion && !use_tor {
+            return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
         }
-        // Task is pinned to direct clearnet: bypass global Orbot toggle completely.
+        if use_tor {
+            if force_fresh_socket {
+                return Ok(self.network.fresh_single_socket_client_for_task(url, true)?);
+            }
+            return Ok(self.network.multisocket_http1_client_for_task(url, true)?);
+        }
+        // Task is pinned to direct clearnet: isolate from mid-transfer global Orbot toggles.
         if is_gvs || fallback_http2 {
-            return Ok(self.network.clearnet_client());
+            return Ok(self.network.client_for_task(url, false)?);
         }
         if force_fresh_socket {
-            return Ok(self.network.direct_fresh_single_socket_client()?);
+            return Ok(self.network.fresh_single_socket_client_for_task(url, false)?);
         }
         if multi_socket {
-            return Ok(self.network.direct_multisocket_http1_client());
+            return Ok(self.network.multisocket_http1_client_for_task(url, false)?);
         }
-        Ok(self.network.direct_multisocket_http1_client())
+        Ok(self.network.multisocket_http1_client_for_task(url, false)?)
     }
 
     async fn send_initial_probe(
@@ -8456,7 +8439,11 @@ impl SegmentEngine {
     ) -> Result<Response, EngineError> {
         let is_gvs = is_googlevideo_url(url);
         let is_onion = is_onion_url(url);
-        let tor_active = is_onion || use_tor;
+        let tor_active = self.network.is_orbot_enabled();
+        if is_onion && !tor_active {
+            return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
+        }
+        let _ = use_tor;
         let (target_url, range_header) = if is_gvs && gvs_plain_full_get {
             // Level 2 plain full-stream GET: NO `&range=` query param and NO HTTP `Range:` header
             (strip_gvs_transient_params(url), None)
@@ -8847,9 +8834,12 @@ impl SegmentEngine {
                         let settings = self.settings.read().clone();
                         let multi_socket = !is_gvs && state.slots.read().len() > 1;
                         let force_fresh_socket = !is_gvs && attempt > 0 && !fallback_http2;
-                        let is_onion_req = is_onion_task || is_onion_url(&active_url);
-                        let tor_active =
-                            is_onion_req || state.pinned_use_tor.load(Ordering::Acquire);
+                        let tor_active = self.network.is_orbot_enabled();
+                        if (is_onion_task || is_onion_url(&active_url)) && !tor_active {
+                            return Err(EngineError::InvalidState(
+                                TOR_SWITCH_OFF_ONION_ERROR.to_string(),
+                            ));
+                        }
                         let client = if tor_active {
                             let epoch = slot.circuit_epoch.load(Ordering::Acquire);
                             self.acquire_tor_client_with_wait(
@@ -9314,8 +9304,7 @@ impl SegmentEngine {
                         *slot.last_error.write() = None;
                         let cursor_before_stream = slot.cursor_byte.load(Ordering::Acquire);
 
-                        let active_use_tor =
-                            is_onion_active || state.pinned_use_tor.load(Ordering::Acquire);
+                        let active_use_tor = self.network.is_orbot_enabled();
                         let stream_res = self
                             .pump_response_stream(
                                 &state,
@@ -9752,7 +9741,7 @@ impl SegmentEngine {
             write_buf,
         );
 
-        let stall_timeout = if is_onion_url(active_url) || use_tor {
+        let stall_timeout = if self.network.is_orbot_enabled() {
             WORKER_READ_IDLE_TIMEOUT_TOR
         } else if is_googlevideo_url(active_url) {
             Duration::from_secs(45)
@@ -10109,6 +10098,9 @@ impl SegmentEngine {
         let deadline = Instant::now() + Duration::from_secs(ONION_ORBOT_WAIT_MAX_SECS);
         let mut logged_wait = false;
         loop {
+            if !self.network.is_orbot_enabled() {
+                return Err(EngineError::InvalidState(TOR_SWITCH_OFF_ONION_ERROR.to_string()));
+            }
             if self.is_task_cancelled_or_terminal(state, cancel_rx) {
                 return Err(EngineError::InvalidState("Cancelled while waiting for Orbot".into()));
             }
@@ -10504,12 +10496,15 @@ impl SegmentEngine {
             ETA_NONE_SENTINEL
         };
 
+        let prev_live_bytes = state
+            .last_published_live_bytes
+            .swap(live_bytes, Ordering::Relaxed);
         let prev_agg = state
             .aggregate_speed_bps
             .swap(total_speed, Ordering::Relaxed);
         let prev_eta = state.eta_seconds.swap(new_eta, Ordering::Relaxed);
-        if running
-            || any_delta
+        if any_delta
+            || live_bytes != prev_live_bytes
             || digest != prev_digest
             || total_speed != prev_agg
             || new_eta != prev_eta
@@ -11480,18 +11475,10 @@ fn validate_resolved_youtube_quality(
     Ok(())
 }
 
-/// Captures a task's effective routing mode once at enqueue/restore time:
-/// - `.onion` URLs ALWAYS pin to Tor SOCKS5h (`true`).
-/// - Clearnet YouTube/GoogleVideo/ytdlp:// tasks ALWAYS pin to direct clearnet (`false`) so
-///   toggling global Orbot ON mid-download never breaks IP-bound GVS URLs.
-/// - Other clearnet tasks snapshot `global_orbot_enabled` at task creation time.
-fn compute_pinned_use_tor(url: &str, global_orbot_enabled: bool) -> bool {
-    if is_onion_url(url) {
-        return true;
-    }
-    if is_youtube_or_googlevideo_host(url) || is_ytdlp_resolve_uri(url) {
-        return false;
-    }
+/// Strictly derives a task's routing mode from the live top Tor/Orbot switch:
+/// - Switch ON (`true`): ALL tasks route through Orbot SOCKS5h.
+/// - Switch OFF (`false`): ZERO Tor/Orbot usage anywhere (including `.onion`).
+fn compute_pinned_use_tor(_url: &str, global_orbot_enabled: bool) -> bool {
     global_orbot_enabled
 }
 

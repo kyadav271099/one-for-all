@@ -1453,8 +1453,28 @@ pub fn is_generic_media_endpoint_stem(seg: &str) -> bool {
     )
 }
 
-/// Returns true when a stem (extension already stripped) looks like an obfuscated CDN token
-/// (contains `~`, or >= 10 mixed-alphanumeric/underscore gibberish chars like `96b64gwydg_jzzdrj7it`).
+fn contains_common_media_word(lower: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "sec", "min", "hour", "clip", "part", "ep", "episode", "season", "vol", "ver",
+        "video", "movie", "film", "trailer", "teaser", "preview", "sample", "promo",
+        "short", "full", "hd", "fhd", "uhd", "4k", "8k", "1080p", "720p", "480p", "360p",
+        "2160p", "1440p", "audio", "music", "song", "track", "live", "raw", "cut",
+        "scene", "show", "rec", "cam", "vdo", "img", "pic", "doc", "file", "demo",
+    ];
+    lower
+        .split(|c: char| c == '_' || c == '-')
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let alpha_only: String = tok.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+            WORDS.contains(&tok) || (!alpha_only.is_empty() && WORDS.contains(&alpha_only.as_str()))
+        })
+}
+
+/// Returns true when a stem (extension already stripped) looks like an obfuscated CDN token:
+/// - Contains `~` (e.g. `3h3whyhkjh~qhN7eBn1wP`), OR
+/// - Has at least two adjacent 8+ char alphanumeric chunks (`[a-zA-Z0-9]{8,}_[a-zA-Z0-9]{8,}` like `96b64gwydg_jzzdrj7it`), OR
+/// - Is >= 16 chars and looks hex/base64-like with no common media/dictionary words.
+/// Short readable names such as `5sec_1000_n`, `1min_1000`, or `trailer_1080p` return `false`.
 pub fn is_obfuscated_media_stem(seg: &str) -> bool {
     let clean = seg
         .split('#')
@@ -1471,34 +1491,51 @@ pub fn is_obfuscated_media_stem(seg: &str) -> bool {
         return true;
     }
     let bytes = clean.as_bytes();
-    if bytes.len() < 10 {
-        return false;
-    }
     let all_token_chars = bytes
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'));
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     if !all_token_chars {
         return false;
     }
-    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
-    let has_alpha = bytes.iter().any(|b| b.is_ascii_alphabetic());
-    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
-    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
-    let has_underscore = bytes.contains(&b'_');
-    // Catch strings like `96b64gwydg_jzzdrj7it`, `3h3whyhkjh~qhN7eBn1wP`, or long random hashes.
-    if has_digit && has_alpha {
-        return true;
-    }
-    if has_underscore && has_alpha && bytes.len() >= 10 {
-        let vowel_count = bytes
-            .iter()
-            .filter(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'))
-            .count();
-        if vowel_count * 4 <= bytes.len() {
-            return true;
+
+    // Two or more adjacent >= 8 char pure alphanumeric chunks (e.g. `96b64gwydg_jzzdrj7it`).
+    let chunks: Vec<&str> = clean.split('_').filter(|c| !c.is_empty()).collect();
+    if chunks.len() >= 2 {
+        for pair in chunks.windows(2) {
+            let a_ok = pair[0].len() >= 8 && pair[0].bytes().all(|b| b.is_ascii_alphanumeric());
+            let b_ok = pair[1].len() >= 8 && pair[1].bytes().all(|b| b.is_ascii_alphanumeric());
+            if a_ok && b_ok {
+                return true;
+            }
         }
     }
-    (has_lower && has_upper && bytes.len() >= 16) || bytes.len() >= 24
+
+    if bytes.len() < 16 {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if contains_common_media_word(&lower) {
+        return false;
+    }
+    let hex_only = bytes
+        .iter()
+        .all(|b| b.is_ascii_hexdigit() || matches!(b, b'_' | b'-'));
+    if hex_only {
+        return true;
+    }
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let vowel_count = bytes
+        .iter()
+        .filter(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'))
+        .count();
+    let low_vowel_density = vowel_count * 4 <= bytes.len();
+    // Base64/random hash-like: >= 16 chars combining mixed case or digit+alpha with low vowel density,
+    // or very long (>= 24) random mixed alphanumeric token without common media words.
+    (has_lower && has_upper && (has_digit || low_vowel_density))
+        || (has_digit && (has_lower || has_upper) && low_vowel_density)
+        || (has_digit && (has_lower || has_upper) && bytes.len() >= 24)
 }
 
 /// Returns true when a URL path segment looks like an obfuscated, extensionless CDN token
@@ -1554,6 +1591,28 @@ pub fn is_generic_or_obfuscated_media_filename(name: &str) -> bool {
     false
 }
 
+/// Strips a trailing site-name suffix (` - Site`, ` | Site`, ` – Site`, ` — Site`) when the
+/// remaining title is at least 8 characters and the suffix is short (<= 32 chars, <= 4 words).
+pub fn strip_trailing_site_name(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    for sep in [" | ", " — ", " – ", " - "] {
+        if let Some((head, tail)) = trimmed.rsplit_once(sep) {
+            let head_t = head.trim();
+            let tail_t = tail.trim();
+            let head_chars = head_t.chars().count();
+            let tail_chars = tail_t.chars().count();
+            let tail_words = tail_t.split_whitespace().count();
+            if head_chars >= 8 && (1..=32).contains(&tail_chars) && tail_words <= 4 {
+                return head_t.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Returns a clean `<page_title>.<ext>` when `candidate_name` is generic or obfuscated and
 /// `page_title` is meaningful (non-empty and not just a bare hostname).
 pub fn resolve_preferred_media_filename(
@@ -1561,7 +1620,10 @@ pub fn resolve_preferred_media_filename(
     page_title: Option<&str>,
     fallback_ext: &str,
 ) -> String {
-    let raw_title = page_title.map(str::trim).unwrap_or("");
+    let raw_title = page_title
+        .map(strip_trailing_site_name)
+        .unwrap_or_default();
+    let raw_title = raw_title.trim();
     let title_is_meaningful = !raw_title.is_empty() && {
         let lower = raw_title.to_ascii_lowercase();
         let stripped = lower.strip_prefix("www.").unwrap_or(&lower).trim_end_matches('/');
@@ -1973,6 +2035,11 @@ impl StorageDb {
 
              CREATE TABLE IF NOT EXISTS custom_trackers (
                  url TEXT PRIMARY KEY NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS ytdlp_unsupported_hosts (
+                 host TEXT PRIMARY KEY NOT NULL,
+                 expires_at INTEGER NOT NULL
              );",
         )?;
 
@@ -2607,5 +2674,47 @@ impl StorageDb {
         }
         self.save_settings(&settings)?;
         Ok(settings.adblock_disabled_domains)
+    }
+
+    /// Loads non-expired `yt-dlp` unsupported apex domains and prunes expired rows.
+    pub fn load_ytdlp_unsupported_hosts(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        let conn = self.conn.lock();
+        let now = now_epoch_secs() as i64;
+        let _ = conn.execute(
+            "DELETE FROM ytdlp_unsupported_hosts WHERE expires_at <= ?1",
+            params![now],
+        );
+        let mut stmt = conn.prepare(
+            "SELECT host, expires_at FROM ytdlp_unsupported_hosts WHERE expires_at > ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |row| {
+                let host: String = row.get(0)?;
+                let expires_at: i64 = row.get(1)?;
+                Ok((host.trim().to_ascii_lowercase(), expires_at.max(0) as u64))
+            })?
+            .filter_map(Result::ok)
+            .filter(|(host, _)| !host.is_empty())
+            .collect();
+        Ok(rows)
+    }
+
+    /// Persists an apex domain where `yt-dlp` reported `Unsupported URL` with an epoch expiry.
+    pub fn upsert_ytdlp_unsupported_host(
+        &self,
+        host: &str,
+        expires_at_epoch: u64,
+    ) -> Result<(), StorageError> {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO ytdlp_unsupported_hosts (host, expires_at) VALUES (?1, ?2)
+             ON CONFLICT(host) DO UPDATE SET expires_at = excluded.expires_at",
+            params![normalized, expires_at_epoch as i64],
+        )?;
+        Ok(())
     }
 }

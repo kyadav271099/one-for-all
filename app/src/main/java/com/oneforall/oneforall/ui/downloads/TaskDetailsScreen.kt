@@ -1011,7 +1011,6 @@ private fun ChecksumRow(context: Context, label: String, value: String?) {
     if (!value.isNullOrBlank()) {
       IconButton(
         onClick = { copyTextToClipboard(context, label, value) },
-        modifier = Modifier.size(36.dp),
       ) {
         Icon(
           imageVector = Icons.Filled.ContentCopy,
@@ -1523,6 +1522,8 @@ private fun LiveSpeedSparklineCard(
         )
       }
 
+      val linePath = remember { Path() }
+      val fillPath = remember { Path() }
       Canvas(
         modifier = Modifier.fillMaxWidth().height(76.dp).testTag("stats_speed_sparkline_canvas"),
       ) {
@@ -1552,8 +1553,8 @@ private fun LiveSpeedSparklineCard(
         val usableH = (h - padTop - 2.dp.toPx()).coerceAtLeast(1f)
         val stepX = w / (plotSamples.size - 1).coerceAtLeast(1)
 
-        val linePath = Path()
-        val fillPath = Path()
+        linePath.reset()
+        fillPath.reset()
         plotSamples.forEachIndexed { idx, value ->
           val x = idx * stepX
           val y = padTop + usableH * (1f - (value.toFloat() / maxVal).coerceIn(0f, 1f))

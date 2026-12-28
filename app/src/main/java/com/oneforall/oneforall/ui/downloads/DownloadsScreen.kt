@@ -125,6 +125,7 @@ import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
+import com.oneforall.oneforall.ui.CategorizedDownloadsUi
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.LocalSniffedAssetUi
 import com.oneforall.oneforall.ui.UrlProbeUiState
@@ -157,6 +158,7 @@ fun DownloadsScreen(
   onUpdateTaskUrl: (String, String, String?, String?) -> Unit,
   onRenameTask: (taskId: String, newBaseName: String, lockedExt: String) -> Unit,
   modifier: Modifier = Modifier,
+  categorizedDownloads: CategorizedDownloadsUi? = null,
   continueDownloadsScreenOff: Boolean = true,
   batteryOptBannerDismissed: Boolean = true,
   onDismissBatteryBanner: () -> Unit = {},
@@ -194,18 +196,36 @@ fun DownloadsScreen(
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  val latestTasks by rememberUpdatedState(tasks)
-  val downloadingTasks by remember {
-    derivedStateOf { latestTasks.filter { !it.internalHidden && (it.isActive || it.isPaused) } }
+  val latestTasks by rememberUpdatedState(
+    if (categorizedDownloads != null) {
+      categorizedDownloads.downloading + categorizedDownloads.completed + categorizedDownloads.failed
+    } else {
+      tasks
+    }
+  )
+  val downloadingTasks by remember(categorizedDownloads) {
+    derivedStateOf {
+      categorizedDownloads?.downloading
+        ?: latestTasks.filter { !it.internalHidden && (it.isActive || it.isPaused) }
+    }
   }
-  val hasActiveDownload by remember {
-    derivedStateOf { downloadingTasks.any { it.isActive || it.isMuxing } }
+  val hasActiveDownload by remember(categorizedDownloads) {
+    derivedStateOf {
+      categorizedDownloads?.hasActive
+        ?: downloadingTasks.any { it.isActive || it.isMuxing }
+    }
   }
-  val completedTasks by remember {
-    derivedStateOf { latestTasks.filter { !it.internalHidden && it.isCompleted } }
+  val completedTasks by remember(categorizedDownloads) {
+    derivedStateOf {
+      categorizedDownloads?.completed
+        ?: latestTasks.filter { !it.internalHidden && it.isCompleted }
+    }
   }
-  val failedTasks by remember {
-    derivedStateOf { latestTasks.filter { !it.internalHidden && it.isFailed } }
+  val failedTasks by remember(categorizedDownloads) {
+    derivedStateOf {
+      categorizedDownloads?.failed
+        ?: latestTasks.filter { !it.internalHidden && it.isFailed }
+    }
   }
 
   var selectionMode by remember { mutableStateOf(false) }
@@ -489,9 +509,10 @@ fun DownloadsScreen(
               },
             ) { task ->
               val isSelected = task.id in selectedIds
+              val taskId = task.id
               val cardActions =
                 remember(
-                  task,
+                  taskId,
                   selectionMode,
                   isSelected,
                   pageTab,
@@ -502,11 +523,11 @@ fun DownloadsScreen(
                     onClick = {
                       if (selectionMode) {
                         val updated =
-                          if (isSelected) selectedIds - task.id else selectedIds + task.id
+                          if (isSelected) selectedIds - taskId else selectedIds + taskId
                         selectedIds = updated
                         if (updated.isEmpty()) selectionMode = false
                       } else {
-                        onOpenTaskDetails(task.id)
+                        onOpenTaskDetails(taskId)
                       }
                     },
                     onSelectAll = {
@@ -516,13 +537,13 @@ fun DownloadsScreen(
                     },
                     onSelectSingle = {
                       selectionMode = true
-                      selectedIds = selectedIds + task.id
+                      selectedIds = selectedIds + taskId
                     },
-                    onRename = { pendingRenameTask = task },
-                    onDelete = { pendingDeleteIds = listOf(task.id) },
-                    onUpdateUrl = { pendingUpdateUrlTask = task },
-                    onDetails = { onOpenTaskDetails(task.id) },
-                    onPauseResume = { onPauseResumeTask(task.id) },
+                    onRename = { pendingRenameTask = latestTasks.firstOrNull { it.id == taskId } },
+                    onDelete = { pendingDeleteIds = listOf(taskId) },
+                    onUpdateUrl = { pendingUpdateUrlTask = latestTasks.firstOrNull { it.id == taskId } },
+                    onDetails = { onOpenTaskDetails(taskId) },
+                    onPauseResume = { onPauseResumeTask(taskId) },
                   )
                 }
 
@@ -928,40 +949,15 @@ private fun DownloadCardProgressSection(task: DownloadTaskDto) {
       }
     }
 
-  val animatedProgress by
-    animateFloatAsState(
-      targetValue = if (task.isCompleted) 1f else task.progressFraction.coerceIn(0f, 1f),
-      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-      label = "download_task_progress_${task.id}",
-    )
-
-  if (task.isMuxing) {
-    LinearWavyProgressIndicator(
-      modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-    )
-  } else if (task.isActive) {
-    if (task.totalBytes > 0L) {
-      LinearWavyProgressIndicator(
-        progress = { animatedProgress },
-        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-      )
-    } else {
-      LinearWavyProgressIndicator(
-        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_${task.id}"),
-      )
-    }
-  } else {
-    LinearProgressIndicator(
-      progress = { animatedProgress },
-      modifier = Modifier.fillMaxWidth(),
-      color =
-        when {
-          task.isFailed -> MaterialTheme.colorScheme.error
-          task.isCompleted -> MaterialTheme.colorScheme.tertiary
-          else -> MaterialTheme.colorScheme.outline
-        },
-    )
-  }
+  TaskProgressIndicatorLeaf(
+    taskId = task.id,
+    isMuxing = task.isMuxing,
+    isActive = task.isActive,
+    isCompleted = task.isCompleted,
+    isFailed = task.isFailed,
+    hasTotalBytes = task.totalBytes > 0L,
+    targetProgress = if (task.isCompleted) 1f else task.progressFraction.coerceIn(0f, 1f),
+  )
 
   Spacer(modifier = Modifier.height(6.dp))
 
@@ -987,6 +983,53 @@ private fun DownloadCardProgressSection(task: DownloadTaskDto) {
         },
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun TaskProgressIndicatorLeaf(
+  taskId: String,
+  isMuxing: Boolean,
+  isActive: Boolean,
+  isCompleted: Boolean,
+  isFailed: Boolean,
+  hasTotalBytes: Boolean,
+  targetProgress: Float,
+) {
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = targetProgress,
+      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+      label = "download_task_progress_$taskId",
+    )
+
+  if (isMuxing) {
+    LinearWavyProgressIndicator(
+      modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+    )
+  } else if (isActive) {
+    if (hasTotalBytes) {
+      LinearWavyProgressIndicator(
+        progress = { animatedProgress },
+        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+      )
+    } else {
+      LinearWavyProgressIndicator(
+        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+      )
+    }
+  } else {
+    LinearProgressIndicator(
+      progress = { animatedProgress },
+      modifier = Modifier.fillMaxWidth(),
+      color =
+        when {
+          isFailed -> MaterialTheme.colorScheme.error
+          isCompleted -> MaterialTheme.colorScheme.tertiary
+          else -> MaterialTheme.colorScheme.outline
+        },
     )
   }
 }
@@ -1313,9 +1356,9 @@ fun AddDownloadBottomSheet(
       }
     val probedBase =
       when {
-        !res.baseName.isNullOrBlank() -> res.baseName.trim()
-        !res.filename.isNullOrBlank() -> Formatters.splitFilenameAndExtension(res.filename).first
-        !res.title.isNullOrBlank() -> res.title.trim()
+        res.baseName.isNotBlank() -> res.baseName.trim()
+        res.filename.isNotBlank() -> Formatters.splitFilenameAndExtension(res.filename).first
+        res.title.isNotBlank() -> res.title.trim()
         else -> ""
       }
     lockedExt = probedExt
@@ -1977,6 +2020,7 @@ private fun AddDownloadQualityList(
       style = MaterialTheme.typography.labelLarge,
       fontWeight = FontWeight.SemiBold,
     )
+    val indexedFormats = remember(mediaFormats) { mediaFormats.withIndex().toList() }
     LazyColumn(
       modifier =
         Modifier.fillMaxWidth()
@@ -1985,9 +2029,12 @@ private fun AddDownloadQualityList(
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       items(
-        items = mediaFormats.withIndex().toList(),
+        items = indexedFormats,
         key = { (idx, fmt) ->
           "probe_fmt_${idx}_${fmt.videoFormatId.orEmpty()}_${fmt.itag}_${fmt.qualityLabel}_${fmt.container}_${fmt.codec.orEmpty()}"
+        },
+        contentType = { (_, fmt) ->
+          if (!fmt.hasVideo && fmt.hasAudio) "audio_fmt" else "video_fmt"
         },
       ) { (idx, fmt) ->
         val isSelected = idx == selectedFormatIndex

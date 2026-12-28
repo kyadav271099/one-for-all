@@ -187,9 +187,9 @@ private fun BraveDownloadStartedBannerCard(
   Surface(
     shape = RoundedCornerShape(16.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    tonalElevation = 6.dp,
-    shadowElevation = 8.dp,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+    tonalElevation = 4.dp,
+    shadowElevation = 0.dp,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
     modifier =
       Modifier.widthIn(max = 520.dp)
         .fillMaxWidth()

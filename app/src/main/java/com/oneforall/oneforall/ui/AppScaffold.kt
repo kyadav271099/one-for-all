@@ -48,8 +48,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -242,18 +244,18 @@ fun AppScaffold(
       }
 
       // Isolated leaf overlay host so 250ms download ticks NEVER recompose the open FAB sheet!
+      val fallbackLaunchCtx =
+        remember(viewModel) {
+          val settings = viewModel.snapshot.value.settings
+          FabOverlayLaunchContext(
+            initialClipboardUrl = viewModel.cachedClipboardUrl.value,
+            defaultConnections = settings.defaultConnections,
+            savePath = settings.defaultDownloadDir,
+            sniffedAssets = viewModel.getInstantSniffedAssets(),
+          )
+        }
       if (!isBrowserOpen && showAddDownloadDialog) {
-        val launchCtx =
-          fabLaunchContext
-            ?: remember(viewModel) {
-              val settings = viewModel.snapshot.value.settings
-              FabOverlayLaunchContext(
-                initialClipboardUrl = viewModel.cachedClipboardUrl.value,
-                defaultConnections = settings.defaultConnections,
-                savePath = settings.defaultDownloadDir,
-                sniffedAssets = viewModel.getInstantSniffedAssets(),
-              )
-            }
+        val launchCtx = fabLaunchContext ?: fallbackLaunchCtx
         Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
           AddDownloadOverlayHost(
             viewModel = viewModel,
@@ -298,6 +300,7 @@ fun AppScaffold(
   }
 }
 
+@Immutable
 private data class FabOverlayLaunchContext(
   val initialClipboardUrl: String?,
   val defaultConnections: Int,
@@ -379,12 +382,14 @@ private fun DownloadsTabHost(
   viewModel: OneForAllViewModel,
   onOpenTaskDetails: (String) -> Unit,
 ) {
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val categorized by viewModel.categorizedDownloads.collectAsStateWithLifecycle()
+  val browserSettings by viewModel.browserSettingsSlice.collectAsStateWithLifecycle()
   val batteryOptBannerDismissed by viewModel.batteryOptBannerDismissed.collectAsStateWithLifecycle()
 
   DownloadsScreen(
-    tasks = snapshot.tasks,
-    continueDownloadsScreenOff = snapshot.settings.continueDownloadsScreenOff,
+    tasks = emptyList(),
+    categorizedDownloads = categorized,
+    continueDownloadsScreenOff = browserSettings.settings.continueDownloadsScreenOff,
     batteryOptBannerDismissed = batteryOptBannerDismissed,
     onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
     onOpenTaskDetails = onOpenTaskDetails,
@@ -401,7 +406,7 @@ private fun SettingsTabHost(
   viewModel: OneForAllViewModel,
   onSelectCategory: (SettingsCategory) -> Unit,
 ) {
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val snapshot by viewModel.settingsSnapshot.collectAsStateWithLifecycle()
 
   SettingsHubScreen(
     snapshot = snapshot,
@@ -417,8 +422,17 @@ private fun TaskDetailsHost(
   onBack: () -> Unit,
   onMissingTask: () -> Unit,
 ) {
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
-  val inspectedTask = snapshot.tasks.firstOrNull { it.id == taskId }
+  val taskFlow =
+    remember(viewModel, taskId) {
+      viewModel.snapshot
+        .map { snap -> snap.tasks.firstOrNull { it.id == taskId } }
+        .distinctUntilChanged()
+    }
+  val inspectedTask by
+    taskFlow.collectAsStateWithLifecycle(
+      initialValue = viewModel.snapshot.value.tasks.firstOrNull { it.id == taskId }
+    )
+  val settingsSnapshot by viewModel.settingsSnapshot.collectAsStateWithLifecycle()
 
   if (inspectedTask == null) {
     LaunchedEffect(taskId) { onMissingTask() }
@@ -426,8 +440,8 @@ private fun TaskDetailsHost(
   }
 
   TaskDetailsScreen(
-    task = inspectedTask,
-    snapshot = snapshot,
+    task = inspectedTask!!,
+    snapshot = settingsSnapshot,
     liveStatsFlow = viewModel.observedTaskStats,
     onBack = onBack,
     onPauseResume = viewModel::pauseOrResume,
@@ -442,7 +456,7 @@ private fun SettingsSubScreenLeafHost(
   category: SettingsCategory,
   onBack: () -> Unit,
 ) {
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val snapshot by viewModel.settingsSnapshot.collectAsStateWithLifecycle()
   val isRefreshingTrackers by viewModel.isRefreshingTrackers.collectAsStateWithLifecycle()
   val isRefreshingFilters by viewModel.isRefreshingFilters.collectAsStateWithLifecycle()
 
@@ -507,27 +521,24 @@ private fun AddDownloadOverlayHost(
         fileName = fileName,
         maxConnections = maxConnections,
         expectedChecksum = checksum,
-        customHeaders = viewModel.buildBrowserContextHeaders(url),
         originalExt = originalExt,
         mimeType = mimeType,
         knownTotalBytes = knownTotalBytes,
         knownSupportsRange = knownSupportsRange,
+        enrichBrowserHeaders = true,
       )
       viewModel.clearUrlProbe()
       onDismiss()
     },
     onConfirmMedia = { format, fileName, originalExt, maxConnections, videoId ->
       onRequestNotificationPermission()
-      val headerTarget = format.url.ifBlank { format.webpageUrl.orEmpty() }
       viewModel.enqueueMediaDownload(
         format = format,
         suggestedFilename = fileName,
         maxConnections = maxConnections,
         videoId = videoId,
         originalExt = originalExt,
-        extraHeaders =
-          if (headerTarget.isNotBlank()) viewModel.buildBrowserContextHeaders(headerTarget)
-          else emptyMap(),
+        enrichBrowserHeaders = true,
       )
       viewModel.clearUrlProbe()
       onDismiss()
@@ -678,7 +689,8 @@ private fun CompactMainTopBar(
               null
             },
           modifier =
-            Modifier.height(34.dp)
+            Modifier.minimumInteractiveComponentSize()
+              .height(34.dp)
               .clip(CircleShape)
               .clickable(onClick = onToggleOrbot)
               .testTag("top_bar_orbot_toggle"),

@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,16 +89,20 @@ fun TabSwitcherSheet(
 
   LaunchedEffect(Unit) { sheetVisible = true }
 
-  val dismissWithAnimation: () -> Unit = {
-    if (!isDismissing) {
-      isDismissing = true
-      sheetVisible = false
-      coroutineScope.launch {
-        delay(170L)
-        onDismiss()
+  val latestOnDismiss by rememberUpdatedState(onDismiss)
+  val dismissWithAnimation: () -> Unit =
+    remember(coroutineScope) {
+      {
+        if (!isDismissing) {
+          isDismissing = true
+          sheetVisible = false
+          coroutineScope.launch {
+            delay(170L)
+            latestOnDismiss()
+          }
+        }
       }
     }
-  }
 
   BackHandler(enabled = sheetVisible && !isDismissing) {
     dismissWithAnimation()
@@ -205,7 +210,11 @@ fun TabSwitcherSheet(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth(),
       ) {
-        items(items = tabs, key = { it.id }) { tab ->
+        items(
+          items = tabs,
+          key = { it.id },
+          contentType = { if (it.isHomePage) "home_tab" else "web_tab" },
+        ) { tab ->
           val isActive = tab.id == activeTabId
           val dismissState = rememberSwipeToDismissBoxState()
 

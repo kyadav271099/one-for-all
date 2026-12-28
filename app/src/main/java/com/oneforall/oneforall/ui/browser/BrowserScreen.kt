@@ -22,6 +22,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -49,9 +50,11 @@ import com.oneforall.oneforall.ui.BrowserYouTubeUiState
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class PendingWebViewDownload(
   val probe: UrlProbeResultDto,
@@ -83,7 +86,7 @@ fun BrowserScreen(
   val lifecycleOwner = LocalLifecycleOwner.current
   val coroutineScope = rememberCoroutineScope()
 
-  val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
+  val browserSettings by viewModel.browserSettingsSlice.collectAsStateWithLifecycle()
   val tabManager = remember { viewModel.getOrCreateBrowserTabManager() }
   val tabsState by tabManager.state.collectAsStateWithLifecycle()
   val activeTab = tabsState.activeTab
@@ -114,8 +117,8 @@ fun BrowserScreen(
     tabManager = tabManager,
     lifecycleOwner = lifecycleOwner,
     viewModel = viewModel,
-    defaultConnections = snapshot.settings.defaultConnections,
-    settings = snapshot.settings,
+    defaultConnections = browserSettings.settings.defaultConnections,
+    settings = browserSettings.settings,
     initialized = tabsState.initialized,
     isVisible = isVisible,
     onRequestNotificationPermission = onRequestNotificationPermission,
@@ -181,26 +184,33 @@ fun BrowserScreen(
       val tabId = tab.id
       val (tabReferer, tabUa) = tabManager.getActiveTabContext()
       val effectiveReferer = tabReferer.ifBlank { currentUrl }
-      val enrichedSniffed =
-        tabManager.getSniffedEntries(tabId).map { entry ->
-          val resolvedCookie =
-            entry.cookie?.takeIf { it.isNotBlank() }
-              ?: tabManager.getCookiesForUrl(entry.url).takeIf { it.isNotBlank() }
-          val resolvedReferer = entry.referer?.takeIf { it.isNotBlank() } ?: effectiveReferer
-          val resolvedUa = entry.userAgent?.takeIf { it.isNotBlank() } ?: tabUa.takeIf { it.isNotBlank() }
-          entry.copy(
-            cookie = resolvedCookie,
-            referer = resolvedReferer,
-            origin = entry.origin?.takeIf { it.isNotBlank() } ?: BrowserTabManager.extractOrigin(resolvedReferer),
-            userAgent = resolvedUa,
-          )
-        }
-      if (force || enrichedSniffed.isNotEmpty()) {
+      val rawSniffed = tabManager.getSniffedEntries(tabId)
+      if (force || rawSniffed.isNotEmpty()) {
         genericFetchJob?.cancel()
         isFetchingGenericMedia = true
         genericFetchJob =
           coroutineScope.launch {
             try {
+              val enrichedSniffed =
+                if (rawSniffed.isEmpty()) {
+                  emptyList()
+                } else {
+                  withContext(Dispatchers.IO) {
+                    rawSniffed.map { entry ->
+                      val resolvedCookie =
+                        entry.cookie?.takeIf { it.isNotBlank() }
+                          ?: tabManager.getCookiesForUrl(entry.url).takeIf { it.isNotBlank() }
+                      val resolvedReferer = entry.referer?.takeIf { it.isNotBlank() } ?: effectiveReferer
+                      val resolvedUa = entry.userAgent?.takeIf { it.isNotBlank() } ?: tabUa.takeIf { it.isNotBlank() }
+                      entry.copy(
+                        cookie = resolvedCookie,
+                        referer = resolvedReferer,
+                        origin = entry.origin?.takeIf { it.isNotBlank() } ?: BrowserTabManager.extractOrigin(resolvedReferer),
+                        userAgent = resolvedUa,
+                      )
+                    }
+                  }
+                }
               val fetched = viewModel.fetchMediaFormats(currentUrl, enrichedSniffed)
               val liveUrl = tabManager.state.value.activeTab?.url.orEmpty()
               if (BrowserTabManager.isSameLogicalPage(liveUrl, currentUrl)) {
@@ -226,20 +236,28 @@ fun BrowserScreen(
     }
   }
 
-  val exitBrowser: () -> Unit = {
-    showTabSwitcher = false
-    showMediaSheet = false
-    tabManager.pauseAll()
-    tabManager.flushCookiesAsync()
-    onClose()
-  }
-  val navigateToDownloads: () -> Unit = {
-    showTabSwitcher = false
-    showMediaSheet = false
-    tabManager.pauseAll()
-    tabManager.flushCookiesAsync()
-    onOpenDownloads()
-  }
+  val latestOnClose by rememberUpdatedState(onClose)
+  val latestOnOpenDownloads by rememberUpdatedState(onOpenDownloads)
+  val exitBrowser: () -> Unit =
+    remember(tabManager) {
+      {
+        showTabSwitcher = false
+        showMediaSheet = false
+        tabManager.pauseAll()
+        tabManager.flushCookiesAsync()
+        latestOnClose()
+      }
+    }
+  val navigateToDownloads: () -> Unit =
+    remember(tabManager) {
+      {
+        showTabSwitcher = false
+        showMediaSheet = false
+        tabManager.pauseAll()
+        tabManager.flushCookiesAsync()
+        latestOnOpenDownloads()
+      }
+    }
 
   BackHandler(enabled = isVisible) {
     if (!tabManager.goBackActive()) {
@@ -254,12 +272,12 @@ fun BrowserScreen(
       BrowserAddressBar(
         activeTab = activeTab,
         tabCount = tabsState.tabs.size,
-        settings = snapshot.settings,
-        torEnabled = snapshot.torSocks5hEnabled,
+        settings = browserSettings.settings,
+        torEnabled = browserSettings.torSocks5hEnabled,
         viewModel = viewModel,
         tabManager = tabManager,
         onExitBrowser = exitBrowser,
-        onOpenTabSwitcher = { showTabSwitcher = true },
+        onOpenTabSwitcher = remember { { showTabSwitcher = true } },
       )
 
       BrowserWebViewContainer(
@@ -267,10 +285,10 @@ fun BrowserScreen(
         isVisible = isVisible,
         isHomePage = isHomePage,
         isPullRefreshing = isPullRefreshing,
-        favorites = snapshot.settings.favorites,
-        orbotEnabled = snapshot.torSocks5hEnabled,
-        adblockEnabled = snapshot.settings.adblockGlobalEnabled,
-        adblockRulesCount = snapshot.adblockRulesLoaded,
+        favorites = browserSettings.settings.favorites,
+        orbotEnabled = browserSettings.torSocks5hEnabled,
+        adblockEnabled = browserSettings.settings.adblockGlobalEnabled,
+        adblockRulesCount = browserSettings.adblockRulesLoaded,
         activeTab = activeTab,
         currentTabId = currentTabId,
         currentUrl = currentUrl,
@@ -308,8 +326,8 @@ fun BrowserScreen(
 
       BrowserBottomBarHost(
         activeTab = activeTab,
-        favorites = snapshot.settings.favorites,
-        torEnabled = snapshot.torSocks5hEnabled,
+        favorites = browserSettings.settings.favorites,
+        torEnabled = browserSettings.torSocks5hEnabled,
         viewModel = viewModel,
         tabManager = tabManager,
       )
@@ -319,10 +337,10 @@ fun BrowserScreen(
       BrowserTabSwitcherSheet(
         tabs = tabsState.tabs,
         activeTabId = tabsState.activeTabId,
-        onDismiss = { showTabSwitcher = false },
-        onSelectTab = { id -> tabManager.selectTab(id) },
-        onCloseTab = { id -> tabManager.closeTab(context, id) },
-        onNewTab = { tabManager.createNewTab(context = context, initialUrl = null, select = true) },
+        onDismiss = remember { { showTabSwitcher = false } },
+        onSelectTab = remember(tabManager) { { id -> tabManager.selectTab(id) } },
+        onCloseTab = remember(tabManager, context) { { id -> tabManager.closeTab(context, id) } },
+        onNewTab = remember(tabManager, context) { { tabManager.createNewTab(context = context, initialUrl = null, select = true) } },
       )
     }
 
@@ -339,7 +357,7 @@ fun BrowserScreen(
         genericMediaResult = genericMediaResult,
         isFetchingGenericMedia = isFetchingGenericMedia,
         pendingWebViewDownload = pendingWebViewDownload,
-        defaultConnections = snapshot.settings.defaultConnections,
+        defaultConnections = browserSettings.settings.defaultConnections,
         onDismiss = {
           showMediaSheet = false
           pendingWebViewDownload = null
@@ -949,17 +967,25 @@ private fun BrowserMediaSheetHost(
   val activeYt =
     browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
   val rustMediaResult = if (isYouTubeVideoPage) activeYt?.mediaResult else genericMediaResult
-  val activeMediaResult =
-    remember(rustMediaResult, currentUrl, currentTabId, sniffedRevision, isYouTubeVideoPage) {
-      if (isYouTubeVideoPage) {
-        rustMediaResult
-      } else {
-        mergeSniffedAssetsIntoMediaResult(
-          tabManager = tabManager,
-          pageUrl = currentUrl,
-          baseResult = rustMediaResult,
-        )
-      }
+  val activeMediaResult by
+    produceState(
+      initialValue = rustMediaResult,
+      key1 = rustMediaResult,
+      key2 = currentUrl,
+      key3 = Pair(currentTabId, sniffedRevision),
+    ) {
+      value =
+        if (isYouTubeVideoPage) {
+          rustMediaResult
+        } else {
+          withContext(Dispatchers.IO) {
+            mergeSniffedAssetsIntoMediaResult(
+              tabManager = tabManager,
+              pageUrl = currentUrl,
+              baseResult = rustMediaResult,
+            )
+          }
+        }
     }
   val activeErrorMessage =
     if (isYouTubeVideoPage) {
@@ -1029,17 +1055,6 @@ private fun BrowserMediaSheetHost(
         },
         onDownloadFormat = { suggestedFilename, originalExt, fmt: MediaStreamFormatDto ->
           onRequestNotificationPermission()
-          val targetUrl = fmt.url.ifBlank { fmt.videoUrl.orEmpty() }.ifBlank { currentUrl }
-          val mergedHeaders =
-            if (isYouTubeVideoPage) {
-              fmt.requiredHeaders
-            } else {
-              viewModel.buildBrowserContextHeaders(
-                targetUrl = targetUrl,
-                existingHeaders = fmt.requiredHeaders,
-                preferActiveTabReferer = true,
-              )
-            }
           viewModel.enqueueMediaDownload(
             format = fmt,
             suggestedFilename = suggestedFilename,
@@ -1047,7 +1062,9 @@ private fun BrowserMediaSheetHost(
             videoId = activeMediaResult?.videoId ?: activeYouTubeVideoId,
             originalExt = originalExt,
             fromBrowser = true,
-            extraHeaders = mergedHeaders,
+            extraHeaders = fmt.requiredHeaders,
+            enrichBrowserHeaders = !isYouTubeVideoPage,
+            preferActiveTabReferer = true,
           )
         },
         onFormatSelected = { fmt ->
@@ -1056,38 +1073,30 @@ private fun BrowserMediaSheetHost(
         onDownloadDirectFile = { probe, finalName ->
           onRequestNotificationPermission()
           val targetUrl = probe.resolvedUrl.ifBlank { currentUrl }
-          val mergedHeaders =
-            viewModel.buildBrowserContextHeaders(
-              targetUrl = targetUrl,
-              existingHeaders = effectiveDirectHeaders,
-              preferActiveTabReferer = true,
-            )
           viewModel.enqueueDownload(
             url = targetUrl,
             fileName = finalName,
             maxConnections = selectedConns,
-            customHeaders = mergedHeaders,
+            customHeaders = effectiveDirectHeaders,
             originalExt = probe.extension,
             mimeType = probe.mimeType,
             knownTotalBytes = probe.totalBytes.takeIf { it > 0L },
             knownSupportsRange = probe.supportsRange,
             fromBrowser = true,
+            enrichBrowserHeaders = true,
+            preferActiveTabReferer = true,
           )
         },
         onDownloadDirectly = { targetUrl ->
           onRequestNotificationPermission()
-          val mergedHeaders =
-            viewModel.buildBrowserContextHeaders(
-              targetUrl = targetUrl,
-              existingHeaders = effectiveDirectHeaders,
-              preferActiveTabReferer = true,
-            )
           viewModel.enqueueDownload(
             url = targetUrl,
             fileName = null,
             maxConnections = selectedConns,
-            customHeaders = mergedHeaders,
+            customHeaders = effectiveDirectHeaders,
             fromBrowser = true,
+            enrichBrowserHeaders = true,
+            preferActiveTabReferer = true,
           )
         },
       )

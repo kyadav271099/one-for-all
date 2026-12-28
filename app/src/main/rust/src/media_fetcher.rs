@@ -32,7 +32,7 @@ pub use crate::storage::{resolve_display_extension, resolve_display_extension_wi
 use crate::storage::{
     enforce_preserved_extension, extension_to_canonical_mime, is_generic_media_endpoint_stem,
     is_obfuscated_media_stem, map_mime_to_extension, normalize_extension,
-    sniff_extension_from_magic_bytes,
+    sniff_extension_from_magic_bytes, StorageDb,
 };
 
 /// 30-minute TTL for parsed YouTube metadata (validating stream `expire=` > `now + 120s`
@@ -677,8 +677,10 @@ pub struct MediaFetcher {
     /// Short TTL map (60s) of URLs that returned HTTP 403 during Universal Probe so working
     /// 200/206 and fresh unprobed mirrors always rank strictly above rejected 403 mirrors.
     recent_probe_403_urls: DashMap<String, Instant>,
-    /// 24-hour negative cache of apex domains where `yt-dlp` returned `Unsupported URL`.
-    ytdlp_unsupported_hosts: DashMap<String, Instant>,
+    /// 7-day negative cache of apex domains where `yt-dlp` returned `Unsupported URL` (epoch secs).
+    ytdlp_unsupported_hosts: DashMap<String, u64>,
+    /// Optional SQLite handle attached at startup to persist `ytdlp_unsupported_hosts`.
+    storage: RwLock<Option<Arc<StorageDb>>>,
 }
 
 impl MediaFetcher {
@@ -708,7 +710,25 @@ impl MediaFetcher {
             tab_nav_generation: DashMap::new(),
             recent_probe_403_urls: DashMap::new(),
             ytdlp_unsupported_hosts: DashMap::new(),
+            storage: RwLock::new(None),
         })
+    }
+
+    /// Attaches SQLite storage and hydrates non-expired `ytdlp_unsupported_hosts` (7-day TTL).
+    pub fn attach_storage(&self, storage: Arc<StorageDb>) {
+        if let Ok(rows) = storage.load_ytdlp_unsupported_hosts() {
+            let count = rows.len();
+            for (host, expires_at) in rows {
+                self.ytdlp_unsupported_hosts.insert(host, expires_at);
+            }
+            if count > 0 {
+                info!(
+                    "Hydrated {} persistent yt-dlp unsupported apex domain(s) from SQLite",
+                    count
+                );
+            }
+        }
+        *self.storage.write() = Some(storage);
     }
 
     pub fn clear_tab_media(&self, tab_id: &str, new_nav_generation: u64) {
@@ -735,12 +755,12 @@ impl MediaFetcher {
         let Some(apex) = extract_apex_domain(url) else {
             return false;
         };
-        const UNSUPPORTED_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-        if let Some(ts) = self.ytdlp_unsupported_hosts.get(&apex) {
-            if ts.elapsed() < UNSUPPORTED_HOST_TTL {
+        let now_epoch = now_epoch_secs();
+        if let Some(exp) = self.ytdlp_unsupported_hosts.get(&apex) {
+            if *exp > now_epoch {
                 return true;
             }
-            drop(ts);
+            drop(exp);
             self.ytdlp_unsupported_hosts.remove(&apex);
         }
         false
@@ -750,15 +770,26 @@ impl MediaFetcher {
         let Some(apex) = extract_apex_domain(url) else {
             return;
         };
-        let now = Instant::now();
-        const UNSUPPORTED_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+        const UNSUPPORTED_HOST_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+        let now_epoch = now_epoch_secs();
+        let expires_at = now_epoch.saturating_add(UNSUPPORTED_HOST_TTL_SECS);
         if self.ytdlp_unsupported_hosts.len() >= 256 {
             self.ytdlp_unsupported_hosts
-                .retain(|_, ts| now.saturating_duration_since(*ts) < UNSUPPORTED_HOST_TTL);
+                .retain(|_, exp| *exp > now_epoch);
         }
-        if self.ytdlp_unsupported_hosts.insert(apex.clone(), now).is_none() {
+        let newly_inserted = self
+            .ytdlp_unsupported_hosts
+            .insert(apex.clone(), expires_at)
+            .is_none();
+        let db = self.storage.read().clone();
+        if let Some(db) = db {
+            if let Err(err) = db.upsert_ytdlp_unsupported_host(&apex, expires_at) {
+                warn!("Failed to persist yt-dlp unsupported host '{apex}': {err}");
+            }
+        }
+        if newly_inserted {
             info!(
-                "Cached yt-dlp unsupported apex domain '{apex}' for 24h (0ms skip on future probes)"
+                "Cached yt-dlp unsupported apex domain '{apex}' for 7d in SQLite (0ms skip on future probes)"
             );
         }
     }
@@ -4539,16 +4570,26 @@ impl MediaFetcher {
         for hop in 0..=1 {
             let followed_meta_refresh = hop > 0;
             let is_onion = is_onion_probe_host(&current_url);
-            let probe_timeout = if is_onion {
-                UNIVERSAL_PROBE_TIMEOUT_ONION
-            } else if self.network.is_orbot_enabled() {
+            let tor_enabled = self.network.is_orbot_enabled();
+            if is_onion && !tor_enabled {
+                warn!(
+                    "Refusing .onion probe while Tor/Orbot switch is OFF for '{}'",
+                    truncate_url_for_log(&current_url)
+                );
+                return build_auto_detect_outcome(
+                    &current_url,
+                    &forwarded_headers,
+                    "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links",
+                );
+            }
+            let probe_timeout = if tor_enabled {
                 UNIVERSAL_PROBE_TIMEOUT_ONION
             } else {
                 UNIVERSAL_PROBE_TIMEOUT_CLEARNET
             };
             let resolved_ua = resolve_user_agent_for_url(&current_url, settings);
 
-            let max_probe_attempts = if is_onion {
+            let max_probe_attempts = if is_onion && tor_enabled {
                 ONION_PROBE_MAX_ATTEMPTS
             } else {
                 1
@@ -4638,7 +4679,7 @@ impl MediaFetcher {
             let mut probe_resp: Option<reqwest::Response> = None;
 
             for probe_attempt in 0..max_probe_attempts {
-                let probe_client = if is_onion {
+                let probe_client = if tor_enabled && is_onion {
                     match self
                         .network
                         .tor_client_for_worker(0, probe_attempt)
@@ -4658,7 +4699,7 @@ impl MediaFetcher {
                             return build_auto_detect_outcome(
                                 &current_url,
                                 &forwarded_headers,
-                                "Auto-detect on download",
+                                "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch",
                             );
                         }
                         Err(err) => {
@@ -5832,6 +5873,38 @@ pub fn parse_ytdlp_info_json_with_strategy(
                         "yt-dlp format '{}' (c=ANDROID) had missing/mismatched User-Agent (present={}); normalized to Android Innertube UA",
                         format_id, was_present
                     );
+                }
+            } else if gvs_client == "VISIONOS" {
+                // VISIONOS GVS streams reject unexpected Origin/Referer/Cookie headers.
+                http_headers.retain(|k, _| {
+                    !k.eq_ignore_ascii_case("origin")
+                        && !k.eq_ignore_ascii_case("referer")
+                        && !k.eq_ignore_ascii_case("cookie")
+                });
+            } else if gvs_client == "TVHTML5" || gvs_client == "TVHTML5_SIMPLY" {
+                if !http_headers.keys().any(|k| k.eq_ignore_ascii_case("origin")) {
+                    http_headers.insert(
+                        "Origin".to_string(),
+                        "https://www.youtube.com".to_string(),
+                    );
+                }
+                if !http_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+                    http_headers.insert(
+                        "Referer".to_string(),
+                        "https://www.youtube.com/tv".to_string(),
+                    );
+                }
+            }
+            if (gvs_client == "WEB" || gvs_client == "TVHTML5")
+                && !http_headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+            {
+                if let Some(root_cookie) = root
+                    .get("cookies")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    insert_sanitized_http_header(&mut http_headers, "Cookie", root_cookie);
                 }
             }
         }
@@ -7568,11 +7641,17 @@ fn extract_gvs_client_name(url: &str) -> Option<String> {
 }
 
 pub fn sanitize_youtube_stream_headers(
-    _url: &str,
+    url: &str,
     headers: &HashMap<String, String>,
 ) -> HashMap<String, String> {
+    let gvs_client = extract_gvs_client_name(url);
+    let is_visionos = gvs_client.as_deref() == Some("VISIONOS");
+    let is_tv_client = matches!(gvs_client.as_deref(), Some("TVHTML5") | Some("TVHTML5_SIMPLY"));
     let mut out: HashMap<String, String> = HashMap::new();
+    let mut has_ua = false;
     let mut has_accept = false;
+    let mut has_origin = false;
+    let mut has_referer = false;
     for (k, v) in headers {
         let key_trim = k.trim();
         let val_trim = v.trim();
@@ -7589,13 +7668,45 @@ pub fn sanitize_youtube_stream_headers(
         if kl == "range" || kl == "accept-encoding" {
             continue;
         }
-        if kl == "accept" {
+        if is_visionos && (kl == "origin" || kl == "referer" || kl == "cookie") {
+            continue;
+        }
+        if kl == "user-agent" {
+            has_ua = true;
+        } else if kl == "accept" {
             has_accept = true;
+        } else if kl == "origin" {
+            has_origin = true;
+        } else if kl == "referer" {
+            has_referer = true;
         }
         // Remove any prior case-variant duplicate before inserting so Title-Case `"User-Agent"`
         // from InnerTube never collides with lowercase `"user-agent"`.
         out.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(key_trim));
         out.insert(key_trim.to_string(), val_trim.to_string());
+    }
+    if !has_ua {
+        if is_visionos {
+            out.insert(
+                "User-Agent".to_string(),
+                "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU visionOS 2_3 like Mac OS X; en_US)"
+                    .to_string(),
+            );
+        } else if is_tv_client {
+            out.insert(
+                "User-Agent".to_string(),
+                "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
+                    .to_string(),
+            );
+        }
+    }
+    if is_tv_client {
+        if !has_origin {
+            out.insert("Origin".to_string(), "https://www.youtube.com".to_string());
+        }
+        if !has_referer {
+            out.insert("Referer".to_string(), "https://www.youtube.com/tv".to_string());
+        }
     }
     if !has_accept {
         out.insert("Accept".to_string(), "*/*".to_string());

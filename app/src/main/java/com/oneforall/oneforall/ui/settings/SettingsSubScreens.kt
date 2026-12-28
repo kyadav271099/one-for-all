@@ -1043,7 +1043,11 @@ fun TorrentProtocolsSettingsSubScreen(
       }
 
       // All 9+ subscribed tracker URLs with individual toggles & delete
-      items(items = subscriptions, key = { it.url }) { sub ->
+      items(
+        items = subscriptions,
+        key = { it.url },
+        contentType = { "tracker_subscription_row" },
+      ) { sub ->
         Card(
           shape = MaterialTheme.shapes.small,
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),

@@ -23,7 +23,7 @@ const TOR_WORKER_CACHE_MAX_ENTRIES: usize = 64;
 const TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 const TOR_REDIRECT_LIMIT: usize = 10;
 const ORBOT_NOT_RUNNING_ERROR: &str =
-    "Orbot Tor proxy is not running on 127.0.0.1:9050 or 127.0.0.1:8118 — open Orbot and tap Connect";
+    "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch";
 /// Coalesces redundant back-to-back same-`NetworkType` rebinds (e.g. cold-start `onAvailable` +
 /// `onCapabilitiesChanged` fired milliseconds apart) while Orbot proxy config is unchanged.
 const NETWORK_REBIND_COALESCE_WINDOW: Duration = Duration::from_millis(500);
@@ -114,9 +114,9 @@ pub enum NetworkError {
     InvalidUrl(#[from] url::ParseError),
     #[error("QUIC socket error: {0}")]
     QuicSocket(#[from] std::io::Error),
-    #[error("Onion address requires Orbot SOCKS5h proxy to prevent DNS leaks")]
+    #[error("Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links")]
     OnionRequiresOrbot,
-    #[error("Orbot proxy unavailable: {0}")]
+    #[error("{0}")]
     OrbotUnavailable(String),
 }
 
@@ -1065,13 +1065,16 @@ impl NetworkManager {
         self.orbot_state.read().probe_client.clone()
     }
 
-    /// Selects the warm pooled probe client for `url_str` with strict `.onion` routing isolation:
-    /// - `.onion` URLs ALWAYS route through `tor_probe_client()` (never clearnet).
-    /// - Clearnet URLs route through `tor_probe_client()` when Orbot is enabled, or
-    ///   `clearnet_probe_client()` when Orbot is off.
+    /// Selects the warm pooled probe client for `url_str` strictly from the top Tor/Orbot switch:
+    /// - Switch ON: always routes through `tor_probe_client()` (never clearnet).
+    /// - Switch OFF + `.onion`: fails fast with `NetworkError::OnionRequiresOrbot`.
+    /// - Switch OFF + clearnet: always routes through `clearnet_probe_client()`.
     pub fn probe_client_for_url(&self, url_str: &str) -> Result<Client, NetworkError> {
-        if is_onion_url(url_str) || self.orbot_enabled.load(Ordering::Acquire) {
+        if self.orbot_enabled.load(Ordering::Acquire) {
             return Ok(self.tor_probe_client());
+        }
+        if is_onion_url(url_str) {
+            return Err(NetworkError::OnionRequiresOrbot);
         }
         Ok(self.clearnet_probe_client())
     }
@@ -1125,6 +1128,52 @@ impl NetworkManager {
             return build_fresh_single_socket_client_for_proxy(Some(&proxy_uri));
         }
         if onion {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        build_fresh_single_socket_client_for_proxy(None)
+    }
+
+    /// Task-scoped HTTP/2+ client selector isolating in-flight tasks from mid-transfer Tor toggles.
+    pub fn client_for_task(
+        &self,
+        url_str: &str,
+        task_use_tor: bool,
+    ) -> Result<Client, NetworkError> {
+        if task_use_tor {
+            return Ok(self.orbot_state.read().client.clone());
+        }
+        if is_onion_url(url_str) {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        Ok(self.direct_client.read().clone())
+    }
+
+    /// Task-scoped multi-socket HTTP/1.1 client selector isolating in-flight tasks from mid-transfer Tor toggles.
+    pub fn multisocket_http1_client_for_task(
+        &self,
+        url_str: &str,
+        task_use_tor: bool,
+    ) -> Result<Client, NetworkError> {
+        if task_use_tor {
+            return Ok(self.orbot_state.read().multisocket_client.clone());
+        }
+        if is_onion_url(url_str) {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
+        Ok(self.multisocket_direct_client.read().clone())
+    }
+
+    /// Task-scoped unpooled single-socket HTTP/1.1 client selector isolating in-flight tasks from mid-transfer Tor toggles.
+    pub fn fresh_single_socket_client_for_task(
+        &self,
+        url_str: &str,
+        task_use_tor: bool,
+    ) -> Result<Client, NetworkError> {
+        if task_use_tor {
+            let proxy_uri = self.orbot_state.read().active_proxy_url.clone();
+            return build_fresh_single_socket_client_for_proxy(Some(&proxy_uri));
+        }
+        if is_onion_url(url_str) {
             return Err(NetworkError::OnionRequiresOrbot);
         }
         build_fresh_single_socket_client_for_proxy(None)
@@ -1203,6 +1252,9 @@ impl NetworkManager {
         worker_id: usize,
         circuit_epoch: u32,
     ) -> Result<(Client, String), NetworkError> {
+        if !self.orbot_enabled.load(Ordering::Acquire) {
+            return Err(NetworkError::OnionRequiresOrbot);
+        }
         let proxy_url = match self.check_orbot_proxy_health().await {
             OrbotProxyHealth::Socks5h {
                 host,

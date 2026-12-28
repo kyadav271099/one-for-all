@@ -37,7 +37,7 @@
     public static native int nativeUpdateYoutubeSession(java.lang.String, java.lang.String, java.lang.String, java.lang.String);
     public static native int nativeIngestLiveYoutubeStream(java.lang.String, java.lang.String, java.lang.String);
     public static java.lang.String fetchYtDlpInfoJsonFromNative(java.lang.String, java.lang.String, int);
-    public static boolean runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean, java.lang.String);
+    public static java.lang.String runYtDlpTrackDownloadFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, boolean, java.lang.String);
     public static void cancelYtDlpProcessFromNative(java.lang.String);
     public static void setYtDlpVideoPinnedFromNative(java.lang.String, boolean);
 }

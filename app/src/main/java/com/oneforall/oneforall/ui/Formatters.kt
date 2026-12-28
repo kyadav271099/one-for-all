@@ -364,9 +364,30 @@ object Formatters {
 
   private val FILENAME_TAG_CLEAN_REGEX = Regex("""[^A-Za-z0-9]+""")
 
+  private val REDUNDANT_FILENAME_TAGS =
+    setOf(
+      "direct",
+      "direct_stream",
+      "direct_file",
+      "direct_video",
+      "direct_download",
+      "hls",
+      "hls_stream",
+      "dash",
+      "dash_stream",
+      "stream",
+      "video",
+      "media",
+      "unknown",
+      "default",
+      "original",
+      "best",
+    )
+
   /**
    * Produces a clean, filesystem-safe quality suffix tag (`2160p`, `1440p`, `1080p60`, `1080p`,
    * `720p`, `480p`, `360p`, `audio_m4a`, `audio_opus`) for default YouTube/media filenames.
+   * Omits redundant technical labels such as `direct` or `hls_stream`.
    */
   fun buildQualityFilenameTag(
     format: com.oneforall.oneforall.nativebridge.MediaStreamFormatDto?,
@@ -389,11 +410,12 @@ object Formatters {
       return if (fps >= 48) "${height}p${fps}" else "${height}p"
     }
     val rawLabel = format.qualityLabel.substringBefore('·').substringBefore('•').trim()
-    return rawLabel
+    val slug = rawLabel
       .replace(FILENAME_TAG_CLEAN_REGEX, "_")
       .trim('_')
       .lowercase(Locale.US)
       .take(20)
+    return if (slug.isEmpty() || slug in REDUNDANT_FILENAME_TAGS) "" else slug
   }
 }
 

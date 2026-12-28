@@ -143,6 +143,7 @@ composeCompiler {
   // in Kotlin 2.4.x; omit source information and trace markers to shrink Compose DEX bytecode.
   includeSourceInformation = false
   includeTraceMarkers = false
+  stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
 }
 
 fun resolveCargoExecutable(): File? {
