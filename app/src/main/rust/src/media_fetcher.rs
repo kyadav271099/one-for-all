@@ -92,6 +92,8 @@ pub struct SniffedMediaInput {
     pub navigation_generation: Option<u64>,
     #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
+    pub page_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -534,7 +534,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               )
             } else {
               val existing = cur.mediaResult
-              val merged = if (existing != null) mergeMissingAv1Dto(existing, preview) else preview
+              val merged = mergeMissingAv1Dto(existing, preview)
               if (merged !== existing) {
                 emittedForBadge = merged
                 cur.copy(
@@ -545,7 +545,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   errorMessage = null,
                 )
               } else {
-                emittedForBadge = existing ?: preview
+                emittedForBadge = existing
                 cur
               }
             }

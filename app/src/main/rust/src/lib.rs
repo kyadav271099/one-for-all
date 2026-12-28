@@ -2332,6 +2332,7 @@ pub(crate) extern "system" fn native_fetch_media_formats_jni(
                             hls_manifest_url: None,
                             navigation_generation: None,
                             total_bytes: 0,
+                            page_title: None,
                         })
                         .collect()
                 } else if let Ok(single) = serde_json::from_str::<SniffedMediaInput>(trimmed) {

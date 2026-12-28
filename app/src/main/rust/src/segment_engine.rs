@@ -1500,13 +1500,24 @@ impl SegmentEngine {
         if is_generic_or_obfuscated_media_filename(&file_name) {
             let probe_title = cached_probe
                 .as_ref()
-                .map(|p| p.title.as_str())
+                .map(|p| {
+                    let name = p.filename.trim();
+                    let ext = p.extension.trim();
+                    if !ext.is_empty() && name.len() > ext.len() {
+                        let lower_name = name.to_ascii_lowercase();
+                        let lower_ext = ext.to_ascii_lowercase();
+                        if lower_name.ends_with(&lower_ext) {
+                            return &name[..name.len() - ext.len()];
+                        }
+                    }
+                    name
+                })
                 .filter(|t| !t.trim().is_empty());
-            let preferred_ext = if effective_protocol == DownloadProtocol::Hls {
-                ".mp4"
-            } else {
-                ".mp4"
-            };
+            let preferred_ext = cached_probe
+                .as_ref()
+                .map(|p| p.extension.trim())
+                .filter(|e| !e.is_empty())
+                .unwrap_or(".mp4");
             file_name = resolve_preferred_media_filename(&file_name, probe_title, preferred_ext);
         }
 
@@ -9402,7 +9413,7 @@ impl SegmentEngine {
                                         err_text
                                     );
                                     *slot.last_error.write() = Some(err_text);
-                                    slot.set_status(SegmentStatus::Failed);
+                                    slot.set_status(SegmentStatus::Idle);
                                     return Err(err);
                                 }
                                 if !is_gvs
@@ -9584,7 +9595,7 @@ impl SegmentEngine {
                                 err_text
                             );
                             *slot.last_error.write() = Some(err_text);
-                            slot.set_status(SegmentStatus::Failed);
+                            slot.set_status(SegmentStatus::Idle);
                             return Err(err);
                         }
                         *slot.last_error.write() = Some(err_text.clone());
