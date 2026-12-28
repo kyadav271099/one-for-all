@@ -18,8 +18,7 @@ use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use url::Url;
 
 use crate::hls_downloader::{
-    clear_hls_403_cooldown, is_hls_mime, is_hls_url, run_hls_download_with_context, HlsError,
-    HlsProgressSink,
+    is_hls_mime, is_hls_url, run_hls_download_with_context, HlsError, HlsProgressSink,
 };
 use crate::integrity_engine::{
     is_strong_etag, parse_metalink4_xml, parse_probe_integrity_headers, verify_container_outcome,
@@ -4712,7 +4711,6 @@ impl SegmentEngine {
                                 {
                                     if r_redir.status().is_success() {
                                         resp = r_redir;
-                                        recovered = true;
                                     }
                                 }
                             } else if fb.ok && (fb.status == 200 || fb.status == 206) {
@@ -8799,6 +8797,7 @@ impl SegmentEngine {
                     .unwrap_or_else(|| integrity.current_download_url());
 
                 let is_gvs = is_googlevideo_url(&active_url);
+                let tor_active = state.pinned_use_tor.load(Ordering::Acquire);
                 let mut expected_req_end = slot.end_byte.load(Ordering::Acquire);
 
                 let response_res: Result<Response, EngineError> =
@@ -8834,7 +8833,6 @@ impl SegmentEngine {
                         let settings = self.settings.read().clone();
                         let multi_socket = !is_gvs && state.slots.read().len() > 1;
                         let force_fresh_socket = !is_gvs && attempt > 0 && !fallback_http2;
-                        let tor_active = self.network.is_orbot_enabled();
                         if (is_onion_task || is_onion_url(&active_url)) && !tor_active {
                             return Err(EngineError::InvalidState(
                                 TOR_SWITCH_OFF_ONION_ERROR.to_string(),
@@ -8939,7 +8937,7 @@ impl SegmentEngine {
                         match send_outcome {
                             Err(_) => {
                                 let reason = format!("header timeout {}s", header_timeout.as_secs());
-                                if !is_onion_req
+                                if !tor_active
                                     && self.maybe_step_down_concurrency(
                                         &state,
                                         &slot,
@@ -8978,7 +8976,7 @@ impl SegmentEngine {
 
                                 // CRITICAL: Reject `multipart/byteranges` on single-range requests.
                                 if !is_gvs && ct_short == "multipart/byteranges" {
-                                    if is_onion_req
+                                    if tor_active
                                         && !state
                                             .onion_single_stream_restarted
                                             .load(Ordering::Acquire)
@@ -9002,7 +9000,7 @@ impl SegmentEngine {
                                 // live HTTP 200 response directly in `conns=1` mode with zero
                                 // wasted roundtrip!
                                 if !is_gvs && range_header.is_some() && code == StatusCode::OK {
-                                    if is_onion_req
+                                    if tor_active
                                         && state.slots.read().len() > 1
                                         && !state
                                             .onion_single_stream_restarted
@@ -9077,7 +9075,7 @@ impl SegmentEngine {
                                         None => false,
                                     };
                                     if !range_ok {
-                                        if is_onion_req
+                                        if tor_active
                                             && !state
                                                 .onion_single_stream_restarted
                                                 .load(Ordering::Acquire)
@@ -9118,7 +9116,7 @@ impl SegmentEngine {
                                         code.as_u16()
                                     )))
                                 } else if code == StatusCode::RANGE_NOT_SATISFIABLE {
-                                    if is_onion_req
+                                    if tor_active
                                         && req_start == 0
                                         && !state
                                             .onion_single_stream_restarted
@@ -9177,7 +9175,7 @@ impl SegmentEngine {
                                     || code.as_u16() == 509
                                 {
                                     let status_u16 = code.as_u16();
-                                    if is_onion_req && matches!(status_u16, 429 | 502 | 503 | 504) {
+                                    if tor_active && matches!(status_u16, 429 | 502 | 503 | 504) {
                                         slot.circuit_epoch.fetch_add(1, Ordering::AcqRel);
                                         *state.onion_last_error_at.lock() = Some(Instant::now());
                                         if self.maybe_step_down_concurrency(
@@ -9240,7 +9238,7 @@ impl SegmentEngine {
                             Err(err) => {
                                 let err_chain = format_error_chain(&err);
                                 let msg_lower = err_chain.to_ascii_lowercase();
-                                if is_onion_req {
+                                if tor_active {
                                     if is_socks5_auth_rejected_error(&msg_lower) {
                                         mark_tor_socks_auth_rejected();
                                     }
@@ -9268,7 +9266,7 @@ impl SegmentEngine {
                                         );
                                     }
                                 }
-                                if !is_onion_req && is_rapid_reset_or_refusal(&msg_lower) {
+                                if !tor_active && is_rapid_reset_or_refusal(&msg_lower) {
                                     state.ramp_halted.store(true, Ordering::Release);
                                     if self.maybe_step_down_concurrency(
                                         &state,
@@ -9304,7 +9302,6 @@ impl SegmentEngine {
                         *slot.last_error.write() = None;
                         let cursor_before_stream = slot.cursor_byte.load(Ordering::Acquire);
 
-                        let active_use_tor = self.network.is_orbot_enabled();
                         let stream_res = self
                             .pump_response_stream(
                                 &state,
@@ -9316,7 +9313,7 @@ impl SegmentEngine {
                                 expected_req_end,
                                 &mut write_buf,
                                 &mut cancel_rx,
-                                active_use_tor,
+                                tor_active,
                             )
                             .await;
 
@@ -9741,7 +9738,7 @@ impl SegmentEngine {
             write_buf,
         );
 
-        let stall_timeout = if self.network.is_orbot_enabled() {
+        let stall_timeout = if use_tor {
             WORKER_READ_IDLE_TIMEOUT_TOR
         } else if is_googlevideo_url(active_url) {
             Duration::from_secs(45)
