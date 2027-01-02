@@ -101,6 +101,7 @@ data class MediaFetcherSheetState(
   val fallbackDirectUrl: String = "",
   val prioritizeDirectProbe: Boolean = false,
   val universalAssets: List<BrowserAssetItemUi> = emptyList(),
+  val torEnabled: Boolean = false,
 )
 
 @Immutable
@@ -457,8 +458,10 @@ private fun MediaFetcherSheetContent(
     val onDownloadDirect = actions.onDownloadDirectFile
     when {
       showUniversalBatch -> {
+        val assetListUi = remember(state.universalAssets) { BrowserAssetListUi(state.universalAssets) }
         BrowserBatchAssetsSection(
-          assets = state.universalAssets,
+          assets = assetListUi,
+          torEnabled = state.torEnabled,
           onSingleTapDownload = { assetId ->
             actions.onDismiss()
             actions.onDownloadUniversalAsset.invoke(assetId)

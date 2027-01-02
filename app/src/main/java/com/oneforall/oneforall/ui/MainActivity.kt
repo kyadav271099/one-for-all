@@ -137,19 +137,18 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onPause() {
-    // Strictly non-blocking: zero JNI, disk, SQLite, SharedPreferences, or WebView flush on main thread.
+    // Call pauseAll() strictly on Main thread (never Dispatchers.IO) to prevent
+    // WebViewMethodCalledOnWrongThreadViolation. Zero JNI, disk, SQLite, or flush work here.
     val vm = attachedViewModel
     super.onPause()
     if (vm != null && !isDestroyed) {
-      lifecycleScope.launch(Dispatchers.IO) {
-        vm.onActivityPaused()
-      }
+      vm.onActivityPaused()
     }
   }
 
   override fun onStop() {
-    // Strictly non-blocking: dispatch deferred background pause + async cookie flush on Dispatchers.IO
-    // (avoiding main-thread decorView.post stalls during visibilityChanged oldVisibility=true -> false).
+    // Strictly non-blocking: dispatch deferred background pause (which posts onto Main) +
+    // async cookie flush on Dispatchers.IO.
     val vm = attachedViewModel
     super.onStop()
     if (vm != null && !isDestroyed) {

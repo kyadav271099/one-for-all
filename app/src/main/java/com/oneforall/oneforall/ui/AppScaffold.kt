@@ -74,6 +74,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.ui.browser.BrowserScreen
 import com.oneforall.oneforall.ui.downloads.AddDownloadBottomSheet
+import com.oneforall.oneforall.ui.downloads.DownloadListUi
+import com.oneforall.oneforall.ui.downloads.DownloadsCallbacks
 import com.oneforall.oneforall.ui.downloads.DownloadsScreen
 import com.oneforall.oneforall.ui.downloads.TaskDetailsScreen
 import com.oneforall.oneforall.ui.settings.SettingsCategory
@@ -386,18 +388,25 @@ private fun DownloadsTabHost(
   val browserSettings by viewModel.browserSettingsSlice.collectAsStateWithLifecycle()
   val batteryOptBannerDismissed by viewModel.batteryOptBannerDismissed.collectAsStateWithLifecycle()
 
+  val callbacks =
+    remember(viewModel, onOpenTaskDetails) {
+      DownloadsCallbacks(
+        onOpenTaskDetails = onOpenTaskDetails,
+        onPauseResumeTask = viewModel::pauseOrResume,
+        onPauseResumeTasks = viewModel::pauseOrResumeTasks,
+        onDeleteTasks = viewModel::deleteTasks,
+        onUpdateTaskUrl = viewModel::updateTaskUrl,
+        onRenameTask = viewModel::renameTask,
+        onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
+      )
+    }
+
   DownloadsScreen(
-    tasks = emptyList(),
+    tasks = DownloadListUi(),
+    callbacks = callbacks,
     categorizedDownloads = categorized,
     continueDownloadsScreenOff = browserSettings.settings.continueDownloadsScreenOff,
     batteryOptBannerDismissed = batteryOptBannerDismissed,
-    onDismissBatteryBanner = viewModel::dismissBatteryOptBanner,
-    onOpenTaskDetails = onOpenTaskDetails,
-    onPauseResumeTask = viewModel::pauseOrResume,
-    onPauseResumeTasks = viewModel::pauseOrResumeTasks,
-    onDeleteTasks = viewModel::deleteTasks,
-    onUpdateTaskUrl = viewModel::updateTaskUrl,
-    onRenameTask = viewModel::renameTask,
   )
 }
 

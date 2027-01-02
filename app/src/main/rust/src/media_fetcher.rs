@@ -46,8 +46,8 @@ const PINNED_YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(75);
 const YOUTUBE_CACHE_EXPIRE_MARGIN_SECS: u64 = 120;
 /// 10-minute TTL for direct HTTP/HTTPS/`.onion` probe metadata (eliminates double-fetching on Download).
 const DIRECT_PROBE_TTL: Duration = Duration::from_secs(10 * 60);
-const MAX_YTDLP_CACHE_ENTRIES: usize = 64;
-const MAX_DIRECT_PROBE_ENTRIES: usize = 128;
+const MAX_YTDLP_CACHE_ENTRIES: usize = 16;
+const MAX_DIRECT_PROBE_ENTRIES: usize = 32;
 /// Cooldown after a video's InnerTube stream URL returns HTTP 403/410 so retries go straight to yt-dlp.
 const INNERTUBE_403_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// 5-minute TTL suppressing repeated `pot=true` Phase 1 InnerTube races after exhaustion for a video.
@@ -749,6 +749,51 @@ impl MediaFetcher {
         let now = Instant::now();
         self.recent_probe_403_urls
             .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+    }
+
+    /// Trims in-memory metadata, preview, InnerTube, and probe caches on Android `onTrimMemory`.
+    pub fn trim_memory_caches(&self, level: i32) -> usize {
+        let aggressive = level >= 40 || level == 15;
+        let moderate = level >= 10;
+        if !moderate && !aggressive {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        let now = Instant::now();
+        if aggressive {
+            evicted += self.probed_metadata_cache.len();
+            self.probed_metadata_cache.clear();
+            evicted += self.browser_preview_cache.len();
+            self.browser_preview_cache.clear();
+            evicted += self.innertube_cache.len();
+            self.innertube_cache.clear();
+            evicted += self.direct_probe_cache.len();
+            self.direct_probe_cache.clear();
+            evicted += self.stream_context_cache.len();
+            self.stream_context_cache.clear();
+            evicted += self.recent_probe_403_urls.len();
+            self.recent_probe_403_urls.clear();
+        } else {
+            let before_meta = self.probed_metadata_cache.len();
+            self.probed_metadata_cache
+                .retain(|_, v| now.saturating_duration_since(v.cached_at) < YTDLP_CACHE_TTL);
+            evicted += before_meta.saturating_sub(self.probed_metadata_cache.len());
+
+            let before_prev = self.browser_preview_cache.len();
+            self.browser_preview_cache.clear();
+            evicted += before_prev;
+
+            let before_probe = self.direct_probe_cache.len();
+            self.direct_probe_cache
+                .retain(|_, v| now.saturating_duration_since(v.probed_at) < DIRECT_PROBE_TTL);
+            evicted += before_probe.saturating_sub(self.direct_probe_cache.len());
+
+            let before_403 = self.recent_probe_403_urls.len();
+            self.recent_probe_403_urls
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+            evicted += before_403.saturating_sub(self.recent_probe_403_urls.len());
+        }
+        evicted
     }
 
     pub fn is_ytdlp_host_unsupported(&self, url: &str) -> bool {
@@ -2400,6 +2445,29 @@ impl MediaFetcher {
                             continue;
                         }
                     }
+                    if let Some(fallback_fmt) = self.pick_verified_innertube_fallback(
+                        resolved_vid.as_deref(),
+                        &canonical_url,
+                        target_format_id.as_deref(),
+                        is_audio,
+                        preview_hint.as_ref(),
+                        hint_is_gvs,
+                        clean_hint_gvs.as_deref(),
+                        alt_client,
+                        excluded_client,
+                    ) {
+                        warn!(
+                            "yt-dlp failed ({}); recovered verified InnerTube/VISIONOS fallback for vid={:?} target={:?} -> itag={:?} height={:?} ext={} (audio={})",
+                            err_msg,
+                            resolved_vid,
+                            target_format_id,
+                            fallback_fmt.itag,
+                            fallback_fmt.height,
+                            fallback_fmt.container_ext,
+                            is_audio
+                        );
+                        return Ok(fallback_fmt);
+                    }
                     return Err(err_msg.clone());
                 }
             }
@@ -2415,6 +2483,28 @@ impl MediaFetcher {
             if let Some(fmt) = pick_usable_direct(&fetched) {
                 return Ok(fmt);
             }
+            if let Some(fallback_fmt) = self.pick_verified_innertube_fallback(
+                resolved_vid.as_deref(),
+                &canonical_url,
+                target_format_id.as_deref(),
+                is_audio,
+                preview_hint.as_ref(),
+                hint_is_gvs,
+                clean_hint_gvs.as_deref(),
+                alt_client,
+                excluded_client,
+            ) {
+                warn!(
+                    "yt-dlp lacked exact direct format id={:?}; recovered verified InnerTube/VISIONOS fallback for vid={:?} -> itag={:?} height={:?} ext={} (audio={})",
+                    target_format_id,
+                    resolved_vid,
+                    fallback_fmt.itag,
+                    fallback_fmt.height,
+                    fallback_fmt.container_ext,
+                    is_audio
+                );
+                return Ok(fallback_fmt);
+            }
             return Err(format!(
                 "No resolved direct http(s) {} format matched id={:?} for '{}'",
                 if is_audio { "audio" } else { "video" },
@@ -2423,9 +2513,106 @@ impl MediaFetcher {
             ));
         }
 
+        if let Some(fallback_fmt) = self.pick_verified_innertube_fallback(
+            resolved_vid.as_deref(),
+            &canonical_url,
+            target_format_id.as_deref(),
+            is_audio,
+            preview_hint.as_ref(),
+            hint_is_gvs,
+            clean_hint_gvs.as_deref(),
+            alt_client,
+            excluded_client,
+        ) {
+            warn!(
+                "yt-dlp timed out; recovered verified InnerTube/VISIONOS fallback for vid={:?} target={:?} -> itag={:?} height={:?} ext={} (audio={})",
+                resolved_vid,
+                target_format_id,
+                fallback_fmt.itag,
+                fallback_fmt.height,
+                fallback_fmt.container_ext,
+                is_audio
+            );
+            return Ok(fallback_fmt);
+        }
+
         Err(format!(
             "Timed out waiting for pinned YouTube resolution of '{canonical_url}'"
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_verified_innertube_fallback(
+        &self,
+        resolved_vid: Option<&str>,
+        canonical_url: &str,
+        target_format_id: Option<&str>,
+        is_audio: bool,
+        preview_hint: Option<&MediaFetchResult>,
+        hint_is_gvs: bool,
+        clean_hint_gvs: Option<&str>,
+        alt_client: bool,
+        excluded_client: Option<&str>,
+    ) -> Option<MediaStreamFormat> {
+        let now_secs = now_epoch_secs();
+        let target_itag = target_format_id
+            .and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+
+        let mut sources: Vec<MediaFetchResult> = Vec::with_capacity(3);
+        if let Some(vid) = resolved_vid {
+            if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                sources.push(cached_it);
+            }
+        }
+        if let Some(hint) = preview_hint {
+            sources.push(hint.clone());
+        }
+        if let Some(cached_ytdlp) = self
+            .lookup_cached_ytdlp_with_mode(canonical_url, true)
+            .or_else(|| {
+                resolved_vid.and_then(|v| self.lookup_cached_ytdlp_with_mode(v, true))
+            })
+        {
+            sources.push(cached_ytdlp);
+        }
+
+        for src in &sources {
+            if let Some(fmt) = select_verified_innertube_fallback_format(
+                src,
+                target_format_id,
+                is_audio,
+                preview_hint,
+                hint_is_gvs,
+                clean_hint_gvs,
+                alt_client,
+                excluded_client,
+                now_secs,
+            ) {
+                return Some(fmt);
+            }
+        }
+
+        // Last-chance check of live WebView verified GVS stream entry.
+        if let Some(vid) = resolved_vid {
+            if let Some(live) =
+                youtube_innertube::lookup_live_youtube_stream(vid, target_itag, is_audio)
+            {
+                let live_clean = strip_gvs_transient_params(&live.clean_url);
+                let is_failed_hint = hint_is_gvs && clean_hint_gvs == Some(live_clean.as_str());
+                let excluded =
+                    alt_client && url_matches_excluded_client(&live.clean_url, excluded_client);
+                if !is_failed_hint && !excluded {
+                    let session = youtube_innertube::get_youtube_session(vid);
+                    let mut fmt =
+                        Self::build_live_stream_format(&live, canonical_url, is_audio, &session);
+                    if target_itag.is_some() && fmt.itag != target_itag {
+                        fmt.is_capped_fallback = true;
+                    }
+                    return Some(fmt);
+                }
+            }
+        }
+        None
     }
 
     pub fn lookup_resolved_youtube_format(
@@ -7370,6 +7557,216 @@ fn select_resolved_format(
             )
         })
         .cloned()
+}
+
+/// Selects the best verified direct `http(s)://` stream (preferring `c=VISIONOS` / InnerTube
+/// direct URLs at the exact height or nearest lower height) when `yt-dlp` resolution fails.
+/// Preserves strict original-audio priority for audio tasks and avoids downgrading HD requests to
+/// progressive 360p format `18` whenever any higher direct video format is available.
+#[allow(clippy::too_many_arguments)]
+fn select_verified_innertube_fallback_format(
+    source: &MediaFetchResult,
+    target_format_id: Option<&str>,
+    is_audio: bool,
+    preview_hint: Option<&MediaFetchResult>,
+    hint_is_gvs: bool,
+    clean_hint_gvs: Option<&str>,
+    alt_client: bool,
+    excluded_client: Option<&str>,
+    now_secs: u64,
+) -> Option<MediaStreamFormat> {
+    let target_fid = target_format_id.map(str::trim).filter(|s| !s.is_empty());
+    let target_itag = target_fid.and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+    let is_usable = |f: &MediaStreamFormat| -> bool {
+        if !stream_has_direct_fresh_url(f, is_audio, now_secs) {
+            return false;
+        }
+        let u = format_primary_stream_url(f, is_audio);
+        if hint_is_gvs && clean_hint_gvs == Some(strip_gvs_transient_params(u).as_str()) {
+            return false;
+        }
+        true
+    };
+    let is_non_excluded = |f: &MediaStreamFormat| -> bool {
+        !alt_client
+            || !url_matches_excluded_client(format_primary_stream_url(f, is_audio), excluded_client)
+    };
+    let is_visionos = |f: &MediaStreamFormat| -> bool {
+        extract_gvs_client_name(format_primary_stream_url(f, is_audio))
+            .is_some_and(|c| c.eq_ignore_ascii_case("VISIONOS"))
+    };
+
+    if is_audio {
+        let all_audio: Vec<&MediaStreamFormat> = source
+            .adaptive_audio_streams
+            .iter()
+            .filter(|f| is_usable(f))
+            .collect();
+        if all_audio.is_empty() {
+            return None;
+        }
+        let filtered: Vec<&MediaStreamFormat> =
+            all_audio.iter().copied().filter(|f| is_non_excluded(f)).collect();
+        let pool = if filtered.is_empty() { &all_audio } else { &filtered };
+        let has_any_prov = pool.iter().any(|f| {
+            let p = parse_audio_provenance_from_url_xtags(format_primary_stream_url(f, true));
+            p.is_original || p.is_dubbed || p.is_descriptive
+        });
+        let audio_rank = |f: &&MediaStreamFormat| -> (u8, u8, u8, u8, u64) {
+            let u = format_primary_stream_url(f, true);
+            let p = parse_audio_provenance_from_url_xtags(u);
+            let tier = audio_provenance_tier(
+                p.is_original,
+                p.is_dubbed,
+                p.is_descriptive,
+                has_any_prov,
+            );
+            let not_drc = u8::from(
+                !p.is_drc
+                    && !f
+                        .audio_format_id
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("drc")),
+            );
+            (
+                tier,
+                u8::from(is_visionos(f)),
+                u8::from(!f.is_hls),
+                not_drc,
+                f.bitrate_bps,
+            )
+        };
+        let mut chosen = pool
+            .iter()
+            .copied()
+            .filter(|f| {
+                target_fid.is_some_and(|fid| {
+                    f.audio_format_id.as_deref() == Some(fid)
+                        || (target_itag.is_some() && f.itag == target_itag)
+                })
+            })
+            .max_by_key(audio_rank)
+            .or_else(|| pool.iter().copied().max_by_key(audio_rank))?
+            .clone();
+        if target_itag.is_some() && chosen.itag != target_itag {
+            chosen.is_capped_fallback = true;
+        }
+        return Some(chosen);
+    }
+
+    let all_video: Vec<&MediaStreamFormat> = source
+        .adaptive_video_streams
+        .iter()
+        .chain(source.progressive_streams.iter())
+        .filter(|f| is_usable(f))
+        .collect();
+    if all_video.is_empty() {
+        return None;
+    }
+    let filtered: Vec<&MediaStreamFormat> =
+        all_video.iter().copied().filter(|f| is_non_excluded(f)).collect();
+    let pool = if filtered.is_empty() { &all_video } else { &filtered };
+
+    let requested_height = target_fid.and_then(|fid| {
+        preview_hint
+            .and_then(|hint| {
+                hint.adaptive_video_streams
+                    .iter()
+                    .chain(hint.progressive_streams.iter())
+                    .find(|f| {
+                        f.video_format_id.as_deref() == Some(fid)
+                            || (target_itag.is_some() && f.itag == target_itag)
+                    })
+                    .and_then(|f| f.height)
+            })
+            .or_else(|| expected_height_for_youtube_itag(fid))
+    });
+
+    let video_rank = |f: &&MediaStreamFormat| -> (u8, u8, u8, u64) {
+        let fam = VideoCodecFamily::from_raw(
+            f.codec.as_deref().unwrap_or(""),
+            &f.container_ext,
+        );
+        (
+            u8::from(!f.is_hls),
+            u8::from(is_visionos(f)),
+            fam.rank(),
+            f.bitrate_bps,
+        )
+    };
+
+    // 1) Exact match on format_id / itag
+    if let Some(fid) = target_fid {
+        if let Some(exact) = pool
+            .iter()
+            .copied()
+            .filter(|f| {
+                f.video_format_id.as_deref() == Some(fid)
+                    || (target_itag.is_some() && f.itag == target_itag)
+            })
+            .max_by_key(video_rank)
+        {
+            return Some(exact.clone());
+        }
+    }
+
+    // 2) Same height (e.g., 2160p VP9 / H.264 for failed 2160p AV1 itag 401)
+    if let Some(req_h) = requested_height {
+        if let Some(same_h) = pool
+            .iter()
+            .copied()
+            .filter(|f| f.height == Some(req_h) && (req_h < 720 || f.itag != Some(18)))
+            .max_by_key(video_rank)
+        {
+            let mut out = same_h.clone();
+            out.is_capped_fallback = true;
+            return Some(out);
+        }
+
+        // 3) Nearest lower height (never drop to 360p format 18 if any higher direct stream exists)
+        if let Some(lower) = pool
+            .iter()
+            .copied()
+            .filter(|f| {
+                let h = f.height.unwrap_or(0);
+                h > 0 && h < req_h && (req_h < 720 || f.itag != Some(18))
+            })
+            .max_by_key(|f| {
+                let (nh, vis, fam, br) = video_rank(f);
+                (f.height.unwrap_or(0), nh, vis, fam, br)
+            })
+        {
+            let mut out = lower.clone();
+            out.is_capped_fallback = true;
+            return Some(out);
+        }
+    }
+
+    // 4) Highest verified direct format available (excluding format 18 for HD requests if possible)
+    let non_18 = pool
+        .iter()
+        .copied()
+        .filter(|f| f.itag != Some(18))
+        .max_by_key(|f| {
+            let (nh, vis, fam, br) = video_rank(f);
+            (f.height.unwrap_or(0), nh, vis, fam, br)
+        });
+    if let Some(best) = non_18 {
+        let mut out = best.clone();
+        out.is_capped_fallback = true;
+        return Some(out);
+    }
+    if requested_height.unwrap_or(0) >= 720 {
+        return None;
+    }
+    pool.iter().copied().max_by_key(|f| {
+        let (nh, vis, fam, br) = video_rank(f);
+        (f.height.unwrap_or(0), nh, vis, fam, br)
+    }).map(|f| {
+        let mut out = f.clone();
+        out.is_capped_fallback = true;
+        out
+    })
 }
 
 /// Upgrades empty or generic `application/octet-stream` MIME strings to a clean canonical MIME

@@ -73,6 +73,7 @@ object YtDlpEngineBridge {
   private const val PINNED_SLOT_WAIT_MS = 90_000L
   private const val WARM_WORKER_READY_TIMEOUT_MS = 20_000L
   private const val WARM_WORKER_REQ_TIMEOUT_MS = 30_000L
+  private const val INIT_FAILURE_COOLDOWN_MS = 30_000L
   private const val WARM_WORKER_STDERR_RING_MAX = 12
   private const val MIN_YTDLP_VERSION = "2026.01.01"
   private const val PREFS_NAME = "oneforall_ytdlp_meta"
@@ -2113,6 +2114,7 @@ if __name__ == "__main__":
 
   @Volatile private var appContext: Context? = null
   @Volatile private var initialized: Boolean = false
+  @Volatile private var lastInitFailureMs: Long = 0L
 
   fun attachApplicationContext(context: Context) {
     appContext = context.applicationContext
@@ -2356,12 +2358,30 @@ if __name__ == "__main__":
       scheduleBackgroundUpdate(ctx)
       return true
     }
+    val failAtFast = lastInitFailureMs
+    if (failAtFast > 0L && (SystemClock.elapsedRealtime() - failAtFast) < INIT_FAILURE_COOLDOWN_MS) {
+      return false
+    }
     return withContext(Dispatchers.IO) {
       initMutex.withLock {
         if (initialized) {
           scheduleBackgroundUpdate(ctx)
           return@withLock true
         }
+        val failAtLocked = lastInitFailureMs
+        if (failAtLocked > 0L &&
+          (SystemClock.elapsedRealtime() - failAtLocked) < INIT_FAILURE_COOLDOWN_MS
+        ) {
+          return@withLock false
+        }
+        val nativeDir = ctx.applicationInfo?.nativeLibraryDir
+        val pythonZipExists = nativeDir != null && File(nativeDir, "libpython.zip.so").exists()
+        val qjsFile = nativeDir?.let { File(it, "libqjs.so") }
+        val qjsExists = qjsFile?.exists() == true
+        Log.i(
+          TAG,
+          "YtDlpEngineBridge: nativeLibraryDir ready (python=$pythonZipExists, qjs=$qjsExists)",
+        )
         var initVersion: String? = null
         val ok =
           runCatching {
@@ -2369,17 +2389,22 @@ if __name__ == "__main__":
             resolveSlotCacheDir(ctx, 0)
             resolveSlotCacheDir(ctx, 1)
             initialized = true
+            lastInitFailureMs = 0L
             val (version, verSrc) = readInstalledYtDlpVersionWithSource(ctx)
             initVersion = version
-            val qjsFile = File(ctx.applicationInfo.nativeLibraryDir, "libqjs.so")
             Log.i(
               TAG,
               "Embedded youtubedl-android initialized (yt-dlp=${version.ifBlank { "unknown" }}, verSrc=$verSrc, " +
-                "qjsExists=${qjsFile.exists()}, qjsExec=${qjsFile.canExecute()}, qjsPath=${qjsFile.absolutePath})",
+                "qjsExists=$qjsExists, qjsExec=${qjsFile?.canExecute() == true}, qjsPath=${qjsFile?.absolutePath})",
             )
             true
           }.onFailure { err ->
-            Log.e(TAG, "Failed to initialize embedded youtubedl-android: ${err.message}", err)
+            lastInitFailureMs = SystemClock.elapsedRealtime()
+            Log.e(
+              TAG,
+              "Failed to initialize embedded youtubedl-android (cooling down ${INIT_FAILURE_COOLDOWN_MS / 1000L}s): ${err.message}",
+              err,
+            )
           }.getOrDefault(false)
         if (ok) {
           if (shouldTriggerStartupUpdate(ctx, initVersion)) {

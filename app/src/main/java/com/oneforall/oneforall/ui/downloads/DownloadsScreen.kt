@@ -4,8 +4,6 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -146,21 +144,31 @@ private enum class DownloadsTab(val titleRes: Int) {
 private const val CONTENT_TYPE_ACTIVE_TASK = "active_download_task"
 private const val CONTENT_TYPE_STATIC_TASK = "static_download_task"
 
+@Immutable
+data class DownloadListUi(
+  val items: List<DownloadTaskDto> = emptyList(),
+)
+
+@Immutable
+data class DownloadsCallbacks(
+  val onOpenTaskDetails: (String) -> Unit,
+  val onPauseResumeTask: (String) -> Unit,
+  val onPauseResumeTasks: (Collection<String>) -> Unit,
+  val onDeleteTasks: (Collection<String>, Boolean) -> Unit,
+  val onUpdateTaskUrl: (String, String, String?, String?) -> Unit,
+  val onRenameTask: (taskId: String, newBaseName: String, lockedExt: String) -> Unit,
+  val onDismissBatteryBanner: () -> Unit = {},
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsScreen(
-  tasks: List<DownloadTaskDto>,
-  onOpenTaskDetails: (String) -> Unit,
-  onPauseResumeTask: (String) -> Unit,
-  onPauseResumeTasks: (Collection<String>) -> Unit,
-  onDeleteTasks: (Collection<String>, Boolean) -> Unit,
-  onUpdateTaskUrl: (String, String, String?, String?) -> Unit,
-  onRenameTask: (taskId: String, newBaseName: String, lockedExt: String) -> Unit,
+  tasks: DownloadListUi,
+  callbacks: DownloadsCallbacks,
   modifier: Modifier = Modifier,
   categorizedDownloads: CategorizedDownloadsUi? = null,
   continueDownloadsScreenOff: Boolean = true,
   batteryOptBannerDismissed: Boolean = true,
-  onDismissBatteryBanner: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -199,7 +207,7 @@ fun DownloadsScreen(
     if (categorizedDownloads != null) {
       categorizedDownloads.downloading + categorizedDownloads.completed + categorizedDownloads.failed
     } else {
-      tasks
+      tasks.items
     }
   )
   val downloadingTasks by remember(categorizedDownloads) {
@@ -307,7 +315,7 @@ fun DownloadsScreen(
           if (selectedCount > 0 && anySelectedNonCompleted) {
             IconButton(
               onClick = {
-                onPauseResumeTasks(selectedIds)
+                callbacks.onPauseResumeTasks(selectedIds)
                 selectionMode = false
                 selectedIds = emptySet()
               },
@@ -347,7 +355,7 @@ fun DownloadsScreen(
                 val id = single.id
                 selectionMode = false
                 selectedIds = emptySet()
-                onOpenTaskDetails(id)
+                callbacks.onOpenTaskDetails(id)
               },
               modifier = Modifier.testTag("multi_select_details_button"),
             ) {
@@ -447,7 +455,7 @@ fun DownloadsScreen(
               )
             }
             IconButton(
-              onClick = onDismissBatteryBanner,
+              onClick = callbacks.onDismissBatteryBanner,
               modifier = Modifier.testTag("downloads_battery_banner_dismiss"),
             ) {
               Icon(
@@ -515,8 +523,7 @@ fun DownloadsScreen(
                   selectionMode,
                   isSelected,
                   pageTab,
-                  onOpenTaskDetails,
-                  onPauseResumeTask,
+                  callbacks,
                 ) {
                   DownloadTaskCardActions(
                     onClick = {
@@ -526,7 +533,7 @@ fun DownloadsScreen(
                         selectedIds = updated
                         if (updated.isEmpty()) selectionMode = false
                       } else {
-                        onOpenTaskDetails(taskId)
+                        callbacks.onOpenTaskDetails(taskId)
                       }
                     },
                     onSelectAll = {
@@ -541,8 +548,8 @@ fun DownloadsScreen(
                     onRename = { pendingRenameTask = latestTasks.firstOrNull { it.id == taskId } },
                     onDelete = { pendingDeleteIds = listOf(taskId) },
                     onUpdateUrl = { pendingUpdateUrlTask = latestTasks.firstOrNull { it.id == taskId } },
-                    onDetails = { onOpenTaskDetails(taskId) },
-                    onPauseResume = { onPauseResumeTask(taskId) },
+                    onDetails = { callbacks.onOpenTaskDetails(taskId) },
+                    onPauseResume = { callbacks.onPauseResumeTask(taskId) },
                   )
                 }
 
@@ -565,7 +572,7 @@ fun DownloadsScreen(
       count = idsToDelete.size,
       onDismiss = { pendingDeleteIds = null },
       onConfirm = { deleteFiles ->
-        onDeleteTasks(idsToDelete, deleteFiles)
+        callbacks.onDeleteTasks(idsToDelete, deleteFiles)
         pendingDeleteIds = null
         selectionMode = false
         selectedIds = emptySet()
@@ -578,7 +585,7 @@ fun DownloadsScreen(
       task = taskToUpdate,
       onDismiss = { pendingUpdateUrlTask = null },
       onConfirm = { newUrl, cookie, referer ->
-        onUpdateTaskUrl(taskToUpdate.id, newUrl, cookie, referer)
+        callbacks.onUpdateTaskUrl(taskToUpdate.id, newUrl, cookie, referer)
         pendingUpdateUrlTask = null
         selectionMode = false
         selectedIds = emptySet()
@@ -591,7 +598,7 @@ fun DownloadsScreen(
       task = taskToRename,
       onDismiss = { pendingRenameTask = null },
       onConfirm = { newBaseName, lockedExt ->
-        onRenameTask(taskToRename.id, newBaseName, lockedExt)
+        callbacks.onRenameTask(taskToRename.id, newBaseName, lockedExt)
         pendingRenameTask = null
         selectionMode = false
         selectedIds = emptySet()
@@ -999,13 +1006,6 @@ private fun TaskProgressIndicatorLeaf(
   hasTotalBytes: Boolean,
   targetProgress: Float,
 ) {
-  val animatedProgress by
-    animateFloatAsState(
-      targetValue = targetProgress,
-      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-      label = "download_task_progress_$taskId",
-    )
-
   if (isMuxing) {
     LinearProgressIndicator(
       modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
@@ -1013,7 +1013,7 @@ private fun TaskProgressIndicatorLeaf(
   } else if (isActive) {
     if (hasTotalBytes) {
       LinearProgressIndicator(
-        progress = { animatedProgress },
+        progress = { targetProgress },
         modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
       )
     } else {
@@ -1023,7 +1023,7 @@ private fun TaskProgressIndicatorLeaf(
     }
   } else {
     LinearProgressIndicator(
-      progress = { animatedProgress },
+      progress = { targetProgress },
       modifier = Modifier.fillMaxWidth(),
       color =
         when {

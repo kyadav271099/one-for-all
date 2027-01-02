@@ -457,6 +457,7 @@ pub struct UiBrowserAssetProjection {
     pub source: &'static str,
     pub confirmed_playable: bool,
     pub header_count: usize,
+    pub thumbnail_url: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -467,7 +468,15 @@ pub struct UiTabAssetsSnapshot {
     pub category: String,
     pub total_in_tab: usize,
     pub filtered_count: usize,
+    pub fab_thumbnail_url: Option<String>,
     pub assets: Vec<UiBrowserAssetProjection>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UiTabFabSummary {
+    pub version: u64,
+    pub count: usize,
+    pub thumbnail_url: Option<String>,
 }
 
 struct CachedTabAssetsSnapshot {
@@ -490,6 +499,43 @@ pub fn invalidate_tab_assets_cache(tab_id: &str) {
     }
     let mut guard = tab_assets_cache().write();
     guard.retain(|(t, _, _), _| t != clean);
+}
+
+/// Drops cached tab snapshot JSON buffers on Android `onTrimMemory`.
+pub fn trim_snapshot_caches(level: i32) -> usize {
+    let mut guard = tab_assets_cache().write();
+    let before = guard.len();
+    if level >= 20 {
+        guard.clear();
+        before
+    } else if level >= 10 && guard.len() > 8 {
+        let drop_keys: Vec<TabAssetCacheKey> =
+            guard.keys().take(guard.len() - 8).cloned().collect();
+        for k in drop_keys {
+            guard.remove(&k);
+        }
+        before.saturating_sub(guard.len())
+    } else {
+        0
+    }
+}
+
+/// Returns compact `{"version":N,"count":C,"thumbnail_url":"..."}` JSON for the Browser FAB badge.
+pub fn get_tab_fab_summary(tab_id: &str) -> String {
+    let clean_tab = tab_id.trim();
+    let version = browser_assets_state_version();
+    let count = universal_fetcher::snapshot_tab_assets(clean_tab)
+        .into_iter()
+        .filter(|a| !is_likely_blocked_tracker_url(&a.url))
+        .count();
+    let thumbnail_url = universal_fetcher::compute_tab_fab_thumbnail_url(clean_tab);
+    let summary = UiTabFabSummary {
+        version,
+        count,
+        thumbnail_url,
+    };
+    serde_json::to_string(&summary)
+        .unwrap_or_else(|_| format!(r#"{{"version":{version},"count":0,"thumbnail_url":null}}"#))
 }
 
 #[inline]
@@ -698,16 +744,19 @@ pub fn get_tab_assets_snapshot_if_changed(
             source: asset_source_wire(asset.source),
             confirmed_playable: asset.confirmed_playable,
             header_count: asset.headers.len(),
+            thumbnail_url: asset.thumbnail_url,
             updated_at_ms: asset.updated_at_ms,
         });
     }
 
+    let fab_thumbnail_url = universal_fetcher::compute_tab_fab_thumbnail_url(clean_tab);
     let snap = UiTabAssetsSnapshot {
         version: current,
         tab_id: clean_tab.to_string(),
         category: norm_cat,
         total_in_tab,
         filtered_count: projected.len(),
+        fab_thumbnail_url,
         assets: projected,
     };
     let encoded = serde_json::to_string(&snap).ok()?;

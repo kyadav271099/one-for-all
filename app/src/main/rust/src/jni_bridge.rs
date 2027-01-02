@@ -221,6 +221,16 @@ fn register_all_native_methods(
             crate::native_get_tab_assets_snapshot_if_changed_jni
         ),
         native_method!(
+            "nativeGetTabFabSummary",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            crate::native_get_tab_fab_summary_jni
+        ),
+        native_method!(
+            "nativeTrimMemory",
+            "(I)I",
+            crate::native_trim_memory_jni
+        ),
+        native_method!(
             "nativeWriteDownloadsSnapshotDirect",
             "(Ljava/nio/ByteBuffer;)I",
             native_write_downloads_snapshot_direct

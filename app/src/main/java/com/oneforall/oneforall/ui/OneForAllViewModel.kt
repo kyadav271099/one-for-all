@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,6 +110,7 @@ data class BrowserFabBadgeUiState(
   val directProbeResult: UrlProbeResultDto? = null,
   val directDownloadHeaders: Map<String, String> = emptyMap(),
   val isProbingDirectFile: Boolean = false,
+  val thumbnailUrl: String? = null,
 )
 
 /**
@@ -359,7 +361,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _mediaSheetState = MutableStateFlow(MediaSheetSlice())
   val mediaSheetState: StateFlow<MediaSheetSlice> = _mediaSheetState.asStateFlow()
 
-  // Pre-partitioned off Main on Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
+  @OptIn(ExperimentalCoroutinesApi::class)
+  private val defaultBoundedDispatcher = Dispatchers.Default.limitedParallelism(2)
+
+  // Pre-partitioned off Main on bounded Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
   val categorizedDownloads: StateFlow<CategorizedDownloadsUi> =
     _snapshot
       .map { snap ->
@@ -386,7 +391,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         )
       }
       .distinctUntilChanged()
-      .flowOn(Dispatchers.Default)
+      .flowOn(defaultBoundedDispatcher)
       .stateIn(viewModelScope, SharingStarted.Eagerly, CategorizedDownloadsUi())
 
   @Volatile private var lastAppliedOrbotProxyKey: String = ""
@@ -658,6 +663,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (existing != null) return existing
     val created = BrowserTabManager()
     browserTabManager = created
+    (getApplication<Application>() as? OneForAllApp)?.attachTabManagerForTrim(created)
     startYouTubeBrowserObserver(created)
     startBrowserTabBadgeObserver(created)
     return created
@@ -947,6 +953,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   )
               val initialSize =
                 if (candidateLen > 0L) Formatters.formatMegabytesOrGigabytes(candidateLen) else null
+              val existingThumb =
+                fabBadgeByTab[tabId]?.takeIf {
+                  BrowserTabManager.isSameLogicalPage(it.pageUrl, pageUrl)
+                }?.thumbnailUrl
               publishTabFabBadge(
                 BrowserFabBadgeUiState(
                   tabId = tabId,
@@ -956,6 +966,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   detectedTotalBytes = candidateLen,
                   directDownloadHeaders = candidateHeaders,
                   isProbingDirectFile = true,
+                  thumbnailUrl = existingThumb,
                 )
               )
 
@@ -980,6 +991,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               val resolvedSize =
                 if (resolvedBytes > 0L) Formatters.formatMegabytesOrGigabytes(resolvedBytes) else null
 
+              val latestThumb =
+                fabBadgeByTab[tabId]?.takeIf {
+                  BrowserTabManager.isSameLogicalPage(it.pageUrl, pageUrl)
+                }?.thumbnailUrl ?: existingThumb
               publishTabFabBadge(
                 BrowserFabBadgeUiState(
                   tabId = tabId,
@@ -990,6 +1005,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                   directProbeResult = probed.takeIf { it.ok },
                   directDownloadHeaders = candidateHeaders,
                   isProbingDirectFile = false,
+                  thumbnailUrl = latestThumb,
                 )
               )
             }
@@ -1050,6 +1066,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         else -> null
       }
 
+    val existingThumb =
+      resolvedTabId?.let { id ->
+        fabBadgeByTab[id]?.takeIf {
+          BrowserTabManager.isSameLogicalPage(it.pageUrl, pageUrl)
+        }?.thumbnailUrl
+      }
+    val ytThumb =
+      BrowserTabManager.extractYouTubeVideoId(pageUrl)?.takeIf { it.isNotBlank() }?.let { vid ->
+        "https://i.ytimg.com/vi/$vid/mqdefault.jpg"
+      }
     publishTabFabBadge(
       BrowserFabBadgeUiState(
         tabId = resolvedTabId,
@@ -1057,6 +1083,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         detectedFileSizeText = sizeText,
         detectedFileExtension = resolvedExt,
         detectedTotalBytes = resolvedBytes,
+        thumbnailUrl = ytThumb ?: existingThumb,
       )
     )
   }
@@ -1079,6 +1106,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         format.sizeMb > 0.0 -> String.format(Locale.US, "%.2f MB", format.sizeMb)
         else -> null
       }
+    val existingThumb =
+      resolvedTabId?.let { id ->
+        fabBadgeByTab[id]?.takeIf {
+          BrowserTabManager.isSameLogicalPage(it.pageUrl, pageUrl)
+        }?.thumbnailUrl
+      }
+    val ytThumb =
+      BrowserTabManager.extractYouTubeVideoId(pageUrl)?.takeIf { it.isNotBlank() }?.let { vid ->
+        "https://i.ytimg.com/vi/$vid/mqdefault.jpg"
+      }
     publishTabFabBadge(
       BrowserFabBadgeUiState(
         tabId = resolvedTabId,
@@ -1086,6 +1123,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         detectedFileSizeText = sizeText,
         detectedFileExtension = resolvedExt,
         detectedTotalBytes = resolvedBytes,
+        thumbnailUrl = ytThumb ?: existingThumb,
       )
     )
   }
@@ -1287,6 +1325,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     browserPreviewByVideoId.clear()
     browserTabManager?.destroyAll()
     browserTabManager = null
+    (getApplication<Application>() as? OneForAllApp)?.attachTabManagerForTrim(null)
     super.onCleared()
   }
 
@@ -1835,6 +1874,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         runCatching {
           val root = JSONObject(rawJson)
           val nextVer = root.optLong("version", 0L)
+          val rootFabThumb = root.optString("fab_thumbnail_url", "").trim().takeIf { it.isNotEmpty() }
           val arr = root.optJSONArray("assets") ?: JSONArray()
           val list = ArrayList<BrowserAssetItemUi>(arr.length())
           for (i in 0 until arr.length()) {
@@ -1855,6 +1895,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                 "audio" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.AUDIO
                 else -> classifyBrowserAssetCategory(kind, filename, url, mimeType)
               }
+            val thumb =
+              obj.optString("thumbnail_url", "").trim().takeIf { it.isNotEmpty() }
+                ?: obj.optString("poster_url", "").trim().takeIf { it.isNotEmpty() }
+                ?: if (cat == com.oneforall.oneforall.ui.browser.BrowserAssetCategory.IMAGES) url else null
             list.add(
               BrowserAssetItemUi(
                 id = id,
@@ -1869,17 +1913,39 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                 confirmedPlayable = obj.optBoolean("confirmed_playable", false),
                 headerCount = obj.optInt("header_count", 0).coerceAtLeast(0),
                 category = cat,
+                thumbnailUrl = thumb,
               )
             )
           }
-          nextVer to list
+          Triple(nextVer, rootFabThumb, list)
         }.getOrNull() ?: return@launch
-      val (nextVer, parsed) = parsedPair
+      val (nextVer, rootFabThumb, parsed) = parsedPair
       if (nextVer > 0L) {
         lastBrowserAssetsVersionByTab[tabId] = nextVer
       }
       _universalBrowserAssets.update { prev ->
         if (prev[tabId] == parsed) prev else prev + (tabId to parsed)
+      }
+      val fabThumb =
+        rootFabThumb
+          ?: NativeRustBridge.safeGetTabFabSummary(tabId)?.let { raw ->
+            runCatching {
+              JSONObject(raw).optString("thumbnail_url", "").trim().takeIf { it.isNotEmpty() }
+            }.getOrNull()
+          }
+          ?: parsed.firstNotNullOfOrNull { it.thumbnailUrl }
+      if (!fabThumb.isNullOrBlank()) {
+        val current = fabBadgeByTab[tabId]
+        val liveUrl = browserTabManager?.state?.value?.tabs?.firstOrNull { it.id == tabId }?.url.orEmpty()
+        val updated =
+          if (current != null && (liveUrl.isEmpty() || BrowserTabManager.isSameLogicalPage(current.pageUrl, liveUrl))) {
+            if (current.thumbnailUrl == fabThumb) current else current.copy(thumbnailUrl = fabThumb)
+          } else {
+            BrowserFabBadgeUiState(tabId = tabId, pageUrl = liveUrl, thumbnailUrl = fabThumb)
+          }
+        if (updated != current) {
+          publishTabFabBadge(updated)
+        }
       }
     }
   }

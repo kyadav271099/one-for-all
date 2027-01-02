@@ -16,6 +16,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -74,9 +77,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.res.stringResource
@@ -277,30 +282,12 @@ private fun BrowserLoadProgressLeaf(
   isLoading: Boolean,
   loadProgress: Int,
 ) {
+  if (!isLoading || loadProgress >= 100) return
   val targetProgress =
-    when {
-      isLoading && loadProgress > 0 -> (loadProgress / 100f).coerceIn(0.05f, 1f)
-      isLoading -> 0.08f
-      else -> 1f
-    }
-  val animatedProgress by
-    animateFloatAsState(
-      targetValue = targetProgress,
-      animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-      label = "browser_load_progress",
-    )
-  val barAlpha by
-    animateFloatAsState(
-      targetValue = if (isLoading && loadProgress in 0..99) 1f else 0f,
-      animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-      label = "browser_load_bar_alpha",
-    )
+    if (loadProgress > 0) (loadProgress / 100f).coerceIn(0.05f, 1f) else 0.08f
   LinearProgressIndicator(
-    progress = { animatedProgress },
-    modifier =
-      Modifier.fillMaxWidth()
-        .height(2.5.dp)
-        .graphicsLayer { alpha = barAlpha },
+    progress = { targetProgress },
+    modifier = Modifier.fillMaxWidth().height(2.5.dp),
   )
 }
 
@@ -370,6 +357,8 @@ internal fun BrowserFloatingDownloadPill(
   detectedFileSizeText: String?,
   onOpenSheet: () -> Unit,
   modifier: Modifier = Modifier,
+  thumbnailUrl: String? = null,
+  torEnabled: Boolean = false,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   val isPressed by interactionSource.collectIsPressedAsState()
@@ -379,6 +368,7 @@ internal fun BrowserFloatingDownloadPill(
       animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
       label = "browser_fab_press_scale",
     )
+  val thumbBitmap = rememberThumbnailBitmap(url = thumbnailUrl, torEnabled = torEnabled)
 
   val showBadgeCluster = !detectedFileSizeText.isNullOrBlank() || !detectedFileExtension.isNullOrBlank()
 
@@ -489,42 +479,96 @@ internal fun BrowserFloatingDownloadPill(
         }
       }
 
-      FloatingActionButton(
-        onClick = onOpenSheet,
-        interactionSource = interactionSource,
-        shape = CircleShape,
-        containerColor =
-          if (hasDetectedDownload) MaterialTheme.colorScheme.primary
-          else MaterialTheme.colorScheme.secondaryContainer,
-        contentColor =
-          if (hasDetectedDownload) MaterialTheme.colorScheme.onPrimary
-          else MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier =
-          Modifier.size(56.dp)
-            .graphicsLayer {
-              scaleX = fabScale
-              scaleY = fabScale
-            }
-            .testTag("browser_media_fetcher_fab"),
-      ) {
-        if (isProbingAny && !hasDetectedDownload) {
-          CircularProgressIndicator(
-            strokeWidth = 2.5.dp,
-            color = MaterialTheme.colorScheme.onSecondaryContainer,
-            modifier = Modifier.size(22.dp),
-          )
-        } else {
-          BadgedBox(
-            badge = {
-              if (totalDetectedQualities > 0) {
-                Badge { Text("$totalDetectedQualities") }
-              }
-            }
+      if (thumbBitmap != null) {
+        val maglevShape = RoundedCornerShape(16.dp)
+        Box(
+          modifier =
+            Modifier.size(56.dp)
+              .graphicsLayer {
+                scaleX = fabScale
+                scaleY = fabScale
+              },
+        ) {
+          Surface(
+            onClick = onOpenSheet,
+            interactionSource = interactionSource,
+            shape = maglevShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+            tonalElevation = 3.dp,
+            shadowElevation = 0.dp,
+            modifier =
+              Modifier.fillMaxSize()
+                .testTag("browser_media_fetcher_fab"),
           ) {
-            Icon(
-              imageVector = Icons.Filled.Download,
-              contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              Image(
+                bitmap = thumbBitmap,
+                contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(maglevShape),
+              )
+              Box(
+                modifier =
+                  Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f)),
+              )
+              Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(24.dp),
+              )
+            }
+          }
+          if (totalDetectedQualities > 0) {
+            Badge(
+              containerColor = MaterialTheme.colorScheme.primary,
+              contentColor = MaterialTheme.colorScheme.onPrimary,
+              modifier = Modifier.align(Alignment.TopEnd),
+            ) {
+              Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities")
+            }
+          }
+        }
+      } else {
+        FloatingActionButton(
+          onClick = onOpenSheet,
+          interactionSource = interactionSource,
+          shape = CircleShape,
+          containerColor =
+            if (hasDetectedDownload) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.secondaryContainer,
+          contentColor =
+            if (hasDetectedDownload) MaterialTheme.colorScheme.onPrimary
+            else MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier =
+            Modifier.size(56.dp)
+              .graphicsLayer {
+                scaleX = fabScale
+                scaleY = fabScale
+              }
+              .testTag("browser_media_fetcher_fab"),
+        ) {
+          if (isProbingAny && !hasDetectedDownload) {
+            CircularProgressIndicator(
+              strokeWidth = 2.5.dp,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.size(22.dp),
             )
+          } else {
+            BadgedBox(
+              badge = {
+                if (totalDetectedQualities > 0) {
+                  Badge { Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities") }
+                }
+              }
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Download,
+                contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+              )
+            }
           }
         }
       }

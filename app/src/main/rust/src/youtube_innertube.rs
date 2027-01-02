@@ -299,7 +299,10 @@ fn record_client_hard_failure(client_name: &'static str, status: &str) {
     }
 }
 
-/// Per-hash player JS bundle cache so desktop/TV (`e03ac44d`) and mobile (`4c4e7363`) never overwrite each other.
+const MAX_PLAYER_JS_CACHE_ENTRIES: usize = 2;
+const MAX_SOLVER_BUNDLE_CACHE_ENTRIES: usize = 4;
+
+/// Per-hash player JS bundle cache capped at 2 entries to bound heap growth.
 fn player_js_by_hash_cache() -> &'static RwLock<HashMap<String, CachedPlayerJs>> {
     static CACHE: OnceLock<RwLock<HashMap<String, CachedPlayerJs>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -316,6 +319,87 @@ struct CachedSolverBundle {
 fn solver_bundle_cache() -> &'static RwLock<HashMap<String, CachedSolverBundle>> {
     static CACHE: OnceLock<RwLock<HashMap<String, CachedSolverBundle>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Trims in-memory InnerTube player JS, solver bundle, and raw player JSON caches on memory pressure.
+pub fn trim_memory_caches(level: i32) -> usize {
+    let aggressive = level >= 40 || level == 15;
+    let moderate = level >= 10;
+    if !moderate && !aggressive {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    {
+        let mut by_hash = player_js_by_hash_cache().write();
+        if aggressive {
+            evicted += by_hash.len();
+            by_hash.clear();
+            by_hash.shrink_to_fit();
+        } else {
+            while by_hash.len() > 1 {
+                let oldest = by_hash
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at_epoch)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    by_hash.remove(&k);
+                    evicted += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if aggressive {
+        let mut def = player_js_cache().write();
+        if def.take().is_some() {
+            evicted += 1;
+        }
+    }
+    {
+        let mut solvers = solver_bundle_cache().write();
+        if aggressive {
+            evicted += solvers.len();
+            solvers.clear();
+            solvers.shrink_to_fit();
+        } else {
+            while solvers.len() > 2 {
+                if let Some(k) = solvers.keys().next().cloned() {
+                    solvers.remove(&k);
+                    evicted += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    {
+        let mut raw_store = webview_player_store().write();
+        if aggressive {
+            evicted += raw_store.len();
+            raw_store.clear();
+            raw_store.shrink_to_fit();
+        } else {
+            while raw_store.len() > 2 {
+                let oldest = raw_store
+                    .iter()
+                    .min_by_key(|(_, v)| v.slot_seq)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    raw_store.remove(&k);
+                    evicted += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if aggressive {
+        let mut prewarm = ejs_prewarm_requested_hashes().write();
+        evicted += prewarm.len();
+        prewarm.clear();
+    }
+    evicted
 }
 
 #[derive(Debug, Clone)]
@@ -1818,9 +1902,15 @@ fn save_player_js_to_disk(entry: &CachedPlayerJs, is_default_bundle: bool) {
         if entry.sts.is_none() && by_hash.get(&entry.hash).is_some_and(|e| e.sts.is_some()) {
             return;
         }
-        if by_hash.len() >= 8 && !by_hash.contains_key(&entry.hash) {
-            if let Some(evict) = by_hash.keys().next().cloned() {
-                by_hash.remove(&evict);
+        while by_hash.len() >= MAX_PLAYER_JS_CACHE_ENTRIES && !by_hash.contains_key(&entry.hash) {
+            let evict = by_hash
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at_epoch)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = evict {
+                by_hash.remove(&k);
+            } else {
+                break;
             }
         }
         by_hash.insert(entry.hash.clone(), entry.clone());
@@ -1926,6 +2016,19 @@ async fn ensure_player_js_with_hint(
                 let keep_existing = disk.sts.is_none()
                     && by_hash.get(&disk.hash).is_some_and(|e| e.sts.is_some());
                 if !keep_existing {
+                    while by_hash.len() >= MAX_PLAYER_JS_CACHE_ENTRIES
+                        && !by_hash.contains_key(&disk.hash)
+                    {
+                        let evict = by_hash
+                            .iter()
+                            .min_by_key(|(_, v)| v.fetched_at_epoch)
+                            .map(|(k, _)| k.clone());
+                        if let Some(k) = evict {
+                            by_hash.remove(&k);
+                        } else {
+                            break;
+                        }
+                    }
                     by_hash.insert(disk.hash.clone(), disk.clone());
                 }
             }
@@ -4243,9 +4346,11 @@ fn load_or_extract_solver_bundle(player_js: &CachedPlayerJs) -> CachedSolverBund
         string_table_js,
     };
     let mut cache = solver_bundle_cache().write();
-    if cache.len() >= 8 && !cache.contains_key(&player_js.hash) {
+    while cache.len() >= MAX_SOLVER_BUNDLE_CACHE_ENTRIES && !cache.contains_key(&player_js.hash) {
         if let Some(evict) = cache.keys().next().cloned() {
             cache.remove(&evict);
+        } else {
+            break;
         }
     }
     cache.insert(player_js.hash.clone(), bundle.clone());

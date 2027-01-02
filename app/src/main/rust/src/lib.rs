@@ -1803,26 +1803,104 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             &effective_single_url,
             "",
         );
-        let dedup_single_name = effective_requested_name.map(|raw_name| {
-            let sanitized = sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
-            let enforced = if sanitized.is_empty() {
-                enforce_preserved_extension(&raw_name, &single_orig_ext)
-            } else {
-                enforce_preserved_extension(&sanitized, &single_orig_ext)
-            };
-            if let Ok((resolved_dir, _)) = app.segment_engine.resolve_writable_dir(&preferred_dest_dir)
-            {
-                let non_colliding = resolve_unique_output_path(&resolved_dir, &enforced);
-                if let Some(fname) = std::path::Path::new(&non_colliding)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    return fname.to_string();
+        let resolved_dest_dir = app
+            .segment_engine
+            .resolve_writable_dir(&preferred_dest_dir)
+            .ok()
+            .map(|(d, _)| d);
+        let dedup_single_name = if !universal_fetcher::is_youtube_host(&effective_single_url) {
+            let needs_smart_name = match effective_requested_name.as_deref() {
+                None => true,
+                Some(n) => {
+                    let trimmed = n.trim();
+                    let stem = trimmed.rsplit_once('.').map(|(s, _)| s).unwrap_or(trimmed);
+                    trimmed.is_empty() || universal_fetcher::is_generic_filename_stem(stem)
                 }
+            };
+            if needs_smart_name {
+                let uf_asset = universal_fetcher::lookup_asset(None, &effective_single_url);
+                let asset_title = uf_asset
+                    .as_ref()
+                    .map(|a| a.filename.as_str())
+                    .filter(|s| {
+                        let stem = s.rsplit_once('.').map(|(st, _)| st).unwrap_or(s);
+                        !stem.trim().is_empty() && !universal_fetcher::is_generic_filename_stem(stem)
+                    });
+                let tab_page_title = uf_asset
+                    .as_ref()
+                    .and_then(|a| universal_fetcher::get_tab_page_meta(&a.tab_id))
+                    .map(|(_, pt, _)| pt)
+                    .filter(|s| !s.trim().is_empty());
+                let smart = universal_fetcher::resolve_best_filename(
+                    &effective_single_url,
+                    None,
+                    asset_title,
+                    tab_page_title.as_deref(),
+                    effective_mime.as_deref().unwrap_or(""),
+                    resolved_dest_dir.as_deref(),
+                );
+                let sanitized =
+                    sanitize_download_filename(&smart, DEFAULT_MAX_FILENAME_STEM_CHARS);
+                let final_name = if sanitized.is_empty() {
+                    enforce_preserved_extension(&smart, &single_orig_ext)
+                } else {
+                    enforce_preserved_extension(&sanitized, &single_orig_ext)
+                };
+                if let Some(ref resolved_dir) = resolved_dest_dir {
+                    let non_colliding = resolve_unique_output_path(resolved_dir, &final_name);
+                    std::path::Path::new(&non_colliding)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or(Some(final_name))
+                } else {
+                    Some(final_name)
+                }
+            } else {
+                effective_requested_name.map(|raw_name| {
+                    let sanitized =
+                        sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
+                    let enforced = if sanitized.is_empty() {
+                        enforce_preserved_extension(&raw_name, &single_orig_ext)
+                    } else {
+                        enforce_preserved_extension(&sanitized, &single_orig_ext)
+                    };
+                    if let Some(ref resolved_dir) = resolved_dest_dir {
+                        let non_colliding = resolve_unique_output_path(resolved_dir, &enforced);
+                        if let Some(fname) = std::path::Path::new(&non_colliding)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            return fname.to_string();
+                        }
+                    }
+                    enforced
+                })
             }
-            enforced
-        });
+        } else {
+            effective_requested_name.map(|raw_name| {
+                let sanitized =
+                    sanitize_download_filename(&raw_name, DEFAULT_MAX_FILENAME_STEM_CHARS);
+                let enforced = if sanitized.is_empty() {
+                    enforce_preserved_extension(&raw_name, &single_orig_ext)
+                } else {
+                    enforce_preserved_extension(&sanitized, &single_orig_ext)
+                };
+                if let Some(ref resolved_dir) = resolved_dest_dir {
+                    let non_colliding = resolve_unique_output_path(resolved_dir, &enforced);
+                    if let Some(fname) = std::path::Path::new(&non_colliding)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        return fname.to_string();
+                    }
+                }
+                enforced
+            })
+        };
 
         let hints = IntegrityHints {
             blake3_root_hex: payload.blake3_root_hex,
@@ -2902,10 +2980,34 @@ pub(crate) extern "system" fn native_enqueue_batch_downloads_json_jni(
             } else {
                 None
             };
+            let tab_page_title = universal_fetcher::get_tab_page_meta(&tab)
+                .map(|(_, pt, _)| pt)
+                .filter(|s| !s.trim().is_empty());
+            let resolved_batch_dir = app
+                .segment_engine
+                .resolve_writable_dir(&dest_dir)
+                .ok()
+                .map(|(d, _)| d);
+            let batch_file_name = {
+                let raw = asset.filename.trim();
+                let stem = raw.rsplit_once('.').map(|(s, _)| s).unwrap_or(raw);
+                if raw.is_empty() || universal_fetcher::is_generic_filename_stem(stem) {
+                    Some(universal_fetcher::resolve_best_filename(
+                        &asset.url,
+                        None,
+                        None,
+                        tab_page_title.as_deref(),
+                        mime_opt.as_deref().unwrap_or(""),
+                        resolved_batch_dir.as_deref(),
+                    ))
+                } else {
+                    Some(raw.to_string())
+                }
+            };
             let req = CreateTaskRequest {
                 id: None,
                 url: asset.url.clone(),
-                file_name: (!asset.filename.is_empty()).then_some(asset.filename.clone()),
+                file_name: batch_file_name,
                 dest_dir: Some(dest_dir.clone()),
                 protocol: proto,
                 mime_type: mime_opt,
@@ -3469,4 +3571,40 @@ pub(crate) extern "system" fn native_get_tab_assets_snapshot_if_changed_jni(
         }
     }));
     result.unwrap_or(std::ptr::null_mut())
+}
+
+/// Lightweight per-tab Maglev FAB summary JSON (`{"tab_id":...,"asset_count":...,"fab_thumbnail_url":...}`).
+pub(crate) extern "system" fn native_get_tab_fab_summary_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let json = ui_snapshot::get_tab_fab_summary(&tab);
+        str_to_jstring(&env, json.as_str())
+    }));
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+/// Forwarded from Android `Application.onTrimMemory(level)` to bound Rust in-memory caches.
+pub(crate) extern "system" fn native_trim_memory_jni(
+    _env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jint {
+        let mut evicted = 0usize;
+        evicted += universal_fetcher::trim_memory(level, None);
+        evicted += ui_snapshot::trim_snapshot_caches(level);
+        evicted += youtube_innertube::trim_memory_caches(level);
+        if let Some(app) = ENGINE.get() {
+            evicted += app.media_fetcher.trim_memory_caches(level);
+        }
+        if evicted > 0 {
+            info!("onTrimMemory(level={level}): evicted {evicted} cached Rust entries");
+        }
+        evicted.min(i32::MAX as usize) as jint
+    }));
+    result.unwrap_or(0)
 }

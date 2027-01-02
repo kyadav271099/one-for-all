@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Call
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -291,6 +292,12 @@ object NativeRustBridge {
     includeBlocked: Boolean,
     lastVersion: Long,
   ): String?
+
+  @JvmStatic
+  external fun nativeGetTabFabSummary(tabId: String): String?
+
+  @JvmStatic
+  external fun nativeTrimMemory(level: Int): Int
 
   @JvmStatic
   external fun nativeEnqueueBatchDownloadsJson(
@@ -718,6 +725,18 @@ object NativeRustBridge {
     }.getOrNull()
   }
 
+  /** Lightweight per-tab Maglev FAB summary JSON (`tab_id`, `asset_count`, `fab_thumbnail_url`). */
+  fun safeGetTabFabSummary(tabId: String): String? {
+    if (!isLoaded || tabId.isBlank()) return null
+    return runCatching { nativeGetTabFabSummary(tabId) }.getOrNull()
+  }
+
+  /** Forwards Android `onTrimMemory(level)` into Rust to bound in-memory caches. */
+  fun safeTrimMemory(level: Int): Int {
+    if (!isLoaded) return 0
+    return runCatching { nativeTrimMemory(level) }.getOrDefault(0)
+  }
+
   fun safeEnqueueBatchDownloadsJson(
     tabId: String,
     payloadJson: String,
@@ -1033,9 +1052,16 @@ object NativeRustBridge {
   private val activeConscryptCalls = ConcurrentHashMap<String, Call>()
   private val cancelledConscryptTasks = ConcurrentHashMap.newKeySet<String>()
 
+  private fun newBoundedDispatcher(): Dispatcher =
+    Dispatcher().apply {
+      maxRequests = 16
+      maxRequestsPerHost = 4
+    }
+
   // Strictly separated singleton OkHttpClients: direct NEVER touches Orbot; Tor NEVER touches NO_PROXY.
   private val directOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
+      .dispatcher(newBoundedDispatcher())
       .proxy(Proxy.NO_PROXY)
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)
@@ -1049,6 +1075,7 @@ object NativeRustBridge {
 
   private val torSocksOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
+      .dispatcher(newBoundedDispatcher())
       .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 9050)))
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)
@@ -1062,6 +1089,7 @@ object NativeRustBridge {
 
   private val torHttpOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
+      .dispatcher(newBoundedDispatcher())
       .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 8118)))
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)
@@ -1072,6 +1100,16 @@ object NativeRustBridge {
       .writeTimeout(20, TimeUnit.SECONDS)
       .build()
   }
+
+  /**
+   * Exposes the shared bounded [OkHttpClient] singleton for lightweight UI thumbnails.
+   * Strictly honors [forceTor]: never leaks direct clearnet when Tor is ON.
+   */
+  fun getSharedHttpClient(forceTor: Boolean): OkHttpClient =
+    if (forceTor) torSocksOkHttpClient else directOkHttpClient
+
+  /** Secondary Orbot HTTP proxy fallback (`127.0.0.1:8118`) used only when Tor is ON. */
+  fun getSharedTorHttpFallbackClient(): OkHttpClient = torHttpOkHttpClient
 
   fun cancelConscryptDownload(taskId: String) {
     val id = taskId.trim()

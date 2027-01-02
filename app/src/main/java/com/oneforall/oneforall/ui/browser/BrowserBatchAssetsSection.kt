@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +71,11 @@ enum class BrowserAssetCategory(val label: String) {
 }
 
 @Immutable
+data class BrowserAssetListUi(
+  val items: List<BrowserAssetItemUi> = emptyList(),
+)
+
+@Immutable
 data class BrowserAssetItemUi(
   val id: String,
   val url: String,
@@ -82,6 +89,7 @@ data class BrowserAssetItemUi(
   val confirmedPlayable: Boolean,
   val headerCount: Int,
   val category: BrowserAssetCategory,
+  val thumbnailUrl: String? = null,
 ) {
   val displayTitle: String
     get() =
@@ -143,27 +151,29 @@ fun classifyBrowserAssetCategory(
 
 @Composable
 fun BrowserBatchAssetsSection(
-  assets: List<BrowserAssetItemUi>,
+  assets: BrowserAssetListUi,
   onSingleTapDownload: (String) -> Unit,
   onBatchDownload: (List<String>) -> Unit,
   modifier: Modifier = Modifier,
+  torEnabled: Boolean = false,
 ) {
+  val assetItems = assets.items
   var selectMode by remember { mutableStateOf(false) }
   var selectedCategory by remember { mutableStateOf(BrowserAssetCategory.ALL) }
   var selectedIds by remember { mutableStateOf(emptySet<String>()) }
 
   val filteredAssets =
-    remember(assets, selectedCategory) {
+    remember(assetItems, selectedCategory) {
       if (selectedCategory == BrowserAssetCategory.ALL) {
-        assets
+        assetItems
       } else {
-        assets.filter { it.category == selectedCategory }
+        assetItems.filter { it.category == selectedCategory }
       }
     }
 
   val availableCategories =
-    remember(assets) {
-      val present = assets.mapTo(HashSet()) { it.category }
+    remember(assetItems) {
+      val present = assetItems.mapTo(HashSet()) { it.category }
       BrowserAssetCategory.entries.filter { it == BrowserAssetCategory.ALL || it in present }
     }
 
@@ -177,7 +187,7 @@ fun BrowserBatchAssetsSection(
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
       Text(
-        text = "${assets.size} detected assets",
+        text = "${assetItems.size} detected assets",
         style = MaterialTheme.typography.titleSmall,
         fontWeight = FontWeight.SemiBold,
         color = MaterialTheme.colorScheme.onSurface,
@@ -217,8 +227,8 @@ fun BrowserBatchAssetsSection(
       ) {
         availableCategories.forEach { category ->
           val count =
-            if (category == BrowserAssetCategory.ALL) assets.size
-            else assets.count { it.category == category }
+            if (category == BrowserAssetCategory.ALL) assetItems.size
+            else assetItems.count { it.category == category }
           FilterChip(
             selected = selectedCategory == category,
             onClick = { selectedCategory = category },
@@ -245,6 +255,7 @@ fun BrowserBatchAssetsSection(
           item = item,
           selectMode = selectMode,
           isSelected = isChecked,
+          torEnabled = torEnabled,
           onClick = {
             if (selectMode) {
               selectedIds = if (isChecked) selectedIds - item.id else selectedIds + item.id
@@ -296,6 +307,7 @@ private fun BrowserAssetRow(
   item: BrowserAssetItemUi,
   selectMode: Boolean,
   isSelected: Boolean,
+  torEnabled: Boolean,
   onClick: () -> Unit,
 ) {
   val shape = RoundedCornerShape(14.dp)
@@ -305,6 +317,7 @@ private fun BrowserAssetRow(
   val containerColor =
     if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
     else MaterialTheme.colorScheme.surfaceContainerLow
+  val thumbBitmap = rememberThumbnailBitmap(url = item.thumbnailUrl, torEnabled = torEnabled)
 
   Surface(
     shape = shape,
@@ -333,13 +346,22 @@ private fun BrowserAssetRow(
           color = MaterialTheme.colorScheme.secondaryContainer,
           modifier = Modifier.size(40.dp),
         ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector = categoryIcon(item.category),
+          if (thumbBitmap != null) {
+            Image(
+              bitmap = thumbBitmap,
               contentDescription = item.category.label,
-              tint = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.size(20.dp),
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
             )
+          } else {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = categoryIcon(item.category),
+                contentDescription = item.category.label,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(20.dp),
+              )
+            }
           }
         }
         Spacer(modifier = Modifier.width(10.dp))

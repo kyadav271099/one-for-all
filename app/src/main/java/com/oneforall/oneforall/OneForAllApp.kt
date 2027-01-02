@@ -16,6 +16,8 @@ import androidx.webkit.WebViewStartUpResult
 import androidx.webkit.WebViewStartupException
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
+import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import com.oneforall.oneforall.ui.browser.BrowserThumbnailCache
 import com.oneforall.oneforall.ui.browser.OneForAllWebView
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
@@ -42,8 +45,9 @@ import kotlinx.coroutines.launch
  *   [Dispatchers.IO] at background priority (or lazily on first YouTube fetch).
  */
 class OneForAllApp : Application() {
+  @OptIn(ExperimentalCoroutinesApi::class)
   val appScope: CoroutineScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
-    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
   }
 
   private val rustInitStarted = AtomicBoolean(false)
@@ -51,11 +55,16 @@ class OneForAllApp : Application() {
   private val webViewPrewarmStarted = AtomicBoolean(false)
   private val idleWebViewScheduled = AtomicBoolean(false)
   private val prewarmedWebView = AtomicReference<OneForAllWebView?>(null)
+  private val activeTabManagerRef = AtomicReference<BrowserTabManager?>(null)
   private val networkCallbackRegistered = AtomicBoolean(false)
   private val nativeReadyDeferred = CompletableDeferred<Boolean>()
 
   @Volatile private var connectivityManager: ConnectivityManager? = null
   @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+  fun attachTabManagerForTrim(manager: BrowserTabManager?) {
+    activeTabManagerRef.set(manager)
+  }
 
   override fun onCreate() {
     super.onCreate()
@@ -250,6 +259,28 @@ class OneForAllApp : Application() {
       caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NativeRustBridge.NETWORK_CELLULAR
       caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NativeRustBridge.NETWORK_ETHERNET
       else -> NativeRustBridge.NETWORK_UNKNOWN
+    }
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    BrowserThumbnailCache.evictAll()
+    activeTabManagerRef.get()?.trimInactiveTabs(level)
+    if (level >= TRIM_MEMORY_UI_HIDDEN) {
+      prewarmedWebView.getAndSet(null)?.let { wv ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+          runCatching { wv.destroy() }
+        } else {
+          android.os.Handler(Looper.getMainLooper()).post {
+            runCatching { wv.destroy() }
+          }
+        }
+      }
+    }
+    if (NativeRustBridge.isLoaded) {
+      appScope.launch {
+        runCatching { NativeRustBridge.safeTrimMemory(level) }
+      }
     }
   }
 

@@ -886,11 +886,15 @@ class BrowserTabManager {
 
   /**
    * Pauses HTML5 playback across WebViews when switching from Browser to Downloads/Settings.
-   * Avoids mid-frame `View.INVISIBLE` / destructive `webView.onPause()` so Chromium Viz keeps
-   * its GPU mailboxes intact (Compose handles visibility via `alpha(0f)` + `zIndex` + touch gate).
+   * Strictly dispatches WebView calls onto the Main thread so off-thread callers can never
+   * trigger `WebViewMethodCalledOnWrongThreadViolation`.
    */
   fun pauseAll() {
     if (!_state.value.initialized) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { pauseAll() }
+      return
+    }
     val activeIds =
       _state.value.tabs.filter { !it.isHomePage && it.url.isNotBlank() }
         .mapTo(HashSet()) { it.id }
@@ -904,6 +908,38 @@ class BrowserTabManager {
         }
       }
       pendingPauseTimersRef.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+    }
+  }
+
+  /**
+   * Reclaims WebView memory on Android `onTrimMemory(level)` strictly on the Main thread:
+   * - `level >= 20` (`TRIM_MEMORY_UI_HIDDEN`): clears non-essential HTTP/memory cache (`clearCache(false)`).
+   * - `level >= 40 || level == 15`: destroys detached inactive background WebViews (never active tab).
+   */
+  fun trimInactiveTabs(level: Int) {
+    if (!_state.value.initialized) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { trimInactiveTabs(level) }
+      return
+    }
+    val activeId = _state.value.activeTab?.id
+    val clearCacheNow = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+    val destroyInactiveNow =
+      level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+        level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+    if (clearCacheNow) {
+      webViews[activeId]?.let { activeWv ->
+        runCatching { activeWv.clearCache(false) }
+      }
+    }
+    if (destroyInactiveNow) {
+      val toDestroy = webViews.keys.filter { it != activeId }
+      for (tabId in toDestroy) {
+        webViews.remove(tabId)?.let { bgWv ->
+          runCatching { bgWv.clearCache(false) }
+          destroyWebViewSafely(bgWv)
+        }
+      }
     }
   }
 
@@ -924,6 +960,10 @@ class BrowserTabManager {
   }
 
   fun pauseActiveForHome() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { pauseActiveForHome() }
+      return
+    }
     val activeId = _state.value.activeTab?.id ?: return
     webViews[activeId]?.let { wv ->
       runCatching { wv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
@@ -932,6 +972,10 @@ class BrowserTabManager {
 
   fun resumeActive() {
     if (!_state.value.initialized) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { resumeActive() }
+      return
+    }
     cancelPendingTimerPause()
     isPausedState = false
     val activeTab = _state.value.activeTab ?: return
@@ -949,6 +993,10 @@ class BrowserTabManager {
   }
 
   fun destroyAll() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      mainHandler.post { destroyAll() }
+      return
+    }
     try {
       cancelPendingTimerPause()
       mainHandler.removeCallbacksAndMessages(null)
@@ -1827,6 +1875,11 @@ class BrowserTabManager {
     confirmedPlayable: Boolean,
     sizeBytes: Long,
     expectedNavGen: Long = currentNavGeneration(tabId),
+    posterUrl: String = "",
+    thumbnailUrl: String = "",
+    ogImageUrl: String = "",
+    width: Int = 0,
+    height: Int = 0,
   ) {
     if (assetUrl.isBlank() || isYouTubeUrl(assetUrl) || isYouTubeUrl(pageUrl)) return
     if (pendingUniversalQueue.size > MAX_PENDING_UNIVERSAL_QUEUE) return
@@ -1845,6 +1898,11 @@ class BrowserTabManager {
         source = source,
         confirmedPlayable = confirmedPlayable,
         sizeBytes = sizeBytes.coerceAtLeast(0L),
+        posterUrl = posterUrl,
+        thumbnailUrl = thumbnailUrl,
+        ogImageUrl = ogImageUrl,
+        width = width.coerceAtLeast(0),
+        height = height.coerceAtLeast(0),
       )
     )
     if (universalFlushScheduled.compareAndSet(false, true)) {
@@ -1917,10 +1975,18 @@ class BrowserTabManager {
             .put("filename", item.filename)
             .put("sizeBytes", item.sizeBytes)
             .put("pageUrl", effectivePageUrl)
+            .put("pageTitle", pageTitle)
             .put("iframeUrl", item.iframeUrl)
             .put("source", item.source)
             .put("confirmedPlayable", item.confirmedPlayable)
             .put("headers", hdrObj)
+            .apply {
+              if (item.posterUrl.isNotBlank()) put("posterUrl", item.posterUrl)
+              if (item.thumbnailUrl.isNotBlank()) put("thumbnailUrl", item.thumbnailUrl)
+              if (item.ogImageUrl.isNotBlank()) put("ogImageUrl", item.ogImageUrl)
+              if (item.width > 0) put("width", item.width)
+              if (item.height > 0) put("height", item.height)
+            }
         )
       }
       if (batchArr.length() == 0) continue
@@ -2541,6 +2607,11 @@ class BrowserTabManager {
           if (ua.isNotBlank()) put("User-Agent", ua)
           if (mime.isNotBlank()) put("Accept", "$mime, */*;q=0.8")
         }
+        val posterUrl = obj.optString("posterUrl", "").trim()
+        val thumbnailUrl = obj.optString("thumbnailUrl", "").trim()
+        val ogImageUrl = obj.optString("ogImageUrl", "").trim()
+        val imgW = obj.optInt("width", 0).coerceAtLeast(0)
+        val imgH = obj.optInt("height", 0).coerceAtLeast(0)
         queueUniversalAssetForBatchFlush(
           tabId = tabId,
           assetUrl = url,
@@ -2553,12 +2624,17 @@ class BrowserTabManager {
           confirmedPlayable = confirmed,
           sizeBytes = 0L,
           expectedNavGen = expectedNavGen,
+          posterUrl = posterUrl,
+          thumbnailUrl = thumbnailUrl,
+          ogImageUrl = ogImageUrl,
+          width = imgW,
+          height = imgH,
         )
       }
       if (!pageTitle.isNullOrBlank()) {
         val cleanTitle = pageTitle.trim()
         if (cleanTitle.isNotEmpty() && !isBareHostnameTitle(cleanTitle, effectivePage)) {
-          lastPageTitleByTab.putIfAbsent(tabId, cleanTitle)
+          lastPageTitleByTab[tabId] = cleanTitle
         }
       }
     }
@@ -5735,6 +5811,11 @@ class BrowserTabManager {
       val source: String,
       val confirmedPlayable: Boolean,
       val sizeBytes: Long,
+      val posterUrl: String = "",
+      val thumbnailUrl: String = "",
+      val ogImageUrl: String = "",
+      val width: Int = 0,
+      val height: Int = 0,
     )
 
     private const val UNIVERSAL_MEDIA_HOOK_JS =
@@ -5758,7 +5839,7 @@ class BrowserTabManager {
           } catch (_) {}
           if (pending.length) { timer = setTimeout(flush, 250); }
         }
-        function emit(url, mime, source, iframeUrl, confirmed) {
+        function emit(url, mime, source, iframeUrl, confirmed, meta) {
           if (!url || typeof url !== 'string') return;
           var u = url.trim();
           if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
@@ -5766,17 +5847,35 @@ class BrowserTabManager {
           var lower = u.toLowerCase();
           if (lower.indexOf('googlevideo.com') !== -1 || lower.indexOf('youtube.com/') !== -1) return;
           seen[u] = 1;
-          pending.push({
+          var entry = {
             url: u,
             mimeType: mime || '',
             source: source || 'dom_link',
             iframeUrl: iframeUrl || '',
             confirmedPlayable: !!confirmed
-          });
+          };
+          if (meta) {
+            if (meta.posterUrl) entry.posterUrl = meta.posterUrl;
+            if (meta.thumbnailUrl) entry.thumbnailUrl = meta.thumbnailUrl;
+            if (meta.ogImageUrl) entry.ogImageUrl = meta.ogImageUrl;
+            if (meta.width > 0) entry.width = meta.width;
+            if (meta.height > 0) entry.height = meta.height;
+          }
+          pending.push(entry);
           if (!timer) { timer = setTimeout(flush, 180); }
         }
         function absUrl(raw, baseDoc) {
           try { return new URL(raw, (baseDoc && baseDoc.baseURI) || location.href).href; } catch (_) { return ''; }
+        }
+        function readOgImage(doc) {
+          try {
+            var og = doc.querySelector('meta[property="og:image"], meta[property="og:image:url"], meta[name="twitter:image"]');
+            if (og) {
+              var c = og.getAttribute('content') || '';
+              if (c) return absUrl(c, doc);
+            }
+          } catch (_) {}
+          return '';
         }
         var MEDIA_EXT = /\.(mp4|m4v|webm|mkv|mov|avi|flv|m3u8|mpd|mp3|m4a|opus|ogg|flac|wav|aac)(\?|#|$)/i;
         var FILE_EXT = /\.(pdf|epub|mobi|zip|rar|7z|tar|gz|apk|iso|exe|dmg|docx?|xlsx?|pptx?|torrent)(\?|#|$)/i;
@@ -5784,11 +5883,14 @@ class BrowserTabManager {
         function scanDoc(doc, iframeUrl) {
           if (!doc) return;
           try {
+            var pageOgImg = readOgImage(doc);
             var videos = doc.querySelectorAll('video, audio, video source, audio source');
             for (var i = 0; i < videos.length; i++) {
               var el = videos[i];
               var src = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '';
-              if (src) emit(absUrl(src, doc), el.getAttribute('type') || '', 'js_media_element', iframeUrl, true);
+              var vEl = (el.tagName === 'VIDEO') ? el : (el.closest ? el.closest('video') : null);
+              var poster = (vEl && vEl.getAttribute('poster')) ? absUrl(vEl.getAttribute('poster'), doc) : '';
+              if (src) emit(absUrl(src, doc), el.getAttribute('type') || '', 'js_media_element', iframeUrl, true, { posterUrl: poster, ogImageUrl: pageOgImg });
             }
             var links = doc.querySelectorAll('a[href]');
             for (var j = 0; j < links.length && j < 400; j++) {
@@ -5796,16 +5898,19 @@ class BrowserTabManager {
               var href = a.getAttribute('href') || '';
               if (!href) continue;
               if (MEDIA_EXT.test(href) || FILE_EXT.test(href) || a.hasAttribute('download')) {
-                emit(absUrl(href, doc), '', 'dom_link', iframeUrl, MEDIA_EXT.test(href));
+                emit(absUrl(href, doc), '', 'dom_link', iframeUrl, MEDIA_EXT.test(href), pageOgImg ? { ogImageUrl: pageOgImg } : null);
               }
             }
             var imgs = doc.querySelectorAll('img');
             for (var k = 0; k < imgs.length && k < 200; k++) {
               var im = imgs[k];
-              if ((im.naturalWidth || 0) >= 100 && (im.naturalHeight || 0) >= 100) {
+              var nw = im.naturalWidth || 0;
+              var nh = im.naturalHeight || 0;
+              if (nw >= 120 && nh >= 120) {
                 var isrc = im.currentSrc || im.getAttribute('src') || '';
                 if (isrc && IMG_EXT.test(isrc)) {
-                  emit(absUrl(isrc, doc), 'image/*', 'dom_link', iframeUrl, false);
+                  var fullImg = absUrl(isrc, doc);
+                  emit(fullImg, 'image/*', 'dom_link', iframeUrl, false, { thumbnailUrl: fullImg, ogImageUrl: pageOgImg, width: nw, height: nh });
                 }
               }
             }

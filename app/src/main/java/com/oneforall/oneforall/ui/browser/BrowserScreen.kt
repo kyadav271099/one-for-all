@@ -421,6 +421,7 @@ fun BrowserScreen(
         isFetchingGenericMedia = isFetchingGenericMedia,
         pendingWebViewDownload = pendingWebViewDownload,
         defaultConnections = browserSettings.settings.defaultConnections,
+        torEnabled = browserSettings.torSocks5hEnabled,
         onDismiss = {
           showMediaSheet = false
           pendingWebViewDownload = null
@@ -523,6 +524,7 @@ private fun BrowserWebViewContainer(
       universalAssetsCount = activeTab?.universalAssetsCount ?: 0,
       genericMediaResult = genericMediaResult,
       isFetchingGenericMedia = isFetchingGenericMedia,
+      torEnabled = orbotEnabled,
       onOpenSheet = onOpenMediaSheet,
       modifier = Modifier.align(Alignment.BottomEnd),
     )
@@ -540,6 +542,7 @@ private fun BrowserMediaFabOverlay(
   universalAssetsCount: Int,
   genericMediaResult: MediaFetchResultDto?,
   isFetchingGenericMedia: Boolean,
+  torEnabled: Boolean,
   onOpenSheet: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -553,6 +556,7 @@ private fun BrowserMediaFabOverlay(
     universalAssetsCount = universalAssetsCount,
     genericMediaResult = genericMediaResult,
     isFetchingGenericMedia = isFetchingGenericMedia,
+    torEnabled = torEnabled,
     onOpenSheet = onOpenSheet,
     modifier = modifier,
   )
@@ -572,6 +576,7 @@ private fun BrowserDownloadSheet(
   isFetchingGenericMedia: Boolean,
   pendingWebViewDownload: PendingWebViewDownload?,
   defaultConnections: Int,
+  torEnabled: Boolean,
   onDismiss: () -> Unit,
   onRefreshGeneric: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
@@ -589,6 +594,7 @@ private fun BrowserDownloadSheet(
     isFetchingGenericMedia = isFetchingGenericMedia,
     pendingWebViewDownload = pendingWebViewDownload,
     defaultConnections = defaultConnections,
+    torEnabled = torEnabled,
     onDismiss = onDismiss,
     onRefreshGeneric = onRefreshGeneric,
     onRequestNotificationPermission = onRequestNotificationPermission,
@@ -893,6 +899,7 @@ private fun BrowserDownloadPillHost(
   universalAssetsCount: Int,
   genericMediaResult: MediaFetchResultDto?,
   isFetchingGenericMedia: Boolean,
+  torEnabled: Boolean,
   onOpenSheet: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -933,6 +940,12 @@ private fun BrowserDownloadPillHost(
   val detectedFileSizeText = activeBadge?.detectedFileSizeText?.takeIf { it.isNotBlank() }
   val hasDetectedDownload =
     totalDetectedQualities > 0 || detectedFileExtension != null || detectedFileSizeText != null
+  val fabThumbnailUrl =
+    when {
+      isYouTubeVideoPage && !currentYtVideoId.isNullOrBlank() ->
+        "https://i.ytimg.com/vi/$currentYtVideoId/mqdefault.jpg"
+      else -> activeBadge?.thumbnailUrl?.takeIf { it.isNotBlank() }
+    }
 
   BrowserFloatingDownloadPill(
     visible = visible,
@@ -942,6 +955,8 @@ private fun BrowserDownloadPillHost(
     totalDetectedQualities = totalDetectedQualities,
     detectedFileExtension = detectedFileExtension,
     detectedFileSizeText = detectedFileSizeText,
+    thumbnailUrl = fabThumbnailUrl,
+    torEnabled = torEnabled,
     onOpenSheet = onOpenSheet,
     modifier = modifier,
   )
@@ -1026,6 +1041,7 @@ private fun BrowserMediaSheetHost(
   isFetchingGenericMedia: Boolean,
   pendingWebViewDownload: PendingWebViewDownload?,
   defaultConnections: Int,
+  torEnabled: Boolean,
   onDismiss: () -> Unit,
   onRefreshGeneric: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
@@ -1091,6 +1107,7 @@ private fun BrowserMediaSheetHost(
       currentUrl,
       pendingWebViewDownload,
       tabUniversalAssets,
+      torEnabled,
     ) {
       MediaFetcherSheetState(
         mediaResult = activeMediaResult,
@@ -1102,6 +1119,7 @@ private fun BrowserMediaSheetHost(
         fallbackDirectUrl = if (isYouTubeVideoPage) "" else currentUrl,
         prioritizeDirectProbe = pendingWebViewDownload != null,
         universalAssets = tabUniversalAssets,
+        torEnabled = torEnabled,
       )
     }
 

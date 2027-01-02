@@ -68,6 +68,13 @@ HPLcom/oneforall/oneforall/nativebridge/MediaFetchResultDto**;->**(**)**
 # --- Hot + Post-Startup Foreground Service ---
 HPLcom/oneforall/oneforall/service/DownloadForegroundService**;->**(**)**
 
+# --- Hot + Post-Startup Lazy Browser Chrome, Thumbnail Cache & Tab Manager (no startup S) ---
+HPLcom/oneforall/oneforall/ui/browser/BrowserScreenKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BrowserChromeComponentsKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BrowserThumbnailCache**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BrowserBatchAssetsSectionKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BrowserTabManager**;->**(**)**
+
 # --- Hot + Startup + Post-Startup Kotlinx Serialization JSON Snapshot Decoders ---
 HSPLkotlinx/serialization/json/Json;->decodeFromString(**)**
 HSPLkotlinx/serialization/json/Json;->encodeToString(**)**

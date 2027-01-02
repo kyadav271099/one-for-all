@@ -451,6 +451,7 @@ fn is_non_retryable_worker_error(err_text: &str) -> bool {
         || lower.contains("invalidresolvedurl")
         || lower.contains("relative url without a base")
         || lower.contains("unsupported url scheme")
+        || lower.contains("conscrypt_resume_eligible:")
 }
 
 #[inline]
@@ -885,6 +886,83 @@ impl WorkerSlot {
     }
 }
 
+const CONSCRYPT_RESUME_SENTINEL: &str = "CONSCRYPT_RESUME_ELIGIBLE:";
+const CDN_BACKOFF_SCHEDULE_MS: [u64; 3] = [500, 1_500, 3_000];
+
+/// Winning HTTP transport & header profile discovered during Stage 1 probing.
+/// Propagated verbatim to every parallel worker (`#0..#N`) and every pinpoint repair request.
+#[derive(Debug, Clone)]
+struct WinningHttpProfile {
+    use_http2: bool,
+    winning_headers: HashMap<String, String>,
+    prefer_ranged_chunks: bool,
+}
+
+#[inline]
+fn next_throttle_step_down_cap(cur: usize) -> usize {
+    if cur > 4 {
+        4
+    } else if cur > 2 {
+        2
+    } else {
+        1
+    }
+}
+
+fn is_video_cdn_target(url: &str, name: &str, headers: &HashMap<String, String>) -> bool {
+    if is_media_like_target(name, url) {
+        return true;
+    }
+    let lower_url = url.to_ascii_lowercase();
+    if lower_url.contains("cdn")
+        || lower_url.contains("video")
+        || lower_url.contains("media")
+        || lower_url.contains("stream")
+        || lower_url.contains("vod")
+        || lower_url.contains(".mp4")
+        || lower_url.contains(".webm")
+        || lower_url.contains(".mkv")
+        || lower_url.contains(".mov")
+    {
+        return true;
+    }
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("sec-fetch-dest") && v.trim().eq_ignore_ascii_case("video"))
+}
+
+fn compute_contiguous_downloaded_bytes(intervals: &[(u64, u64)]) -> u64 {
+    if intervals.is_empty() {
+        return 0;
+    }
+    let mut sorted = intervals.to_vec();
+    sorted.sort_unstable_by_key(|&(s, _)| s);
+    let (first_s, mut covered_end) = sorted[0];
+    if first_s != 0 {
+        return 0;
+    }
+    for &(s, e) in &sorted[1..] {
+        if s > covered_end.saturating_add(1) {
+            break;
+        }
+        if e > covered_end {
+            covered_end = e;
+        }
+    }
+    covered_end.saturating_add(1)
+}
+
+fn is_conscrypt_resume_eligible_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("conscrypt_resume_eligible:")
+        || lower.contains("error page (text/html")
+        || lower.contains("error page (text/plain")
+        || lower.contains("error page (application/xhtml")
+        || lower.contains("http 403")
+        || lower.contains("http 429")
+        || lower.contains("http 503")
+}
+
 struct TaskState {
     task: RwLock<DownloadTask>,
     slots: RwLock<Vec<Arc<WorkerSlot>>>,
@@ -972,6 +1050,10 @@ struct TaskState {
     /// Guarantees adaptive FFmpeg 8.1.4 muxing is dispatched at most once per
     /// parent task across concurrent parent/child completions and resume recovery paths.
     mux_handoff_dispatched: AtomicBool,
+    /// Winning Stage 1 HTTP profile reused by every parallel worker and pinpoint repair.
+    winning_http_profile: RwLock<Option<WinningHttpProfile>>,
+    /// Consecutive `text/html`/403/429/503 CDN backoff retries executed while at `conns=1`.
+    cdn_text_html_backoff_count: AtomicU32,
 }
 
 /// RAII execution slot guaranteeing `is_running`, `running_task_ids`, speed, ETA, `started_at`,
@@ -1096,6 +1178,8 @@ impl TaskState {
             written_intervals: Mutex::new(Vec::new()),
             pinned_use_tor: AtomicBool::new(pinned_use_tor),
             mux_handoff_dispatched: AtomicBool::new(false),
+            winning_http_profile: RwLock::new(None),
+            cdn_text_html_backoff_count: AtomicU32::new(0),
         })
     }
 
@@ -2513,50 +2597,71 @@ impl SegmentEngine {
         state.trigger_cancel_and_abort();
         let _ = crate::cancel_ytdlp_download_from_native(task_id);
 
-        let snap = {
+        let (snap_opt, parent_link, child_link) = {
             let mut task = state.task.write();
-            if matches!(task.status, DownloadStatus::Completed | DownloadStatus::Failed) {
+            if task.status == DownloadStatus::Completed {
                 return Ok(());
             }
-            task.status = DownloadStatus::Failed;
-            task.error_message = Some(reason.to_string());
-            state.aggregate_speed_bps.store(0, Ordering::Release);
-            state.record_speed_history_sample(0);
-            let dur = state.current_duration_secs();
-            state.base_duration_secs.store(dur, Ordering::Release);
-            *state.started_at.write() = None;
-            task.duration_secs = dur;
-            task.speed_bps = 0;
-            task.active_connections = 0;
-            task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
-            let slots = state.slots.read();
-            if !slots.is_empty() {
-                for s in slots.iter() {
-                    s.pending_bytes.store(0, Ordering::Release);
-                    s.speed_bps.store(0, Ordering::Release);
+            let parent_link = task.parent_task_id.clone();
+            let child_link = task.child_task_id.clone();
+            if task.status == DownloadStatus::Failed {
+                (None, parent_link, child_link)
+            } else {
+                task.status = DownloadStatus::Failed;
+                task.error_message = Some(reason.to_string());
+                state.aggregate_speed_bps.store(0, Ordering::Release);
+                state.record_speed_history_sample(0);
+                let dur = state.current_duration_secs();
+                state.base_duration_secs.store(dur, Ordering::Release);
+                *state.started_at.write() = None;
+                task.duration_secs = dur;
+                task.speed_bps = 0;
+                task.active_connections = 0;
+                task.downloaded_bytes = state.total_downloaded.load(Ordering::Acquire);
+                let slots = state.slots.read();
+                if !slots.is_empty() {
+                    for s in slots.iter() {
+                        s.pending_bytes.store(0, Ordering::Release);
+                        s.speed_bps.store(0, Ordering::Release);
+                    }
+                    task.segments = slots.iter().map(|s| s.snapshot()).collect();
                 }
-                task.segments = slots.iter().map(|s| s.snapshot()).collect();
+                (Some(task.clone()), parent_link, child_link)
             }
-            task.clone()
         };
 
-        let _ = self.storage.update_existing_task(&snap);
-        let completed_ranges = snap
-            .segments
-            .iter()
-            .filter(|s| s.status == SegmentStatus::Completed)
-            .count();
-        error!(
-            "Download task {} FAILED (cancel_and_fail, {}/{} bytes, onion={}, completed_ranges={}/{}): {}",
-            snap.id,
-            snap.downloaded_bytes,
-            snap.total_bytes,
-            is_onion_url(&snap.url),
-            completed_ranges,
-            snap.segments.len(),
-            reason
-        );
-        state.notify_terminal(Err(reason.to_string()));
+        if let Some(snap) = snap_opt {
+            let _ = self.storage.update_existing_task(&snap);
+            let completed_ranges = snap
+                .segments
+                .iter()
+                .filter(|s| s.status == SegmentStatus::Completed)
+                .count();
+            error!(
+                "Download task {} FAILED (cancel_and_fail, {}/{} bytes, onion={}, completed_ranges={}/{}): {}",
+                snap.id,
+                snap.downloaded_bytes,
+                snap.total_bytes,
+                is_onion_url(&snap.url),
+                completed_ranges,
+                snap.segments.len(),
+                reason
+            );
+            state.notify_terminal(Err(reason.to_string()));
+        }
+
+        // Guarantee zero orphaned adaptive siblings or lingering staging `.part` files.
+        if let Some(pid) = parent_link {
+            let parent_reason = if reason.starts_with("Audio track failed:") {
+                reason.to_string()
+            } else {
+                format!("Audio track failed: {reason}")
+            };
+            self.fail_adaptive_parent_and_cleanup_child(&pid, task_id, &parent_reason);
+        } else if let Some(cid) = child_link {
+            self.fail_adaptive_parent_and_cleanup_child(task_id, &cid, reason);
+        }
+
         crate::bump_state_version();
         Ok(())
     }
@@ -2703,12 +2808,10 @@ impl SegmentEngine {
         crate::ui_snapshot::bump_downloads_telemetry_version_coalesced();
     }
 
-    /// Atomically cancels + `.abort()`s active workers on BOTH the visible adaptive parent and
-    /// hidden companion child when a track fails, marks the parent `DownloadStatus::Failed` in
-    /// memory AND SQLite with exact `reason`, and **preserves `child_task_id` plus any completed
-    /// (or partial) hidden audio child and its `.audio.part` staging file** so retrying the parent
-    /// later still triggers native FFmpeg 8.1.4 muxing cleanly. The hidden child stays
-    /// `internal_hidden = true`, so the UI always shows **exactly 1 failed entry**.
+    /// Atomically marks an adaptive parent `Failed`, **immediately cancels its paired hidden audio
+    /// child (`child_id`)**, removes the incomplete hidden child row from memory & SQLite, clears
+    /// `child_task_id` on the parent, and deletes private staging `.part` files so orphaned audio
+    /// downloads never keep `DownloadForegroundService` / WakeLock alive.
     pub fn fail_adaptive_parent_and_cleanup_child(
         &self,
         parent_id: &str,
@@ -2716,62 +2819,64 @@ impl SegmentEngine {
         reason: &str,
     ) {
         let parent_state_opt = self.tasks.get(parent_id).map(|e| Arc::clone(e.value()));
-        let child_state_opt = if child_id != parent_id && !child_id.is_empty() {
+        let child_is_distinct = child_id != parent_id && !child_id.is_empty();
+        let child_state_opt = if child_is_distinct {
             self.tasks.get(child_id).map(|e| Arc::clone(e.value()))
         } else {
             None
         };
 
-        // 1. Immediately signal cancel + abort parent Tokio task AND embedded yt-dlp subprocess
-        //    so a failed track stops cleanly. Only cancel/pause the child if it is NOT Completed.
+        // 1. Immediately signal cancel + abort on BOTH parent and paired hidden audio child
+        //    (including embedded yt-dlp subprocesses) so neither keeps WakeLock/FGS alive.
         if let Some(ref parent_state) = parent_state_opt {
             parent_state.trigger_cancel_and_abort();
         }
         let _ = crate::cancel_ytdlp_download_from_native(parent_id);
 
-        let child_already_completed = child_state_opt
-            .as_ref()
-            .map(|cs| cs.task.read().status == DownloadStatus::Completed)
-            .unwrap_or(false);
-        if !child_already_completed {
-            if let Some(ref child_state) = child_state_opt {
-                child_state.trigger_cancel_and_abort();
-            }
-            if child_id != parent_id && !child_id.is_empty() {
-                let _ = crate::cancel_ytdlp_download_from_native(child_id);
-            }
-        }
-
-        // 2. Preserve an already-Completed hidden audio child (row + `.audio.part`); mark any
-        //    incomplete child `Paused` (never delete) so retrying parent can resume & mux it.
+        let mut staging_files_to_delete: Vec<String> = Vec::new();
         if let Some(ref child_state) = child_state_opt {
-            let maybe_snap = {
-                let mut task = child_state.task.write();
-                if task.status == DownloadStatus::Completed {
-                    info!(
-                        "Preserving completed adaptive audio child {} ({} bytes) for parent {} retry/mux",
-                        child_id, task.downloaded_bytes, parent_id
-                    );
-                    None
-                } else {
-                    task.status = DownloadStatus::Paused;
-                    if task.error_message.is_none() {
-                        task.error_message = Some(reason.to_string());
-                    }
-                    child_state.aggregate_speed_bps.store(0, Ordering::Release);
-                    task.speed_bps = 0;
-                    task.active_connections = 0;
-                    task.downloaded_bytes = child_state.total_downloaded.load(Ordering::Acquire);
-                    Some(task.clone())
+            child_state.trigger_cancel_and_abort();
+            let mut task = child_state.task.write();
+            task.status = DownloadStatus::Failed;
+            if task.error_message.is_none() {
+                task.error_message = Some(reason.to_string());
+            }
+            child_state.aggregate_speed_bps.store(0, Ordering::Release);
+            task.speed_bps = 0;
+            task.active_connections = 0;
+            if let Some(ref sp) = task.storage_path {
+                if is_mux_staging_artifact_path(sp) {
+                    staging_files_to_delete.push(sp.clone());
                 }
-            };
-            if let Some(snap) = maybe_snap {
-                let _ = self.storage.update_existing_task(&snap);
+            }
+            if let Some(ref mux) = task.pending_mux {
+                if is_mux_staging_artifact_path(&mux.video_path) {
+                    staging_files_to_delete.push(mux.video_path.clone());
+                }
+                if is_mux_staging_artifact_path(&mux.audio_path) {
+                    staging_files_to_delete.push(mux.audio_path.clone());
+                }
             }
         }
+        if child_is_distinct {
+            let _ = crate::cancel_ytdlp_download_from_native(child_id);
+        }
 
-        // 3. Atomically mark visible parent Failed in memory + SQLite while keeping child_task_id
-        //    and staging files intact for deterministic retry/mux recovery.
+        // 2. Remove the hidden child row cleanly so DownloadForegroundService sees zero lingering
+        //    active/paused companion tasks and releases WakeLock immediately.
+        if child_is_distinct {
+            if let Some((_, removed_child)) = self.tasks.remove(child_id) {
+                self.refresh_task_order_cache();
+                removed_child.trigger_cancel_and_abort();
+                removed_child.notify_terminal(Err(reason.to_string()));
+            } else if let Some(ref child_state) = child_state_opt {
+                child_state.notify_terminal(Err(reason.to_string()));
+            }
+            let _ = self.storage.delete_task(child_id);
+        }
+
+        // 3. Atomically mark visible parent Failed in memory + SQLite, unlink deleted child, and
+        //    collect any private staging `.video.part` / `.audio.part` files for immediate removal.
         if let Some(ref parent_state) = parent_state_opt {
             let (snap, newly_failed) = {
                 let mut task = parent_state.task.write();
@@ -2780,9 +2885,23 @@ impl SegmentEngine {
                 if task.error_message.is_none() {
                     task.error_message = Some(reason.to_string());
                 }
-                if task.child_task_id.is_none() && child_id != parent_id && !child_id.is_empty() {
-                    task.child_task_id = Some(child_id.to_string());
+                if let Some(ref sp) = task.storage_path {
+                    if is_mux_staging_artifact_path(sp) {
+                        staging_files_to_delete.push(sp.clone());
+                    }
                 }
+                if let Some(ref mux) = task.pending_mux {
+                    if is_mux_staging_artifact_path(&mux.video_path) {
+                        staging_files_to_delete.push(mux.video_path.clone());
+                    }
+                    if is_mux_staging_artifact_path(&mux.audio_path) {
+                        staging_files_to_delete.push(mux.audio_path.clone());
+                    }
+                }
+                if child_is_distinct && task.child_task_id.as_deref() == Some(child_id) {
+                    task.child_task_id = None;
+                }
+                task.pending_mux = None;
                 parent_state.aggregate_speed_bps.store(0, Ordering::Release);
                 parent_state.record_speed_history_sample(0);
                 let dur = parent_state.current_duration_secs();
@@ -2827,14 +2946,18 @@ impl SegmentEngine {
                     log_reason
                 );
             }
-            // Re-trigger cancel/abort in case a concurrent spawn raced during lock release
+            // Re-trigger cancel/abort in case a concurrent spawn raced during lock release.
             parent_state.trigger_cancel_and_abort();
             let _ = crate::cancel_ytdlp_download_from_native(parent_id);
             parent_state.notify_terminal(Err(reason.to_string()));
         }
-        if !child_already_completed {
-            if let Some(ref child_state) = child_state_opt {
-                child_state.notify_terminal(Err(reason.to_string()));
+
+        // 4. Delete private staging `.part` files immediately (never touches user `final_path`).
+        staging_files_to_delete.sort();
+        staging_files_to_delete.dedup();
+        for path in staging_files_to_delete {
+            if !path.is_empty() && is_mux_staging_artifact_path(&path) {
+                let _ = std::fs::remove_file(&path);
             }
         }
         crate::bump_state_version();
@@ -4195,6 +4318,7 @@ impl SegmentEngine {
                 resolved_itag,
                 resolved.height,
                 resolved.audio_url.is_some() || resolved.paired_audio_url.is_some(),
+                resolved.is_capped_fallback,
             ) {
                 warn!(
                     "Task {} REJECTED downgraded resolved stream ({}); preserving original format_id={:?} and handing off to yt-dlp track fallback",
@@ -4298,6 +4422,50 @@ impl SegmentEngine {
                             .max(self.settings.read().default_connections.clamp(1, YT_VIDEO_PARALLEL_CONNS))
                             .clamp(1, YT_VIDEO_PARALLEL_CONNS)
                     };
+                }
+                if !is_audio
+                    && task.parent_task_id.is_none()
+                    && !is_hls_now
+                    && task.downloaded_bytes == 0
+                {
+                    let resolved_ext = resolved.container_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                    let target_ext = if resolved_ext == "webm" || resolved_ext == "mp4" {
+                        Some(resolved_ext.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(new_ext) = target_ext {
+                        let lower_path = task.final_path.to_ascii_lowercase();
+                        let old_ext = if lower_path.ends_with(".mp4") {
+                            Some(".mp4")
+                        } else if lower_path.ends_with(".webm") {
+                            Some(".webm")
+                        } else {
+                            None
+                        };
+                        let new_suffix = format!(".{new_ext}");
+                        if let Some(oe) = old_ext.filter(|&oe| oe != new_suffix.as_str()) {
+                            let trim_len = task.final_path.len() - oe.len();
+                            task.final_path = format!("{}{}", &task.final_path[..trim_len], new_suffix);
+                            let name_lower = task.name.to_ascii_lowercase();
+                            if name_lower.ends_with(oe) {
+                                let nt = task.name.len() - oe.len();
+                                task.name = format!("{}{}", &task.name[..nt], new_suffix);
+                            }
+                            if let Some(f0) = task.files.first_mut() {
+                                let rel_lower = f0.relative_path.to_ascii_lowercase();
+                                if rel_lower.ends_with(oe) {
+                                    let rt = f0.relative_path.len() - oe.len();
+                                    f0.relative_path =
+                                        format!("{}{}", &f0.relative_path[..rt], new_suffix);
+                                }
+                            }
+                            info!(
+                                "Task {} updated output container extension {} -> {} after fallback format resolution",
+                                task.id, oe, new_suffix
+                            );
+                        }
+                    }
                 }
                 if track_bytes > 0 {
                     task.total_bytes = track_bytes;
@@ -4967,90 +5135,145 @@ impl SegmentEngine {
                     });
 
                     let mut best_stage1_hdrs = hdrs_video_exact.clone();
+                    let prioritize_h2_first =
+                        is_video_cdn_target(&active_url, &initial_task.name, &hdrs_video_exact);
+                    let mut winning_profile_opt: Option<WinningHttpProfile> = None;
 
-                    for (label, candidate_hdrs) in [
-                        ("video-exact-no-fab-origin", hdrs_video_exact.clone()),
-                        ("referer-root-no-origin", hdrs_ref_root),
-                        ("referer-stripped-cookie", hdrs_no_referer),
-                    ] {
-                        if let Ok(r_retry) = self
-                            .send_initial_probe(
-                                &active_url,
-                                &settings,
-                                &candidate_hdrs,
-                                false,
-                                task_use_tor,
-                            )
+                    let h2_probe_fn = || async {
+                        let h2_client_opt = if task_use_tor {
+                            self.network
+                                .tor_client_for_worker(0, 1)
+                                .await
+                                .ok()
+                                .map(|(c, _)| c)
+                        } else {
+                            Some(self.network.clearnet_client())
+                        };
+                        let h2_client = h2_client_opt?;
+                        let mut h2_hdrs = self.build_effective_headers(
+                            &active_url,
+                            &settings,
+                            &hdrs_video_exact,
+                            Some("bytes=0-65535"),
+                        );
+                        h2_hdrs.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                        let r_h2 = h2_client
+                            .get(&active_url)
+                            .headers(h2_hdrs)
+                            .send()
+                            .await
+                            .ok()?;
+                        info!(
+                            "Task {} Stage 1 403 retry (h2-range-64k) -> HTTP {} for {}",
+                            initial_task.id,
+                            r_h2.status().as_u16(),
+                            truncate_url_for_log(&active_url)
+                        );
+                        if !r_h2.status().is_success() {
+                            return None;
+                        }
+                        let mut stream_hdrs = self.build_effective_headers(
+                            &active_url,
+                            &settings,
+                            &hdrs_video_exact,
+                            Some("bytes=0-"),
+                        );
+                        stream_hdrs.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                        if let Ok(r_full) = h2_client
+                            .get(&active_url)
+                            .headers(stream_hdrs)
+                            .send()
                             .await
                         {
-                            info!(
-                                "Task {} Stage 1 403 retry ({}) -> HTTP {} for {}",
-                                initial_task.id,
-                                label,
-                                r_retry.status().as_u16(),
-                                truncate_url_for_log(&active_url)
-                            );
-                            if r_retry.status().is_success() {
-                                active_headers = candidate_hdrs;
-                                resp = r_retry;
-                                recovered = true;
-                                break;
+                            if r_full.status().is_success() {
+                                return Some(r_full);
+                            }
+                        }
+                        Some(r_h2)
+                    };
+
+                    if prioritize_h2_first {
+                        if let Some(r_h2) = h2_probe_fn().await {
+                            active_headers = hdrs_video_exact.clone();
+                            best_stage1_hdrs = hdrs_video_exact.clone();
+                            winning_profile_opt = Some(WinningHttpProfile {
+                                use_http2: true,
+                                winning_headers: hdrs_video_exact.clone(),
+                                prefer_ranged_chunks: true,
+                            });
+                            resp = r_h2;
+                            recovered = true;
+                        }
+                    }
+
+                    if !recovered {
+                        for (label, candidate_hdrs) in [
+                            ("video-exact-no-fab-origin", hdrs_video_exact.clone()),
+                            ("referer-root-no-origin", hdrs_ref_root),
+                            ("referer-stripped-cookie", hdrs_no_referer),
+                        ] {
+                            if let Ok(r_retry) = self
+                                .send_initial_probe(
+                                    &active_url,
+                                    &settings,
+                                    &candidate_hdrs,
+                                    false,
+                                    task_use_tor,
+                                )
+                                .await
+                            {
+                                info!(
+                                    "Task {} Stage 1 403 retry ({}) -> HTTP {} for {}",
+                                    initial_task.id,
+                                    label,
+                                    r_retry.status().as_u16(),
+                                    truncate_url_for_log(&active_url)
+                                );
+                                if r_retry.status().is_success() {
+                                    active_headers = candidate_hdrs.clone();
+                                    best_stage1_hdrs = candidate_hdrs.clone();
+                                    winning_profile_opt = Some(WinningHttpProfile {
+                                        use_http2: false,
+                                        winning_headers: candidate_hdrs,
+                                        prefer_ranged_chunks: true,
+                                    });
+                                    resp = r_retry;
+                                    recovered = true;
+                                    break;
+                                }
                             }
                         }
                     }
 
                     // Profile 4: HTTP/2 adaptive-window client + Range: bytes=0-65535 (clearnet or Tor).
-                    if !recovered {
-                        let h2_client_opt = if task_use_tor {
-                            self.network.tor_client_for_worker(0, 1).await.ok().map(|(c, _)| c)
-                        } else {
-                            Some(self.network.clearnet_client())
-                        };
-                        if let Some(h2_client) = h2_client_opt {
-                            let mut h2_hdrs = self.build_effective_headers(
-                                &active_url,
-                                &settings,
-                                &hdrs_video_exact,
-                                Some("bytes=0-65535"),
-                            );
-                            h2_hdrs.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-                            if let Ok(r_h2) = h2_client.get(&active_url).headers(h2_hdrs).send().await
-                            {
-                                info!(
-                                    "Task {} Stage 1 403 retry (h2-range-64k) -> HTTP {} for {}",
-                                    initial_task.id,
-                                    r_h2.status().as_u16(),
-                                    truncate_url_for_log(&active_url)
-                                );
-                                if r_h2.status().is_success() {
-                                    // Follow up with live Range: bytes=0- stream on the same winning profile.
-                                    let mut stream_hdrs = self.build_effective_headers(
-                                        &active_url,
-                                        &settings,
-                                        &hdrs_video_exact,
-                                        Some("bytes=0-"),
-                                    );
-                                    stream_hdrs
-                                        .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-                                    if let Ok(r_full) =
-                                        h2_client.get(&active_url).headers(stream_hdrs).send().await
-                                    {
-                                        if r_full.status().is_success() {
-                                            active_headers = hdrs_video_exact.clone();
-                                            best_stage1_hdrs = hdrs_video_exact.clone();
-                                            resp = r_full;
-                                            recovered = true;
-                                        }
-                                    }
-                                    if !recovered {
-                                        active_headers = hdrs_video_exact.clone();
-                                        best_stage1_hdrs = hdrs_video_exact.clone();
-                                        resp = r_h2;
-                                        recovered = true;
-                                    }
-                                }
-                            }
+                    if !recovered && !prioritize_h2_first {
+                        if let Some(r_h2) = h2_probe_fn().await {
+                            active_headers = hdrs_video_exact.clone();
+                            best_stage1_hdrs = hdrs_video_exact.clone();
+                            winning_profile_opt = Some(WinningHttpProfile {
+                                use_http2: true,
+                                winning_headers: hdrs_video_exact.clone(),
+                                prefer_ranged_chunks: true,
+                            });
+                            resp = r_h2;
+                            recovered = true;
                         }
+                    }
+
+                    if let Some(wp) = winning_profile_opt {
+                        info!(
+                            "Task {} locked winning_http_profile (use_http2={}, hdrs={}, prefer_ranged_chunks={})",
+                            initial_task.id,
+                            wp.use_http2,
+                            wp.winning_headers.len(),
+                            wp.prefer_ranged_chunks
+                        );
+                        {
+                            let mut task = state.task.write();
+                            task.custom_headers = wp.winning_headers.clone();
+                            let _ = self.storage.update_existing_task(&task);
+                        }
+                        *state.winning_http_profile.write() = Some(wp);
                     }
 
                     // Stage 2: Real BoringSSL/Conscrypt streaming download directly into `.part` file.
@@ -5964,7 +6187,135 @@ impl SegmentEngine {
         }
 
         if let Some(err) = first_error {
+            let err_text = format_engine_error(&err);
+            let can_conscrypt_resume = !is_googlevideo_url(&active_url)
+                && !is_youtube_or_googlevideo_host(&active_url)
+                && !self.is_task_cancelled_or_terminal(&state, &cancel_rx)
+                && is_conscrypt_resume_eligible_error(&err_text);
             let _ = file_handle.close();
+
+            if can_conscrypt_resume {
+                let resume_offset = {
+                    let intervals = state.written_intervals.lock();
+                    compute_contiguous_downloaded_bytes(&intervals)
+                };
+                let (resume_task_id, resume_url, resume_dest, resume_final_path, resume_name, resume_storage_path, resume_expected_total, task_use_tor_flag) = {
+                    let t = state.task.read();
+                    (
+                        t.id.clone(),
+                        active_url.clone(),
+                        t.active_disk_path().to_string(),
+                        t.final_path.clone(),
+                        t.name.clone(),
+                        t.storage_path.clone(),
+                        t.total_bytes.max(total_bytes),
+                        state.pinned_use_tor.load(Ordering::Acquire),
+                    )
+                };
+                let resume_hdrs = state
+                    .winning_http_profile
+                    .read()
+                    .as_ref()
+                    .map(|wp| wp.winning_headers.clone())
+                    .unwrap_or_else(|| state.task.read().custom_headers.clone());
+                warn!(
+                    "Task {} escalating remaining bytes to Stage 2 BoringSSL/Conscrypt resume (resume_offset={}, expected={}, force_tor={}, reason='{}')",
+                    resume_task_id,
+                    resume_offset,
+                    resume_expected_total,
+                    task_use_tor_flag,
+                    err_text
+                );
+                let cs_task_id = resume_task_id.clone();
+                let cs_url = resume_url.clone();
+                let cs_dest = resume_dest.clone();
+                let cs_hdrs = resume_hdrs.clone();
+                let cs_res = tokio::task::spawn_blocking(move || {
+                    crate::jni_bridge::invoke_conscrypt_download_to_file(
+                        &cs_task_id,
+                        &cs_url,
+                        &cs_hdrs,
+                        &cs_dest,
+                        resume_offset as i64,
+                        task_use_tor_flag,
+                    )
+                })
+                .await;
+                if let Ok(Ok(cs)) = cs_res {
+                    let disk_size = std::fs::metadata(&resume_dest)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if cs.ok && disk_size > 0 && (resume_expected_total == 0 || disk_size >= resume_expected_total) {
+                        let is_hidden_onion_staging = is_onion_task
+                            && resume_storage_path
+                                .as_deref()
+                                .is_some_and(|p| p.ends_with(".ofapart"));
+                        let mut final_out_path = resume_final_path;
+                        let mut final_name = resume_name;
+                        let mut cleared_storage = false;
+                        if is_hidden_onion_staging {
+                            if let Ok(published) =
+                                publish_staged_file_atomically(&resume_dest, &final_out_path)
+                            {
+                                final_name = Path::new(&published)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| final_name.clone());
+                                final_out_path = published;
+                                cleared_storage = true;
+                            }
+                        }
+                        let final_size = disk_size.max(cs.total_bytes.min(disk_size));
+                        state
+                            .estimated_total_bytes
+                            .store(final_size, Ordering::Relaxed);
+                        state.sync_downloaded_bytes(final_size);
+                        {
+                            let mut task = state.task.write();
+                            if !cs.final_url.trim().is_empty() {
+                                task.url = cs.final_url.trim().to_string();
+                            }
+                            task.final_path = final_out_path;
+                            task.name = final_name.clone();
+                            if cleared_storage {
+                                task.storage_path = None;
+                            }
+                            task.total_bytes = final_size;
+                            task.downloaded_bytes = final_size;
+                            task.speed_bps = 0;
+                            task.eta_seconds = None;
+                            task.duration_secs = state.current_duration_secs();
+                            task.status = DownloadStatus::Completed;
+                            task.completed_at_epoch = Some(now_epoch_secs());
+                            task.error_message = None;
+                            if let Some(first_file) = task.files.first_mut() {
+                                first_file.relative_path = final_name;
+                                first_file.size_bytes = final_size;
+                                first_file.downloaded_bytes = final_size;
+                            }
+                            let _ = self.storage.update_existing_task(&task);
+                        }
+                        crate::bump_state_version();
+                        info!(
+                            "Task {} completed via Stage 2 Conscrypt resume ({} bytes from offset {}, HTTP {})",
+                            resume_task_id, final_size, resume_offset, cs.status
+                        );
+                        return Ok(());
+                    }
+                    warn!(
+                        "Task {} Stage 2 Conscrypt resume did not complete (ok={}, status={}, bytes_written={}, disk_size={}, expected={}, err='{}')",
+                        resume_task_id,
+                        cs.ok,
+                        cs.status,
+                        cs.bytes_written,
+                        disk_size,
+                        resume_expected_total,
+                        cs.error.trim()
+                    );
+                }
+            }
             return Err(err);
         }
 
@@ -7357,6 +7708,7 @@ impl SegmentEngine {
             next_itag,
             resolved.height,
             resolved.audio_url.is_some() || resolved.paired_audio_url.is_some(),
+            resolved.is_capped_fallback,
         ) {
             warn!(
                 "Task {} REJECTED downgraded in-place GVS refresh ({}); preserving original format_id={:?} and escalating to yt-dlp track fallback",
@@ -9576,10 +9928,18 @@ impl SegmentEngine {
                         };
                         expected_req_end = req_chunk_end;
 
-                        let custom_headers = state.task.read().custom_headers.clone();
+                        let (winning_use_http2, custom_headers) = {
+                            let wp_guard = state.winning_http_profile.read();
+                            if let Some(ref wp) = *wp_guard {
+                                (wp.use_http2, wp.winning_headers.clone())
+                            } else {
+                                (false, state.task.read().custom_headers.clone())
+                            }
+                        };
+                        let effective_http2 = fallback_http2 || winning_use_http2;
                         let settings = self.settings.read().clone();
                         let multi_socket = !is_gvs && state.slots.read().len() > 1;
-                        let force_fresh_socket = !is_gvs && attempt > 0 && !fallback_http2;
+                        let force_fresh_socket = !is_gvs && attempt > 0 && !effective_http2;
                         if (is_onion_task || is_onion_url(&active_url)) && !tor_active {
                             return Err(EngineError::InvalidState(
                                 TOR_SWITCH_OFF_ONION_ERROR.to_string(),
@@ -9600,7 +9960,7 @@ impl SegmentEngine {
                                 is_gvs,
                                 multi_socket,
                                 force_fresh_socket,
-                                fallback_http2,
+                                effective_http2,
                                 false,
                             )?
                         };
@@ -9711,11 +10071,55 @@ impl SegmentEngine {
                                     resp_ct.split(';').next().unwrap_or(resp_ct).trim().to_ascii_lowercase();
 
                                 // CRITICAL: Reject HTML/XML/plain-text error pages on media downloads
-                                // BEFORE writing a single byte to disk.
+                                // BEFORE writing a single byte to disk. For non-YouTube downloads with
+                                // progress > 0, NEVER fail the entire download immediately: step down
+                                // concurrency (`16 -> 4 -> 2 -> 1`), park excess workers requeuing their
+                                // byte range, back off surviving workers (`500/1500/3000ms`), and hand
+                                // off remaining bytes to Stage 2 Conscrypt when `conns == 1` still fails.
                                 if !is_gvs
                                     && is_html_or_text_error_mime(&ct_short)
                                     && is_media_like_target(&task_name_snapshot, &active_url)
                                 {
+                                    let has_progress = state.total_downloaded.load(Ordering::Acquire) > 0
+                                        || state.first_bytes_received.load(Ordering::Acquire);
+                                    if has_progress && supports_range {
+                                        let reason = format!("error page ({ct_short})");
+                                        if self.step_down_for_cdn_throttle(
+                                            &state,
+                                            &slot,
+                                            supports_range,
+                                            &reason,
+                                        ) {
+                                            return Ok(());
+                                        }
+                                        let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                                        let bo_idx = state
+                                            .cdn_text_html_backoff_count
+                                            .fetch_add(1, Ordering::AcqRel);
+                                        if active_cap <= 1
+                                            && bo_idx as usize >= CDN_BACKOFF_SCHEDULE_MS.len()
+                                        {
+                                            return Err(EngineError::InvalidState(format!(
+                                                "{CONSCRYPT_RESUME_SENTINEL} Server returned an error page ({ct_short}) at conns=1 after backoff"
+                                            )));
+                                        }
+                                        let sleep_ms = CDN_BACKOFF_SCHEDULE_MS
+                                            [(bo_idx as usize).min(CDN_BACKOFF_SCHEDULE_MS.len() - 1)];
+                                        warn!(
+                                            "Worker #{} received {ct_short} (active_cap={active_cap}, backoff={sleep_ms}ms, try={}); retrying with winning profile",
+                                            slot.connection_index,
+                                            bo_idx + 1
+                                        );
+                                        slot.set_status(SegmentStatus::Retrying);
+                                        tokio::select! {
+                                            _ = cancel_rx.changed() => {
+                                                slot.set_status(SegmentStatus::Idle);
+                                                return Ok(());
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                                        }
+                                        continue;
+                                    }
                                     return Err(EngineError::InvalidState(format!(
                                         "Server returned an error page ({ct_short}) instead of the media file"
                                     )));
@@ -9902,6 +10306,45 @@ impl SegmentEngine {
                                         | StatusCode::GONE
                                 ) {
                                     let status_u16 = code.as_u16();
+                                    let has_progress = state.total_downloaded.load(Ordering::Acquire) > 0
+                                        || state.first_bytes_received.load(Ordering::Acquire);
+                                    if !is_gvs && status_u16 == 403 && has_progress && supports_range {
+                                        if self.step_down_for_cdn_throttle(
+                                            &state,
+                                            &slot,
+                                            supports_range,
+                                            "HTTP 403",
+                                        ) {
+                                            return Ok(());
+                                        }
+                                        let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                                        let bo_idx = state
+                                            .cdn_text_html_backoff_count
+                                            .fetch_add(1, Ordering::AcqRel);
+                                        if active_cap <= 1
+                                            && bo_idx as usize >= CDN_BACKOFF_SCHEDULE_MS.len()
+                                        {
+                                            return Err(EngineError::InvalidState(format!(
+                                                "{CONSCRYPT_RESUME_SENTINEL} Server rejected download (HTTP 403) at conns=1 after backoff"
+                                            )));
+                                        }
+                                        let sleep_ms = CDN_BACKOFF_SCHEDULE_MS
+                                            [(bo_idx as usize).min(CDN_BACKOFF_SCHEDULE_MS.len() - 1)];
+                                        warn!(
+                                            "Worker #{} received HTTP 403 with progress (active_cap={active_cap}, backoff={sleep_ms}ms, try={}); retrying",
+                                            slot.connection_index,
+                                            bo_idx + 1
+                                        );
+                                        slot.set_status(SegmentStatus::Retrying);
+                                        tokio::select! {
+                                            _ = cancel_rx.changed() => {
+                                                slot.set_status(SegmentStatus::Idle);
+                                                return Ok(());
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                                        }
+                                        continue;
+                                    }
                                     if slot.connection_index > 0
                                         && matches!(status_u16, 403 | 410)
                                         && self.maybe_step_down_concurrency(
@@ -9922,6 +10365,8 @@ impl SegmentEngine {
                                     || code.as_u16() == 509
                                 {
                                     let status_u16 = code.as_u16();
+                                    let has_progress = state.total_downloaded.load(Ordering::Acquire) > 0
+                                        || state.first_bytes_received.load(Ordering::Acquire);
                                     if tor_active && matches!(status_u16, 429 | 502 | 503 | 504) {
                                         slot.circuit_epoch.fetch_add(1, Ordering::AcqRel);
                                         *state.onion_last_error_at.lock() = Some(Instant::now());
@@ -9961,6 +10406,46 @@ impl SegmentEngine {
                                             }
                                             _ = tokio::time::sleep(Duration::from_secs(ONION_RATE_LIMIT_PAUSE_SECS)) => {}
                                         }
+                                    } else if !is_gvs
+                                        && matches!(status_u16, 429 | 503)
+                                        && has_progress
+                                        && supports_range
+                                    {
+                                        if self.step_down_for_cdn_throttle(
+                                            &state,
+                                            &slot,
+                                            supports_range,
+                                            &format!("HTTP {status_u16}"),
+                                        ) {
+                                            return Ok(());
+                                        }
+                                        let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                                        let bo_idx = state
+                                            .cdn_text_html_backoff_count
+                                            .fetch_add(1, Ordering::AcqRel);
+                                        if active_cap <= 1
+                                            && bo_idx as usize >= CDN_BACKOFF_SCHEDULE_MS.len()
+                                        {
+                                            return Err(EngineError::InvalidState(format!(
+                                                "{CONSCRYPT_RESUME_SENTINEL} Server throttled download (HTTP {status_u16}) at conns=1 after backoff"
+                                            )));
+                                        }
+                                        let sleep_ms = CDN_BACKOFF_SCHEDULE_MS
+                                            [(bo_idx as usize).min(CDN_BACKOFF_SCHEDULE_MS.len() - 1)];
+                                        warn!(
+                                            "Worker #{} received HTTP {status_u16} with progress (active_cap={active_cap}, backoff={sleep_ms}ms, try={}); retrying",
+                                            slot.connection_index,
+                                            bo_idx + 1
+                                        );
+                                        slot.set_status(SegmentStatus::Retrying);
+                                        tokio::select! {
+                                            _ = cancel_rx.changed() => {
+                                                slot.set_status(SegmentStatus::Idle);
+                                                return Ok(());
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                                        }
+                                        continue;
                                     } else if matches!(status_u16, 429 | 503 | 509)
                                         && self.maybe_step_down_concurrency(
                                             &state,
@@ -10821,6 +11306,73 @@ impl SegmentEngine {
                 "Worker #{} retired (active_cap={next_target}); chunk requeued",
                 slot.connection_index
             );
+            slot.pending_bytes.store(0, Ordering::Release);
+            slot.speed_bps.store(0, Ordering::Release);
+            slot.set_status(SegmentStatus::Idle);
+            crate::bump_state_version();
+            return true;
+        }
+        false
+    }
+
+    /// Targeted non-YouTube CDN throttle step-down ladder (`16 -> 4 -> 2 -> 1`).
+    /// Requeues the current worker's unfinished byte range into `repair_queue` and returns
+    /// `true` when this worker should park/retire so surviving workers finish cleanly.
+    fn step_down_for_cdn_throttle(
+        &self,
+        state: &TaskState,
+        slot: &WorkerSlot,
+        supports_range: bool,
+        reason: &str,
+    ) -> bool {
+        let cur_target = state.target_concurrency.load(Ordering::Acquire);
+        if cur_target <= 1 {
+            return false;
+        }
+        state.ramp_halted.store(true, Ordering::Release);
+        let next_target = {
+            let mut last_at = state.throttle_stepdown_at.lock();
+            let can_step = match *last_at {
+                Some(prev) => prev.elapsed() >= Duration::from_millis(600),
+                None => true,
+            };
+            if can_step {
+                let desired = next_throttle_step_down_cap(cur_target);
+                *last_at = Some(Instant::now());
+                state.target_concurrency.store(desired, Ordering::Release);
+                state
+                    .max_target_concurrency
+                    .store(desired, Ordering::Release);
+                state
+                    .onion_allowed_conns
+                    .store(desired.min(u8::MAX as usize) as u8, Ordering::Release);
+                let task_id_log = state.task.read().id.clone();
+                warn!(
+                    "CDN throttle step-down: cap {cur_target} -> {desired} for task {task_id_log} ({reason})"
+                );
+                desired
+            } else {
+                cur_target
+            }
+        };
+        if next_target < cur_target {
+            let mut task = state.task.write();
+            task.max_connections = next_target.min(u8::MAX as usize) as u8;
+            let _ = self.storage.update_existing_task(&task);
+            crate::bump_state_version();
+        }
+        if usize::from(slot.connection_index) >= next_target && supports_range {
+            if let Some((cur, end)) = slot.drain_remaining_range() {
+                state.repair_queue.lock().push_back(RepairOrder {
+                    start_byte: cur,
+                    end_byte: end,
+                    reason: format!(
+                        "CDN step-down {cur_target} -> {next_target} ({reason}) from worker {}",
+                        slot.connection_index
+                    ),
+                    override_mirror_url: None,
+                });
+            }
             slot.pending_bytes.store(0, Ordering::Release);
             slot.speed_bps.store(0, Ordering::Release);
             slot.set_status(SegmentStatus::Idle);
@@ -11704,11 +12256,7 @@ fn is_generic_or_extensionless_filename(name: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "load" | "download" | "file" | "index" | "get" | "media" | "video" | "stream" | "bin"
-    ) {
+    if crate::universal_fetcher::is_generic_filename_stem(trimmed) {
         return true;
     }
     match trimmed.rsplit_once('.') {
@@ -11721,6 +12269,7 @@ fn is_generic_or_extensionless_filename(name: &str) -> bool {
                 || ext.eq_ignore_ascii_case("tmp")
                 || ext.eq_ignore_ascii_case("part")
                 || ext.eq_ignore_ascii_case("dat")
+                || crate::universal_fetcher::is_generic_filename_stem(stem)
         }
         None => true,
     }
@@ -12165,6 +12714,7 @@ enum OriginSpotCheckResult {
 
 /// Rejects silent quality downgrades (such as resolving an audio child or 4K/2K/1080p adaptive
 /// video request to progressive 360p `format 18`).
+#[allow(clippy::too_many_arguments)]
 fn validate_resolved_youtube_quality(
     original_fid: Option<&str>,
     is_audio: bool,
@@ -12173,6 +12723,7 @@ fn validate_resolved_youtube_quality(
     resolved_itag: Option<u32>,
     resolved_height: Option<u32>,
     has_audio_track_url: bool,
+    is_capped_fallback: bool,
 ) -> Result<(), String> {
     if is_audio {
         if let Some(itag) = resolved_itag {
@@ -12201,6 +12752,10 @@ fn validate_resolved_youtube_quality(
             return Err(format!(
                 "HD/large video task (orig_fid={original_fid:?}, known_bytes={known_bytes}) resolved to 360p itag=18"
             ));
+        }
+        // Allow a verified InnerTube/VISIONOS nearest-lower-height fallback when yt-dlp failed.
+        if is_capped_fallback {
+            return Ok(());
         }
         let h = resolved_height.unwrap_or(0);
         if let Some(rh) = req_height {
