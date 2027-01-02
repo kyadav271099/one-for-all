@@ -461,11 +461,11 @@ private fun MediaFetcherSheetContent(
           assets = state.universalAssets,
           onSingleTapDownload = { assetId ->
             actions.onDismiss()
-            actions.onDownloadUniversalAsset?.invoke(assetId)
+            actions.onDownloadUniversalAsset.invoke(assetId)
           },
           onBatchDownload = { assetIds ->
             actions.onDismiss()
-            actions.onBatchDownloadUniversalAssets?.invoke(assetIds)
+            actions.onBatchDownloadUniversalAssets.invoke(assetIds)
           },
         )
       }

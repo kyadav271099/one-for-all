@@ -4211,7 +4211,7 @@ if __name__ == "__main__":
           val runtimePaths = ctx?.let(::resolvePythonRuntimePaths)
           var exitCode = -1
           var rawStderr = ""
-          if (runtimePaths != null && ctx != null) {
+          if (runtimePaths != null) {
             val appCacheDir = ctx.cacheDir.apply { if (!exists()) mkdirs() }
             val pycacheDir = File(appCacheDir, "pycache").apply { if (!exists()) mkdirs() }
             val cmd = mutableListOf(

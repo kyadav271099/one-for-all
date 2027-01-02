@@ -214,6 +214,7 @@ fn task_sort_rank(task: &DownloadTask) -> u8 {
                 0
             }
         }
+        DownloadStatus::Verifying => 0,
         DownloadStatus::Paused => 2,
         DownloadStatus::Failed => 3,
         DownloadStatus::Completed => 4,
@@ -225,7 +226,9 @@ fn protocol_label(proto: DownloadProtocol) -> &'static str {
     match proto {
         DownloadProtocol::Http => "http",
         DownloadProtocol::Hls => "hls",
+        DownloadProtocol::YouTube => "youtube",
         DownloadProtocol::Torrent => "torrent",
+        DownloadProtocol::Aria2 => "aria2",
         DownloadProtocol::Ed2k => "ed2k",
     }
 }

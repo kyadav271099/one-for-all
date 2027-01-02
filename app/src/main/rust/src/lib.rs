@@ -38,8 +38,8 @@ use crate::media_fetcher::{
 };
 use crate::models::{
     now_epoch_secs, sanitize_download_filename, AppSettings, BrowserFavorite, ChecksumAlgorithm,
-    DownloadProtocol, DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType, PendingMux,
-    PendingMuxStatus, PieceHashManifest, DEFAULT_MAX_FILENAME_STEM_CHARS,
+    DownloadProtocol, DownloadStatus, EngineSnapshot, EnqueueResponse, NetworkType,
+    PieceHashManifest, DEFAULT_MAX_FILENAME_STEM_CHARS,
 };
 use crate::network::{
     canonicalize_media_url, is_onion_url, strip_poisoned_browser_headers, NetworkManager,
@@ -1337,8 +1337,6 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             );
 
             let engine_ref = Arc::clone(&app.segment_engine);
-            let fetcher_ref = Arc::clone(&app.media_fetcher);
-            let settings_ref = Arc::clone(&app.settings);
             let rt_handle = app.runtime.handle().clone();
             let v_id = v_task.id.clone();
             let a_id = a_task.id.clone();
@@ -2911,7 +2909,7 @@ pub(crate) extern "system" fn native_enqueue_batch_downloads_json_jni(
                 dest_dir: Some(dest_dir.clone()),
                 protocol: proto,
                 mime_type: mime_opt,
-                max_connections: default_conns,
+                max_connections: Some(default_conns),
                 custom_headers: clean_hdrs.clone(),
                 expected_checksum: None,
                 expected_checksum_algo: ChecksumAlgorithm::None,

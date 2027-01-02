@@ -1035,6 +1035,8 @@ impl TaskState {
             .iter()
             .map(|s| Arc::new(WorkerSlot::from_saved(s)))
             .collect();
+        let initial_resolved_client = extract_gvs_client_tag(&task.url);
+        let initial_use_http_range_header = should_start_gvs_in_http_range_mode(&task.url, false);
         Arc::new(Self {
             task: RwLock::new(task),
             slots: RwLock::new(saved_slots),
@@ -1050,12 +1052,9 @@ impl TaskState {
             needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
             yt_refreshed_from_ytdlp: AtomicBool::new(false),
             resolved_by_ytdlp_at: Mutex::new(None),
-            resolved_client: RwLock::new(extract_gvs_client_tag(&task.url)),
+            resolved_client: RwLock::new(initial_resolved_client),
             yt_tried_alt_client: AtomicBool::new(false),
-            gvs_use_http_range_header: AtomicBool::new(should_start_gvs_in_http_range_mode(
-                &task.url,
-                false,
-            )),
+            gvs_use_http_range_header: AtomicBool::new(initial_use_http_range_header),
             serialized_gvs_pair: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),

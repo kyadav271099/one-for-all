@@ -3507,7 +3507,7 @@ impl MediaFetcher {
         }
 
         let mut best_result: Option<MediaFetchResult> = None;
-        let mut last_error: Option<String>;
+        let mut last_error: Option<String> = None;
         let is_non_extractor_local_err = |msg: &str| -> bool {
             let lower = msg.to_ascii_lowercase();
             msg.contains("__YTDLP_SLOT_BUSY__")
@@ -7133,12 +7133,12 @@ fn select_resolved_format(
     };
 
     if is_audio {
-        let audio_url_of = |f: &MediaStreamFormat| -> &str {
+        fn audio_url_of(f: &MediaStreamFormat) -> &str {
             f.audio_url
                 .as_deref()
                 .or(f.paired_audio_url.as_deref())
                 .unwrap_or(&f.url)
-        };
+        }
         let audio_pool_all: Vec<&MediaStreamFormat> =
             fetched.adaptive_audio_streams.iter().collect();
         let audio_pool_filtered: Vec<&MediaStreamFormat> = audio_pool_all

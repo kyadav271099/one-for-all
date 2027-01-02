@@ -275,7 +275,7 @@ fun BrowserScreen(
   LaunchedEffect(activeTab?.universalAssetsCount, activeTab?.sniffedMediaCount, isHomePage) {
     val badgeCount =
       if (isHomePage) 0
-      else (activeTab?.universalAssetsCount ?: 0).coerceAtLeast(activeTab?.sniffedMediaCount ?: 0)
+      else activeTab.universalAssetsCount.coerceAtLeast(activeTab.sniffedMediaCount)
     viewModel.updateBrowserFabBadgeCount(badgeCount)
   }
   LaunchedEffect(
