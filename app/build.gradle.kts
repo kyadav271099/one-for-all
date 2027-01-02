@@ -10,7 +10,7 @@ plugins {
 
 val ffmpegThirdPartyDir = layout.projectDirectory.dir("src/main/cpp/third_party/ffmpeg")
 val ffmpegJniLibsDir = layout.buildDirectory.dir("generated/jniLibs/ffmpeg")
-val ffmpegTargetAbis = listOf("arm64-v8a", "armeabi-v7a")
+val ffmpegTargetAbis = listOf("arm64-v8a")
 val ffmpegSharedLibs = listOf("libavformat.so", "libavcodec.so", "libavutil.so", "libswresample.so")
 
 android {
@@ -28,7 +28,7 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     ndk {
-      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      abiFilters += listOf("arm64-v8a")
     }
 
     externalNativeBuild {
@@ -102,9 +102,11 @@ android {
 
   packaging {
     jniLibs {
-      // Required for Android 16 KB page-size compliance: store all .so binaries uncompressed
-      // and page-aligned directly inside the APK.
-      useLegacyPackaging = false
+      // Required so PackageManager extracts libpython.zip.so, libpython.so, and libqjs.so
+      // into nativeLibraryDir for youtubedl-android and SELinux execve() on targetSdk 37.
+      // All arm64-v8a ELF .so binaries are compiled with 16 KB LOAD alignment (align 2**14),
+      // keeping full Android 16 KB page-size compliance when extracted.
+      useLegacyPackaging = true
       // Prevent duplicate merge errors when CMake IMPORTED SHARED targets also emit runtime libs.
       pickFirsts += ffmpegSharedLibs.map { "**/$it" }
       // Preserve pre-stripped unversioned FFmpeg 8.1.4 SONAMEs and 16 KB alignment as built.
@@ -216,8 +218,8 @@ abstract class SyncFfmpegJniLibsTask : org.gradle.api.DefaultTask() {
 
 val syncFfmpegJniLibs = tasks.register<SyncFfmpegJniLibsTask>("syncFfmpegJniLibs") {
   group = "build"
-  description = "Copies prebuilt unversioned FFmpeg 8.1.4 .so libraries per ABI into generated jniLibs."
-  ffmpegLibFiles.from(fileTree(ffmpegThirdPartyDir) { include("*/lib/*.so") })
+  description = "Copies prebuilt unversioned FFmpeg 8.1.4 .so libraries for arm64-v8a into generated jniLibs."
+  ffmpegLibFiles.from(fileTree(ffmpegThirdPartyDir) { include("arm64-v8a/lib/*.so") })
   ffmpegSourceDirPath.set(ffmpegThirdPartyDir.asFile.absolutePath)
   targetAbis.set(ffmpegTargetAbis)
   sharedLibs.set(ffmpegSharedLibs)
@@ -235,13 +237,21 @@ androidComponents {
 
 val buildRustNativeLibs by tasks.registering(Exec::class) {
   group = "build"
-  description = "Builds liboneforall_rust.so for arm64-v8a and armeabi-v7a via cargo-ndk."
+  description = "Builds liboneforall_rust.so for arm64-v8a via cargo-ndk."
   workingDir = rustProjectDir.asFile
 
   inputs.dir(rustProjectDir.dir("src"))
   inputs.file(rustProjectDir.file("Cargo.toml"))
   inputs.file(rustProjectDir.file("build.rs"))
-  outputs.dir(jniLibsOutputDir)
+  val cargoLockFile = rustProjectDir.file("Cargo.lock").asFile
+  if (cargoLockFile.isFile) {
+    inputs.file(cargoLockFile)
+  }
+  val cargoConfigFile = rustProjectDir.file(".cargo/config.toml").asFile
+  if (cargoConfigFile.isFile) {
+    inputs.file(cargoConfigFile)
+  }
+  outputs.dir(jniLibsOutputDir.dir("arm64-v8a"))
 
   enabled = hasCargoToolchain
   if (!hasCargoToolchain) {
@@ -256,8 +266,6 @@ val buildRustNativeLibs by tasks.registering(Exec::class) {
     "ndk",
     "-t",
     "arm64-v8a",
-    "-t",
-    "armeabi-v7a",
     "-o",
     jniLibsOutputDir.asFile.absolutePath,
     "build",
@@ -266,7 +274,7 @@ val buildRustNativeLibs by tasks.registering(Exec::class) {
 }
 
 tasks.matching { task ->
-  task.name == "mergeDebugJniLibFolders" || task.name == "mergeReleaseJniLibFolders"
+  task.name.startsWith("merge") && task.name.endsWith("JniLibFolders")
 }.configureEach {
   dependsOn(buildRustNativeLibs)
 }
