@@ -234,10 +234,26 @@ jobs:
             return 1
           }
 
+          LAST_SO_WAS_ELF=0
           verify_so_64bit() {
             local so="$1"
             local base
             base="$(basename "$so")"
+            local magic
+            magic="$(od -An -tx1 -N4 "$so" | tr -d ' \n')"
+
+            if [ "$magic" = "504b0304" ] && [[ "$base" == *.zip.so ]]; then
+              echo "Skipping [non-ELF ZIP payload] $so"
+              LAST_SO_WAS_ELF=0
+              return 0
+            fi
+
+            if [ "$magic" != "7f454c46" ]; then
+              echo "ERROR: Unexpected non-ELF file in 64-bit native lib dir: $so (magic=${magic:-<empty>})"
+              exit 1
+            fi
+
+            LAST_SO_WAS_ELF=1
             local phdrs
             phdrs="$("$OBJDUMP" -p "$so")"
             local soname
@@ -289,7 +305,7 @@ jobs:
               if [ -d "$root" ]; then
                 while IFS= read -r -d '' so; do
                   verify_so_64bit "$so"
-                  if [ "$abi" = "arm64-v8a" ]; then
+                  if [ "$abi" = "arm64-v8a" ] && [ "$LAST_SO_WAS_ELF" -eq 1 ]; then
                     ARM64_TREE_COUNT=$((ARM64_TREE_COUNT + 1))
                   fi
                 done < <(find "$root" -type f -name '*.so' -print0 | sort -z)
@@ -298,7 +314,7 @@ jobs:
             if [ -d "app/build/intermediates/cxx" ]; then
               while IFS= read -r -d '' so; do
                 verify_so_64bit "$so"
-                if [ "$abi" = "arm64-v8a" ]; then
+                if [ "$abi" = "arm64-v8a" ] && [ "$LAST_SO_WAS_ELF" -eq 1 ]; then
                   ARM64_TREE_COUNT=$((ARM64_TREE_COUNT + 1))
                 fi
               done < <(find app/build/intermediates/cxx -type f -path "*/obj/${abi}/*.so" -print0 | sort -z)
@@ -306,10 +322,10 @@ jobs:
           done
 
           if [ "$ARM64_TREE_COUNT" -eq 0 ]; then
-            echo "ERROR: Found zero arm64-v8a/*.so files in build/source trees"
+            echo "ERROR: Found zero arm64-v8a ELF *.so files in build/source trees"
             exit 1
           fi
-          echo "Verified ${ARM64_TREE_COUNT} arm64-v8a .so artifact(s) in workspace/build trees."
+          echo "Verified ${ARM64_TREE_COUNT} arm64-v8a ELF .so artifact(s) in workspace/build trees."
 
           # For 32-bit armeabi-v7a, skip 16 KB LOAD assertion (NDK r28+ ships libc++_shared.so with 2**12)
           # and strictly validate unversioned SONAMEs for FFmpeg shared libraries.
@@ -329,6 +345,19 @@ jobs:
           TMP_EXTRACT="$(mktemp -d)"
           trap 'rm -rf "$TMP_EXTRACT"' EXIT
 
+          REQUIRED_ARM64_ELFS=(
+            liboneforall_rust.so
+            liboneforall_cpp.so
+            liboneforall_ffmpeg.so
+            libavformat.so
+            libavcodec.so
+            libavutil.so
+            libswresample.so
+            libc++_shared.so
+            libpython.so
+            libqjs.so
+          )
+
           for apk in "${APKS[@]}"; do
             echo "=== Verifying APK packaging: $apk ==="
             "$ZIPALIGN" -c -P 16 -v 4 "$apk"
@@ -338,20 +367,31 @@ jobs:
             unzip -q -o "$apk" 'lib/*.so' -d "$apk_dir"
 
             ARM64_APK_COUNT=0
+            ARM64_ZIP_SKIPPED=0
             for abi in arm64-v8a x86_64; do
               if [ -d "${apk_dir}/lib/${abi}" ]; then
                 while IFS= read -r -d '' so; do
                   verify_so_64bit "$so"
                   if [ "$abi" = "arm64-v8a" ]; then
-                    ARM64_APK_COUNT=$((ARM64_APK_COUNT + 1))
+                    if [ "$LAST_SO_WAS_ELF" -eq 1 ]; then
+                      ARM64_APK_COUNT=$((ARM64_APK_COUNT + 1))
+                    else
+                      ARM64_ZIP_SKIPPED=$((ARM64_ZIP_SKIPPED + 1))
+                    fi
                   fi
                 done < <(find "${apk_dir}/lib/${abi}" -type f -name '*.so' -print0 | sort -z)
               fi
             done
             if [ "$ARM64_APK_COUNT" -eq 0 ]; then
-              echo "ERROR: APK $apk contains zero lib/arm64-v8a/*.so files"
+              echo "ERROR: APK $apk contains zero verified lib/arm64-v8a ELF *.so files"
               exit 1
             fi
+            for req in "${REQUIRED_ARM64_ELFS[@]}"; do
+              if [ ! -f "${apk_dir}/lib/arm64-v8a/${req}" ]; then
+                echo "ERROR: APK $apk is missing required 64-bit ELF lib/arm64-v8a/${req}"
+                exit 1
+              fi
+            done
 
             if [ -d "${apk_dir}/lib/armeabi-v7a" ]; then
               for lib in "${FFMPEG_LIBS[@]}"; do
@@ -360,7 +400,7 @@ jobs:
                 fi
               done
             fi
-            echo "APK $apk passed: ${ARM64_APK_COUNT} lib/arm64-v8a/*.so files >= 16 KB aligned & zipalign -P 16 OK"
+            echo "APK $apk passed: ${ARM64_APK_COUNT} lib/arm64-v8a ELF .so files >= 16 KB aligned (${ARM64_ZIP_SKIPPED} .zip.so payload(s) skipped) & zipalign -P 16 OK"
           done
 
       - name: Publish Debug APK to Rolling Release
