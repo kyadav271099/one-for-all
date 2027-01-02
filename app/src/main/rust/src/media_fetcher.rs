@@ -2095,6 +2095,8 @@ impl MediaFetcher {
         format_id: Option<&str>,
         is_audio: bool,
         hint_url: &str,
+        alt_client: bool,
+        failed_client: Option<&str>,
     ) -> Result<MediaStreamFormat, String> {
         let parsed_resolve = parse_ytdlp_resolve_uri(hint_url);
         let resolved_vid = video_id
@@ -2126,25 +2128,38 @@ impl MediaFetcher {
         let clean_hint_gvs = hint_is_gvs.then(|| strip_gvs_transient_params(hint_url));
         let hint_came_from_innertube =
             hint_is_gvs && self.is_innertube_stream_url(resolved_vid.as_deref(), hint_url);
+        let excluded_client_owned: Option<String> = if alt_client {
+            failed_client
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase())
+                .or_else(|| hint_is_gvs.then(|| extract_gvs_client_name(hint_url)).flatten())
+                .or_else(|| Some("TVHTML5".to_string()))
+        } else {
+            None
+        };
+        let excluded_client = excluded_client_owned.as_deref();
 
         if hint_came_from_innertube {
             // An InnerTube-resolved GVS URL just hit HTTP 403/410 -> evict it and fall straight
-            // through to Tier 2 pinned `yt-dlp` (Strategy 0).
+            // through to Tier 2 pinned `yt-dlp` (Strategy 0 or 1 if `alt_client`).
             warn!(
-                "InnerTube GVS URL hit HTTP 403/410 for vid={:?}; evicting InnerTube cache and escalating to yt-dlp",
-                resolved_vid
+                "InnerTube GVS URL hit HTTP 403/410 for vid={:?}; evicting InnerTube cache and escalating to yt-dlp (alt_client={}, excluded_client={:?})",
+                resolved_vid, alt_client, excluded_client
             );
             self.evict_innertube_cache(resolved_vid.as_deref(), &canonical_url);
         }
 
         // Helper: accept a format only when it carries a fresh direct `http(s)://` URL (never
-        // `ytdlp://resolve/...`) that does NOT repeat the exact `hint_url` that just hit 403/410.
+        // `ytdlp://resolve/...`) that does NOT repeat the exact `hint_url` that just hit 403/410
+        // (and respects `excluded_client` when `alt_client == true`).
         let pick_usable_direct = |res: &MediaFetchResult| -> Option<MediaStreamFormat> {
             let fmt = select_resolved_format(
                 res,
                 target_format_id.as_deref(),
                 is_audio,
                 preview_hint.as_ref(),
+                excluded_client,
             )?;
             let now_secs = now_epoch_secs();
             if !stream_has_direct_fresh_url(&fmt, is_audio, now_secs) {
@@ -2154,6 +2169,9 @@ impl MediaFetcher {
             if hint_is_gvs
                 && clean_hint_gvs.as_deref() == Some(strip_gvs_transient_params(selected_url).as_str())
             {
+                return None;
+            }
+            if alt_client && url_matches_excluded_client(selected_url, excluded_client) {
                 return None;
             }
             Some(fmt)
@@ -2176,7 +2194,7 @@ impl MediaFetcher {
                         vid, live.itag
                     );
                     youtube_innertube::clear_expired_live_stream(vid, Some(live.itag), &live_clean);
-                } else {
+                } else if !(alt_client && url_matches_excluded_client(&live.clean_url, excluded_client)) {
                     let session = youtube_innertube::get_youtube_session(vid);
                     let fmt = Self::build_live_stream_format(&live, &canonical_url, is_audio, &session);
                     info!(
@@ -2232,9 +2250,12 @@ impl MediaFetcher {
                         youtube_innertube::lookup_live_youtube_stream(vid, target_itag, is_audio)
                     {
                         let live_clean = strip_gvs_transient_params(&live.clean_url);
-                        let is_failed_hint = hint_is_gvs
-                            && clean_hint_gvs.as_deref() == Some(live_clean.as_str());
-                        if !is_failed_hint {
+                        let is_failed_hint =
+                            hint_is_gvs && clean_hint_gvs.as_deref() == Some(live_clean.as_str());
+                        if !is_failed_hint
+                            && !(alt_client
+                                && url_matches_excluded_client(&live.clean_url, excluded_client))
+                        {
                             let session = youtube_innertube::get_youtube_session(vid);
                             return Ok(Self::build_live_stream_format(
                                 &live,
@@ -2283,50 +2304,67 @@ impl MediaFetcher {
         );
 
         for attempt in 0..2u8 {
-            if attempt == 0 && hint_is_gvs {
-                // If an existing `"yt-dlp"` cache entry resolves to the exact URL that just 403/410'd,
-                // evict it so we fetch a genuinely fresh signed stream URL instead of looping on 403.
-                if let Some(cached_ytdlp) = self
-                    .lookup_cached_ytdlp_with_mode(&canonical_url, true)
-                    .or_else(|| {
-                        resolved_vid
-                            .as_deref()
-                            .and_then(|v| self.lookup_cached_ytdlp_with_mode(v, true))
-                    })
-                {
-                    if let Some(existing_fmt) = select_resolved_format(
-                        &cached_ytdlp,
-                        target_format_id.as_deref(),
-                        is_audio,
-                        preview_hint.as_ref(),
-                    ) {
-                        let existing_url = if is_audio {
-                            existing_fmt
-                                .audio_url
+            if attempt == 0 && (hint_is_gvs || alt_client) {
+                // If an existing `"yt-dlp"` cache entry resolves to the exact URL that just 403/410'd
+                // or matches the excluded client during `alt_client` refresh, evict it so we fetch a
+                // genuinely fresh alternate-client signed stream URL instead of looping on 403.
+                let mut should_evict = alt_client;
+                if !should_evict {
+                    if let Some(cached_ytdlp) = self
+                        .lookup_cached_ytdlp_with_mode(&canonical_url, true)
+                        .or_else(|| {
+                            resolved_vid
                                 .as_deref()
-                                .or(existing_fmt.paired_audio_url.as_deref())
-                                .unwrap_or(&existing_fmt.url)
-                        } else {
-                            &existing_fmt.url
-                        };
-                        let existing_clean = strip_gvs_transient_params(existing_url);
-                        if clean_hint_gvs.as_deref() == Some(existing_clean.as_str()) {
-                            self.evict_cached_ytdlp(
-                                &canonical_url,
-                                &canonical_url,
-                                resolved_vid.as_deref(),
-                            );
+                                .and_then(|v| self.lookup_cached_ytdlp_with_mode(v, true))
+                        })
+                    {
+                        if let Some(existing_fmt) = select_resolved_format(
+                            &cached_ytdlp,
+                            target_format_id.as_deref(),
+                            is_audio,
+                            preview_hint.as_ref(),
+                            None,
+                        ) {
+                            let existing_url = if is_audio {
+                                existing_fmt
+                                    .audio_url
+                                    .as_deref()
+                                    .or(existing_fmt.paired_audio_url.as_deref())
+                                    .unwrap_or(&existing_fmt.url)
+                            } else {
+                                &existing_fmt.url
+                            };
+                            let existing_clean = strip_gvs_transient_params(existing_url);
+                            if clean_hint_gvs.as_deref() == Some(existing_clean.as_str()) {
+                                should_evict = true;
+                            }
                         }
                     }
+                }
+                if should_evict {
+                    self.evict_cached_ytdlp(
+                        &canonical_url,
+                        &canonical_url,
+                        resolved_vid.as_deref(),
+                    );
                 }
             }
 
             let expected_gen = self.active_fetch_gen.load(Ordering::Acquire);
+            let start_strategy = if alt_client { 1 } else { 0 };
             // Always bypass deferred/cached entries here: Tier 0/1 already verified caches lacked a
-            // fresh direct `http(s)://` URL for `target_format_id`. Never let `fetch_youtube_via_ytdlp`
-            // bounce back a poisoned InnerTube entry containing `ytdlp://resolve/...`.
+            // fresh direct `http(s)://` URL for `target_format_id`. When `alt_client == true`, skip
+            // `strategy=0` completely and jump straight to `strategy=1` (non-`TVHTML5` clients).
             let fetched = self
-                .fetch_youtube_via_ytdlp_ex(&canonical_url, expected_gen, true, true, true, true)
+                .fetch_youtube_via_ytdlp_ex(
+                    &canonical_url,
+                    expected_gen,
+                    true,
+                    true,
+                    true,
+                    true,
+                    start_strategy,
+                )
                 .await;
 
             if let Some(ref err_msg) = fetched.error {
@@ -2432,6 +2470,7 @@ impl MediaFetcher {
             target_fid.as_deref(),
             is_audio,
             preview_hint.as_ref(),
+            None,
         )
     }
 
@@ -3047,6 +3086,7 @@ impl MediaFetcher {
             is_pinned_now,
             true,
             false,
+            0,
             fetch_started,
             guard,
         )
@@ -3142,6 +3182,7 @@ impl MediaFetcher {
         require_signed_ytdlp: bool,
         caller_holds_pin: bool,
         bypass_cache: bool,
+        start_strategy: i32,
     ) -> MediaFetchResult {
         let video_id = extract_youtube_video_id(page_url);
         let canonical_url = match video_id.as_deref() {
@@ -3288,6 +3329,7 @@ impl MediaFetcher {
             is_pinned_download,
             require_signed_ytdlp,
             bypass_cache,
+            start_strategy,
             tokio::time::Instant::now(),
             guard,
         )
@@ -3305,6 +3347,7 @@ impl MediaFetcher {
         is_pinned_download: bool,
         require_signed_ytdlp: bool,
         bypass_cache: bool,
+        start_strategy: i32,
         debounce_started: tokio::time::Instant,
         guard: InflightYtGuard<'_>,
     ) -> MediaFetchResult {
@@ -3476,72 +3519,78 @@ impl MediaFetcher {
                 || lower.contains("slot busy")
         };
 
-        // --- Strategy 0: Fast Primary (skip slow HLS/DASH manifests) ---
-        let use_pinned_proc =
-            is_pinned_download || self.is_video_pinned(video_id.as_deref(), &canonical_url);
-        info!(
-            "Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0, pinned={use_pinned_proc})"
-        );
-        match self
-            .invoke_ytdlp_strategy(&canonical_url, vid_log, 0, use_pinned_proc)
-            .await
-        {
-            Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
+        // --- Strategy 0: Fast Primary (skipped when `start_strategy >= 1` for alt_client refresh) ---
+        if start_strategy <= 0 {
+            let use_pinned_proc =
+                is_pinned_download || self.is_video_pinned(video_id.as_deref(), &canonical_url);
+            info!(
+                "Invoking embedded yt-dlp metadata extraction for '{canonical_url}' (strategy=0, pinned={use_pinned_proc})"
+            );
+            match self
+                .invoke_ytdlp_strategy(&canonical_url, vid_log, 0, use_pinned_proc)
+                .await
             {
-                Ok(parsed) => {
-                    if is_full_youtube_format_result(&parsed) {
-                        let mut final_res = parsed;
-                        self.cache_ytdlp_result(&canonical_url, &final_res);
-                        if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
-                            self.cache_ytdlp_result(page_url, &final_res);
+                Ok(raw_json) => match parse_ytdlp_info_json_with_strategy(&canonical_url, &raw_json, 0)
+                {
+                    Ok(parsed) => {
+                        if is_full_youtube_format_result(&parsed) {
+                            let mut final_res = parsed;
+                            self.cache_ytdlp_result(&canonical_url, &final_res);
+                            if normalize_cache_key(page_url) != normalize_cache_key(&canonical_url) {
+                                self.cache_ytdlp_result(page_url, &final_res);
+                            }
+                            if self.active_fetch_gen.load(Ordering::Acquire) != expected_gen {
+                                info!("yt-dlp fetch for '{canonical_url}' finished after tab switch; cached for instant reuse");
+                            }
+                            if final_res.source_url.is_empty() {
+                                final_res.source_url = canonical_url;
+                            }
+                            guard.finish(Ok(final_res.clone()));
+                            return final_res;
                         }
-                        if self.active_fetch_gen.load(Ordering::Acquire) != expected_gen {
-                            info!("yt-dlp fetch for '{canonical_url}' finished after tab switch; cached for instant reuse");
-                        }
-                        if final_res.source_url.is_empty() {
-                            final_res.source_url = canonical_url;
-                        }
-                        guard.finish(Ok(final_res.clone()));
-                        return final_res;
+                        let count = youtube_total_format_count(&parsed);
+                        warn!(
+                            "Strategy 0 returned incomplete formats (count={count}, vid='{vid_log}'); refusing to cache and escalating"
+                        );
+                        last_error = Some(format!(
+                            "Strategy 0 returned incomplete formats (count={count})"
+                        ));
+                        best_result = Some(parsed);
                     }
-                    let count = youtube_total_format_count(&parsed);
+                    Err(parse_err) => {
+                        warn!("Strategy 0 JSON parse failed for '{vid_log}': {parse_err}");
+                        last_error = Some(parse_err);
+                    }
+                },
+                Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
+                    if let Some(ref vid) = video_id {
+                        if let Some(cached_it) = self.lookup_cached_innertube(vid) {
+                            info!("Strategy 0 yt-dlp cancelled cleanly after PO-token InnerTube won for '{vid_log}'");
+                            guard.finish(Ok(cached_it.clone()));
+                            return cached_it;
+                        }
+                    }
+                    info!("Strategy 0 yt-dlp cancelled cleanly for '{vid_log}' (skipping escalation & cache eviction)");
+                    let cancelled = "__YTDLP_CANCELLED__".to_string();
+                    guard.finish(Err(cancelled.clone()));
+                    return make_err_result(cancelled);
+                }
+                Err(err_msg) if is_non_extractor_local_err(&err_msg) => {
                     warn!(
-                        "Strategy 0 returned incomplete formats (count={count}, vid='{vid_log}'); refusing to cache and escalating"
+                        "Strategy 0 yt-dlp skipped escalation for '{vid_log}' due to local slot/timeout error: {err_msg}"
                     );
-                    last_error = Some(format!(
-                        "Strategy 0 returned incomplete formats (count={count})"
-                    ));
-                    best_result = Some(parsed);
+                    guard.finish(Err(err_msg.clone()));
+                    return make_err_result(err_msg);
                 }
-                Err(parse_err) => {
-                    warn!("Strategy 0 JSON parse failed for '{vid_log}': {parse_err}");
-                    last_error = Some(parse_err);
+                Err(err_msg) => {
+                    warn!("Strategy 0 yt-dlp extraction failed for '{vid_log}': {err_msg}");
+                    last_error = Some(err_msg);
                 }
-            },
-            Err(err_msg) if is_ytdlp_cancelled_error(&err_msg) => {
-                if let Some(ref vid) = video_id {
-                    if let Some(cached_it) = self.lookup_cached_innertube(vid) {
-                        info!("Strategy 0 yt-dlp cancelled cleanly after PO-token InnerTube won for '{vid_log}'");
-                        guard.finish(Ok(cached_it.clone()));
-                        return cached_it;
-                    }
-                }
-                info!("Strategy 0 yt-dlp cancelled cleanly for '{vid_log}' (skipping escalation & cache eviction)");
-                let cancelled = "__YTDLP_CANCELLED__".to_string();
-                guard.finish(Err(cancelled.clone()));
-                return make_err_result(cancelled);
             }
-            Err(err_msg) if is_non_extractor_local_err(&err_msg) => {
-                warn!(
-                    "Strategy 0 yt-dlp skipped escalation for '{vid_log}' due to local slot/timeout error: {err_msg}"
-                );
-                guard.finish(Err(err_msg.clone()));
-                return make_err_result(err_msg);
-            }
-            Err(err_msg) => {
-                warn!("Strategy 0 yt-dlp extraction failed for '{vid_log}': {err_msg}");
-                last_error = Some(err_msg);
-            }
+        } else {
+            info!(
+                "Skipping yt-dlp strategy 0 for '{vid_log}' (start_strategy={start_strategy}, alt_client refresh)"
+            );
         }
 
         if !is_still_relevant() {
@@ -4673,6 +4722,72 @@ impl MediaFetcher {
                 }
             };
 
+            // Skip destructive unauthenticated probe when WebView already confirmed this non-YouTube
+            // asset loaded/played (`Network` or `JsMediaElement`), preserving its full captured headers.
+            if !crate::universal_fetcher::is_youtube_host(&current_url)
+                && crate::universal_fetcher::is_asset_confirmed_playable(&current_url)
+            {
+                let mut merged_hdrs = forwarded_headers.clone();
+                let mut stored_size = 0u64;
+                let mut stored_mime = String::new();
+                if let Some((uf_hdrs, _uf_page, uf_size, uf_mime)) =
+                    crate::universal_fetcher::lookup_asset_headers(None, &current_url)
+                {
+                    let has_ref = merged_hdrs
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("referer") && !v.trim().is_empty());
+                    crate::universal_fetcher::merge_browser_headers(
+                        &mut merged_hdrs,
+                        &uf_hdrs,
+                        !has_ref,
+                    );
+                    stored_size = uf_size.unwrap_or(0);
+                    stored_mime = uf_mime.unwrap_or_default();
+                }
+                let mime_val = if !stored_mime.is_empty() {
+                    stored_mime
+                } else {
+                    "video/mp4".to_string()
+                };
+                let raw_name = extract_url_path_basename(&current_url)
+                    .filter(|s| !is_generic_basename(s))
+                    .unwrap_or_else(|| "media_download".to_string());
+                let (filename, base_name, dot_ext) = finalize_filename_140(&raw_name, ".mp4");
+                info!(
+                    "Universal probe skipped for WebView-confirmed playable URL '{}' (hdrs={}, size={})",
+                    truncate_url_for_log(&current_url),
+                    merged_hdrs.len(),
+                    stored_size
+                );
+                let fmt = build_direct_stream_format(
+                    &current_url,
+                    &current_url,
+                    &filename,
+                    &mime_val,
+                    &dot_ext,
+                    stored_size,
+                    "https",
+                    "WebView Media",
+                    &merged_hdrs,
+                );
+                return UniversalProbeOutcome {
+                    is_media_page: true,
+                    cacheable_direct: false,
+                    extractor: "universal_fetcher".to_string(),
+                    title: base_name.clone(),
+                    filename,
+                    base_name,
+                    extension: dot_ext,
+                    mime_type: mime_val,
+                    total_bytes: stored_size,
+                    supports_range: stored_size > 0,
+                    resolved_url: current_url,
+                    etag: None,
+                    last_modified: None,
+                    formats: vec![fmt],
+                };
+            }
+
             let mut active_mode = initial_mode;
             let mut active_tor_proxy: Option<String> = None;
             let mut effective_hdrs = forwarded_headers.clone();
@@ -4919,16 +5034,21 @@ impl MediaFetcher {
             let status = resp.status();
             let final_url = resp.url().to_string();
             if !(status.is_success() || status == StatusCode::PARTIAL_CONTENT) {
-                let is_403 = status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED;
+                let confirmed_in_webview = !crate::universal_fetcher::is_youtube_host(&final_url)
+                    && (crate::universal_fetcher::is_asset_confirmed_playable(initial_url)
+                        || crate::universal_fetcher::is_asset_confirmed_playable(&final_url));
+                let is_403 = !confirmed_in_webview
+                    && (status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED);
                 if is_403 {
                     self.record_probe_403(initial_url);
                     self.record_probe_403(&final_url);
                 }
                 warn!(
-                    "Universal probe received HTTP {} for '{}'; returning fallback candidate (rejected_403={})",
+                    "Universal probe received HTTP {} for '{}'; returning fallback candidate (rejected_403={}, webview_confirmed={})",
                     status.as_u16(),
                     truncate_url_for_log(&final_url),
-                    is_403
+                    is_403,
+                    confirmed_in_webview
                 );
                 drop(resp);
                 let mut outcome = if is_hls_url(&final_url) || is_dash_url(&final_url) {
@@ -5573,6 +5693,210 @@ pub(crate) struct RawYtDlpFormat {
     pub(crate) has_audio: bool,
     pub(crate) needs_ytdlp_url_resolve: bool,
     pub(crate) http_headers: HashMap<String, String>,
+    pub(crate) audio_is_original: bool,
+    pub(crate) audio_is_dubbed: bool,
+    pub(crate) audio_is_descriptive: bool,
+    pub(crate) audio_lang: Option<String>,
+    pub(crate) audio_track_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AudioTrackProvenance {
+    pub(crate) is_original: bool,
+    pub(crate) is_dubbed: bool,
+    pub(crate) is_descriptive: bool,
+    pub(crate) lang: Option<String>,
+    pub(crate) track_id: Option<String>,
+    pub(crate) is_drc: bool,
+}
+
+/// Parses audio provenance markers (`acont=original|dubbed|dubbed-auto|descriptive`, `lang=`, `drc=`)
+/// from a percent-encoded YouTube GVS `xtags` query parameter.
+pub(crate) fn parse_audio_provenance_from_url_xtags(url: &str) -> AudioTrackProvenance {
+    let mut prov = AudioTrackProvenance::default();
+    let Ok(parsed) = Url::parse(url) else {
+        return prov;
+    };
+    for (k, v) in parsed.query_pairs() {
+        if !k.eq_ignore_ascii_case("xtags") {
+            continue;
+        }
+        let decoded = if v.contains('%') {
+            percent_decode_utf8(&v)
+        } else {
+            v.into_owned()
+        };
+        apply_xtags_string_to_provenance(&decoded, &mut prov);
+    }
+    prov
+}
+
+fn apply_xtags_string_to_provenance(xtags: &str, prov: &mut AudioTrackProvenance) {
+    for part in xtags.split([':', ';', '&']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((rk, rv)) = part.split_once('=') else {
+            continue;
+        };
+        let key = rk.trim().to_ascii_lowercase();
+        let val = rv.trim();
+        let val_lower = val.to_ascii_lowercase();
+        match key.as_str() {
+            "acont" => {
+                if val_lower == "original" || val_lower.starts_with("original") {
+                    prov.is_original = true;
+                    prov.is_dubbed = false;
+                } else if val_lower.contains("dubbed") || val_lower.contains("translated") {
+                    prov.is_dubbed = true;
+                    prov.is_original = false;
+                } else if val_lower.contains("descriptive") {
+                    prov.is_descriptive = true;
+                    prov.is_original = false;
+                }
+            }
+            "lang" => {
+                if !val.is_empty() && prov.lang.is_none() {
+                    prov.lang = Some(val.to_string());
+                }
+            }
+            "drc" => {
+                if val == "1" || val_lower == "true" {
+                    prov.is_drc = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts audio provenance from an InnerTube / browser `playerResponse` format JSON entry.
+pub(crate) fn infer_audio_provenance_innertube(entry: &Value, url: &str) -> AudioTrackProvenance {
+    let mut prov = parse_audio_provenance_from_url_xtags(url);
+    if let Some(xtags_json) = entry.get("xtags").and_then(|v| v.as_str()) {
+        apply_xtags_string_to_provenance(xtags_json, &mut prov);
+    }
+    if let Some(at) = entry.get("audioTrack").and_then(|v| v.as_object()) {
+        if let Some(id) = at
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            prov.track_id = Some(id.to_string());
+            if prov.lang.is_none() {
+                if let Some(lang_prefix) = id.split('.').next().map(str::trim).filter(|s| !s.is_empty()) {
+                    prov.lang = Some(lang_prefix.to_string());
+                }
+            }
+        }
+        if let Some(display) = at
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = display.to_ascii_lowercase();
+            if lower.contains("original") {
+                prov.is_original = true;
+                prov.is_dubbed = false;
+            } else if lower.contains("auto-dubbed")
+                || lower.contains("auto dubbed")
+                || lower.contains("dubbed")
+                || lower.contains("translated")
+            {
+                prov.is_dubbed = true;
+                prov.is_original = false;
+            } else if lower.contains("descriptive") || lower.contains("audio description") {
+                prov.is_descriptive = true;
+                prov.is_original = false;
+            }
+        }
+    }
+    prov
+}
+
+/// Extracts audio provenance from a `yt-dlp` format JSON entry (`format_id`, `format_note`,
+/// `language`, `language_preference`, and URL `xtags`).
+fn infer_audio_provenance_ytdlp(
+    entry: &Value,
+    format_id: &str,
+    format_note: &str,
+    url: &str,
+) -> AudioTrackProvenance {
+    let mut prov = parse_audio_provenance_from_url_xtags(url);
+    if prov.lang.is_none() {
+        prov.lang = entry
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    let fid_lower = format_id.to_ascii_lowercase();
+    let note_lower = format_note.to_ascii_lowercase();
+    if fid_lower.contains("drc") || note_lower.contains("drc") {
+        prov.is_drc = true;
+    }
+    if prov.track_id.is_none() && format_id.contains('-') {
+        prov.track_id = Some(format_id.to_string());
+    }
+    if fid_lower.contains("-orig") || note_lower.contains("original") {
+        prov.is_original = true;
+        prov.is_dubbed = false;
+    }
+    if note_lower.contains("dubbed")
+        || note_lower.contains("auto-dubbed")
+        || note_lower.contains("auto dubbed")
+        || note_lower.contains("translated")
+    {
+        prov.is_dubbed = true;
+        prov.is_original = false;
+    }
+    if note_lower.contains("descriptive") || note_lower.contains("audio description") {
+        prov.is_descriptive = true;
+        prov.is_original = false;
+    }
+    if let Some(pref) = entry.get("language_preference").and_then(|v| v.as_i64()) {
+        if pref >= 5 && !prov.is_dubbed && !prov.is_descriptive {
+            prov.is_original = true;
+        } else if pref <= -5 && !prov.is_original && !prov.is_descriptive {
+            prov.is_dubbed = true;
+        }
+    }
+    prov
+}
+
+#[inline]
+fn audio_provenance_tier(
+    is_original: bool,
+    is_dubbed: bool,
+    is_descriptive: bool,
+    has_any_provenance: bool,
+) -> u8 {
+    if !has_any_provenance {
+        return 2;
+    }
+    if is_original && !is_dubbed && !is_descriptive {
+        2
+    } else if !is_dubbed && !is_descriptive {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn url_matches_excluded_client(url: &str, excluded_client: Option<&str>) -> bool {
+    let Some(excl) = excluded_client.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(actual) = extract_gvs_client_name(url) else {
+        return false;
+    };
+    actual.eq_ignore_ascii_case(excl)
+        || (excl.eq_ignore_ascii_case("TVHTML5") && actual.eq_ignore_ascii_case("TVHTML5"))
 }
 
 pub(crate) struct ParsedYouTubeMeta {
@@ -5915,6 +6239,12 @@ pub fn parse_ytdlp_info_json_with_strategy(
             .and_then(|s| s.parse::<u32>().ok())
             .or_else(|| extract_gvs_itag(&url));
 
+        let audio_prov = if has_audio {
+            infer_audio_provenance_ytdlp(entry, &format_id, &format_note, &url)
+        } else {
+            AudioTrackProvenance::default()
+        };
+
         raw_formats.push(RawYtDlpFormat {
             format_id,
             itag,
@@ -5934,6 +6264,11 @@ pub fn parse_ytdlp_info_json_with_strategy(
             has_audio,
             needs_ytdlp_url_resolve: false,
             http_headers,
+            audio_is_original: audio_prov.is_original,
+            audio_is_dubbed: audio_prov.is_dubbed,
+            audio_is_descriptive: audio_prov.is_descriptive,
+            audio_lang: audio_prov.lang,
+            audio_track_id: audio_prov.track_id,
         });
     }
 
@@ -6274,6 +6609,12 @@ pub fn parse_browser_player_response_json(
             )
         };
 
+        let audio_prov = if has_audio {
+            infer_audio_provenance_innertube(entry, &stream_url)
+        } else {
+            AudioTrackProvenance::default()
+        };
+
         raw_formats.push(RawYtDlpFormat {
             url: stream_url,
             format_id,
@@ -6293,6 +6634,11 @@ pub fn parse_browser_player_response_json(
             has_audio,
             needs_ytdlp_url_resolve: needs_resolve,
             http_headers: headers,
+            audio_is_original: audio_prov.is_original,
+            audio_is_dubbed: audio_prov.is_dubbed,
+            audio_is_descriptive: audio_prov.is_descriptive,
+            audio_lang: audio_prov.lang,
+            audio_track_id: audio_prov.track_id,
         });
     };
 
@@ -6343,17 +6689,37 @@ pub(crate) fn build_youtube_media_result(
         .filter(|f| f.has_audio && !f.has_video)
         .collect();
 
+    let has_any_audio_provenance = audio_only
+        .iter()
+        .any(|f| f.audio_is_original || f.audio_is_dubbed || f.audio_is_descriptive);
+    let is_drc_raw = |f: &&RawYtDlpFormat| -> bool {
+        f.format_id.to_ascii_lowercase().contains("drc")
+            || parse_audio_provenance_from_url_xtags(&f.url).is_drc
+    };
+
     let cmp_audio = |a: &&RawYtDlpFormat, b: &&RawYtDlpFormat| {
-        (!is_android_gvs_url(&a.url))
-            .cmp(&(!is_android_gvs_url(&b.url)))
-            .then_with(|| gvs_client_preference_rank(a).cmp(&gvs_client_preference_rank(b)))
-            .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
-            .then_with(|| {
-                a.abr_kbps
-                    .max(a.tbr_kbps)
-                    .total_cmp(&b.abr_kbps.max(b.tbr_kbps))
-            })
-            .then_with(|| a.total_bytes.cmp(&b.total_bytes))
+        audio_provenance_tier(
+            a.audio_is_original,
+            a.audio_is_dubbed,
+            a.audio_is_descriptive,
+            has_any_audio_provenance,
+        )
+        .cmp(&audio_provenance_tier(
+            b.audio_is_original,
+            b.audio_is_dubbed,
+            b.audio_is_descriptive,
+            has_any_audio_provenance,
+        ))
+        .then_with(|| (!is_drc_raw(a)).cmp(&(!is_drc_raw(b))))
+        .then_with(|| (!is_android_gvs_url(&a.url)).cmp(&(!is_android_gvs_url(&b.url))))
+        .then_with(|| gvs_client_preference_rank(a).cmp(&gvs_client_preference_rank(b)))
+        .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
+        .then_with(|| {
+            a.abr_kbps
+                .max(a.tbr_kbps)
+                .total_cmp(&b.abr_kbps.max(b.tbr_kbps))
+        })
+        .then_with(|| a.total_bytes.cmp(&b.total_bytes))
     };
 
     let best_m4a_audio = audio_only
@@ -6386,6 +6752,19 @@ pub(crate) fn build_youtube_media_result(
     let best_any_audio = best_m4a_audio
         .or(best_webm_audio)
         .or_else(|| audio_only.iter().copied().max_by(|a, b| cmp_audio(a, b)));
+
+    if let Some(sel) = best_m4a_audio.or(best_any_audio) {
+        info!(
+            "Selected YouTube original audio (itag={:?}, lang={:?}, orig={}, dubbed={}, track_id={:?}, extractor={})",
+            sel.itag, sel.audio_lang, sel.audio_is_original, sel.audio_is_dubbed, sel.audio_track_id, extractor
+        );
+    }
+    if let Some(sel_opus) = best_webm_audio {
+        info!(
+            "Selected YouTube original opus audio (itag={:?}, lang={:?}, orig={}, dubbed={}, track_id={:?}, extractor={})",
+            sel_opus.itag, sel_opus.audio_lang, sel_opus.audio_is_original, sel_opus.audio_is_dubbed, sel_opus.audio_track_id, extractor
+        );
+    }
 
     // Group video candidates by `(tier_p, is_high_fps, codec_family)` (`H.264 MP4`, `VP9 WebM`,
     // `AV1 MP4`) where `is_high_fps = fps >= 48.0`, preferring direct `https` over `m3u8_native`
@@ -6744,19 +7123,68 @@ fn select_resolved_format(
     target_format_id: Option<&str>,
     is_audio: bool,
     preview_hint: Option<&MediaFetchResult>,
+    excluded_client: Option<&str>,
 ) -> Option<MediaStreamFormat> {
     let target_fid = target_format_id.map(str::trim).filter(|s| !s.is_empty());
     let target_itag = target_fid.and_then(|s| s.split('-').next()?.parse::<u32>().ok());
+    let is_excluded = |f: &MediaStreamFormat, primary_url: &str| -> bool {
+        let _ = f;
+        url_matches_excluded_client(primary_url, excluded_client)
+    };
 
     if is_audio {
+        let audio_url_of = |f: &MediaStreamFormat| -> &str {
+            f.audio_url
+                .as_deref()
+                .or(f.paired_audio_url.as_deref())
+                .unwrap_or(&f.url)
+        };
+        let audio_pool_all: Vec<&MediaStreamFormat> =
+            fetched.adaptive_audio_streams.iter().collect();
+        let audio_pool_filtered: Vec<&MediaStreamFormat> = audio_pool_all
+            .iter()
+            .copied()
+            .filter(|f| !is_excluded(f, audio_url_of(f)))
+            .collect();
+        let audio_pool = if audio_pool_filtered.is_empty() {
+            &audio_pool_all
+        } else {
+            &audio_pool_filtered
+        };
+        let has_any_prov = audio_pool.iter().any(|f| {
+            let p = parse_audio_provenance_from_url_xtags(audio_url_of(f));
+            p.is_original || p.is_dubbed || p.is_descriptive
+        });
+        let audio_rank = |f: &&MediaStreamFormat| -> (u8, u8, u64) {
+            let p = parse_audio_provenance_from_url_xtags(audio_url_of(f));
+            let tier = audio_provenance_tier(
+                p.is_original,
+                p.is_dubbed,
+                p.is_descriptive,
+                has_any_prov,
+            );
+            let not_drc = u8::from(
+                !p.is_drc
+                    && !f
+                        .audio_format_id
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("drc")),
+            );
+            (tier, not_drc, f.bitrate_bps)
+        };
         // STRICT AUDIO GUARD: never return a video+audio progressive format (e.g., format 18 360p)
         // for an adaptive audio child task.
         if let Some(fid) = target_fid {
-            if let Some(exact) = fetched.adaptive_audio_streams.iter().find(|f| {
-                f.audio_format_id.as_deref() == Some(fid)
-                    || f.video_format_id.as_deref() == Some(fid)
-                    || (target_itag.is_some() && f.itag == target_itag)
-            }) {
+            if let Some(exact) = audio_pool
+                .iter()
+                .copied()
+                .filter(|f| {
+                    f.audio_format_id.as_deref() == Some(fid)
+                        || f.video_format_id.as_deref() == Some(fid)
+                        || (target_itag.is_some() && f.itag == target_itag)
+                })
+                .max_by_key(audio_rank)
+            {
                 return Some(exact.clone());
             }
             if let Some(hint) = preview_hint {
@@ -6766,33 +7194,39 @@ fn select_resolved_format(
                 }) {
                     let want_webm = hint_fmt.container_ext.eq_ignore_ascii_case("webm")
                         || hint_fmt.extension.eq_ignore_ascii_case(".webm");
-                    if let Some(by_ext) = fetched
-                        .adaptive_audio_streams
+                    if let Some(by_ext) = audio_pool
                         .iter()
+                        .copied()
                         .filter(|f| {
                             let is_webm = f.container_ext.eq_ignore_ascii_case("webm")
                                 || f.extension.eq_ignore_ascii_case(".webm");
                             is_webm == want_webm
                         })
-                        .max_by_key(|f| f.bitrate_bps)
+                        .max_by_key(audio_rank)
                     {
                         return Some(by_ext.clone());
                     }
                 }
             }
         }
-        return fetched
-            .adaptive_audio_streams
-            .iter()
-            .max_by_key(|f| f.bitrate_bps)
-            .cloned();
+        return audio_pool.iter().copied().max_by_key(audio_rank).cloned();
     }
 
-    let video_candidates: Vec<&MediaStreamFormat> = fetched
+    let video_candidates_all: Vec<&MediaStreamFormat> = fetched
         .adaptive_video_streams
         .iter()
         .chain(fetched.progressive_streams.iter())
         .collect();
+    let video_candidates_filtered: Vec<&MediaStreamFormat> = video_candidates_all
+        .iter()
+        .copied()
+        .filter(|f| !is_excluded(f, &f.url))
+        .collect();
+    let video_candidates: Vec<&MediaStreamFormat> = if video_candidates_filtered.is_empty() {
+        video_candidates_all
+    } else {
+        video_candidates_filtered
+    };
 
     let requested_height = target_fid.and_then(|fid| {
         preview_hint

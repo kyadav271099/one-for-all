@@ -45,9 +45,11 @@ import com.oneforall.oneforall.nativebridge.BrowserFavoriteDto
 import com.oneforall.oneforall.nativebridge.MediaFetchResultDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
+import com.oneforall.oneforall.ui.BrowserChromeSlice
 import com.oneforall.oneforall.ui.BrowserFabBadgeUiState
 import com.oneforall.oneforall.ui.BrowserYouTubeUiState
 import com.oneforall.oneforall.ui.Formatters
+import com.oneforall.oneforall.ui.MediaSheetSlice
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -205,7 +207,7 @@ fun BrowserScreen(
                       entry.copy(
                         cookie = resolvedCookie,
                         referer = resolvedReferer,
-                        origin = entry.origin?.takeIf { it.isNotBlank() } ?: BrowserTabManager.extractOrigin(resolvedReferer),
+                        origin = entry.origin?.takeIf { it.isNotBlank() },
                         userAgent = resolvedUa,
                       )
                     }
@@ -229,11 +231,69 @@ fun BrowserScreen(
 
   val sniffedCount = activeTab?.sniffedMediaCount ?: 0
   val sniffedRevision = activeTab?.sniffedRevision ?: 0
+  val universalRevision = activeTab?.universalAssetsRevision ?: 0
   LaunchedEffect(currentTabId, currentUrl, sniffedCount, sniffedRevision) {
     if (!isYouTubeVideoPage && currentUrl.isNotBlank() && !isHomePage && sniffedCount > 0) {
       delay(250L)
       requestGenericMediaFetch(false)
     }
+  }
+  LaunchedEffect(currentTabId, universalRevision, isYouTubeVideoPage) {
+    if (!isYouTubeVideoPage && currentTabId != null && !isHomePage) {
+      viewModel.refreshUniversalBrowserAssets(currentTabId)
+    }
+  }
+  LaunchedEffect(
+    currentTabId,
+    currentUrl,
+    activeTab?.title,
+    isHomePage,
+    activeTab?.isLoading,
+    activeTab?.progress,
+    activeTab?.canGoBack,
+    activeTab?.canGoForward,
+    tabsState.tabs.size,
+    activeTab?.blockedCount,
+    browserSettings.torSocks5hEnabled,
+  ) {
+    viewModel.updateBrowserChromeSlice(
+      BrowserChromeSlice(
+        activeTabId = currentTabId,
+        activeUrl = currentUrl,
+        activeTitle = activeTab?.title.orEmpty(),
+        isHomePage = isHomePage,
+        isLoading = activeTab?.isLoading == true,
+        progress = activeTab?.progress ?: 0,
+        canGoBack = activeTab?.canGoBack == true,
+        canGoForward = activeTab?.canGoForward == true,
+        tabCount = tabsState.tabs.size.coerceAtLeast(1),
+        blockedCount = activeTab?.blockedCount ?: 0,
+        torEnabled = browserSettings.torSocks5hEnabled,
+      )
+    )
+  }
+  LaunchedEffect(activeTab?.universalAssetsCount, activeTab?.sniffedMediaCount, isHomePage) {
+    val badgeCount =
+      if (isHomePage) 0
+      else (activeTab?.universalAssetsCount ?: 0).coerceAtLeast(activeTab?.sniffedMediaCount ?: 0)
+    viewModel.updateBrowserFabBadgeCount(badgeCount)
+  }
+  LaunchedEffect(
+    showMediaSheet,
+    showTabSwitcher,
+    isYouTubeVideoPage,
+    isFetchingGenericMedia,
+    pendingWebViewDownload != null,
+  ) {
+    viewModel.updateMediaSheetSlice(
+      MediaSheetSlice(
+        isVisible = showMediaSheet,
+        isTabSwitcherVisible = showTabSwitcher,
+        isYouTubePage = isYouTubeVideoPage,
+        isFetchingGenericMedia = isFetchingGenericMedia,
+        hasPendingWebViewDownload = pendingWebViewDownload != null,
+      )
+    )
   }
 
   val latestOnClose by rememberUpdatedState(onClose)
@@ -315,8 +375,11 @@ fun BrowserScreen(
               )
             }
           } else if (genericMediaResult == null && !isFetchingGenericMedia) {
+            if (currentTabId != null) {
+              viewModel.refreshUniversalBrowserAssets(currentTabId)
+            }
             val badge = viewModel.browserFabBadgeState.value
-            if (badge.directProbeResult?.ok != true) {
+            if (badge.directProbeResult?.ok != true && (activeTab?.universalAssetsCount ?: 0) == 0) {
               requestGenericMediaFetch(true)
             }
           }
@@ -457,6 +520,7 @@ private fun BrowserWebViewContainer(
       currentUrl = currentUrl,
       currentYtVideoId = currentYtVideoId,
       isYouTubeVideoPage = isYouTubeVideoPage,
+      universalAssetsCount = activeTab?.universalAssetsCount ?: 0,
       genericMediaResult = genericMediaResult,
       isFetchingGenericMedia = isFetchingGenericMedia,
       onOpenSheet = onOpenMediaSheet,
@@ -473,6 +537,7 @@ private fun BrowserMediaFabOverlay(
   currentUrl: String,
   currentYtVideoId: String?,
   isYouTubeVideoPage: Boolean,
+  universalAssetsCount: Int,
   genericMediaResult: MediaFetchResultDto?,
   isFetchingGenericMedia: Boolean,
   onOpenSheet: () -> Unit,
@@ -485,6 +550,7 @@ private fun BrowserMediaFabOverlay(
     currentUrl = currentUrl,
     currentYtVideoId = currentYtVideoId,
     isYouTubeVideoPage = isYouTubeVideoPage,
+    universalAssetsCount = universalAssetsCount,
     genericMediaResult = genericMediaResult,
     isFetchingGenericMedia = isFetchingGenericMedia,
     onOpenSheet = onOpenSheet,
@@ -824,6 +890,7 @@ private fun BrowserDownloadPillHost(
   currentUrl: String,
   currentYtVideoId: String?,
   isYouTubeVideoPage: Boolean,
+  universalAssetsCount: Int,
   genericMediaResult: MediaFetchResultDto?,
   isFetchingGenericMedia: Boolean,
   onOpenSheet: () -> Unit,
@@ -839,11 +906,13 @@ private fun BrowserDownloadPillHost(
   val isDetecting =
     if (isYouTubeVideoPage) activeYt?.isDetecting == true else isFetchingGenericMedia
 
-  val totalDetectedQualities =
+  val detectedFormatCount =
     remember(activeMediaResult) {
       val r = activeMediaResult ?: return@remember 0
       r.adaptiveVideoStreams.size + r.progressiveStreams.size + r.adaptiveAudioStreams.size
     }
+  val totalDetectedQualities =
+    if (isYouTubeVideoPage) detectedFormatCount else maxOf(detectedFormatCount, universalAssetsCount)
 
   val activeBadge: BrowserFabBadgeUiState? =
     fabBadgeState.takeIf { badge ->
@@ -963,6 +1032,10 @@ private fun BrowserMediaSheetHost(
 ) {
   val browserYouTubeState by viewModel.browserYouTubeState.collectAsStateWithLifecycle()
   val fabBadgeState by viewModel.browserFabBadgeState.collectAsStateWithLifecycle()
+  val universalAssetsByTab by viewModel.universalBrowserAssets.collectAsStateWithLifecycle()
+  val tabUniversalAssets =
+    if (isYouTubeVideoPage || currentTabId == null) emptyList()
+    else universalAssetsByTab[currentTabId].orEmpty()
 
   val activeYt =
     browserYouTubeState.takeIf { isYouTubeVideoPage && it.videoId == currentYtVideoId }
@@ -1017,6 +1090,7 @@ private fun BrowserMediaSheetHost(
       effectiveDirectProbe,
       currentUrl,
       pendingWebViewDownload,
+      tabUniversalAssets,
     ) {
       MediaFetcherSheetState(
         mediaResult = activeMediaResult,
@@ -1027,6 +1101,7 @@ private fun BrowserMediaSheetHost(
         directFileProbe = effectiveDirectProbe,
         fallbackDirectUrl = if (isYouTubeVideoPage) "" else currentUrl,
         prioritizeDirectProbe = pendingWebViewDownload != null,
+        universalAssets = tabUniversalAssets,
       )
     }
 
@@ -1099,6 +1174,18 @@ private fun BrowserMediaSheetHost(
             preferActiveTabReferer = true,
           )
         },
+        onDownloadUniversalAsset = { assetId ->
+          if (currentTabId != null) {
+            onRequestNotificationPermission()
+            viewModel.enqueueBatchBrowserDownloads(currentTabId, listOf(assetId))
+          }
+        },
+        onBatchDownloadUniversalAssets = { assetIds ->
+          if (currentTabId != null && assetIds.isNotEmpty()) {
+            onRequestNotificationPermission()
+            viewModel.enqueueBatchBrowserDownloads(currentTabId, assetIds)
+          }
+        },
       )
     }
 
@@ -1154,9 +1241,6 @@ private fun mergeSniffedAssetsIntoMediaResult(
           if (liveCookie.isNotBlank()) put("Cookie", liveCookie)
           if (effectiveReferer.isNotBlank()) put("Referer", effectiveReferer)
           if (asset.userAgent.isNotBlank()) put("User-Agent", asset.userAgent)
-          BrowserTabManager.extractOrigin(effectiveReferer)?.let {
-            put("Origin", it)
-          }
         }
       )
     val hintName =

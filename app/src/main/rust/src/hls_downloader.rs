@@ -905,28 +905,17 @@ fn build_hls_request_headers(
             .or_else(|| origin_string_from_url(url_str));
         let own_origin = origin_string_from_url(url_str);
         // HTTP 403 header matrix for strict CDN anti-hotlink / CORS policies:
-        //   0 -> full browser headers (User-Agent, exact Referer, Origin, Cookie)
+        //   0 -> exact captured browser headers verbatim (User-Agent, exact Referer, Cookie,
+        //        Sec-CH-UA*, Sec-Fetch-*, and Origin ONLY if WebView actually sent it)
         //   1 -> User-Agent + exact Referer + Cookie, NO Origin
         //   2 -> User-Agent + stripped top-level Referer (https://<host>/), NO Origin
-        //   3+ -> bare User-Agent only (NO Referer, NO Origin)
+        //   3+ -> bare User-Agent + Cookie (NO Referer, NO Origin)
         match retry_profile {
             0 => {
                 if !hm.contains_key(reqwest::header::REFERER) {
                     if let Some(ref orig) = fallback_origin {
                         if let Ok(ref_val) = HeaderValue::from_str(&format!("{orig}/")) {
                             hm.insert(reqwest::header::REFERER, ref_val);
-                        }
-                    }
-                }
-                if !hm.contains_key(reqwest::header::ORIGIN) {
-                    let ref_origin = hm
-                        .get(reqwest::header::REFERER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(origin_string_from_url)
-                        .or(fallback_origin);
-                    if let Some(orig) = ref_origin {
-                        if let Ok(org_val) = HeaderValue::from_str(&orig) {
-                            hm.insert(reqwest::header::ORIGIN, org_val);
                         }
                     }
                 }

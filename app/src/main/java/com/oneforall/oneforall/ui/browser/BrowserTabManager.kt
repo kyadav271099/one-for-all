@@ -51,6 +51,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -62,6 +63,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -69,6 +71,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 
 @Immutable
@@ -85,6 +88,8 @@ data class BrowserTabState(
   val blockedCount: Int = 0,
   val sniffedMediaCount: Int = 0,
   val sniffedRevision: Int = 0,
+  val universalAssetsCount: Int = 0,
+  val universalAssetsRevision: Int = 0,
   val youtubeVideoId: String? = null,
   val detectedDownloadUrl: String? = null,
   val detectedDownloadFileName: String? = null,
@@ -278,6 +283,11 @@ class BrowserTabManager {
   private val cachedVisitorData = AtomicReference("")
   private val pendingPauseTimersRef = AtomicReference<Runnable?>(null)
   private val pendingBackgroundPauseRef = AtomicReference<Runnable?>(null)
+  private val pendingUniversalQueue = ConcurrentLinkedQueue<PendingUniversalAsset>()
+  private val universalFlushScheduled = AtomicBoolean(false)
+  private val lastUniversalCountByTab = ConcurrentHashMap<String, Int>()
+  private val lastProgressEmitMsByTab = ConcurrentHashMap<String, Long>()
+  private val lastProgressValueByTab = ConcurrentHashMap<String, Int>()
 
   @Volatile private var currentSettings: AppSettingsDto = AppSettingsDto()
   @Volatile private var hostCallbacks: BrowserHostCallbacks? = null
@@ -518,6 +528,7 @@ class BrowserTabManager {
     }
     sniffedAssetsByTab[tabId]?.clear()
     rejected403UrlsByTab[tabId]?.clear()
+    lastUniversalCountByTab.remove(tabId)
     webViews[tabId]?.let { wv ->
       if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
         runCatching { wv.evaluateJavascript(CLEAR_SEEN_URLS_JS, null) }
@@ -659,6 +670,8 @@ class BrowserTabManager {
     lastUserAgentByTab.remove(tabId)
     rejected403UrlsByTab.remove(tabId)
     mediaTeardownTabs.remove(tabId)
+    lastProgressEmitMsByTab.remove(tabId)
+    lastProgressValueByTab.remove(tabId)
 
     val remaining = currentTabs.filterNot { it.id == tabId }
     if (remaining.isEmpty()) {
@@ -1148,12 +1161,10 @@ class BrowserTabManager {
         val canonUrl = canonicalizeMediaUrl(extra)
         ioScope.launch {
           val cookie = runCatching { CookieManager.getInstance().getCookie(extra) }.getOrNull()
-          val origin = extractOrigin(referer)
           val rawHeaders = buildMap {
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
             if (!ua.isNullOrBlank()) put("User-Agent", ua)
             if (referer != null) put("Referer", referer)
-            if (origin != null) put("Origin", origin)
           }
           val headers = sanitizeMediaRequestHeaders(rawHeaders)
           val knownTotal = getKnownSniffedTotalBytes(tabId, canonUrl)
@@ -1212,9 +1223,7 @@ class BrowserTabManager {
               ),
               referer?.let(::getCookiesForUrl).orEmpty(),
             )
-          val origin =
-            sniffedMatch?.origin?.takeIf { it.isNotBlank() }
-              ?: extractOrigin(referer)
+          val origin = sniffedMatch?.origin?.takeIf { it.isNotBlank() }
           val rawHeaders = buildMap {
             if (cookie.isNotBlank()) put("Cookie", cookie)
             if (!resolvedUa.isNullOrBlank()) put("User-Agent", resolvedUa)
@@ -1357,6 +1366,8 @@ class BrowserTabManager {
               canGoForward = view.canGoForward(),
               sniffedMediaCount = retainedCount,
               sniffedRevision = if (changedLogicalPage || retainedCount == 0) 0 else it.sniffedRevision,
+              universalAssetsCount = if (changedLogicalPage) 0 else it.universalAssetsCount,
+              universalAssetsRevision = if (changedLogicalPage) 0 else it.universalAssetsRevision,
               youtubeVideoId = ytVid,
               detectedDownloadUrl = if (changedLogicalPage) null else it.detectedDownloadUrl,
               detectedDownloadFileName = if (changedLogicalPage) null else it.detectedDownloadFileName,
@@ -1367,6 +1378,8 @@ class BrowserTabManager {
           }
           if (isYouTubeUrl(safeUrl)) {
             injectYouTubePlayerHook(view, tabId, safeUrl)
+          } else if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
+            injectUniversalMediaHook(view, tabId, safeUrl)
           }
         }
 
@@ -1395,6 +1408,8 @@ class BrowserTabManager {
                 canGoForward = view.canGoForward(),
                 sniffedMediaCount = retainedCount,
                 sniffedRevision = if (changedLogicalPage) 0 else it.sniffedRevision,
+                universalAssetsCount = if (changedLogicalPage) 0 else it.universalAssetsCount,
+                universalAssetsRevision = if (changedLogicalPage) 0 else it.universalAssetsRevision,
                 youtubeVideoId = ytVid,
                 detectedDownloadUrl = if (changedLogicalPage) null else it.detectedDownloadUrl,
                 detectedDownloadFileName = if (changedLogicalPage) null else it.detectedDownloadFileName,
@@ -1432,6 +1447,8 @@ class BrowserTabManager {
                   isHomePage = false,
                   sniffedMediaCount = 0,
                   sniffedRevision = 0,
+                  universalAssetsCount = 0,
+                  universalAssetsRevision = 0,
                   youtubeVideoId = ytVid,
                   detectedDownloadUrl = null,
                   detectedDownloadFileName = null,
@@ -1463,6 +1480,8 @@ class BrowserTabManager {
           val effectiveUrl = if (safeUrl.isNotBlank()) safeUrl else lastPageUrlByTab[tabId].orEmpty()
           if (isYouTubeUrl(effectiveUrl)) {
             injectYouTubePlayerHook(view, tabId, effectiveUrl)
+          } else if (effectiveUrl.startsWith("http://", true) || effectiveUrl.startsWith("https://", true)) {
+            injectUniversalMediaHook(view, tabId, effectiveUrl)
           }
           val ytVid = extractYouTubeVideoId(effectiveUrl)
           if (tabId == _state.value.activeTabId) {
@@ -1555,12 +1574,18 @@ class BrowserTabManager {
           // (fixes JW Player Error 232011). Sniff headers passively and immediately return null.
           val isLegitMediaOrHls = isLegitimateMediaOrHlsRequest(reqUrl, reqHeaders)
           if (isLegitMediaOrHls) {
-            if (!isYtPage && isSniffableAssetRequest(reqUrl, reqHeaders)) {
-              recordSniffedBrowserAsset(
+            if (!isYtPage && !isYouTubeUrl(reqUrl) && isSniffableAssetRequest(reqUrl, reqHeaders)) {
+              queueUniversalAssetForBatchFlush(
                 tabId = tabId,
-                reqUrl = reqUrl,
+                assetUrl = reqUrl,
                 pageUrl = pageUrl,
-                reqHeaders = reqHeaders,
+                iframeUrl = "",
+                rawHeaders = reqHeaders,
+                mimeHint = inferMimeHintFromRequest(reqUrl, reqHeaders).orEmpty(),
+                filenameHint = inferFilenameHintFromUrl(reqUrl).orEmpty(),
+                source = "network",
+                confirmedPlayable = true,
+                sizeBytes = parseContentRangeTotalBytes(findHeaderIgnoreCase(reqHeaders, "Content-Range")),
               )
               if (isSniffableGenericMediaUrl(reqUrl)) {
                 recordSniffedGenericMedia(
@@ -1586,12 +1611,18 @@ class BrowserTabManager {
           }
 
           // Passive non-media file sniffing strictly AFTER AdBlock checks (zero WebView/CookieManager calls on Chrome_IOThread)
-          if (!isYtPage && isSniffableAssetRequest(reqUrl, reqHeaders)) {
-            recordSniffedBrowserAsset(
+          if (!isYtPage && !isYouTubeUrl(reqUrl) && isSniffableAssetRequest(reqUrl, reqHeaders)) {
+            queueUniversalAssetForBatchFlush(
               tabId = tabId,
-              reqUrl = reqUrl,
+              assetUrl = reqUrl,
               pageUrl = pageUrl,
-              reqHeaders = reqHeaders,
+              iframeUrl = "",
+              rawHeaders = reqHeaders,
+              mimeHint = inferMimeHintFromRequest(reqUrl, reqHeaders).orEmpty(),
+              filenameHint = inferFilenameHintFromUrl(reqUrl).orEmpty(),
+              source = "network",
+              confirmedPlayable = true,
+              sizeBytes = parseContentRangeTotalBytes(findHeaderIgnoreCase(reqHeaders, "Content-Range")),
             )
             if (isSniffableGenericMediaUrl(reqUrl)) {
               recordSniffedGenericMedia(
@@ -1609,10 +1640,26 @@ class BrowserTabManager {
     webView.webChromeClient =
       object : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
+          val clamped = newProgress.coerceIn(0, 100)
+          val nowMs = SystemClock.uptimeMillis()
+          val prevVal = lastProgressValueByTab[tabId] ?: -1
+          val prevMs = lastProgressEmitMsByTab[tabId] ?: 0L
+          val nowLoading = clamped < 100
+          val wasLoading = prevVal in 0..99
+          val shouldEmit =
+            clamped == 0 ||
+              clamped == 100 ||
+              prevVal < 0 ||
+              wasLoading != nowLoading ||
+              kotlin.math.abs(clamped - prevVal) >= 5 ||
+              (nowMs - prevMs) >= 50L
+          if (!shouldEmit) return
+          lastProgressValueByTab[tabId] = clamped
+          lastProgressEmitMsByTab[tabId] = nowMs
           updateTab(tabId) {
             it.copy(
-              progress = newProgress,
-              isLoading = newProgress < 100,
+              progress = clamped,
+              isLoading = nowLoading,
               canGoBack = view.canGoBack(),
               canGoForward = view.canGoForward(),
             )
@@ -1643,11 +1690,11 @@ class BrowserTabManager {
         }
 
         override fun onPermissionRequest(request: PermissionRequest) {
+          // Only allow DRM protected media ID; deny unsolicited camera/mic probes that trigger
+          // unnecessary WebRTC/vendor camera framework activity.
           val allowed =
             request.resources.filter { res ->
-              res == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID ||
-                res == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
-                res == PermissionRequest.RESOURCE_VIDEO_CAPTURE
+              res == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
             }
           if (allowed.isNotEmpty()) {
             request.grant(allowed.toTypedArray())
@@ -1756,6 +1803,158 @@ class BrowserTabManager {
       return
     }
     runCatching { webView.evaluateJavascript(YT_DOCUMENT_START_HOOK_JS, null) }
+  }
+
+  private fun injectUniversalMediaHook(webView: WebView, tabId: String, pageUrl: String) {
+    if (tabId in mediaTeardownTabs) return
+    if (isYouTubeUrl(pageUrl)) return
+    runCatching { webView.evaluateJavascript(UNIVERSAL_MEDIA_HOOK_JS, null) }
+  }
+
+  /**
+   * Lock-free enqueue safe for Chromium's `Chrome_IOThread`. Performs ZERO `WebView` or
+   * `CookieManager` calls; cookies are merged on `ioScope` during the 350ms batch flush.
+   */
+  private fun queueUniversalAssetForBatchFlush(
+    tabId: String,
+    assetUrl: String,
+    pageUrl: String,
+    iframeUrl: String,
+    rawHeaders: Map<String, String>,
+    mimeHint: String,
+    filenameHint: String,
+    source: String,
+    confirmedPlayable: Boolean,
+    sizeBytes: Long,
+    expectedNavGen: Long = currentNavGeneration(tabId),
+  ) {
+    if (assetUrl.isBlank() || isYouTubeUrl(assetUrl) || isYouTubeUrl(pageUrl)) return
+    if (pendingUniversalQueue.size > MAX_PENDING_UNIVERSAL_QUEUE) return
+    // Copy verbatim non-poisoned headers without fabricating Origin.
+    val cleanHeaders = sanitizeMediaRequestHeaders(rawHeaders)
+    pendingUniversalQueue.offer(
+      PendingUniversalAsset(
+        tabId = tabId,
+        navGen = expectedNavGen,
+        assetUrl = assetUrl,
+        pageUrl = pageUrl,
+        iframeUrl = iframeUrl,
+        headers = cleanHeaders,
+        mimeType = mimeHint,
+        filename = filenameHint,
+        source = source,
+        confirmedPlayable = confirmedPlayable,
+        sizeBytes = sizeBytes.coerceAtLeast(0L),
+      )
+    )
+    if (universalFlushScheduled.compareAndSet(false, true)) {
+      ioScope.launch {
+        delay(UNIVERSAL_BATCH_FLUSH_MS)
+        flushUniversalAssetQueue()
+      }
+    }
+  }
+
+  private fun flushUniversalAssetQueue() {
+    universalFlushScheduled.set(false)
+    val drained = ArrayList<PendingUniversalAsset>(64)
+    while (drained.size < 256) {
+      val item = pendingUniversalQueue.poll() ?: break
+      drained.add(item)
+    }
+    if (drained.isEmpty()) return
+
+    val grouped = drained.groupBy { it.tabId to it.navGen }
+    for ((key, items) in grouped) {
+      val (tabId, navGen) = key
+      if (currentNavGeneration(tabId) != navGen) continue
+      val activePageUrl = lastPageUrlByTab[tabId].orEmpty()
+      if (isYouTubeUrl(activePageUrl)) continue
+      val pageTitle = lastPageTitleByTab[tabId].orEmpty()
+      val tabUa = lastUserAgentByTab[tabId].orEmpty()
+
+      val batchArr = JSONArray()
+      val pageHost = extractHostDomain(activePageUrl)
+      var pageCookiesCache: String? = null
+
+      for (item in items) {
+        if (isYouTubeUrl(item.assetUrl)) continue
+        val effectivePageUrl = item.pageUrl.ifBlank { activePageUrl }
+        val hdrObj = JSONObject()
+        item.headers.forEach { (k, v) -> if (v.isNotBlank()) hdrObj.put(k, v) }
+        val existingRef = findHeaderIgnoreCase(item.headers, "Referer")
+        if (existingRef.isNullOrBlank()) {
+          val refCandidate = item.iframeUrl.ifBlank { effectivePageUrl }
+          if (refCandidate.startsWith("http://", true) || refCandidate.startsWith("https://", true)) {
+            hdrObj.put("Referer", refCandidate)
+          }
+        }
+        val existingUa = findHeaderIgnoreCase(item.headers, "User-Agent")
+        if (existingUa.isNullOrBlank() && tabUa.isNotBlank()) {
+          hdrObj.put("User-Agent", tabUa)
+        }
+        val assetCookie = getCookiesForUrl(item.assetUrl)
+        val existingCookie = findHeaderIgnoreCase(item.headers, "Cookie").orEmpty()
+        var mergedCookie = mergeCookieHeaders(existingCookie, assetCookie)
+        if (mergedCookie.isBlank() && effectivePageUrl.isNotBlank()) {
+          val assetHost = extractHostDomain(item.assetUrl)
+          val sameSite =
+            pageHost.isNotEmpty() &&
+              assetHost.isNotEmpty() &&
+              (assetHost == pageHost || assetHost.endsWith(".$pageHost") || pageHost.endsWith(".$assetHost"))
+          if (sameSite) {
+            val pCookie = pageCookiesCache ?: getCookiesForUrl(effectivePageUrl).also { pageCookiesCache = it }
+            mergedCookie = pCookie
+          }
+        }
+        if (mergedCookie.isNotBlank()) {
+          hdrObj.put("Cookie", mergedCookie)
+        }
+        batchArr.put(
+          JSONObject()
+            .put("url", item.assetUrl)
+            .put("mimeType", item.mimeType)
+            .put("filename", item.filename)
+            .put("sizeBytes", item.sizeBytes)
+            .put("pageUrl", effectivePageUrl)
+            .put("iframeUrl", item.iframeUrl)
+            .put("source", item.source)
+            .put("confirmedPlayable", item.confirmedPlayable)
+            .put("headers", hdrObj)
+        )
+      }
+      if (batchArr.length() == 0) continue
+
+      val totalCount =
+        NativeRustBridge.safeIngestBrowserAssetsBatch(
+          tabId = tabId,
+          pageUrl = activePageUrl,
+          pageTitle = pageTitle,
+          batchJson = batchArr.toString(),
+        )
+      if (totalCount > 0) {
+        val prevCount = lastUniversalCountByTab.put(tabId, totalCount) ?: 0
+        if (totalCount != prevCount) {
+          mainHandler.post {
+            if (currentNavGeneration(tabId) != navGen) return@post
+            updateTab(tabId) { tab ->
+              tab.copy(
+                universalAssetsCount = totalCount,
+                universalAssetsRevision = tab.universalAssetsRevision + 1,
+                sniffedMediaCount = maxOf(tab.sniffedMediaCount, totalCount),
+              )
+            }
+          }
+        }
+      }
+    }
+
+    if (!pendingUniversalQueue.isEmpty() && universalFlushScheduled.compareAndSet(false, true)) {
+      ioScope.launch {
+        delay(UNIVERSAL_BATCH_FLUSH_MS)
+        flushUniversalAssetQueue()
+      }
+    }
   }
 
   private fun injectAdblockCosmeticsAsync(webView: WebView, tabId: String, pageUrl: String) {
@@ -1907,6 +2106,46 @@ class BrowserTabManager {
       }
       updatedSize = list.size
     }
+    if (!isYouTubeUrl(reqUrl) && !isYouTubeUrl(pageUrl) && !isSniffableGenericMediaUrl(reqUrl)) {
+      val cleanSnap = sanitizeMediaRequestHeaders(reqHeaders)
+      val refSnap = referer
+      val uaSnap = userAgent
+      val mimeSnap = mimeHint.orEmpty()
+      val nameSnap = filenameHint.orEmpty()
+      ioScope.launch {
+        if (currentNavGeneration(tabId) != expectedNavGen) return@launch
+        val mergedCookie =
+          mergeCookieHeaders(
+            findHeaderIgnoreCase(cleanSnap, "Cookie").orEmpty(),
+            mergeCookieHeaders(
+              getCookiesForUrl(reqUrl),
+              refSnap.takeIf { it.isNotBlank() }?.let(::getCookiesForUrl).orEmpty(),
+            ),
+          )
+        val hdrObj = org.json.JSONObject()
+        cleanSnap.forEach { (k, v) -> if (v.isNotBlank()) hdrObj.put(k, v) }
+        if (refSnap.isNotBlank() && findHeaderIgnoreCase(cleanSnap, "Referer").isNullOrBlank()) {
+          hdrObj.put("Referer", refSnap)
+        }
+        if (uaSnap.isNotBlank() && findHeaderIgnoreCase(cleanSnap, "User-Agent").isNullOrBlank()) {
+          hdrObj.put("User-Agent", uaSnap)
+        }
+        if (mergedCookie.isNotBlank()) {
+          hdrObj.put("Cookie", mergedCookie)
+        }
+        val payload =
+          org.json.JSONObject()
+            .put("url", reqUrl)
+            .put("pageUrl", pageUrl)
+            .put("mimeType", mimeSnap)
+            .put("filename", nameSnap)
+            .put("source", "network")
+            .put("confirmedPlayable", true)
+            .put("headers", hdrObj)
+            .toString()
+        NativeRustBridge.safeIngestBrowserAssetJson(tabId, payload)
+      }
+    }
     if (isNewEntry && !isSniffableGenericMediaUrl(reqUrl)) {
       mainHandler.post {
         if (currentNavGeneration(tabId) != expectedNavGen) return@post
@@ -1954,7 +2193,8 @@ class BrowserTabManager {
       if (prev == null && map.size >= MAX_SNIFFED_ENTRIES_PER_TAB) return
 
       val referer = freshReferer ?: prev?.referer ?: pageUrl.takeIf { it.isNotBlank() }
-      val origin = freshOrigin ?: extractOrigin(referer) ?: prev?.origin
+      // NEVER fabricate Origin when WebView itself did not send Origin (breaks HTML5 <video> CDNs).
+      val origin = freshOrigin ?: prev?.origin
       val userAgent =
         freshUserAgent ?: prev?.userAgent ?: resolveCleanChromeUserAgent(dedupKey, currentSettings)
       // Strict Chrome_IOThread invariant: NEVER call CookieManager.getInstance().getCookie() here.
@@ -1989,13 +2229,50 @@ class BrowserTabManager {
       resolvedHeaders =
         sanitizeMediaRequestHeaders(
           buildMap {
+            putAll(cleanHeaders)
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
             if (!referer.isNullOrBlank()) put("Referer", referer)
             if (!origin.isNullOrBlank()) put("Origin", origin)
             if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-            findHeaderIgnoreCase(cleanHeaders, "Accept")?.let { put("Accept", it) }
           }
         )
+    }
+
+    // Push non-YouTube WebView-captured headers (plus per-URL cookies off Chrome_IOThread) into
+    // Rust's universal_fetcher store so single-tap downloads always carry the complete header set.
+    if (!isYouTubeUrl(dedupKey) && !isYouTubeUrl(pageUrl)) {
+      val assetUrlSnap = reqUrl
+      val pageUrlSnap = pageUrl
+      val baseHdrsSnap = resolvedHeaders
+      val totalSnap = bestTotal
+      ioScope.launch {
+        if (currentNavGeneration(tabId) != expectedNavGen) return@launch
+        val mergedCookie =
+          mergeCookieHeaders(
+            findHeaderIgnoreCase(baseHdrsSnap, "Cookie").orEmpty(),
+            mergeCookieHeaders(
+              getCookiesForUrl(assetUrlSnap),
+              cookieLookupReferer?.let(::getCookiesForUrl).orEmpty(),
+            ),
+          )
+        val hdrObj = org.json.JSONObject()
+        baseHdrsSnap.forEach { (k, v) ->
+          if (v.isNotBlank()) hdrObj.put(k, v)
+        }
+        if (mergedCookie.isNotBlank()) {
+          hdrObj.put("Cookie", mergedCookie)
+        }
+        val payload =
+          org.json.JSONObject()
+            .put("url", assetUrlSnap)
+            .put("pageUrl", pageUrlSnap)
+            .put("source", "network")
+            .put("confirmedPlayable", true)
+            .put("sizeBytes", totalSnap)
+            .put("headers", hdrObj)
+            .toString()
+        NativeRustBridge.safeIngestBrowserAssetJson(tabId, payload)
+      }
     }
 
     if (needsAsyncCookieLookup) {
@@ -2019,6 +2296,7 @@ class BrowserTabManager {
           updatedHeaders =
             sanitizeMediaRequestHeaders(
               buildMap {
+                putAll(resolvedHeaders)
                 put("Cookie", finalCookie)
                 if (!cur.referer.isNullOrBlank()) put("Referer", cur.referer)
                 if (!cur.origin.isNullOrBlank()) put("Origin", cur.origin)
@@ -2191,10 +2469,11 @@ class BrowserTabManager {
       }
 
       val referer = cleanFrameUrl ?: pageUrl.takeIf { it.isNotBlank() }
+      // NEVER fabricate Origin when JS did not report an explicit frameOrigin.
       val origin =
         frameOrigin?.trim()?.takeIf {
           it.startsWith("http://", true) || it.startsWith("https://", true)
-        } ?: extractOrigin(referer)
+        }
       val userAgent =
         lastUserAgentByTab[tabId]?.takeIf { it.isNotBlank() }
           ?: resolveCleanChromeUserAgent(cleanMediaUrl, currentSettings)
@@ -2207,11 +2486,17 @@ class BrowserTabManager {
             if (!mimeHint.isNullOrBlank()) put("Accept", "$mimeHint, */*;q=0.8")
           }
         )
-      recordSniffedBrowserAsset(
+      queueUniversalAssetForBatchFlush(
         tabId = tabId,
-        reqUrl = cleanMediaUrl,
-        pageUrl = referer ?: pageUrl,
-        reqHeaders = headers,
+        assetUrl = cleanMediaUrl,
+        pageUrl = pageUrl,
+        iframeUrl = cleanFrameUrl.orEmpty(),
+        rawHeaders = headers,
+        mimeHint = mimeHint.orEmpty(),
+        filenameHint = inferFilenameHintFromUrl(cleanMediaUrl).orEmpty(),
+        source = "js_media_element",
+        confirmedPlayable = true,
+        sizeBytes = 0L,
         expectedNavGen = expectedNavGen,
       )
       recordSniffedGenericMedia(
@@ -2220,6 +2505,62 @@ class BrowserTabManager {
         reqHeaders = headers,
         expectedNavGen = expectedNavGen,
       )
+    }
+
+    @Keep
+    @JavascriptInterface
+    fun onUniversalAssetsDetected(
+      assetsJson: String?,
+      pageUrl: String?,
+      pageTitle: String?,
+    ) {
+      val raw = assetsJson?.trim().orEmpty()
+      if (raw.isEmpty() || raw.length > 262_144) return
+      val effectivePage = pageUrl?.trim().orEmpty().ifBlank { lastPageUrlByTab[tabId].orEmpty() }
+      if (isYouTubeUrl(effectivePage)) return
+      val expectedNavGen = currentNavGeneration(tabId)
+      val ua = lastUserAgentByTab[tabId].orEmpty()
+      val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
+      val limit = arr.length().coerceAtMost(128)
+      for (i in 0 until limit) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val url = obj.optString("url", "").trim()
+        if (url.length < 10 || url.length > MAX_URL_CHARS) continue
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) continue
+        if (isYouTubeUrl(url) || isAdBannerMediaUrl(url.lowercase(Locale.US))) continue
+        val iframeUrl = obj.optString("iframeUrl", "").trim()
+        val mime = obj.optString("mimeType", "").trim()
+        val filename = obj.optString("filename", "").trim().ifBlank {
+          inferFilenameHintFromUrl(url).orEmpty()
+        }
+        val source = obj.optString("source", "dom_link").trim().ifBlank { "dom_link" }
+        val confirmed = obj.optBoolean("confirmedPlayable", source == "js_media_element")
+        val hdrs = buildMap {
+          val ref = iframeUrl.ifBlank { effectivePage }
+          if (ref.isNotBlank()) put("Referer", ref)
+          if (ua.isNotBlank()) put("User-Agent", ua)
+          if (mime.isNotBlank()) put("Accept", "$mime, */*;q=0.8")
+        }
+        queueUniversalAssetForBatchFlush(
+          tabId = tabId,
+          assetUrl = url,
+          pageUrl = effectivePage,
+          iframeUrl = iframeUrl,
+          rawHeaders = hdrs,
+          mimeHint = mime,
+          filenameHint = filename,
+          source = source,
+          confirmedPlayable = confirmed,
+          sizeBytes = 0L,
+          expectedNavGen = expectedNavGen,
+        )
+      }
+      if (!pageTitle.isNullOrBlank()) {
+        val cleanTitle = pageTitle.trim()
+        if (cleanTitle.isNotEmpty() && !isBareHostnameTitle(cleanTitle, effectivePage)) {
+          lastPageTitleByTab.putIfAbsent(tabId, cleanTitle)
+        }
+      }
     }
   }
 
@@ -3116,6 +3457,8 @@ class BrowserTabManager {
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
     private const val COOKIE_FLUSH_DEBOUNCE_MS = 1000L
     private const val ADBLOCK_TOGGLE_RELOAD_DELAY_MS = 60L
+    private const val UNIVERSAL_BATCH_FLUSH_MS = 350L
+    private const val MAX_PENDING_UNIVERSAL_QUEUE = 512
 
     private val POISONED_MEDIA_HEADERS =
       setOf("range", "if-range", "if-modified-since", "if-none-match", "content-range")
@@ -3126,6 +3469,13 @@ class BrowserTabManager {
         "origin" to "Origin",
         "user-agent" to "User-Agent",
         "accept" to "Accept",
+        "accept-language" to "Accept-Language",
+        "sec-ch-ua" to "Sec-CH-UA",
+        "sec-ch-ua-mobile" to "Sec-CH-UA-Mobile",
+        "sec-ch-ua-platform" to "Sec-CH-UA-Platform",
+        "sec-fetch-dest" to "Sec-Fetch-Dest",
+        "sec-fetch-mode" to "Sec-Fetch-Mode",
+        "sec-fetch-site" to "Sec-Fetch-Site",
       )
     private val TRANSIENT_MEDIA_QUERY_PARAMS =
       setOf("range", "bytes", "start", "end", "t", "cb", "_", "cachebust")
@@ -5054,6 +5404,9 @@ class BrowserTabManager {
         ".iso", ".exe", ".dmg", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".torrent",
       )
 
+    private val SNIFFABLE_IMAGE_EXTENSIONS =
+      arrayOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp")
+
     private fun isSniffableAssetRequest(url: String, headers: Map<String, String>): Boolean {
       val lower = url.lowercase(Locale.US)
       if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
@@ -5068,7 +5421,9 @@ class BrowserTabManager {
           lower.contains("google-analytics") ||
           lower.contains("doubleclick.net") ||
           lower.contains("googlesyndication") ||
-          lower.contains("adservice.")
+          lower.contains("adservice.") ||
+          lower.contains("/sprite") ||
+          lower.contains("/emoji")
       ) {
         return false
       }
@@ -5076,9 +5431,8 @@ class BrowserTabManager {
       val query = lower.substringAfter('?', "").substringBefore('#')
       if (path.endsWith(".css") || path.endsWith(".js") || path.endsWith(".woff2") ||
         path.endsWith(".woff") || path.endsWith(".ttf") || path.endsWith(".svg") ||
-        path.endsWith(".ico") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
-        path.endsWith(".png") || path.endsWith(".webp") || path.endsWith(".gif") ||
-        path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".vtt")
+        path.endsWith(".ico") || path.endsWith(".ts") || path.endsWith(".m4s") ||
+        path.endsWith(".vtt")
       ) {
         return false
       }
@@ -5089,6 +5443,9 @@ class BrowserTabManager {
         return true
       }
       for (ext in SNIFFABLE_FILE_EXTENSIONS) {
+        if (path.endsWith(ext) || lower.contains("$ext?")) return true
+      }
+      for (ext in SNIFFABLE_IMAGE_EXTENSIONS) {
         if (path.endsWith(ext) || lower.contains("$ext?")) return true
       }
       if (
@@ -5109,6 +5466,23 @@ class BrowserTabManager {
         return true
       }
       if (findHeaderIgnoreCase(headers, "Range") != null) {
+        return true
+      }
+      val secFetchDest = findHeaderIgnoreCase(headers, "Sec-Fetch-Dest")?.lowercase(Locale.US)
+      if (secFetchDest == "video" || secFetchDest == "audio" || secFetchDest == "image") {
+        return true
+      }
+      val accept = findHeaderIgnoreCase(headers, "Accept")?.lowercase(Locale.US)
+      if (accept != null && (
+          accept.contains("video/") ||
+            accept.contains("audio/") ||
+            accept.contains("application/pdf") ||
+            accept.contains("application/zip") ||
+            accept.contains("application/vnd.android.package-archive") ||
+            accept.contains("application/x-mpegurl") ||
+            accept.contains("application/vnd.apple.mpegurl")
+        )
+      ) {
         return true
       }
       return false
@@ -5348,5 +5722,159 @@ class BrowserTabManager {
       val cleaned = base.replace(Regex("""[^A-Za-z0-9._\- ()]"""), "_").trim('.')
       return cleaned.ifBlank { "download_${System.currentTimeMillis()}.bin" }.take(128)
     }
+
+    private data class PendingUniversalAsset(
+      val tabId: String,
+      val navGen: Long,
+      val assetUrl: String,
+      val pageUrl: String,
+      val iframeUrl: String,
+      val headers: Map<String, String>,
+      val mimeType: String,
+      val filename: String,
+      val source: String,
+      val confirmedPlayable: Boolean,
+      val sizeBytes: Long,
+    )
+
+    private const val UNIVERSAL_MEDIA_HOOK_JS =
+      """
+      (function(){
+        var host = (location.hostname || '').toLowerCase();
+        if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) {
+          return;
+        }
+        var seen = window.__ofaUniversalSeen || (window.__ofaUniversalSeen = Object.create(null));
+        var pending = [];
+        var timer = null;
+        function flush() {
+          timer = null;
+          if (!pending.length) return;
+          var batch = pending.splice(0, 64);
+          try {
+            if (window.OneForAllBridge && typeof window.OneForAllBridge.onUniversalAssetsDetected === 'function') {
+              window.OneForAllBridge.onUniversalAssetsDetected(JSON.stringify(batch), location.href, document.title || '');
+            }
+          } catch (_) {}
+          if (pending.length) { timer = setTimeout(flush, 250); }
+        }
+        function emit(url, mime, source, iframeUrl, confirmed) {
+          if (!url || typeof url !== 'string') return;
+          var u = url.trim();
+          if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
+          if (u.length > 2048 || seen[u]) return;
+          var lower = u.toLowerCase();
+          if (lower.indexOf('googlevideo.com') !== -1 || lower.indexOf('youtube.com/') !== -1) return;
+          seen[u] = 1;
+          pending.push({
+            url: u,
+            mimeType: mime || '',
+            source: source || 'dom_link',
+            iframeUrl: iframeUrl || '',
+            confirmedPlayable: !!confirmed
+          });
+          if (!timer) { timer = setTimeout(flush, 180); }
+        }
+        function absUrl(raw, baseDoc) {
+          try { return new URL(raw, (baseDoc && baseDoc.baseURI) || location.href).href; } catch (_) { return ''; }
+        }
+        var MEDIA_EXT = /\.(mp4|m4v|webm|mkv|mov|avi|flv|m3u8|mpd|mp3|m4a|opus|ogg|flac|wav|aac)(\?|#|$)/i;
+        var FILE_EXT = /\.(pdf|epub|mobi|zip|rar|7z|tar|gz|apk|iso|exe|dmg|docx?|xlsx?|pptx?|torrent)(\?|#|$)/i;
+        var IMG_EXT = /\.(jpe?g|png|webp|gif|avif|bmp)(\?|#|$)/i;
+        function scanDoc(doc, iframeUrl) {
+          if (!doc) return;
+          try {
+            var videos = doc.querySelectorAll('video, audio, video source, audio source');
+            for (var i = 0; i < videos.length; i++) {
+              var el = videos[i];
+              var src = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '';
+              if (src) emit(absUrl(src, doc), el.getAttribute('type') || '', 'js_media_element', iframeUrl, true);
+            }
+            var links = doc.querySelectorAll('a[href]');
+            for (var j = 0; j < links.length && j < 400; j++) {
+              var a = links[j];
+              var href = a.getAttribute('href') || '';
+              if (!href) continue;
+              if (MEDIA_EXT.test(href) || FILE_EXT.test(href) || a.hasAttribute('download')) {
+                emit(absUrl(href, doc), '', 'dom_link', iframeUrl, MEDIA_EXT.test(href));
+              }
+            }
+            var imgs = doc.querySelectorAll('img');
+            for (var k = 0; k < imgs.length && k < 200; k++) {
+              var im = imgs[k];
+              if ((im.naturalWidth || 0) >= 100 && (im.naturalHeight || 0) >= 100) {
+                var isrc = im.currentSrc || im.getAttribute('src') || '';
+                if (isrc && IMG_EXT.test(isrc)) {
+                  emit(absUrl(isrc, doc), 'image/*', 'dom_link', iframeUrl, false);
+                }
+              }
+            }
+            var frames = doc.querySelectorAll('iframe');
+            for (var f = 0; f < frames.length && f < 16; f++) {
+              try {
+                var fr = frames[f];
+                if (fr.contentDocument) scanDoc(fr.contentDocument, fr.src || iframeUrl);
+              } catch (_) {}
+            }
+          } catch (_) {}
+        }
+        window.__ofaScanUniversal = function() { scanDoc(document, ''); };
+        if (window.__ofaUniversalHooked) {
+          scanDoc(document, '');
+          return;
+        }
+        window.__ofaUniversalHooked = true;
+        try {
+          var origPlay = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function() {
+            try { if (this.currentSrc || this.src) emit(this.currentSrc || this.src, '', 'js_media_element', '', true); } catch (_) {}
+            return origPlay.apply(this, arguments);
+          };
+          var origLoad = HTMLMediaElement.prototype.load;
+          HTMLMediaElement.prototype.load = function() {
+            try { if (this.currentSrc || this.src) emit(this.currentSrc || this.src, '', 'js_media_element', '', true); } catch (_) {}
+            return origLoad.apply(this, arguments);
+          };
+          var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+          if (desc && desc.set) {
+            Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+              get: desc.get,
+              set: function(v) {
+                try { if (v) emit(absUrl(String(v), document), '', 'js_media_element', '', true); } catch (_) {}
+                return desc.set.call(this, v);
+              },
+              configurable: true
+            });
+          }
+          if (typeof window.fetch === 'function') {
+            var origFetch = window.fetch;
+            window.fetch = function(input) {
+              try {
+                var u = typeof input === 'string' ? input : (input && input.url);
+                if (u && MEDIA_EXT.test(u)) emit(absUrl(u, document), '', 'js_media_element', '', true);
+              } catch (_) {}
+              return origFetch.apply(this, arguments);
+            };
+          }
+          if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype.open) {
+            var origOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function(method, url) {
+              try {
+                if (typeof url === 'string' && MEDIA_EXT.test(url)) emit(absUrl(url, document), '', 'js_media_element', '', true);
+              } catch (_) {}
+              return origOpen.apply(this, arguments);
+            };
+          }
+          if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            var origCreate = URL.createObjectURL;
+            URL.createObjectURL = function(obj) {
+              try { setTimeout(function() { scanDoc(document, ''); }, 250); } catch (_) {}
+              return origCreate.apply(this, arguments);
+            };
+          }
+        } catch (_) {}
+        scanDoc(document, '');
+      })();
+      """
   }
 }

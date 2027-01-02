@@ -43,8 +43,15 @@
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeRustBridge {
     public static java.lang.String fetchUrlViaAndroidHttpFromNative(java.lang.String, java.lang.String, boolean);
+    public static java.lang.String conscryptDownloadToFileFromNative(java.lang.String, java.lang.String, java.lang.String, java.lang.String, long, boolean);
     public static void prewarmEjsBundleFromNative(java.lang.String, java.lang.String);
+    public static void onDownloadFileCompleted(java.lang.String, java.lang.String, java.lang.String);
 }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
 -keep,includedescriptorclasses class com.oneforall.oneforall.nativebridge.NativeCppBridge {
     native <methods>;
     public static native int nativeMuxAdaptiveFiles(java.lang.String, java.lang.String, java.lang.String, boolean);
@@ -67,6 +74,7 @@
     public void onBlobDownloaded(java.lang.String, java.lang.String, java.lang.String);
     public void setPageScrollTopZero(boolean);
     public void onMediaStreamDetected(java.lang.String, java.lang.String, java.lang.String, java.lang.String);
+    public void onUniversalAssetsDetected(java.lang.String, java.lang.String, java.lang.String);
 }
 -keepclassmembers,includedescriptorclasses class com.oneforall.oneforall.ui.browser.BrowserTabManager$OneForAllYtHook {
     public void onPlayerResponse(java.lang.String, java.lang.String, java.lang.String);

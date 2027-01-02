@@ -85,8 +85,11 @@ object YtDlpEngineBridge {
   private const val FAST_YOUTUBE_EXTRACTOR_ARGS =
     "youtube:skip=translated_subs,hls"
   private const val AUDIO_RETRY_FORMAT_SELECTOR =
-    "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
-  private const val AUDIO_ULTIMATE_FORMAT_SELECTOR = "bestaudio/best"
+    "bestaudio[format_note*=original][ext=m4a]/bestaudio[format_note*=original][ext=webm]/bestaudio[format_note*=original]/bestaudio[language_preference>=0][ext=m4a]/bestaudio[language_preference>=0][ext=webm]/bestaudio[language_preference>=0]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+  private const val AUDIO_ULTIMATE_FORMAT_SELECTOR =
+    "bestaudio[format_note*=original]/bestaudio[language_preference>=0]/bestaudio/best"
+  private const val STRATEGY1_ALT_CLIENT_EXTRACTOR_ARGS =
+    "youtube:player_client=web_safari,mweb,android_sdkless,tv_simply;skip=translated_subs,hls"
   private const val VIDEO_ULTIMATE_FORMAT_SELECTOR = "best[height<=2160]/best"
   private const val GENERIC_VIDEO_FALLBACK_SELECTOR = "bestvideo+bestaudio/best"
   private const val SLIM_JSON_PRINT_TEMPLATE =
@@ -1956,6 +1959,7 @@ if __name__ == "__main__":
             put("TEMP", ytdlpCacheDir.absolutePath)
             put("PATH", buildMinimalSafePath(ctx.applicationInfo.nativeLibraryDir))
             put("PYTHONDONTWRITEBYTECODE", "1")
+            put("PYTHONPYCACHEPREFIX", File(appCacheDir, "pycache").apply { if (!exists()) mkdirs() }.absolutePath)
             put("COLUMNS", "120")
             put("LINES", "40")
             put("TERM", "dumb")
@@ -2098,6 +2102,7 @@ if __name__ == "__main__":
   private val activeFetchCount = AtomicInteger(0)
   private val activeSpeculativeCount = AtomicInteger(0)
   private val activeDownloadProcs = ConcurrentHashMap<String, String>()
+  private val activeNativeDownloadProcs = ConcurrentHashMap<String, java.lang.Process>()
   private val cancelledProcessIds = ConcurrentHashMap.newKeySet<String>()
   private val pinnedVideoIds: ConcurrentHashMap.KeySetView<String, Boolean> =
     ConcurrentHashMap.newKeySet<String>()
@@ -3034,6 +3039,10 @@ if __name__ == "__main__":
       cancelledProcessIds.clear()
     }
     cancelledProcessIds.add(processId)
+    activeNativeDownloadProcs.remove(processId)?.let { proc ->
+      runCatching { proc.destroy() }
+      runCatching { proc.destroyForcibly() }
+    }
     runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
   }
 
@@ -3296,7 +3305,7 @@ if __name__ == "__main__":
             }
           s0Args to "default(fast$tokenTag)"
         } else if (strategy == 1) {
-          null to "default(cookieless_fallback)"
+          STRATEGY1_ALT_CLIENT_EXTRACTOR_ARGS to "alt_clients(web_safari,mweb,android_sdkless,tv_simply,cookieless)"
         } else {
           null to "default(reset_cache,cookieless)"
         }
@@ -3870,12 +3879,19 @@ if __name__ == "__main__":
       if (isYouTubeTarget) exportYouTubeCookies(ctx) else tempGenericCookieJar
 
     val isDirectPlaylist = !isYouTubeTarget && isDirectPlaylistUrl(effectiveUrl)
+    val attempt1Format =
+      if (isAudio && isYouTubeTarget && cleanFormat.matches(Regex("^\\d+(-[A-Za-z0-9_]+)?$"))) {
+        val baseItag = cleanFormat.substringBefore('-')
+        "$baseItag[format_note*=original]/$baseItag[language_preference>=0]/$AUDIO_RETRY_FORMAT_SELECTOR"
+      } else {
+        cleanFormat
+      }
     try {
       val attempt1ProcId = allocateDownloadProcessId(taskKey)
       Log.i(
         TAG,
         "Starting yt-dlp track fallback attempt=1 (task=$cleanTaskId, proc=$attempt1ProcId, " +
-          "format=$cleanFormat, playlist=$isDirectPlaylist, proxy=${initialProxy ?: "direct"}, " +
+          "format=$attempt1Format, playlist=$isDirectPlaylist, proxy=${initialProxy ?: "direct"}, " +
           "cookies=${fullCookiesFile != null && fullCookiesFile.isFile}, " +
           "referer=${!sanitizedHeaders["Referer"].isNullOrBlank()}, " +
           "origin=${!sanitizedHeaders["Origin"].isNullOrBlank()})",
@@ -3887,7 +3903,7 @@ if __name__ == "__main__":
           processId = attempt1ProcId,
           attemptIndex = 1,
           cleanUrl = effectiveUrl,
-          formatSelector = cleanFormat,
+          formatSelector = attempt1Format,
           outFile = outFile,
           cacheDir = cacheDir,
           qjsFile = qjsFile,
@@ -4192,44 +4208,216 @@ if __name__ == "__main__":
           var lastDownloadedBytes = 0L
           var knownTotalBytes = 0L
 
-          val response =
-            YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-              val parsedLineTotal = parseTotalBytesFromProgressLine(line)
-              if (parsedLineTotal > knownTotalBytes) {
-                knownTotalBytes = parsedLineTotal
-              }
-
-              val now = SystemClock.elapsedRealtime()
-              if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
-                lastEmitMs = now
-                val diskBytes = findDownloadedTempFile(tmpBase)?.length() ?: 0L
-                val pctBytes =
-                  if (progress > 0f && progress <= 100f && knownTotalBytes > 0L) {
-                    ((knownTotalBytes.toDouble() * (progress.toDouble() / 100.0)).toLong())
-                      .coerceIn(0L, knownTotalBytes)
-                  } else {
-                    0L
-                  }
-                val currentBytes = maxOf(lastDownloadedBytes, diskBytes, pctBytes)
-                lastDownloadedBytes = currentBytes
-
-                val totalEstimate =
-                  when {
-                    knownTotalBytes > 0L -> maxOf(knownTotalBytes, currentBytes)
-                    progress > 0.5f && progress <= 100f && currentBytes > 0L ->
-                      ((currentBytes.toDouble() / (progress.toDouble() / 100.0)).toLong())
-                        .coerceAtLeast(currentBytes)
-                    else -> 0L
-                  }
-                NativeRustBridge.safeUpdateExternalTaskProgress(
-                  taskId = cleanTaskId,
-                  downloadedBytes = currentBytes,
-                  totalBytes = totalEstimate,
-                )
+          val runtimePaths = ctx?.let(::resolvePythonRuntimePaths)
+          var exitCode = -1
+          var rawStderr = ""
+          if (runtimePaths != null && ctx != null) {
+            val appCacheDir = ctx.cacheDir.apply { if (!exists()) mkdirs() }
+            val pycacheDir = File(appCacheDir, "pycache").apply { if (!exists()) mkdirs() }
+            val cmd = mutableListOf(
+              runtimePaths.pythonBin.absolutePath,
+              "-u",
+              runtimePaths.ytdlpZip.absolutePath,
+              "-f", formatSelector,
+              "-o", outputTemplate,
+              "--force-overwrites",
+              "--no-continue",
+              "--no-part",
+              "--no-playlist",
+              "--ignore-config",
+              "--no-mtime",
+              "--no-warnings",
+              "--no-check-certificates",
+              "--no-write-subs",
+              "--no-write-auto-subs",
+              "--no-write-thumbnail",
+              "--no-write-comments",
+              "--socket-timeout", "15",
+              "--retries", "3",
+              "--fragment-retries", "5",
+              "--cache-dir", cacheDir.absolutePath,
+              "--newline",
+              "--concurrent-fragments", "4",
+            )
+            if (safeTmpDir != null && safeTmpDir.isDirectory) {
+              cmd.add("--paths")
+              cmd.add("temp:${safeTmpDir.absolutePath}")
+            }
+            headers["Referer"]?.takeIf { it.isNotBlank() }?.let { ref ->
+              cmd.add("--referer")
+              cmd.add(ref)
+            }
+            headers["User-Agent"]?.takeIf { it.isNotBlank() }?.let { ua ->
+              cmd.add("--user-agent")
+              cmd.add(ua)
+            }
+            headers.forEach { (name, value) ->
+              if (
+                !name.equals("Referer", ignoreCase = true) &&
+                  !name.equals("User-Agent", ignoreCase = true)
+              ) {
+                cmd.add("--add-header")
+                cmd.add("$name:$value")
               }
             }
+            if (qjsFile != null && qjsFile.isFile) {
+              cmd.add("--js-runtimes")
+              cmd.add("quickjs:${qjsFile.absolutePath}")
+            }
+            if (useRemoteComponents) {
+              cmd.add("--remote-components")
+              cmd.add("ejs:github")
+            }
+            if (!extractorArgs.isNullOrBlank()) {
+              cmd.add("--extractor-args")
+              cmd.add(extractorArgs)
+            }
+            if (!activeProxy.isNullOrBlank()) {
+              cmd.add("--proxy")
+              cmd.add(activeProxy)
+            }
+            if (cookiesFile != null && cookiesFile.isFile) {
+              cmd.add("--cookies")
+              cmd.add(cookiesFile.absolutePath)
+            }
+            cmd.add("--")
+            cmd.add(cleanUrl)
 
-          if (response.exitCode == 0) {
+            val pb = ProcessBuilder(cmd).apply {
+              directory(cacheDir.apply { if (!exists()) mkdirs() })
+              redirectErrorStream(false)
+              environment().apply {
+                put("PYTHONHOME", runtimePaths.pythonHome)
+                put("HOME", cacheDir.absolutePath)
+                put("PWD", cacheDir.absolutePath)
+                put("XDG_CACHE_HOME", cacheDir.absolutePath)
+                put("XDG_CONFIG_HOME", cacheDir.absolutePath)
+                put("LD_LIBRARY_PATH", runtimePaths.ldLibraryPath)
+                put("SSL_CERT_FILE", runtimePaths.sslCertFile)
+                put("TMPDIR", cacheDir.absolutePath)
+                put("TMP", cacheDir.absolutePath)
+                put("TEMP", cacheDir.absolutePath)
+                put("PATH", buildMinimalSafePath(ctx.applicationInfo.nativeLibraryDir))
+                put("PYTHONDONTWRITEBYTECODE", "1")
+                put("PYTHONPYCACHEPREFIX", pycacheDir.absolutePath)
+                put("COLUMNS", "120")
+                put("LINES", "40")
+                put("TERM", "dumb")
+                put("NO_COLOR", "1")
+              }
+            }
+            val proc = pb.start()
+            activeNativeDownloadProcs[processId] = proc
+            if (cancelledProcessIds.contains(processId)) {
+              runCatching { proc.destroyForcibly() }
+            }
+            val stderrBuf = StringBuilder()
+            val stderrThread = Thread {
+              runCatching {
+                BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { errReader ->
+                  while (true) {
+                    val line = errReader.readLine() ?: break
+                    synchronized(stderrBuf) {
+                      if (stderrBuf.length < 16_384) {
+                        stderrBuf.append(line).append('\n')
+                      }
+                    }
+                  }
+                }
+              }
+            }.apply {
+              isDaemon = true
+              name = "ytdlp-err-$processId"
+              start()
+            }
+            val pctRegex = Regex("\\[download\\]\\s+([0-9]+(?:\\.[0-9]+)?)%")
+            try {
+              BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { outReader ->
+                while (true) {
+                  val line = outReader.readLine() ?: break
+                  val parsedLineTotal = parseTotalBytesFromProgressLine(line)
+                  if (parsedLineTotal > knownTotalBytes) {
+                    knownTotalBytes = parsedLineTotal
+                  }
+                  val progress =
+                    pctRegex.find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -1f
+                  val now = SystemClock.elapsedRealtime()
+                  if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                    lastEmitMs = now
+                    val diskBytes = findDownloadedTempFile(tmpBase)?.length() ?: 0L
+                    val pctBytes =
+                      if (progress > 0f && progress <= 100f && knownTotalBytes > 0L) {
+                        ((knownTotalBytes.toDouble() * (progress.toDouble() / 100.0)).toLong())
+                          .coerceIn(0L, knownTotalBytes)
+                      } else {
+                        0L
+                      }
+                    val currentBytes = maxOf(lastDownloadedBytes, diskBytes, pctBytes)
+                    lastDownloadedBytes = currentBytes
+                    val totalEstimate =
+                      when {
+                        knownTotalBytes > 0L -> maxOf(knownTotalBytes, currentBytes)
+                        progress > 0.5f && progress <= 100f && currentBytes > 0L ->
+                          ((currentBytes.toDouble() / (progress.toDouble() / 100.0)).toLong())
+                            .coerceAtLeast(currentBytes)
+                        else -> 0L
+                      }
+                    NativeRustBridge.safeUpdateExternalTaskProgress(
+                      taskId = cleanTaskId,
+                      downloadedBytes = currentBytes,
+                      totalBytes = totalEstimate,
+                    )
+                  }
+                }
+              }
+              exitCode = proc.waitFor()
+              runCatching { stderrThread.join(1_500L) }
+              rawStderr = synchronized(stderrBuf) { stderrBuf.toString() }
+            } finally {
+              activeNativeDownloadProcs.remove(processId, proc)
+            }
+          } else {
+            val response =
+              YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                val parsedLineTotal = parseTotalBytesFromProgressLine(line)
+                if (parsedLineTotal > knownTotalBytes) {
+                  knownTotalBytes = parsedLineTotal
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                  lastEmitMs = now
+                  val diskBytes = findDownloadedTempFile(tmpBase)?.length() ?: 0L
+                  val pctBytes =
+                    if (progress > 0f && progress <= 100f && knownTotalBytes > 0L) {
+                      ((knownTotalBytes.toDouble() * (progress.toDouble() / 100.0)).toLong())
+                        .coerceIn(0L, knownTotalBytes)
+                    } else {
+                      0L
+                    }
+                  val currentBytes = maxOf(lastDownloadedBytes, diskBytes, pctBytes)
+                  lastDownloadedBytes = currentBytes
+
+                  val totalEstimate =
+                    when {
+                      knownTotalBytes > 0L -> maxOf(knownTotalBytes, currentBytes)
+                      progress > 0.5f && progress <= 100f && currentBytes > 0L ->
+                        ((currentBytes.toDouble() / (progress.toDouble() / 100.0)).toLong())
+                          .coerceAtLeast(currentBytes)
+                      else -> 0L
+                    }
+                  NativeRustBridge.safeUpdateExternalTaskProgress(
+                    taskId = cleanTaskId,
+                    downloadedBytes = currentBytes,
+                    totalBytes = totalEstimate,
+                  )
+                }
+              }
+            exitCode = response.exitCode
+            rawStderr = response.err.orEmpty()
+          }
+
+          if (exitCode == 0) {
             val producedFile = findDownloadedTempFile(tmpBase)
             val replaced = producedFile != null && replaceFileAtomically(producedFile, outFile)
             if (replaced && outFile.isFile && outFile.length() > 0L) {
@@ -4247,7 +4435,7 @@ if __name__ == "__main__":
             } else {
               val siblings = listTempSiblingNames(tmpBase).ifEmpty { "none" }
               val errDetail =
-                extractYtDlpErrorSummary(response.err).ifEmpty {
+                extractYtDlpErrorSummary(rawStderr).ifEmpty {
                   if (producedFile == null) {
                     "exitCode=0 but no non-empty output file matched ${tmpBase.name}* (siblings=$siblings)"
                   } else {
@@ -4261,7 +4449,7 @@ if __name__ == "__main__":
               TrackAttemptResult(succeeded = false, errorText = errDetail)
             }
           } else {
-            val rawErr = response.err.orEmpty()
+            val rawErr = rawStderr
             val lowerErr = rawErr.lowercase(Locale.US)
             val wasCancelled =
               cancelledProcessIds.remove(processId) ||
@@ -4278,7 +4466,7 @@ if __name__ == "__main__":
               val errDetail = extractYtDlpErrorSummary(rawErr)
               Log.w(
                 TAG,
-                "yt-dlp track fallback exited code=${response.exitCode} (task=$cleanTaskId, attempt=$attemptIndex, format=$formatSelector, proxy=${activeProxy ?: "direct"}): $errDetail",
+                "yt-dlp track fallback exited code=$exitCode (task=$cleanTaskId, attempt=$attemptIndex, format=$formatSelector, proxy=${activeProxy ?: "direct"}): $errDetail",
               )
               TrackAttemptResult(succeeded = false, errorText = errDetail)
             }
@@ -4545,6 +4733,7 @@ if __name__ == "__main__":
         setExecutable(true, true)
       }
     }
+    val pycacheDir = File(appCache, "pycache").apply { if (!exists()) mkdirs() }
     val cachePath = appCache.absolutePath
     val targets =
       mapOf(
@@ -4555,6 +4744,8 @@ if __name__ == "__main__":
         "TMPDIR" to cachePath,
         "TMP" to cachePath,
         "TEMP" to cachePath,
+        "PYTHONDONTWRITEBYTECODE" to "1",
+        "PYTHONPYCACHEPREFIX" to pycacheDir.absolutePath,
         "COLUMNS" to "120",
         "LINES" to "40",
         "TERM" to "dumb",

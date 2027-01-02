@@ -1,17 +1,28 @@
 package com.oneforall.oneforall.nativebridge
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.util.Log
 import android.webkit.CookieManager
 import androidx.annotation.Keep
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import org.json.JSONObject
 
 /**
@@ -62,25 +73,54 @@ object NativeRustBridge {
   private val loadLock = Any()
 
   @Volatile
+  private var appContext: Context? = null
+
+  @Volatile
   private var loadAttempted: Boolean = false
 
   @Volatile
   var isLoaded: Boolean = false
     private set
 
+  @Volatile
+  var isFfmpegLoaded: Boolean = false
+    private set
+
+  private val ffmpegDependencyLibs =
+    arrayOf("avutil", "swresample", "avcodec", "avformat", "oneforall_ffmpeg")
+
   fun initApplicationContext(context: Context) {
-    YtDlpEngineBridge.attachApplicationContext(context.applicationContext)
+    val applicationContext = context.applicationContext
+    appContext = applicationContext
+    YtDlpEngineBridge.attachApplicationContext(applicationContext)
   }
 
   /**
-   * Idempotently loads `c++_shared` -> `oneforall_cpp` -> `oneforall_rust` in exact dependency
-   * order. Triggered lazily on `Dispatchers.IO` from `OneForAllApp` so `<clinit>` stays instant.
+   * Idempotently loads native libraries in strict dependency order:
+   * `c++_shared` -> `oneforall_cpp` -> `avutil` -> `swresample` -> `avcodec` -> `avformat` ->
+   * `oneforall_ffmpeg` -> `oneforall_rust`.
+   * Triggered lazily on `Dispatchers.IO` from `OneForAllApp` so `<clinit>` stays instant.
    */
   fun ensureLoaded(): Boolean {
     if (loadAttempted) return isLoaded
     synchronized(loadLock) {
       if (loadAttempted) return isLoaded
+      runCatching { System.loadLibrary("c++_shared") }
       NativeCppBridge.ensureLoaded()
+      var ffmpegOk = true
+      for (libName in ffmpegDependencyLibs) {
+        val loaded =
+          runCatching {
+            System.loadLibrary(libName)
+            true
+          }.onFailure {
+            runCatching { Log.w(TAG, "lib$libName unavailable: ${it.message}") }
+          }.getOrDefault(false)
+        if (!loaded) {
+          ffmpegOk = false
+        }
+      }
+      isFfmpegLoaded = ffmpegOk
       isLoaded =
         runCatching {
           System.loadLibrary("oneforall_rust")
@@ -89,6 +129,26 @@ object NativeRustBridge {
           .getOrDefault(false)
       loadAttempted = true
       return isLoaded
+    }
+  }
+
+  /**
+   * Lightweight JNI callback fired from Rust after FFmpeg 8.1.4 finishes writing a final media
+   * file. Strictly limited to notifying Android's `MediaScannerConnection` so galleries/players
+   * index the file immediately.
+   */
+  @JvmStatic
+  fun onDownloadFileCompleted(taskId: String, finalPath: String, mimeType: String) {
+    val cleanPath = finalPath.trim()
+    if (cleanPath.isEmpty()) return
+    val ctx = appContext ?: return
+    val mimeTypes =
+      mimeType.trim().takeIf { it.isNotEmpty() && it != "*/*" }?.let { arrayOf(it) }
+    runCatching {
+      MediaScannerConnection.scanFile(ctx, arrayOf(cleanPath), mimeTypes, null)
+      Log.i(TAG, "MediaScanner notified for task=$taskId path=$cleanPath")
+    }.onFailure { err ->
+      Log.w(TAG, "MediaScanner scanFile failed for task=$taskId: ${err.message}")
     }
   }
 
@@ -132,14 +192,6 @@ object NativeRustBridge {
   ): Boolean
 
   @JvmStatic external fun nativeTriggerChecksumVerifyAndRepair(taskId: String): Boolean
-
-  @JvmStatic
-  external fun nativeCompleteMux(
-    taskId: String,
-    outputPath: String,
-    success: Boolean,
-    errorMsg: String,
-  ): Int
 
   @JvmStatic external fun nativeSetOrbotEnabled(enabled: Boolean): Int
 
@@ -208,6 +260,44 @@ object NativeRustBridge {
 
   @JvmStatic
   external fun nativeProbeDownloadUrl(url: String, headersJson: String): String
+
+  @JvmStatic
+  external fun nativeIngestBrowserAssetJson(tabId: String, assetJson: String): Int
+
+  @JvmStatic
+  external fun nativeGetBrowserAssetByUrlJson(tabId: String, url: String): ByteArray?
+
+  @JvmStatic
+  external fun nativeIngestBrowserAssetsBatch(
+    tabId: String,
+    pageUrl: String,
+    pageTitle: String,
+    batchJson: String,
+  ): Int
+
+  @JvmStatic
+  external fun nativeGetBrowserAssetsJson(tabId: String): ByteArray?
+
+  @JvmStatic
+  external fun nativeGetBrowserAssetsVersion(): Long
+
+  @JvmStatic
+  external fun nativeGetDownloadsSnapshotIfChanged(lastVersion: Long): String?
+
+  @JvmStatic
+  external fun nativeGetTabAssetsSnapshotIfChanged(
+    tabId: String,
+    category: String,
+    includeBlocked: Boolean,
+    lastVersion: Long,
+  ): String?
+
+  @JvmStatic
+  external fun nativeEnqueueBatchDownloadsJson(
+    tabId: String,
+    payloadJson: String,
+    forceTor: Boolean,
+  ): ByteArray?
 
   @JvmStatic
   external fun nativeRenameTask(taskId: String, newName: String): Int
@@ -335,18 +425,6 @@ object NativeRustBridge {
   fun safeTriggerChecksumVerifyAndRepair(taskId: String): Boolean {
     if (!isLoaded) return false
     return runCatching { nativeTriggerChecksumVerifyAndRepair(taskId) }.getOrDefault(false)
-  }
-
-  fun safeCompleteMux(
-    taskId: String,
-    outputPath: String,
-    ok: Boolean,
-    errorMsg: String = "",
-  ): Int {
-    if (!isLoaded) return -100
-    return runCatching {
-      nativeCompleteMux(taskId, outputPath, ok, errorMsg)
-    }.getOrDefault(-101)
   }
 
   fun safeSetOrbotEnabled(enabled: Boolean): Int {
@@ -576,6 +654,86 @@ object NativeRustBridge {
     runCatching { nativeUpdateExternalTaskProgress(taskId, downloadedBytes, totalBytes) }
   }
 
+  fun safeIngestBrowserAssetJson(tabId: String, assetJson: String): Int {
+    if (!isLoaded || tabId.isBlank() || assetJson.isBlank()) return 0
+    return runCatching { nativeIngestBrowserAssetJson(tabId, assetJson) }.getOrDefault(0)
+  }
+
+  fun safeGetBrowserAssetByUrlJson(tabId: String, url: String): String {
+    if (!isLoaded || url.isBlank()) return "{\"found\":false}"
+    return runCatching {
+      val bytes = nativeGetBrowserAssetByUrlJson(tabId, url) ?: return@runCatching "{\"found\":false}"
+      String(bytes, Charsets.UTF_8)
+    }.getOrDefault("{\"found\":false}")
+  }
+
+  fun safeIngestBrowserAssetsBatch(
+    tabId: String,
+    pageUrl: String,
+    pageTitle: String,
+    batchJson: String,
+  ): Int {
+    if (!isLoaded || tabId.isBlank() || batchJson.isBlank()) return 0
+    return runCatching {
+      nativeIngestBrowserAssetsBatch(tabId, pageUrl, pageTitle, batchJson)
+    }.getOrDefault(0)
+  }
+
+  fun safeGetBrowserAssetsJson(tabId: String): String {
+    if (!isLoaded || tabId.isBlank()) return "{\"tab_id\":\"\",\"total\":0,\"assets\":[]}"
+    return runCatching {
+      val bytes = nativeGetBrowserAssetsJson(tabId) ?: return@runCatching "{\"tab_id\":\"\",\"total\":0,\"assets\":[]}"
+      String(bytes, Charsets.UTF_8)
+    }.getOrDefault("{\"tab_id\":\"\",\"total\":0,\"assets\":[]}")
+  }
+
+  /** O(1) monotonic browser assets version probe for skipping unchanged UI refreshes. */
+  fun safeGetBrowserAssetsVersion(): Long {
+    if (!isLoaded) return 0L
+    return runCatching { nativeGetBrowserAssetsVersion() }.getOrDefault(0L)
+  }
+
+  /**
+   * Conditional O(1) downloads projection poll. Returns `null` immediately when Rust's
+   * `DOWNLOADS_STATE_VERSION` equals [lastVersion] (zero JSON rebuild or allocation).
+   */
+  fun safeGetDownloadsSnapshotIfChanged(lastVersion: Long): String? {
+    if (!isLoaded) return null
+    return runCatching { nativeGetDownloadsSnapshotIfChanged(lastVersion) }.getOrNull()
+  }
+
+  /**
+   * Conditional O(1) pre-filtered browser assets projection poll. Returns `null` immediately
+   * when Rust's `BROWSER_ASSETS_STATE_VERSION` equals [lastVersion].
+   */
+  fun safeGetTabAssetsSnapshotIfChanged(
+    tabId: String,
+    category: String = "all",
+    includeBlocked: Boolean = false,
+    lastVersion: Long = 0L,
+  ): String? {
+    if (!isLoaded || tabId.isBlank()) return null
+    return runCatching {
+      nativeGetTabAssetsSnapshotIfChanged(tabId, category, includeBlocked, lastVersion)
+    }.getOrNull()
+  }
+
+  fun safeEnqueueBatchDownloadsJson(
+    tabId: String,
+    payloadJson: String,
+    forceTor: Boolean,
+  ): String {
+    if (!isLoaded || tabId.isBlank() || payloadJson.isBlank()) {
+      return "{\"ok\":false,\"enqueued\":0,\"taskIds\":[],\"errors\":[\"engine_unavailable\"]}"
+    }
+    return runCatching {
+      val bytes =
+        nativeEnqueueBatchDownloadsJson(tabId, payloadJson, forceTor)
+          ?: return@runCatching "{\"ok\":false,\"enqueued\":0,\"taskIds\":[],\"errors\":[\"null_response\"]}"
+      String(bytes, Charsets.UTF_8)
+    }.getOrDefault("{\"ok\":false,\"enqueued\":0,\"taskIds\":[],\"errors\":[\"jni_error\"]}")
+  }
+
 
   fun safeAddFavorite(title: String, url: String): Int {
     if (!isLoaded) return -100
@@ -662,6 +820,7 @@ object NativeRustBridge {
   @Keep
   @JvmStatic
   fun cancelYtDlpProcessFromNative(processId: String) {
+    cancelConscryptDownload(processId)
     YtDlpEngineBridge.cancelProcess(processId)
   }
 
@@ -871,6 +1030,379 @@ object NativeRustBridge {
     }
   }
 
+  private val activeConscryptCalls = ConcurrentHashMap<String, Call>()
+  private val cancelledConscryptTasks = ConcurrentHashMap.newKeySet<String>()
+
+  // Strictly separated singleton OkHttpClients: direct NEVER touches Orbot; Tor NEVER touches NO_PROXY.
+  private val directOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    OkHttpClient.Builder()
+      .proxy(Proxy.NO_PROXY)
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .followRedirects(false)
+      .followSslRedirects(false)
+      .retryOnConnectionFailure(true)
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(35, TimeUnit.SECONDS)
+      .writeTimeout(15, TimeUnit.SECONDS)
+      .build()
+  }
+
+  private val torSocksOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    OkHttpClient.Builder()
+      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 9050)))
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .followRedirects(false)
+      .followSslRedirects(false)
+      .retryOnConnectionFailure(false)
+      .connectTimeout(25, TimeUnit.SECONDS)
+      .readTimeout(50, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .build()
+  }
+
+  private val torHttpOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    OkHttpClient.Builder()
+      .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 8118)))
+      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+      .followRedirects(false)
+      .followSslRedirects(false)
+      .retryOnConnectionFailure(false)
+      .connectTimeout(25, TimeUnit.SECONDS)
+      .readTimeout(50, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .build()
+  }
+
+  fun cancelConscryptDownload(taskId: String) {
+    val id = taskId.trim()
+    if (id.isEmpty()) return
+    cancelledConscryptTasks.add(id)
+    activeConscryptCalls.remove(id)?.cancel()
+  }
+
+  /**
+   * Native -> Kotlin BoringSSL/Conscrypt OkHttp HTTP/2 + HTTP/1.1 ALPN streaming file download
+   * fallback for non-YouTube HTTP 403 hosts. Strictly honors [forceTor]: routes exclusively via
+   * local Orbot SOCKS5 (`127.0.0.1:9050`) -> HTTP (`127.0.0.1:8118`) when `true`, and exclusively
+   * via `Proxy.NO_PROXY` when `false`. Zero fabricated `Origin` headers.
+   *
+   * Matches exact JNI signature
+   * `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JZ)Ljava/lang/String;`.
+   */
+  @Keep
+  @JvmStatic
+  fun conscryptDownloadToFileFromNative(
+    taskId: String,
+    url: String,
+    headersJson: String,
+    destPath: String,
+    resumeOffset: Long,
+    forceTor: Boolean,
+  ): String {
+    val startUrl = url.trim()
+    if (!isSafeHttpUrlForBridge(startUrl) || destPath.isBlank()) {
+      return buildConscryptDownloadJson(
+        ok = false,
+        status = 0,
+        finalUrl = startUrl,
+        contentType = "",
+        bytesWritten = 0L,
+        totalBytes = 0L,
+        error = "invalid_url_or_dest",
+      )
+    }
+
+    val cleanTaskId = taskId.trim()
+    if (cleanTaskId.isNotEmpty()) {
+      cancelledConscryptTasks.remove(cleanTaskId)
+    }
+
+    val clients: List<OkHttpClient> =
+      if (forceTor) {
+        listOf(torSocksOkHttpClient, torHttpOkHttpClient)
+      } else {
+        listOf(directOkHttpClient)
+      }
+
+    val parsedHeaders = parseSanitizedHeadersJson(headersJson)
+    val startHost =
+      runCatching { Uri.parse(startUrl).host?.lowercase(Locale.US)?.trimEnd('.') }
+        .getOrNull()
+        .orEmpty()
+    val destFile = File(destPath)
+    destFile.parentFile?.mkdirs()
+
+    var lastError = "connection_failed"
+    for ((clientIdx, client) in clients.withIndex()) {
+      var currentUrl = startUrl
+      var redirectCount = 0
+      val maxRedirects = 10
+      try {
+        while (true) {
+          if (cleanTaskId.isNotEmpty() && cancelledConscryptTasks.contains(cleanTaskId)) {
+            return buildConscryptDownloadJson(
+              ok = false,
+              status = 0,
+              finalUrl = currentUrl,
+              contentType = "",
+              bytesWritten = 0L,
+              totalBytes = 0L,
+              error = "cancelled",
+            )
+          }
+
+          val parsed = URL(currentUrl)
+          val currentHost = parsed.host?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+          val sameHostAsStart = startHost.isNotEmpty() && currentHost == startHost
+          val reqBuilder =
+            Request.Builder()
+              .url(currentUrl)
+              .get()
+              .header("Accept-Encoding", "identity")
+
+          var hasCookieHeader = false
+          var hasRangeHeader = false
+          parsedHeaders.forEach { (k, v) ->
+            when {
+              k.equals("Cookie", ignoreCase = true) -> {
+                if (sameHostAsStart) {
+                  hasCookieHeader = true
+                  reqBuilder.header(k, v)
+                }
+              }
+              k.equals("Range", ignoreCase = true) -> {
+                hasRangeHeader = true
+                reqBuilder.header(k, v)
+              }
+              else -> reqBuilder.header(k, v)
+            }
+          }
+          if (!hasCookieHeader) {
+            val liveCookie =
+              runCatching { CookieManager.getInstance().getCookie(currentUrl) }
+                .getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.none { ch -> ch == '\r' || ch == '\n' || ch.isISOControl() } }
+            if (liveCookie != null) {
+              reqBuilder.header("Cookie", liveCookie)
+            }
+          }
+          if (resumeOffset > 0L && !hasRangeHeader) {
+            reqBuilder.header("Range", "bytes=$resumeOffset-")
+          } else if (!hasRangeHeader) {
+            reqBuilder.header("Range", "bytes=0-")
+          }
+
+          val call = client.newCall(reqBuilder.build())
+          if (cleanTaskId.isNotEmpty()) {
+            activeConscryptCalls[cleanTaskId] = call
+          }
+          try {
+            call.execute().use { response ->
+              val status = response.code
+              val location = response.header("Location").orEmpty().trim()
+              val contentType = response.header("Content-Type").orEmpty().trim()
+
+              if (
+                (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+                location.isNotEmpty() &&
+                redirectCount < maxRedirects
+              ) {
+                val nextUrl =
+                  runCatching { URL(parsed, location).toString() }
+                    .getOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (!isSafeHttpUrlForBridge(nextUrl)) {
+                  return buildConscryptDownloadJson(
+                    ok = false,
+                    status = status,
+                    finalUrl = currentUrl,
+                    contentType = contentType,
+                    bytesWritten = 0L,
+                    totalBytes = 0L,
+                    error = "unsafe_redirect_target",
+                  )
+                }
+                currentUrl = nextUrl
+                redirectCount += 1
+                return@use
+              }
+
+              if (status !in 200..299) {
+                return buildConscryptDownloadJson(
+                  ok = false,
+                  status = status,
+                  finalUrl = currentUrl,
+                  contentType = contentType,
+                  bytesWritten = 0L,
+                  totalBytes = 0L,
+                  error = "http_$status",
+                )
+              }
+
+              val ctLower = contentType.substringBefore(';').trim().lowercase(Locale.US)
+              if (ctLower == "text/html" || ctLower == "application/xhtml+xml") {
+                return buildConscryptDownloadJson(
+                  ok = false,
+                  status = status,
+                  finalUrl = currentUrl,
+                  contentType = contentType,
+                  bytesWritten = 0L,
+                  totalBytes = 0L,
+                  error = "html_error_page",
+                )
+              }
+
+              val body = response.body
+                ?: return buildConscryptDownloadJson(
+                  ok = false,
+                  status = status,
+                  finalUrl = currentUrl,
+                  contentType = contentType,
+                  bytesWritten = 0L,
+                  totalBytes = 0L,
+                  error = "empty_body",
+                )
+
+              val contentRange = response.header("Content-Range").orEmpty()
+              val totalFromRange =
+                Regex("""bytes\s+(?:\d+-\d+|\*)/(\d+)""", RegexOption.IGNORE_CASE)
+                  .find(contentRange)
+                  ?.groupValues
+                  ?.getOrNull(1)
+                  ?.toLongOrNull()
+                  ?.takeIf { it > 0L }
+                  ?: 0L
+              val contentLength = body.contentLength()
+              val expectedTotal =
+                when {
+                  totalFromRange > 0L -> totalFromRange
+                  status == 206 && contentLength > 0L -> contentLength + resumeOffset.coerceAtLeast(0L)
+                  contentLength > 0L -> contentLength
+                  else -> 0L
+                }
+
+              val seekOffset = if (status == 206 && resumeOffset > 0L) resumeOffset else 0L
+              var written = seekOffset
+              var lastProgressMs = 0L
+              val buf = ByteArray(128 * 1024)
+              RandomAccessFile(destFile, "rw").use { raf ->
+                if (seekOffset == 0L) {
+                  raf.setLength(0L)
+                } else {
+                  raf.seek(seekOffset)
+                }
+                body.byteStream().use { input ->
+                  while (true) {
+                    if (
+                      cleanTaskId.isNotEmpty() &&
+                      cancelledConscryptTasks.contains(cleanTaskId)
+                    ) {
+                      return buildConscryptDownloadJson(
+                        ok = false,
+                        status = status,
+                        finalUrl = currentUrl,
+                        contentType = contentType,
+                        bytesWritten = written,
+                        totalBytes = maxOf(expectedTotal, written),
+                        error = "cancelled",
+                      )
+                    }
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    raf.write(buf, 0, read)
+                    written += read.toLong()
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressMs >= 150L) {
+                      lastProgressMs = now
+                      safeUpdateExternalTaskProgress(
+                        cleanTaskId,
+                        written,
+                        maxOf(expectedTotal, written),
+                      )
+                    }
+                  }
+                }
+              }
+              safeUpdateExternalTaskProgress(cleanTaskId, written, maxOf(expectedTotal, written))
+              return buildConscryptDownloadJson(
+                ok = written > 0L,
+                status = status,
+                finalUrl = currentUrl,
+                contentType = contentType,
+                bytesWritten = written,
+                totalBytes = maxOf(expectedTotal, written),
+                error = if (written > 0L) "" else "empty_body",
+              )
+            }
+          } finally {
+            if (cleanTaskId.isNotEmpty()) {
+              activeConscryptCalls.remove(cleanTaskId, call)
+            }
+          }
+        }
+      } catch (err: Throwable) {
+        if (cleanTaskId.isNotEmpty() && cancelledConscryptTasks.contains(cleanTaskId)) {
+          return buildConscryptDownloadJson(
+            ok = false,
+            status = 0,
+            finalUrl = currentUrl,
+            contentType = "",
+            bytesWritten = 0L,
+            totalBytes = 0L,
+            error = "cancelled",
+          )
+        }
+        lastError = err.message?.take(240).orEmpty().ifEmpty { err.javaClass.simpleName }
+        if (!forceTor || clientIdx + 1 >= clients.size) {
+          return buildConscryptDownloadJson(
+            ok = false,
+            status = 0,
+            finalUrl = currentUrl,
+            contentType = "",
+            bytesWritten = 0L,
+            totalBytes = 0L,
+            error = if (forceTor) "tor_proxy_error:$lastError" else lastError,
+          )
+        }
+      } finally {
+        if (cleanTaskId.isNotEmpty() && clientIdx + 1 >= clients.size) {
+          cancelledConscryptTasks.remove(cleanTaskId)
+        }
+      }
+    }
+    return buildConscryptDownloadJson(
+      ok = false,
+      status = 0,
+      finalUrl = startUrl,
+      contentType = "",
+      bytesWritten = 0L,
+      totalBytes = 0L,
+      error = lastError,
+    )
+  }
+
+  private fun buildConscryptDownloadJson(
+    ok: Boolean,
+    status: Int,
+    finalUrl: String,
+    contentType: String,
+    bytesWritten: Long,
+    totalBytes: Long,
+    error: String,
+  ): String {
+    return JSONObject()
+      .put("ok", ok)
+      .put("status", status)
+      .put("finalUrl", finalUrl)
+      .put("contentType", contentType)
+      .put("bytesWritten", bytesWritten)
+      .put("totalBytes", totalBytes)
+      .put("error", error)
+      .toString()
+  }
+
   private fun isSafeHttpUrlForBridge(raw: String): Boolean {
     if (raw.isEmpty() || raw.any { it.isISOControl() || it.isWhitespace() }) return false
     val lower = raw.lowercase(Locale.US)
@@ -881,33 +1413,37 @@ object NativeRustBridge {
   private fun parseSanitizedHeadersJson(headersJson: String): Map<String, String> {
     if (headersJson.isBlank()) return emptyMap()
     val allowed =
-      setOf("referer", "origin", "user-agent", "accept", "accept-language", "cookie")
+      mapOf(
+        "referer" to "Referer",
+        "origin" to "Origin",
+        "user-agent" to "User-Agent",
+        "accept" to "Accept",
+        "accept-language" to "Accept-Language",
+        "cookie" to "Cookie",
+        "sec-ch-ua" to "Sec-CH-UA",
+        "sec-ch-ua-mobile" to "Sec-CH-UA-Mobile",
+        "sec-ch-ua-platform" to "Sec-CH-UA-Platform",
+        "sec-fetch-dest" to "Sec-Fetch-Dest",
+        "sec-fetch-mode" to "Sec-Fetch-Mode",
+        "sec-fetch-site" to "Sec-Fetch-Site",
+        "range" to "Range",
+      )
     return runCatching {
       val obj = JSONObject(headersJson)
-      val out = LinkedHashMap<String, String>(6)
+      val out = LinkedHashMap<String, String>(allowed.size)
       val keys = obj.keys()
       while (keys.hasNext()) {
         val rawKey = keys.next().trim()
         val keyLower = rawKey.lowercase(Locale.US)
-        if (keyLower !in allowed) continue
+        val canonical = allowed[keyLower] ?: continue
         val rawVal = obj.optString(rawKey, "").trim()
         if (
           rawVal.isEmpty() ||
-            rawVal.length > 4096 ||
+            rawVal.length > 8192 ||
             rawVal.any { it == '\r' || it == '\n' || it.isISOControl() }
         ) {
           continue
         }
-        val canonical =
-          when (keyLower) {
-            "referer" -> "Referer"
-            "origin" -> "Origin"
-            "user-agent" -> "User-Agent"
-            "accept" -> "Accept"
-            "accept-language" -> "Accept-Language"
-            "cookie" -> "Cookie"
-            else -> continue
-          }
         out[canonical] = rawVal
       }
       out

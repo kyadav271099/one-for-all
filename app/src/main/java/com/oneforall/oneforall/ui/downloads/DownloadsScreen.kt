@@ -84,7 +84,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
@@ -798,97 +797,99 @@ private fun DownloadCardActionRow(
       )
     }
 
-    DropdownMenu(
-      expanded = showContextMenu,
-      onDismissRequest = { onShowContextMenuChange(false) },
-      modifier = Modifier.testTag("task_context_menu_${task.id}"),
-    ) {
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.action_select_all)) },
-        leadingIcon = { Icon(Icons.Filled.SelectAll, contentDescription = null) },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onSelectAll()
-        },
-        modifier = Modifier.testTag("ctx_select_all"),
-      )
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.action_select)) },
-        leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onSelectSingle()
-        },
-        modifier = Modifier.testTag("ctx_select"),
-      )
-      if (!task.isCompleted) {
+    if (showContextMenu) {
+      DropdownMenu(
+        expanded = true,
+        onDismissRequest = { onShowContextMenuChange(false) },
+        modifier = Modifier.testTag("task_context_menu_${task.id}"),
+      ) {
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.action_select_all)) },
+          leadingIcon = { Icon(Icons.Filled.SelectAll, contentDescription = null) },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onSelectAll()
+          },
+          modifier = Modifier.testTag("ctx_select_all"),
+        )
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.action_select)) },
+          leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onSelectSingle()
+          },
+          modifier = Modifier.testTag("ctx_select"),
+        )
+        if (!task.isCompleted) {
+          DropdownMenuItem(
+            text = {
+              Text(
+                stringResource(if (task.isActive) R.string.action_pause else R.string.action_resume)
+              )
+            },
+            leadingIcon = {
+              Icon(
+                imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                contentDescription = null,
+              )
+            },
+            onClick = {
+              onShowContextMenuChange(false)
+              actions.onPauseResume()
+            },
+            modifier = Modifier.testTag("ctx_pause_resume"),
+          )
+        }
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.action_rename)) },
+          leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onRename()
+          },
+          modifier = Modifier.testTag("ctx_rename"),
+        )
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.action_update_url)) },
+          leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onUpdateUrl()
+          },
+          modifier = Modifier.testTag("ctx_update_url"),
+        )
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.action_details)) },
+          leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
+          onClick = {
+            onShowContextMenuChange(false)
+            actions.onDetails()
+          },
+          modifier = Modifier.testTag("ctx_details"),
+        )
+        HorizontalDivider()
         DropdownMenuItem(
           text = {
             Text(
-              stringResource(if (task.isActive) R.string.action_pause else R.string.action_resume)
+              text = stringResource(R.string.action_delete),
+              color = MaterialTheme.colorScheme.error,
             )
           },
           leadingIcon = {
             Icon(
-              imageVector = if (task.isActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              imageVector = Icons.Filled.Delete,
               contentDescription = null,
+              tint = MaterialTheme.colorScheme.error,
             )
           },
           onClick = {
             onShowContextMenuChange(false)
-            actions.onPauseResume()
+            actions.onDelete()
           },
-          modifier = Modifier.testTag("ctx_pause_resume"),
+          modifier = Modifier.testTag("ctx_delete"),
         )
       }
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.action_rename)) },
-        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onRename()
-        },
-        modifier = Modifier.testTag("ctx_rename"),
-      )
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.action_update_url)) },
-        leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onUpdateUrl()
-        },
-        modifier = Modifier.testTag("ctx_update_url"),
-      )
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.action_details)) },
-        leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onDetails()
-        },
-        modifier = Modifier.testTag("ctx_details"),
-      )
-      HorizontalDivider()
-      DropdownMenuItem(
-        text = {
-          Text(
-            text = stringResource(R.string.action_delete),
-            color = MaterialTheme.colorScheme.error,
-          )
-        },
-        leadingIcon = {
-          Icon(
-            imageVector = Icons.Filled.Delete,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.error,
-          )
-        },
-        onClick = {
-          onShowContextMenuChange(false)
-          actions.onDelete()
-        },
-        modifier = Modifier.testTag("ctx_delete"),
-      )
     }
   }
 }
@@ -1006,18 +1007,18 @@ private fun TaskProgressIndicatorLeaf(
     )
 
   if (isMuxing) {
-    LinearWavyProgressIndicator(
-      modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+    LinearProgressIndicator(
+      modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
     )
   } else if (isActive) {
     if (hasTotalBytes) {
-      LinearWavyProgressIndicator(
+      LinearProgressIndicator(
         progress = { animatedProgress },
-        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+        modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
       )
     } else {
-      LinearWavyProgressIndicator(
-        modifier = Modifier.fillMaxWidth().testTag("task_wavy_progress_$taskId"),
+      LinearProgressIndicator(
+        modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
       )
     }
   } else {
@@ -1883,7 +1884,7 @@ private fun AddDownloadProbeStatusSection(
       modifier = Modifier.fillMaxWidth().testTag("add_download_probe_loading"),
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
       Text(
         text = stringResource(R.string.probe_fetching_info),
         style = MaterialTheme.typography.bodySmall,

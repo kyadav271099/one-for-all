@@ -14,7 +14,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
-import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
@@ -27,7 +26,9 @@ import com.oneforall.oneforall.nativebridge.SniffedMediaInputDto
 import com.oneforall.oneforall.nativebridge.UrlProbeResultDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
 import com.oneforall.oneforall.service.DownloadForegroundService
+import com.oneforall.oneforall.ui.browser.BrowserAssetItemUi
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import com.oneforall.oneforall.ui.browser.classifyBrowserAssetCategory
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -161,6 +162,70 @@ data class CategorizedDownloadsUi(
   val hasActive: Boolean = false,
 )
 
+@Immutable
+data class DownloadItemUi(
+  val id: String,
+  val name: String,
+  val url: String,
+  val finalPath: String,
+  val protocol: String,
+  val status: String,
+  val statusBadge: String,
+  val isMuxing: Boolean,
+  val totalBytes: Long,
+  val downloadedBytes: Long,
+  val speedBps: Long,
+  val etaSeconds: Long?,
+  val progressFraction: Float,
+  val speedText: String,
+  val etaText: String,
+  val sizeText: String,
+  val activeConnections: Int,
+  val targetConnections: Int,
+  val createdAtEpoch: Long,
+  val completedAtEpoch: Long?,
+  val errorMessage: String?,
+)
+
+@Immutable
+data class DownloadsSlice(
+  val version: Long = 0L,
+  val initialized: Boolean = false,
+  val activeCount: Int = 0,
+  val muxingCount: Int = 0,
+  val totalSpeedBps: Long = 0L,
+  val totalSpeedText: String = "—",
+  val quicEnabled: Boolean = true,
+  val torSocks5hEnabled: Boolean = false,
+  val adblockRulesLoaded: Int = 0,
+  val networkGeneration: Long = 0L,
+  val tasks: List<DownloadItemUi> = emptyList(),
+)
+
+@Immutable
+data class BrowserChromeSlice(
+  val activeTabId: String? = null,
+  val activeUrl: String = "",
+  val activeTitle: String = "",
+  val isHomePage: Boolean = true,
+  val isLoading: Boolean = false,
+  val progress: Int = 0,
+  val canGoBack: Boolean = false,
+  val canGoForward: Boolean = false,
+  val tabCount: Int = 1,
+  val blockedCount: Int = 0,
+  val torEnabled: Boolean = false,
+)
+
+@Immutable
+data class MediaSheetSlice(
+  val isVisible: Boolean = false,
+  val isTabSwitcherVisible: Boolean = false,
+  val isYouTubePage: Boolean = false,
+  val isFetchingGenericMedia: Boolean = false,
+  val hasPendingWebViewDownload: Boolean = false,
+)
+
 private data class TabBadgeInput(
   val tabId: String,
   val url: String,
@@ -279,6 +344,21 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   val settingsUiState: StateFlow<SettingsUiState> = _settingsUiState.asStateFlow()
   private val settingsMetricsRefreshing = AtomicBoolean(false)
 
+  // Isolated 120 Hz StateFlow slices — updates in one slice NEVER invalidate unrelated screens.
+  private val _downloadsUiState = MutableStateFlow(DownloadsSlice())
+  val downloadsUiState: StateFlow<DownloadsSlice> = _downloadsUiState.asStateFlow()
+  private val lastDownloadsProjectionVersion = AtomicLong(0L)
+  private val downloadsProjectionInFlight = AtomicBoolean(false)
+
+  private val _browserChromeState = MutableStateFlow(BrowserChromeSlice())
+  val browserChromeState: StateFlow<BrowserChromeSlice> = _browserChromeState.asStateFlow()
+
+  private val _browserFabBadgeCount = MutableStateFlow(0)
+  val browserFabBadgeCount: StateFlow<Int> = _browserFabBadgeCount.asStateFlow()
+
+  private val _mediaSheetState = MutableStateFlow(MediaSheetSlice())
+  val mediaSheetState: StateFlow<MediaSheetSlice> = _mediaSheetState.asStateFlow()
+
   // Pre-partitioned off Main on Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
   val categorizedDownloads: StateFlow<CategorizedDownloadsUi> =
     _snapshot
@@ -328,6 +408,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val _browserFabBadgeState = MutableStateFlow(BrowserFabBadgeUiState())
   val browserFabBadgeState: StateFlow<BrowserFabBadgeUiState> = _browserFabBadgeState.asStateFlow()
+
+  private val _universalBrowserAssets =
+    MutableStateFlow<Map<String, List<BrowserAssetItemUi>>>(emptyMap())
+  val universalBrowserAssets: StateFlow<Map<String, List<BrowserAssetItemUi>>> =
+    _universalBrowserAssets.asStateFlow()
+  private val lastBrowserAssetsVersionByTab = ConcurrentHashMap<String, Long>()
 
   private val bannerSeq = AtomicLong(0L)
   private val _browserDownloadBanner = MutableStateFlow<BrowserDownloadBannerState?>(null)
@@ -1248,7 +1334,108 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       if (prev.isInitialized == nextInit && prev.snapshot === locked) prev
       else prev.copy(isInitialized = nextInit, snapshot = locked)
     }
+    if (locked.tasks.isNotEmpty() || _downloadsUiState.value.tasks.isNotEmpty() || markInitialized) {
+      refreshDownloadsProjectionAsync()
+    }
   }
+
+  fun updateBrowserChromeSlice(next: BrowserChromeSlice) {
+    if (_browserChromeState.value != next) {
+      _browserChromeState.value = next
+    }
+  }
+
+  fun updateBrowserFabBadgeCount(count: Int) {
+    val safeCount = count.coerceAtLeast(0)
+    if (_browserFabBadgeCount.value != safeCount) {
+      _browserFabBadgeCount.value = safeCount
+    }
+  }
+
+  fun updateMediaSheetSlice(next: MediaSheetSlice) {
+    if (_mediaSheetState.value != next) {
+      _mediaSheetState.value = next
+    }
+  }
+
+  /**
+   * Fetches the pre-sorted, pre-formatted Rust UI projection strictly off Main via
+   * `nativeGetDownloadsSnapshotIfChanged(lastVersion)`. Unchanged versions return `null`
+   * immediately with zero JSON parsing or allocation.
+   */
+  private fun refreshDownloadsProjectionAsync() {
+    if (!downloadsProjectionInFlight.compareAndSet(false, true)) return
+    viewModelScope.launch(Dispatchers.Default) {
+      try {
+        val lastVer = lastDownloadsProjectionVersion.get()
+        val rawJson = NativeRustBridge.safeGetDownloadsSnapshotIfChanged(lastVer) ?: return@launch
+        val parsed = parseDownloadsSliceJson(rawJson) ?: return@launch
+        if (parsed.version > 0L) {
+          lastDownloadsProjectionVersion.set(parsed.version)
+        }
+        if (_downloadsUiState.value != parsed) {
+          _downloadsUiState.value = parsed
+        }
+      } finally {
+        downloadsProjectionInFlight.set(false)
+      }
+    }
+  }
+
+  private fun parseDownloadsSliceJson(rawJson: String): DownloadsSlice? =
+    runCatching {
+      val root = JSONObject(rawJson)
+      val arr = root.optJSONArray("tasks") ?: JSONArray()
+      val items = ArrayList<DownloadItemUi>(arr.length())
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val id = obj.optString("id", "")
+        if (id.isEmpty()) continue
+        items.add(
+          DownloadItemUi(
+            id = id,
+            name = obj.optString("name", ""),
+            url = obj.optString("url", ""),
+            finalPath = obj.optString("final_path", ""),
+            protocol = obj.optString("protocol", "http"),
+            status = obj.optString("status", "paused"),
+            statusBadge = obj.optString("status_badge", "Paused"),
+            isMuxing = obj.optBoolean("is_muxing", false),
+            totalBytes = obj.optLong("total_bytes", 0L).coerceAtLeast(0L),
+            downloadedBytes = obj.optLong("downloaded_bytes", 0L).coerceAtLeast(0L),
+            speedBps = obj.optLong("speed_bps", 0L).coerceAtLeast(0L),
+            etaSeconds = if (obj.isNull("eta_seconds")) null else obj.optLong("eta_seconds", 0L),
+            progressFraction =
+              obj.optDouble("progress_fraction", 0.0).toFloat().let {
+                if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
+              },
+            speedText = obj.optString("speed_text", "—"),
+            etaText = obj.optString("eta_text", "—"),
+            sizeText = obj.optString("size_text", "Calculating…"),
+            activeConnections = obj.optInt("active_connections", 0).coerceAtLeast(0),
+            targetConnections = obj.optInt("target_connections", 0).coerceAtLeast(0),
+            createdAtEpoch = obj.optLong("created_at_epoch", 0L),
+            completedAtEpoch =
+              if (obj.isNull("completed_at_epoch")) null else obj.optLong("completed_at_epoch", 0L),
+            errorMessage =
+              if (obj.isNull("error_message")) null else obj.optString("error_message", "").ifBlank { null },
+          )
+        )
+      }
+      DownloadsSlice(
+        version = root.optLong("version", 0L),
+        initialized = root.optBoolean("initialized", false),
+        activeCount = root.optInt("active_count", 0).coerceAtLeast(0),
+        muxingCount = root.optInt("muxing_count", 0).coerceAtLeast(0),
+        totalSpeedBps = root.optLong("total_speed_bps", 0L).coerceAtLeast(0L),
+        totalSpeedText = root.optString("total_speed_text", "—"),
+        quicEnabled = root.optBoolean("quic_enabled", true),
+        torSocks5hEnabled = root.optBoolean("tor_socks5h_enabled", false),
+        adblockRulesLoaded = root.optInt("adblock_rules_loaded", 0).coerceAtLeast(0),
+        networkGeneration = root.optLong("network_generation", 0L),
+        tasks = items,
+      )
+    }.getOrNull()
 
   private fun publishToast(message: String?) {
     _toastMessage.value = message
@@ -1257,11 +1444,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   private fun hasActiveDownloads(snapshot: EngineSnapshotDto): Boolean =
     snapshot.activeDownloads > 0 ||
-      snapshot.tasks.any { it.isActive || AndroidMediaMuxerBridge.isTaskPendingMux(it) }
+      snapshot.tasks.any { it.isActive || it.isMuxing }
 
   private fun fetchAndPublishSnapshot(
     syncService: Boolean = false,
-    checkMux: Boolean = false,
   ): EngineSnapshotDto {
     val version = NativeRustBridge.safeGetDownloadsVersion()
     val next = NativeRustBridge.safeGetSnapshot()
@@ -1273,15 +1459,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (syncService) {
       syncForegroundService(hasActiveDownloads(next))
     }
-    if (checkMux) {
-      triggerPendingMuxTasksIfAny(next.tasks)
-    }
     return next
   }
 
   private fun refreshSnapshotImmediate(
     syncService: Boolean = false,
-    checkMux: Boolean = false,
   ): EngineSnapshotDto {
     val currentVersion = NativeRustBridge.safeGetDownloadsVersion()
     if (currentVersion > 0L && _uiState.value.isInitialized) {
@@ -1296,14 +1478,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           if (syncService) {
             syncForegroundService(hasActiveDownloads(merged))
           }
-          if (checkMux) {
-            triggerPendingMuxTasksIfAny(merged.tasks)
-          }
           return merged
         }
       }
     }
-    return fetchAndPublishSnapshot(syncService = syncService, checkMux = checkMux)
+    return fetchAndPublishSnapshot(syncService = syncService)
   }
 
   private fun startSnapshotLoop() {
@@ -1348,7 +1527,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               "Persisted orbotEnabled=true at startup but Orbot is unreachable; keeping switch ON without silent clearnet fallback",
             )
             publishToast("Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch")
-            fetchAndPublishSnapshot(syncService = true, checkMux = true)
+            fetchAndPublishSnapshot(syncService = true)
           } else {
             if (initialVersion > 0L) {
               lastRenderedVersion = initialVersion
@@ -1356,7 +1535,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             }
             publishSnapshot(initialSnap, markInitialized = true)
             syncForegroundService(hasActiveDownloads(initialSnap))
-            triggerPendingMuxTasksIfAny(initialSnap.tasks)
           }
           // Pre-warm Settings metrics off Main after first snapshot settles so opening Settings
           // renders full cache/storage/engine info with zero delay on Frame 1.
@@ -1379,16 +1557,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               frame == null || frame.contendedRetry -> _snapshot.value
               !_uiState.value.isInitialized -> {
                 withContext(Dispatchers.IO) {
-                  fetchAndPublishSnapshot(syncService = true, checkMux = true)
+                  fetchAndPublishSnapshot(syncService = true)
                 }
               }
               else -> {
                 val merged = snapshotReader.tryMergeIntoSnapshot(_snapshot.value, frame)
                 if (merged == null) {
                   // Structural change (task added/removed/status/mux transition): fetch full DTO once
-                  // so pendingMux, checksums, segments, and settings stay completely in sync.
+                  // so isMuxing, checksums, segments, and settings stay completely in sync.
                   withContext(Dispatchers.IO) {
-                    fetchAndPublishSnapshot(syncService = true, checkMux = true)
+                    fetchAndPublishSnapshot(syncService = true)
                   }
                 } else if (merged !== _snapshot.value) {
                   lastRenderedVersion = frame.versionSeq
@@ -1403,33 +1581,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             }
           } else if (!_uiState.value.isInitialized) {
             withContext(Dispatchers.IO) {
-              fetchAndPublishSnapshot(syncService = true, checkMux = true)
+              fetchAndPublishSnapshot(syncService = true)
             }
           } else {
             _snapshot.value
           }
 
-        val hasActiveWork = hasActiveDownloads(snap) || AndroidMediaMuxerBridge.hasActiveMuxJobs()
+        val hasActiveWork = hasActiveDownloads(snap)
         delay(if (hasActiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
       }
-    }
-  }
-
-  private fun triggerPendingMuxTasksIfAny(tasks: List<DownloadTaskDto>) {
-    AndroidMediaMuxerBridge.launchPendingMuxJobs(
-      context = getApplication<Application>(),
-      scope = viewModelScope,
-      tasks = tasks,
-    ) { task, outcome ->
-      if (outcome.ok) {
-        val finalDisplayName = File(outcome.outputPath).name.ifBlank { task.name }
-        publishToast("Merged video & audio: $finalDisplayName")
-      } else {
-        val errMsg = outcome.errorMessage ?: "Failed to merge adaptive video and audio"
-        Log.e(TAG, "Mux failed for task ${task.id}: $errMsg")
-        publishToast(errMsg)
-      }
-      fetchAndPublishSnapshot()
     }
   }
 
@@ -1441,7 +1601,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun refreshNow() {
     viewModelScope.launch(Dispatchers.IO) {
-      fetchAndPublishSnapshot(syncService = true, checkMux = true)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
@@ -1656,6 +1816,113 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   /**
+   * Loads the immutable snapshot of non-YouTube universal assets captured by Rust for [tabId]
+   * using the conditional O(1) `BROWSER_ASSETS_STATE_VERSION` gate. Unchanged polls return
+   * `null` from Rust with zero allocation and zero JSON parsing.
+   */
+  fun refreshUniversalBrowserAssets(tabId: String) {
+    if (tabId.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val lastVer = lastBrowserAssetsVersionByTab[tabId] ?: 0L
+      val rawJson =
+        NativeRustBridge.safeGetTabAssetsSnapshotIfChanged(
+          tabId = tabId,
+          category = "all",
+          includeBlocked = false,
+          lastVersion = lastVer,
+        ) ?: return@launch
+      val parsedPair =
+        runCatching {
+          val root = JSONObject(rawJson)
+          val nextVer = root.optLong("version", 0L)
+          val arr = root.optJSONArray("assets") ?: JSONArray()
+          val list = ArrayList<BrowserAssetItemUi>(arr.length())
+          for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").trim()
+            val url = obj.optString("url", "").trim()
+            if (id.isEmpty() || url.isEmpty()) continue
+            val kind = obj.optString("kind", "other")
+            val filename = obj.optString("filename", "")
+            val mimeType = obj.optString("mime_type", "")
+            val cat =
+              when (obj.optString("category", "").lowercase(Locale.US)) {
+                "videos" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.VIDEOS
+                "streams" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.STREAMS
+                "images" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.IMAGES
+                "docs" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.DOCS
+                "archives" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.ARCHIVES
+                "audio" -> com.oneforall.oneforall.ui.browser.BrowserAssetCategory.AUDIO
+                else -> classifyBrowserAssetCategory(kind, filename, url, mimeType)
+              }
+            list.add(
+              BrowserAssetItemUi(
+                id = id,
+                url = url,
+                canonicalUrl = obj.optString("canonical_url", url),
+                kind = kind,
+                mimeType = mimeType,
+                filename = filename,
+                sizeBytes = obj.optLong("size_bytes", 0L).coerceAtLeast(0L),
+                pageUrl = obj.optString("page_url", ""),
+                source = obj.optString("source", "network"),
+                confirmedPlayable = obj.optBoolean("confirmed_playable", false),
+                headerCount = obj.optInt("header_count", 0).coerceAtLeast(0),
+                category = cat,
+              )
+            )
+          }
+          nextVer to list
+        }.getOrNull() ?: return@launch
+      val (nextVer, parsed) = parsedPair
+      if (nextVer > 0L) {
+        lastBrowserAssetsVersionByTab[tabId] = nextVer
+      }
+      _universalBrowserAssets.update { prev ->
+        if (prev[tabId] == parsed) prev else prev + (tabId to parsed)
+      }
+    }
+  }
+
+  /**
+   * Enqueues one or more non-YouTube universal assets through Rust's batch pipeline so every
+   * download hydrates full WebView headers, per-URL cookies, and strict Tor/Orbot routing.
+   */
+  fun enqueueBatchBrowserDownloads(tabId: String, assetIds: List<String>) {
+    val cleanIds = assetIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (tabId.isBlank() || cleanIds.isEmpty()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val currentSnap = _snapshot.value
+      val forceTor = currentSnap.torSocks5hEnabled || currentSnap.settings.orbotEnabled
+      val payload =
+        JSONObject()
+          .put("assetIds", JSONArray(cleanIds))
+          .put("maxConnections", currentSnap.settings.defaultConnections.coerceIn(1, 32))
+          .toString()
+      val responseJson = NativeRustBridge.safeEnqueueBatchDownloadsJson(tabId, payload, forceTor)
+      val (enqueued, firstError) =
+        runCatching {
+          val obj = JSONObject(responseJson)
+          val count = obj.optInt("enqueued", 0)
+          val errs = obj.optJSONArray("errors")
+          val firstErr =
+            if (errs != null && errs.length() > 0) errs.optString(0, "").takeIf { it.isNotBlank() }
+            else null
+          count to firstErr
+        }.getOrDefault(0 to "Batch enqueue failed")
+      if (enqueued > 0) {
+        DownloadForegroundService.startOrSync(getApplication<Application>())
+        publishToast(
+          if (enqueued == 1) "Started 1 download" else "Started $enqueued downloads"
+        )
+      } else if (!firstError.isNullOrBlank()) {
+        publishToast(firstError)
+      }
+      fetchAndPublishSnapshot(syncService = enqueued > 0)
+    }
+  }
+
+  /**
    * Enqueues a media stream selected from [MediaFetcherBottomSheet] or [AddDownloadBottomSheet],
    * forwarding `format.protocol`, `pairedAudioUrl`, `videoFormatId`, `audioFormatId`, `webpageUrl`,
    * `httpHeadersJson`, `suggestedFilename`, and `originalExt` verbatim to Rust.
@@ -1854,12 +2121,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         )
         publishToast(errMsg)
       }
-      refreshSnapshotImmediate(syncService = response.ok, checkMux = true)
+      refreshSnapshotImmediate(syncService = response.ok)
     }
   }
 
   fun pauseOrResume(taskId: String) {
-    AndroidMediaMuxerBridge.clearTerminalState(taskId)
     val task = _snapshot.value.tasks.firstOrNull { it.id == taskId }
     viewModelScope.launch(Dispatchers.IO) {
       if (task != null && task.isFailed) {
@@ -1868,7 +2134,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         NativeRustBridge.safePauseResume(taskId)
         DownloadForegroundService.ensureRunning(getApplication<Application>())
       }
-      fetchAndPublishSnapshot(syncService = true, checkMux = true)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
@@ -1919,7 +2185,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun pauseOrResumeTasks(taskIds: Collection<String>) {
     if (taskIds.isEmpty()) return
-    taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
       val tasksById = _snapshot.value.tasks.associateBy { it.id }
       var touchedPauseResume = false
@@ -1935,15 +2200,17 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       if (touchedPauseResume) {
         DownloadForegroundService.ensureRunning(getApplication<Application>())
       }
-      fetchAndPublishSnapshot(syncService = true, checkMux = true)
+      fetchAndPublishSnapshot(syncService = true)
     }
   }
 
   fun deleteTasks(taskIds: Collection<String>, deleteFiles: Boolean) {
     if (taskIds.isEmpty()) return
-    taskIds.forEach { AndroidMediaMuxerBridge.clearTerminalState(it) }
     viewModelScope.launch(Dispatchers.IO) {
-      taskIds.forEach { id -> YtDlpEngineBridge.cancelProcess("dl_$id") }
+      taskIds.forEach { id ->
+        YtDlpEngineBridge.cancelProcess("dl_$id")
+        NativeRustBridge.cancelConscryptDownload(id)
+      }
       NativeRustBridge.safeDeleteTasks(taskIds.toList(), deleteFiles)
       fetchAndPublishSnapshot(syncService = true)
     }
@@ -1952,7 +2219,6 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateTaskUrl(taskId: String, newUrl: String, cookie: String?, referer: String?) {
     val cleanUrl = newUrl.trim()
     if (cleanUrl.isEmpty()) return
-    AndroidMediaMuxerBridge.clearTerminalState(taskId)
     val headers = buildMap {
       cookie?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
       referer?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Referer", it) }
@@ -1964,7 +2230,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       } else {
         publishToast("Failed to update URL (code $rc)")
       }
-      fetchAndPublishSnapshot(syncService = rc == 0, checkMux = true)
+      fetchAndPublishSnapshot(syncService = rc == 0)
     }
   }
 

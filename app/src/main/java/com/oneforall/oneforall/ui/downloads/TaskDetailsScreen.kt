@@ -56,7 +56,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -1249,17 +1248,10 @@ private fun TaskStatisticsTabContent(
               )
             }
 
-            if (displayIsActive) {
-              LinearWavyProgressIndicator(
-                progress = { displayProgress },
-                modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
-              )
-            } else {
-              LinearProgressIndicator(
-                progress = { displayProgress },
-                modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
-              )
-            }
+            LinearProgressIndicator(
+              progress = { displayProgress },
+              modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
+            )
 
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -1702,7 +1694,7 @@ private fun SegmentProgressRow(segment: LiveConnectionSlotUi) {
       }
 
       if (isRunning) {
-        LinearWavyProgressIndicator(
+        LinearProgressIndicator(
           progress = { segment.progressFraction },
           modifier = Modifier.fillMaxWidth(),
         )

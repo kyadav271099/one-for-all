@@ -1,4 +1,4 @@
-name: Build One for all APK (JDK 21 + Rust + C++20)
+name: Build One for all APK (JDK 21 + Rust + C++20 + FFmpeg 8.1.4)
 
 on:
   push:
@@ -120,6 +120,20 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           echo "Verified NDK ${NDK_VERSION} and CMake ${CMAKE_DIR_VER}."
 
+      - name: Cache FFmpeg 8.1.4 Android prebuilts (LGPL, 16 KB aligned)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp/third_party/ffmpeg
+          key: ffmpeg-8.1.4-lgpl-16kb-${{ hashFiles('scripts/build_ffmpeg_android.sh') }}
+
+      - name: Build FFmpeg 8.1.4 (arm64-v8a & armeabi-v7a, LGPL v2.1+, 16 KB aligned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_ffmpeg_android.sh
+          bash scripts/build_ffmpeg_android.sh
+
       - name: Set up Rust toolchain (arm64-v8a & armeabi-v7a)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -184,14 +198,27 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
-      - name: Verify Rust & C++ .so packaging and 16 KB ELF alignment
+      - name: Verify Rust, C++ & FFmpeg 8.1.4 .so packaging, SONAMEs, and 16 KB ELF alignment
+        shell: bash
         run: |
+          set -euo pipefail
           test -f app/src/main/jniLibs/arm64-v8a/liboneforall_rust.so
           test -f app/src/main/jniLibs/armeabi-v7a/liboneforall_rust.so
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libavformat.so libavcodec.so libavutil.so libswresample.so; do
+              test -f "app/src/main/cpp/third_party/ffmpeg/${abi}/lib/${lib}"
+            done
+          done
           OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
-          for so in $(find app/src/main/jniLibs app/build/intermediates/cxx -name "*.so" 2>/dev/null); do
+          for so in $(find app/src/main/jniLibs app/src/main/cpp/third_party/ffmpeg app/build/intermediates/cxx -name "*.so" 2>/dev/null); do
             echo "Checking $so"
-            "$OBJDUMP" -p "$so" | grep LOAD
+            "$OBJDUMP" -p "$so" | grep -E 'SONAME|LOAD'
+            while IFS= read -r load_line; do
+              echo "$load_line" | grep -qE 'align 2\*\*(14|15|16)' || {
+                echo "ERROR: $so failed 16 KB alignment: $load_line"
+                exit 1
+              }
+            done < <("$OBJDUMP" -p "$so" | grep -E '^[[:space:]]*LOAD[[:space:]]')
           done
 
       - name: Publish Debug APK to Rolling Release

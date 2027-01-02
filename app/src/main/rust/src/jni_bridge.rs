@@ -45,7 +45,9 @@ struct CachedJavaCallbacks {
     cancel_ytdlp_process: JStaticMethodID,
     set_ytdlp_video_pinned: JStaticMethodID,
     fetch_url_via_android_http: Option<JStaticMethodID>,
+    conscrypt_download_to_file: Option<JStaticMethodID>,
     prewarm_ejs_bundle: Option<JStaticMethodID>,
+    on_download_file_completed: Option<JStaticMethodID>,
 }
 
 unsafe impl Send for CachedJavaCallbacks {}
@@ -121,6 +123,19 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         }
         warn!("Optional NativeRustBridge.fetchUrlViaAndroidHttpFromNative callback unavailable");
     }
+    let conscrypt_download_to_file = env
+        .get_static_method_id(
+            bridge_class,
+            "conscryptDownloadToFileFromNative",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JZ)Ljava/lang/String;",
+        )
+        .ok();
+    if conscrypt_download_to_file.is_none() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        warn!("Optional NativeRustBridge.conscryptDownloadToFileFromNative callback unavailable");
+    }
     let prewarm_ejs_bundle = env
         .get_static_method_id(
             bridge_class,
@@ -135,9 +150,25 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         warn!("Optional NativeRustBridge.prewarmEjsBundleFromNative callback unavailable");
     }
 
+    let on_download_file_completed = env
+        .get_static_method_id(
+            bridge_class,
+            "onDownloadFileCompleted",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        )
+        .ok();
+    if on_download_file_completed.is_none() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        warn!("Optional NativeRustBridge.onDownloadFileCompleted callback unavailable");
+    }
+
     let cached_count = 4
         + usize::from(fetch_url_via_android_http.is_some())
-        + usize::from(prewarm_ejs_bundle.is_some());
+        + usize::from(conscrypt_download_to_file.is_some())
+        + usize::from(prewarm_ejs_bundle.is_some())
+        + usize::from(on_download_file_completed.is_some());
 
     let _ = CACHED_CALLBACKS.set(CachedJavaCallbacks {
         fetch_ytdlp_info_json,
@@ -145,7 +176,9 @@ fn cache_java_callbacks(env: &mut JNIEnv, bridge_class: &JClass) -> jni::errors:
         cancel_ytdlp_process,
         set_ytdlp_video_pinned,
         fetch_url_via_android_http,
+        conscrypt_download_to_file,
         prewarm_ejs_bundle,
+        on_download_file_completed,
     });
     Ok(cached_count)
 }
@@ -171,6 +204,21 @@ fn register_all_native_methods(
             "nativeGetDownloadsVersion",
             "()J",
             native_get_downloads_version
+        ),
+        native_method!(
+            "nativeGetBrowserAssetsVersion",
+            "()J",
+            crate::native_get_browser_assets_version_jni
+        ),
+        native_method!(
+            "nativeGetDownloadsSnapshotIfChanged",
+            "(J)Ljava/lang/String;",
+            crate::native_get_downloads_snapshot_if_changed_jni
+        ),
+        native_method!(
+            "nativeGetTabAssetsSnapshotIfChanged",
+            "(Ljava/lang/String;Ljava/lang/String;ZJ)Ljava/lang/String;",
+            crate::native_get_tab_assets_snapshot_if_changed_jni
         ),
         native_method!(
             "nativeWriteDownloadsSnapshotDirect",
@@ -232,11 +280,6 @@ fn register_all_native_methods(
             "nativeTriggerChecksumVerifyAndRepair",
             "(Ljava/lang/String;)Z",
             crate::native_trigger_checksum_verify_and_repair_jni
-        ),
-        native_method!(
-            "nativeCompleteMux",
-            "(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)I",
-            crate::native_complete_mux_jni
         ),
         native_method!(
             "nativeSetOrbotEnabled",
@@ -342,6 +385,31 @@ fn register_all_native_methods(
             "nativeProbeDownloadUrl",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             crate::native_probe_download_url_jni
+        ),
+        native_method!(
+            "nativeIngestBrowserAssetJson",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_ingest_browser_asset_json_jni
+        ),
+        native_method!(
+            "nativeGetBrowserAssetByUrlJson",
+            "(Ljava/lang/String;Ljava/lang/String;)[B",
+            crate::native_get_browser_asset_by_url_json_jni
+        ),
+        native_method!(
+            "nativeIngestBrowserAssetsBatch",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            crate::native_ingest_browser_assets_batch_jni
+        ),
+        native_method!(
+            "nativeGetBrowserAssetsJson",
+            "(Ljava/lang/String;)[B",
+            crate::native_get_browser_assets_json_jni
+        ),
+        native_method!(
+            "nativeEnqueueBatchDownloadsJson",
+            "(Ljava/lang/String;Ljava/lang/String;Z)[B",
+            crate::native_enqueue_batch_downloads_json_jni
         ),
         native_method!(
             "nativeRenameTask",
@@ -1035,6 +1103,116 @@ pub fn invoke_android_http_fallback(
     }
 }
 
+/// JSON response payload returned by `NativeRustBridge.conscryptDownloadToFileFromNative`.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConscryptDownloadResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub final_url: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub bytes_written: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Panic-safe reverse-JNI bridge streaming a non-YouTube HTTP resource directly to `dest_path`
+/// via Android's platform BoringSSL/Conscrypt `HttpURLConnection`, strictly honoring `force_tor`
+/// (local Orbot proxy when true, `Proxy.NO_PROXY` when false).
+pub fn invoke_conscrypt_download_to_file(
+    task_id: &str,
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    dest_path: &str,
+    resume_offset: u64,
+    force_tor: bool,
+) -> Result<ConscryptDownloadResult, String> {
+    let clean_url = url.trim();
+    if clean_url.is_empty() || dest_path.trim().is_empty() {
+        return Err("empty_url_or_dest".to_string());
+    }
+    let headers_json = serde_json::to_string(headers).unwrap_or_else(|_| "{}".to_string());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut env, bridge_ref, callbacks) = get_cached_env_and_callbacks()?;
+        let Some(method_id) = callbacks.conscrypt_download_to_file else {
+            return Err("conscrypt_download_callback_unavailable".to_string());
+        };
+
+        let outcome = env.with_local_frame(16, |env| -> jni::errors::Result<Result<String, String>> {
+            let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+            let bridge_class = JClass::from(local_obj);
+            let j_task_id = env.new_string(task_id)?;
+            let j_url = env.new_string(clean_url)?;
+            let j_headers = env.new_string(&headers_json)?;
+            let j_dest = env.new_string(dest_path)?;
+            let j_offset: jlong = resume_offset as jlong;
+            let j_tor: jboolean = if force_tor { JNI_TRUE } else { JNI_FALSE };
+            let args = [
+                jvalue { l: j_task_id.as_raw() },
+                jvalue { l: j_url.as_raw() },
+                jvalue { l: j_headers.as_raw() },
+                jvalue { l: j_dest.as_raw() },
+                jvalue { j: j_offset },
+                jvalue { z: j_tor },
+            ];
+            let call_res = unsafe {
+                env.call_static_method_unchecked(
+                    &bridge_class,
+                    method_id,
+                    ReturnType::Object,
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return Ok(Err("java_exception_in_conscrypt_download".to_string()));
+            }
+            let val = match call_res {
+                Ok(v) => v,
+                Err(err) => return Ok(Err(format!("jni_static_call_failed:{err}"))),
+            };
+            let obj: JObject = match val.l() {
+                Ok(o) => o,
+                Err(err) => return Ok(Err(format!("jni_result_cast_failed:{err}"))),
+            };
+            if obj.is_null() {
+                return Ok(Err("conscrypt_download_returned_null".to_string()));
+            }
+            let jstr = JString::from(obj);
+            let out: String = env.get_string(&jstr).map(|s| s.into()).unwrap_or_default();
+            if out.trim().is_empty() {
+                return Ok(Err("conscrypt_download_returned_empty".to_string()));
+            }
+            Ok(Ok(out))
+        });
+
+        match outcome {
+            Ok(Ok(raw_json)) => serde_json::from_str::<ConscryptDownloadResult>(&raw_json)
+                .map_err(|e| format!("conscrypt_download_json_parse:{e}")),
+            Ok(Err(e)) => Err(e),
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Err(format!("jni_local_frame_failed:{err}"))
+            }
+        }
+    }));
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err("panic_in_conscrypt_download".to_string()),
+    }
+}
+
 /// Non-blocking fire-and-forget Rust -> Kotlin callback requesting a one-shot background EJS
 /// bundle pre-warm for an already-cached local `player.js`. Safe to invoke from Tokio workers.
 pub fn invoke_prewarm_ejs_bundle(player_hash: &str, player_js_path: &str) {
@@ -1059,6 +1237,53 @@ pub fn invoke_prewarm_ejs_bundle(player_hash: &str, player_js_path: &str) {
             let args = [
                 jvalue { l: j_hash.as_raw() },
                 jvalue { l: j_path.as_raw() },
+            ];
+            let _ = unsafe {
+                env.call_static_method_unchecked(
+                    &bridge_class,
+                    method_id,
+                    ReturnType::Primitive(Primitive::Void),
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            Ok(())
+        });
+        if res.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }));
+}
+
+/// Lightweight fire-and-forget notification telling Kotlin to run `MediaScannerConnection.scanFile`
+/// after Rust/FFmpeg 8.1.4 finishes writing a final media file.
+pub fn notify_download_file_completed(task_id: &str, final_path: &str, mime_type: &str) {
+    let clean_path = final_path.trim();
+    if clean_path.is_empty() {
+        return;
+    }
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok((mut env, bridge_ref, callbacks)) = get_cached_env_and_callbacks() else {
+            return;
+        };
+        let Some(method_id) = callbacks.on_download_file_completed else {
+            return;
+        };
+        let res = env.with_local_frame(12, |env| -> jni::errors::Result<()> {
+            let local_obj = env.new_local_ref(bridge_ref.as_obj())?;
+            let bridge_class = JClass::from(local_obj);
+            let j_task_id = env.new_string(task_id)?;
+            let j_path = env.new_string(clean_path)?;
+            let j_mime = env.new_string(mime_type)?;
+            let args = [
+                jvalue {
+                    l: j_task_id.as_raw(),
+                },
+                jvalue { l: j_path.as_raw() },
+                jvalue { l: j_mime.as_raw() },
             ];
             let _ = unsafe {
                 env.call_static_method_unchecked(

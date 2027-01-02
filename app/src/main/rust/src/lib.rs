@@ -1,4 +1,5 @@
 pub mod adblock_engine;
+pub mod ffmpeg_bridge;
 pub mod hls_downloader;
 pub mod integrity_engine;
 pub mod jni_bridge;
@@ -10,6 +11,8 @@ pub mod protocols;
 pub mod segment_engine;
 pub mod storage;
 pub mod torrent_trackers;
+pub mod ui_snapshot;
+pub mod universal_fetcher;
 pub mod youtube_innertube;
 
 use std::collections::HashMap;
@@ -278,6 +281,8 @@ struct EnqueueDownloadPayload {
     pub yt_webpage_url: Option<String>,
     #[serde(default, alias = "httpHeadersJson")]
     pub http_headers_json: Option<String>,
+    #[serde(default, alias = "tabId")]
+    pub tab_id: Option<String>,
 }
 
 fn deserialize_protocol_or_default<'de, D>(
@@ -661,11 +666,32 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             merged_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
             merged_headers.insert(k, v);
         }
+        let mut stored_fallback_page: Option<String> = None;
+        let mut stored_size_hint: Option<u64> = None;
+        let mut stored_mime_hint: Option<String> = None;
+        if !req_is_gvs && !universal_fetcher::is_youtube_host(url_trimmed) {
+            if let Some((uf_headers, uf_page, uf_size, uf_mime)) =
+                universal_fetcher::lookup_asset_headers(payload.tab_id.as_deref(), url_trimmed)
+            {
+                let has_explicit_referer = merged_headers
+                    .iter()
+                    .any(|(ek, ev)| ek.eq_ignore_ascii_case("referer") && !ev.trim().is_empty());
+                universal_fetcher::merge_browser_headers(
+                    &mut merged_headers,
+                    &uf_headers,
+                    !has_explicit_referer,
+                );
+                stored_fallback_page = uf_page;
+                stored_size_hint = uf_size;
+                stored_mime_hint = uf_mime;
+            }
+        }
         let mut primary_headers = if req_is_gvs {
             sanitize_youtube_stream_headers(url_trimmed, &merged_headers)
         } else {
             strip_poisoned_browser_headers(&merged_headers)
         };
+        let effective_incoming_mime = effective_incoming_mime.or(stored_mime_hint);
 
         let source_video_id = payload
             .video_id
@@ -970,11 +996,10 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             return encode_enqueue_response(&env, EnqueueResponse::success(task_id_ret));
         }
 
-        // 3. Adaptive YouTube/Video + Audio pair -> download both streams & mux
-        //    (uses C++20 ffmpeg if installed, otherwise persists PendingMux for Android MediaMuxer).
+        // 3. Adaptive YouTube/Video + Audio pair -> download both streams & mux natively
+        //    via C++20 FFmpeg 8.1.4 (`liboneforall_ffmpeg.so` loaded by `ffmpeg_bridge.rs`).
         //    Non-YouTube `.m3u8` playlists go directly to `hls_downloader.rs`; YouTube `m3u8_native`
-        //    adaptive pairs delegate their HLS track to embedded `yt-dlp` staging and still mux with
-        //    their paired audio track into `MuxingReady`.
+        //    adaptive pairs delegate their HLS track to embedded `yt-dlp` staging and mux natively.
         let resolved_audio_url = if (normalized_protocol == DownloadProtocol::Hls
             || is_onion_url(url_trimmed))
             && !has_yt_context
@@ -1575,59 +1600,12 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
                                     return;
                                 }
 
-                                let actual_final_out = if std::path::Path::new(&v.final_path).exists() {
-                                    resolve_non_colliding_public_path(&v.final_path)
-                                } else {
-                                    v.final_path.clone()
-                                };
-
-                                if fetcher_ref.has_ffmpeg_binary() {
-                                    let snap = settings_ref.read().clone();
-                                    match fetcher_ref
-                                        .mux_video_audio_with_ffmpeg(
-                                            &actual_v_path,
-                                            &actual_a_path,
-                                            &actual_final_out,
-                                            &snap,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => {
-                                            let _ = std::fs::remove_file(&actual_v_path);
-                                            let _ = std::fs::remove_file(&actual_a_path);
-                                            let _ = engine_ref.mark_mux_finished(
-                                                &v_id,
-                                                Some(&actual_final_out),
-                                                true,
-                                                None,
-                                            );
-                                            return;
-                                        }
-                                        Err(err) => {
-                                            warn!(
-                                                "Auto ffmpeg mux failed ({err}); falling back to Android MediaMuxer handoff"
-                                            );
-                                        }
-                                    }
-                                }
-
-                                let pending = PendingMux {
-                                    video_path: actual_v_path.clone(),
-                                    audio_path: actual_a_path.clone(),
-                                    output_path: actual_final_out.clone(),
-                                    video_task_id: v_id.clone(),
-                                    audio_task_id: a_id.clone(),
-                                    status: PendingMuxStatus::Pending,
-                                    error_message: None,
-                                };
-                                if let Err(err) = engine_ref.set_pending_mux(&v_id, pending) {
-                                    error!("Failed persisting pending_mux for {v_id}: {err}");
-                                } else {
-                                    info!(
-                                        "Marked adaptive parent {} ready for Android MediaMuxer handoff: video='{}' ({}B) + audio='{}' ({}B) -> '{}'",
-                                        v_id, actual_v_path, v_len, actual_a_path, a_len, actual_final_out
-                                    );
-                                }
+                                let rt_handle = tokio::runtime::Handle::current();
+                                info!(
+                                    "Adaptive pair ready -> dispatching native FFmpeg 8.1.4 mux for parent={} + child={} (video={}B, audio={}B)",
+                                    v_id, a_id, v_len, a_len
+                                );
+                                engine_ref.try_finalize_adaptive_pair(&rt_handle, &v_id, false);
                             }
                             (Some(_), _) => {
                                 let reason =
@@ -1968,11 +1946,11 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
             parent_task_id: None,
             child_task_id: None,
             storage_path: None,
-            known_total_bytes,
+            known_total_bytes: known_total_bytes.or(stored_size_hint),
             known_supports_range,
             known_etag,
             known_last_modified,
-            yt_webpage_url: payload.yt_webpage_url,
+            yt_webpage_url: payload.yt_webpage_url.or(stored_fallback_page),
             yt_format_id: resolved_single_fid,
             is_audio_track: single_is_audio,
             needs_ytdlp_resolve: single_needs_resolve,
@@ -1984,6 +1962,17 @@ pub(crate) extern "system" fn native_enqueue_download_jni(
         {
             Ok(task) => {
                 let forced_tor = app.network.is_orbot_enabled();
+                if !universal_fetcher::is_youtube_host(&task.url) {
+                    let route = match task.protocol {
+                        DownloadProtocol::Hls => universal_fetcher::FetchRoute::HlsDash,
+                        _ => universal_fetcher::FetchRoute::DirectHttp,
+                    };
+                    universal_fetcher::log_enqueue_telemetry(
+                        &task.id,
+                        route,
+                        &task.custom_headers,
+                    );
+                }
                 info!(
                     "nativeEnqueueDownload started task_id={} protocol={:?} conns={} onion={} force_tor={} known_bytes={} range={} final_path='{}' url='{}'",
                     task.id,
@@ -2693,6 +2682,7 @@ pub(crate) extern "system" fn native_clear_tab_media_jni(
             0
         };
         app.media_fetcher.clear_tab_media(&tab, nav_gen);
+        universal_fetcher::clear_tab_assets(&tab);
         0
     }));
 
@@ -2756,6 +2746,219 @@ pub(crate) extern "system" fn native_probe_download_url_jni(
         }
     }));
 
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+pub(crate) extern "system" fn native_ingest_browser_asset_json_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    asset_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(tab) = read_jstring(&mut env, &tab_id) else {
+            return 0;
+        };
+        let Some(raw) = read_jstring(&mut env, &asset_json) else {
+            return 0;
+        };
+        universal_fetcher::ingest_browser_assets_json(&tab, &raw) as i32
+    }));
+    result.unwrap_or(0)
+}
+
+pub(crate) extern "system" fn native_get_browser_asset_by_url_json_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    url: JString,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let target_url = read_jstring(&mut env, &url).unwrap_or_default();
+        let json = universal_fetcher::get_browser_asset_by_url_json(&tab, &target_url);
+        vec_to_jbyte_array(&env, json.as_bytes())
+    }));
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+pub(crate) extern "system" fn native_ingest_browser_assets_batch_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    page_url: JString,
+    page_title: JString,
+    batch_json: JString,
+) -> jint {
+    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(tab) = read_jstring(&mut env, &tab_id) else {
+            return 0;
+        };
+        let p_url = read_jstring(&mut env, &page_url).unwrap_or_default();
+        let p_title = read_jstring(&mut env, &page_title).unwrap_or_default();
+        let Some(raw) = read_jstring(&mut env, &batch_json) else {
+            return 0;
+        };
+        universal_fetcher::ingest_browser_assets_batch(&tab, &p_url, &p_title, &raw) as i32
+    }));
+    result.unwrap_or(0)
+}
+
+pub(crate) extern "system" fn native_get_browser_assets_json_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let json = universal_fetcher::get_browser_assets_json(&tab);
+        vec_to_jbyte_array(&env, json.as_bytes())
+    }));
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[derive(Deserialize)]
+struct BatchEnqueueRequest {
+    #[serde(default, alias = "assetIds", alias = "ids")]
+    asset_ids: Vec<String>,
+    #[serde(default, alias = "maxConnections")]
+    max_connections: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct BatchEnqueueResponse {
+    ok: bool,
+    enqueued: usize,
+    #[serde(rename = "taskIds")]
+    task_ids: Vec<String>,
+    errors: Vec<String>,
+}
+
+pub(crate) extern "system" fn native_enqueue_batch_downloads_json_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    payload_json: JString,
+    force_tor: jboolean,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jbyteArray {
+        let Some(app) = ENGINE.get() else {
+            let err = serde_json::to_string(&BatchEnqueueResponse {
+                ok: false,
+                enqueued: 0,
+                task_ids: Vec::new(),
+                errors: vec!["Rust engine is not initialized".to_string()],
+            })
+            .unwrap_or_else(|_| r#"{"ok":false,"enqueued":0,"taskIds":[],"errors":["uninit"]}"#.to_string());
+            return vec_to_jbyte_array(&env, err.as_bytes());
+        };
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let raw_payload = read_jstring(&mut env, &payload_json).unwrap_or_default();
+        let trimmed = raw_payload.trim();
+        let (asset_ids, max_conns_opt): (Vec<String>, Option<u8>) = if trimmed.starts_with('[') {
+            (
+                serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default(),
+                None,
+            )
+        } else {
+            match serde_json::from_str::<BatchEnqueueRequest>(trimmed) {
+                Ok(req) => (req.asset_ids, req.max_connections),
+                Err(_) => (Vec::new(), None),
+            }
+        };
+
+        let tor_enabled = force_tor == JNI_TRUE || app.network.is_orbot_enabled();
+        let assets = universal_fetcher::resolve_batch_assets(&tab, &asset_ids);
+        let settings_snap = app.settings.read().clone();
+        let dest_dir = settings_snap.default_download_dir.clone();
+        let default_conns = max_conns_opt
+            .unwrap_or(settings_snap.default_connections)
+            .clamp(1, 32);
+
+        let mut task_ids = Vec::with_capacity(assets.len());
+        let mut errors = Vec::new();
+
+        for asset in assets {
+            if universal_fetcher::is_youtube_host(&asset.url) {
+                errors.push("Skipped YouTube asset in batch universal queue".to_string());
+                continue;
+            }
+            if is_onion_url(&asset.url) && !tor_enabled {
+                errors.push("Turn ON Tor/Orbot switch to download .onion assets".to_string());
+                continue;
+            }
+            let clean_hdrs = strip_poisoned_browser_headers(&asset.headers);
+            let mime_opt = (!asset.mime_type.is_empty()).then_some(asset.mime_type.clone());
+            let proto = normalize_download_protocol(
+                match asset.kind {
+                    universal_fetcher::AssetKind::Hls => DownloadProtocol::Hls,
+                    _ => DownloadProtocol::Http,
+                },
+                &asset.url,
+                mime_opt.as_deref(),
+            );
+            let fallback_page = if !asset.page_url.is_empty() {
+                Some(asset.page_url.clone())
+            } else if !asset.iframe_url.is_empty() {
+                Some(asset.iframe_url.clone())
+            } else {
+                None
+            };
+            let req = CreateTaskRequest {
+                id: None,
+                url: asset.url.clone(),
+                file_name: (!asset.filename.is_empty()).then_some(asset.filename.clone()),
+                dest_dir: Some(dest_dir.clone()),
+                protocol: proto,
+                mime_type: mime_opt,
+                max_connections: default_conns,
+                custom_headers: clean_hdrs.clone(),
+                expected_checksum: None,
+                expected_checksum_algo: ChecksumAlgorithm::None,
+                piece_manifest: None,
+                integrity_hints: IntegrityHints::default(),
+                source_video_id: None,
+                internal_hidden: false,
+                parent_task_id: None,
+                child_task_id: None,
+                storage_path: None,
+                known_total_bytes: (asset.size_bytes > 0).then_some(asset.size_bytes),
+                known_supports_range: (asset.size_bytes > 0).then_some(true),
+                known_etag: None,
+                known_last_modified: None,
+                yt_webpage_url: fallback_page,
+                yt_format_id: None,
+                is_audio_track: asset.kind == universal_fetcher::AssetKind::Audio,
+                needs_ytdlp_resolve: false,
+            };
+            match app
+                .segment_engine
+                .create_and_start_task(app.runtime.handle(), req)
+            {
+                Ok(task) => {
+                    let route = match task.protocol {
+                        DownloadProtocol::Hls => universal_fetcher::FetchRoute::HlsDash,
+                        _ => universal_fetcher::FetchRoute::DirectHttp,
+                    };
+                    universal_fetcher::log_enqueue_telemetry(&task.id, route, &task.custom_headers);
+                    task_ids.push(task.id);
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+
+        let resp = BatchEnqueueResponse {
+            ok: !task_ids.is_empty() || errors.is_empty(),
+            enqueued: task_ids.len(),
+            task_ids,
+            errors,
+        };
+        let out_json = serde_json::to_string(&resp)
+            .unwrap_or_else(|_| r#"{"ok":false,"enqueued":0,"taskIds":[],"errors":["ser"]}"#.to_string());
+        vec_to_jbyte_array(&env, out_json.as_bytes())
+    }));
     result.unwrap_or(std::ptr::null_mut())
 }
 
@@ -3189,40 +3392,6 @@ pub(crate) extern "system" fn native_trigger_checksum_verify_and_repair_jni(
     result.unwrap_or(JNI_FALSE)
 }
 
-pub(crate) extern "system" fn native_complete_mux_jni(
-    mut env: JNIEnv,
-    _class: JClass,
-    task_id: JString,
-    output_path: JString,
-    success: jboolean,
-    error_msg: JString,
-) -> jint {
-    let result = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        let Some(app) = ENGINE.get() else {
-            return -1;
-        };
-        let Some(id) = read_jstring(&mut env, &task_id) else {
-            return -2;
-        };
-        let out_opt = read_jstring(&mut env, &output_path).filter(|s| !s.trim().is_empty());
-        let err_opt = read_jstring(&mut env, &error_msg).filter(|s| !s.trim().is_empty());
-        let ok = success == JNI_TRUE;
-
-        match app
-            .segment_engine
-            .mark_mux_finished(&id, out_opt.as_deref(), ok, err_opt)
-        {
-            Ok(()) => 0,
-            Err(err) => {
-                error!("nativeCompleteMux failed for {id}: {err}");
-                -3
-            }
-        }
-    }));
-
-    result.unwrap_or(-99)
-}
-
 pub(crate) extern "system" fn native_shutdown_jni(
     _env: JNIEnv,
     _class: JClass,
@@ -3244,4 +3413,62 @@ pub(crate) extern "system" fn native_shutdown_jni(
     }));
 
     result.unwrap_or(-99)
+}
+
+pub(crate) extern "system" fn native_get_browser_assets_version_jni(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jlong {
+        ui_snapshot::browser_assets_state_version() as jlong
+    }));
+    result.unwrap_or(0)
+}
+
+/// Conditional O(1) pre-formatted downloads snapshot poll.
+/// Returns `null` with zero allocation when `DOWNLOADS_STATE_VERSION == last_version`.
+pub(crate) extern "system" fn native_get_downloads_snapshot_if_changed_jni(
+    env: JNIEnv,
+    _class: JClass,
+    last_version: jlong,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        match ui_snapshot::get_downloads_snapshot_if_changed(last_version) {
+            Some(json) => str_to_jstring(&env, json.as_str()),
+            None => std::ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+/// Conditional O(1) pre-filtered, pre-formatted browser tab assets snapshot poll.
+/// Returns `null` with zero allocation when `BROWSER_ASSETS_STATE_VERSION == last_version`.
+pub(crate) extern "system" fn native_get_tab_assets_snapshot_if_changed_jni(
+    mut env: JNIEnv,
+    _class: JClass,
+    tab_id: JString,
+    category: JString,
+    include_blocked: jboolean,
+    last_version: jlong,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        if last_version > 0
+            && ui_snapshot::browser_assets_state_version() == (last_version as u64)
+        {
+            return std::ptr::null_mut();
+        }
+        let tab = read_jstring(&mut env, &tab_id).unwrap_or_default();
+        let cat = read_jstring(&mut env, &category).unwrap_or_else(|| "all".to_string());
+        let inc_blocked = include_blocked == JNI_TRUE;
+        match ui_snapshot::get_tab_assets_snapshot_if_changed(
+            &tab,
+            &cat,
+            inc_blocked,
+            last_version,
+        ) {
+            Some(json) => str_to_jstring(&env, json.as_str()),
+            None => std::ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(std::ptr::null_mut())
 }

@@ -27,7 +27,6 @@ import androidx.core.content.ContextCompat
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
-import com.oneforall.oneforall.nativebridge.AndroidMediaMuxerBridge
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.ui.Formatters
@@ -135,7 +134,7 @@ class DownloadForegroundService : Service() {
           val snap = NativeRustBridge.safeGetSnapshot()
           pauseActiveTasks(snap)
           val updated = NativeRustBridge.safeGetSnapshot()
-          if (countActiveDownloads(updated) == 0 && AndroidMediaMuxerBridge.activeMuxCount() == 0) {
+          if (countActiveDownloads(updated) == 0) {
             lastActiveSeenMs.set(0L)
             releaseLocks("user paused all", force = true)
           }
@@ -218,10 +217,12 @@ class DownloadForegroundService : Service() {
   private fun countActiveDownloads(snapshot: EngineSnapshotDto): Int {
     val visibleActive = snapshot.tasks.count { !it.internalHidden && isTaskInFlight(it) }
     val anyActive = snapshot.tasks.count { isTaskInFlight(it) }
-    val pendingMuxCount = snapshot.tasks.count { AndroidMediaMuxerBridge.isTaskPendingMux(it) }
-    val taskActive = maxOf(if (visibleActive > 0) visibleActive else anyActive, pendingMuxCount)
-    return maxOf(snapshot.activeDownloads, taskActive, AndroidMediaMuxerBridge.activeMuxCount())
+    val taskActive = if (visibleActive > 0) visibleActive else anyActive
+    return maxOf(snapshot.activeDownloads, taskActive)
   }
+
+  private fun countActiveMuxes(snapshot: EngineSnapshotDto): Int =
+    snapshot.tasks.count { !it.internalHidden && it.isMuxing }
 
   private fun pauseActiveTasks(snapshot: EngineSnapshotDto) {
     val targets =
@@ -234,28 +235,6 @@ class DownloadForegroundService : Service() {
         YtDlpEngineBridge.cancelProcess("dl_$childId")
       }
       NativeRustBridge.safePauseResume(task.id)
-    }
-  }
-
-  private fun dispatchPendingMuxes(snapshot: EngineSnapshotDto): Int {
-    return AndroidMediaMuxerBridge.launchPendingMuxJobs(
-      context = applicationContext,
-      scope = serviceScope,
-      tasks = snapshot.tasks,
-    ) { _, outcome ->
-      if (outcome.ok) {
-        Log.i(TAG, "Background MediaMuxer completed -> ${outcome.outputPath}")
-      } else {
-        Log.e(TAG, "Background MediaMuxer failed -> ${outcome.errorMessage}")
-      }
-      val updated = NativeRustBridge.safeGetSnapshot()
-      if (countActiveDownloads(updated) == 0 && !AndroidMediaMuxerBridge.hasActiveMuxJobs()) {
-        val lastSeen = lastActiveSeenMs.get()
-        if (lastSeen > 0L && (SystemClock.elapsedRealtime() - lastSeen) >= LOCK_RELEASE_DEBOUNCE_MS) {
-          releaseLocks("muxing finished and active work = 0")
-        }
-      }
-      updateNotification(updated, force = true)
     }
   }
 
@@ -272,21 +251,14 @@ class DownloadForegroundService : Service() {
 
         while (isActive) {
           val version = NativeRustBridge.safeGetStateVersion()
-          val hasOngoingMux = AndroidMediaMuxerBridge.hasActiveMuxJobs()
-          if (version <= 0L || version != lastNotifiedVersion || hasOngoingMux) {
+          if (version <= 0L || version != lastNotifiedVersion) {
             val snapshot = NativeRustBridge.safeGetSnapshot()
             if (version > 0L) {
               lastNotifiedVersion = version
             }
 
-            // Always hand off any Rust pending_mux tasks immediately in the background service
-            // regardless of which Compose tab is visible or whether the screen is off.
-            val newlyLaunchedMux = dispatchPendingMuxes(snapshot)
-            val activeCount =
-              maxOf(
-                countActiveDownloads(snapshot),
-                if (newlyLaunchedMux > 0) newlyLaunchedMux else 0,
-              )
+            val muxCount = countActiveMuxes(snapshot)
+            val activeCount = maxOf(countActiveDownloads(snapshot), muxCount)
             val hasPaused = snapshot.tasks.any { it.isPaused }
             lastActiveCount = activeCount
             lastHasPaused = hasPaused
@@ -294,7 +266,7 @@ class DownloadForegroundService : Service() {
             if (activeCount > 0) {
               idleTicksCounter.set(0)
               lastActiveSeenMs.set(SystemClock.elapsedRealtime())
-              acquireLocksIfNeeded("active=$activeCount, muxing=${AndroidMediaMuxerBridge.activeMuxCount()}")
+              acquireLocksIfNeeded("active=$activeCount, muxing=$muxCount")
               refreshWakeLockIfNeeded()
               updateNotification(snapshot)
             } else {
@@ -643,7 +615,7 @@ class DownloadForegroundService : Service() {
     if (!force) {
       val latestSnapshot = NativeRustBridge.safeGetSnapshot()
       val activeNow = countActiveDownloads(latestSnapshot)
-      val muxNow = AndroidMediaMuxerBridge.activeMuxCount()
+      val muxNow = countActiveMuxes(latestSnapshot)
       if (activeNow > 0 || muxNow > 0) {
         idleTicksCounter.set(0)
         lastActiveSeenMs.set(SystemClock.elapsedRealtime())
@@ -703,10 +675,7 @@ class DownloadForegroundService : Service() {
       snapshot.tasks
         .filter { !it.internalHidden && isTaskInFlight(it) }
         .ifEmpty { snapshot.tasks.filter { isTaskInFlight(it) } }
-    val hasActiveMux =
-      activeTasks.any {
-        it.isMuxing || AndroidMediaMuxerBridge.muxingInProgress.contains(it.id)
-      } || AndroidMediaMuxerBridge.hasActiveMuxJobs()
+    val hasActiveMux = activeTasks.any { it.isMuxing }
     if (hasActiveMux && snapshot.totalSpeedBps <= 0L) return "muxing"
     if (activeTasks.isNotEmpty() || snapshot.activeDownloads > 0) {
       val waitingTor =
@@ -760,7 +729,7 @@ class DownloadForegroundService : Service() {
     if (fromIdleTimer) {
       val latestSnapshot = NativeRustBridge.safeGetSnapshot()
       val activeNow = countActiveDownloads(latestSnapshot)
-      val muxNow = AndroidMediaMuxerBridge.activeMuxCount()
+      val muxNow = countActiveMuxes(latestSnapshot)
       if (activeNow > 0 || muxNow > 0) {
         idleTicksCounter.set(0)
         lastActiveSeenMs.set(SystemClock.elapsedRealtime())
@@ -808,20 +777,16 @@ class DownloadForegroundService : Service() {
       snapshot.tasks
         .filter { !it.internalHidden && it.isPaused }
         .ifEmpty { snapshot.tasks.filter { it.isPaused } }
-    val muxingTasks =
-      snapshot.tasks.filter {
-        !it.internalHidden &&
-          (it.isMuxing || AndroidMediaMuxerBridge.muxingInProgress.contains(it.id))
-      }
-    val hasActiveMux = muxingTasks.isNotEmpty() || AndroidMediaMuxerBridge.hasActiveMuxJobs()
+    val muxingTasks = snapshot.tasks.filter { !it.internalHidden && it.isMuxing }
+    val hasActiveMux = muxingTasks.isNotEmpty()
     val isDownloading = activeTasks.isNotEmpty() || snapshot.activeDownloads > 0 || hasActiveMux
-    val activeCount = maxOf(activeTasks.size, snapshot.activeDownloads, AndroidMediaMuxerBridge.activeMuxCount())
+    val activeCount = maxOf(activeTasks.size, snapshot.activeDownloads, muxingTasks.size)
     val mode = detectNotificationMode(snapshot)
 
     val title =
       when {
         mode == "muxing" ->
-          getString(R.string.notif_muxing_title, maxOf(muxingTasks.size, AndroidMediaMuxerBridge.activeMuxCount()))
+          getString(R.string.notif_muxing_title, muxingTasks.size.coerceAtLeast(1))
         mode == "waiting_tor" ->
           getString(R.string.notif_waiting_tor_title, activeCount.coerceAtLeast(1))
         mode == "retrying" ->

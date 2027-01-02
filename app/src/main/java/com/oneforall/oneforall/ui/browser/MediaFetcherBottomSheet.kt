@@ -48,7 +48,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -100,6 +100,7 @@ data class MediaFetcherSheetState(
   val directFileProbe: UrlProbeResultDto? = null,
   val fallbackDirectUrl: String = "",
   val prioritizeDirectProbe: Boolean = false,
+  val universalAssets: List<BrowserAssetItemUi> = emptyList(),
 )
 
 @Immutable
@@ -114,6 +115,8 @@ data class MediaFetcherSheetActions(
   val onFormatSelected: (MediaStreamFormatDto) -> Unit = {},
   val onDownloadDirectFile: ((UrlProbeResultDto, String) -> Unit)? = null,
   val onDownloadDirectly: ((String) -> Unit)? = null,
+  val onDownloadUniversalAsset: ((String) -> Unit)? = null,
+  val onBatchDownloadUniversalAssets: ((List<String>) -> Unit)? = null,
 )
 
 fun resolveLockedExtensionForFormat(format: MediaStreamFormatDto): String =
@@ -441,12 +444,32 @@ private fun MediaFetcherSheetContent(
       MediaSheetLoadingBanner(isYouTubePage = state.isYouTubePage)
     }
 
+    val showUniversalBatch =
+      !state.isYouTubePage &&
+        !state.prioritizeDirectProbe &&
+        state.universalAssets.isNotEmpty() &&
+        actions.onDownloadUniversalAsset != null &&
+        actions.onBatchDownloadUniversalAssets != null
     val validDirectProbe =
       directProbe?.takeIf {
-        it.ok && !it.isMediaPage && (state.prioritizeDirectProbe || allFormats.isEmpty())
+        it.ok && !it.isMediaPage && (state.prioritizeDirectProbe || (!showUniversalBatch && allFormats.isEmpty()))
       }
     val onDownloadDirect = actions.onDownloadDirectFile
     when {
+      showUniversalBatch -> {
+        BrowserBatchAssetsSection(
+          assets = state.universalAssets,
+          onSingleTapDownload = { assetId ->
+            actions.onDismiss()
+            actions.onDownloadUniversalAsset?.invoke(assetId)
+          },
+          onBatchDownload = { assetIds ->
+            actions.onDismiss()
+            actions.onBatchDownloadUniversalAssets?.invoke(assetIds)
+          },
+        )
+      }
+
       !state.isLoading && allFormats.isEmpty() && validDirectProbe == null -> {
         val displayError =
           state.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
@@ -566,7 +589,7 @@ private fun MediaSheetHeader(
 @Composable
 private fun MediaSheetLoadingBanner(isYouTubePage: Boolean) {
   Column(modifier = Modifier.fillMaxWidth()) {
-    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
     Spacer(modifier = Modifier.height(6.dp))
     Text(
       text =

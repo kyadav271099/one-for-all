@@ -1248,7 +1248,14 @@ pub fn lookup_live_youtube_stream(
     if let Some(target_itag) = itag {
         if let Some(exact) = entry.direct_playback_urls.get(&target_itag) {
             if is_fresh(exact) {
-                return Some(exact.clone());
+                if !is_audio {
+                    return Some(exact.clone());
+                }
+                let prov =
+                    crate::media_fetcher::parse_audio_provenance_from_url_xtags(&exact.clean_url);
+                if !prov.is_dubbed && !prov.is_descriptive {
+                    return Some(exact.clone());
+                }
             }
         }
     }
@@ -1262,7 +1269,20 @@ pub fn lookup_live_youtube_stream(
                     && (item.mime_type.to_ascii_lowercase().starts_with("audio/")
                         || is_known_audio_itag(item.itag))
             })
-            .max_by_key(|item| item.content_length_bytes)
+            .filter(|item| {
+                let prov =
+                    crate::media_fetcher::parse_audio_provenance_from_url_xtags(&item.clean_url);
+                !prov.is_dubbed && !prov.is_descriptive
+            })
+            .max_by_key(|item| {
+                let prov =
+                    crate::media_fetcher::parse_audio_provenance_from_url_xtags(&item.clean_url);
+                (
+                    u8::from(prov.is_original),
+                    u8::from(!prov.is_drc),
+                    item.content_length_bytes,
+                )
+            })
             .cloned();
     }
 
@@ -5538,6 +5558,11 @@ fn parse_innertube_candidates_with_diag(
         }
 
         let n_param = extract_query_param(&raw_url, "n");
+        let audio_prov = if has_audio {
+            crate::media_fetcher::infer_audio_provenance_innertube(entry, &raw_url)
+        } else {
+            crate::media_fetcher::AudioTrackProvenance::default()
+        };
         candidates.push(PendingFormatCandidate {
             raw_url: raw_url.clone(),
             cipher_sig,
@@ -5563,6 +5588,11 @@ fn parse_innertube_candidates_with_diag(
                 has_audio,
                 needs_ytdlp_url_resolve: false,
                 http_headers: headers,
+                audio_is_original: audio_prov.is_original,
+                audio_is_dubbed: audio_prov.is_dubbed,
+                audio_is_descriptive: audio_prov.is_descriptive,
+                audio_lang: audio_prov.lang,
+                audio_track_id: audio_prov.track_id,
             },
         });
     };

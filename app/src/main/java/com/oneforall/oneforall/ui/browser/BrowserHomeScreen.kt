@@ -346,37 +346,39 @@ private fun FavoriteShortcutTile(
       }
     }
 
-    DropdownMenu(
-      expanded = showMenu,
-      onDismissRequest = { showMenu = false },
-    ) {
-      DropdownMenuItem(
-        text = { Text(stringResource(R.string.browser_edit_shortcut)) },
-        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-        onClick = {
-          showMenu = false
-          onEdit()
-        },
-      )
-      DropdownMenuItem(
-        text = {
-          Text(
-            text = stringResource(R.string.action_delete),
-            color = MaterialTheme.colorScheme.error,
-          )
-        },
-        leadingIcon = {
-          Icon(
-            imageVector = Icons.Filled.Delete,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.error,
-          )
-        },
-        onClick = {
-          showMenu = false
-          onDelete()
-        },
-      )
+    if (showMenu) {
+      DropdownMenu(
+        expanded = true,
+        onDismissRequest = { showMenu = false },
+      ) {
+        DropdownMenuItem(
+          text = { Text(stringResource(R.string.browser_edit_shortcut)) },
+          leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+          onClick = {
+            showMenu = false
+            onEdit()
+          },
+        )
+        DropdownMenuItem(
+          text = {
+            Text(
+              text = stringResource(R.string.action_delete),
+              color = MaterialTheme.colorScheme.error,
+            )
+          },
+          leadingIcon = {
+            Icon(
+              imageVector = Icons.Filled.Delete,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.error,
+            )
+          },
+          onClick = {
+            showMenu = false
+            onDelete()
+          },
+        )
+      }
     }
   }
 }

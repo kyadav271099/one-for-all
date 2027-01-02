@@ -1,5 +1,4 @@
 #include "hash_engine.hpp"
-#include "media_muxer.hpp"
 #include "storage_allocator.hpp"
 #include "tool_supervisor.hpp"
 
@@ -8,7 +7,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
 #include <jni.h>
+#include <mutex>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -161,6 +162,27 @@ int32_t CopyDigestToBuffer(const std::string& digest, char* out_buf, size_t out_
   std::memcpy(out_buf, digest.data(), digest.size());
   out_buf[digest.size()] = '\0';
   return static_cast<int32_t>(digest.size());
+}
+
+using FfmpegMuxFn = int32_t (*)(const char*, const char*, const char*, const char*, int32_t,
+                                void (*)(void*, double, int64_t, int64_t),
+                                int (*)(void*), void*, void*);
+
+FfmpegMuxFn ResolveFfmpegMuxFn() noexcept {
+  static std::once_flag s_once;
+  static FfmpegMuxFn s_fn = nullptr;
+  std::call_once(s_once, []() noexcept {
+    void* handle = ::dlopen("liboneforall_ffmpeg.so", RTLD_NOW | RTLD_LOCAL);
+    if (handle != nullptr) {
+      s_fn = reinterpret_cast<FfmpegMuxFn>(::dlsym(handle, "ofa_ffmpeg_mux_adaptive"));
+    }
+    if (s_fn == nullptr) {
+      __android_log_print(ANDROID_LOG_WARN, kTag,
+                          "liboneforall_ffmpeg.so / ofa_ffmpeg_mux_adaptive unavailable: %s",
+                          ::dlerror());
+    }
+  });
+  return s_fn;
 }
 
 }  // namespace
@@ -433,14 +455,17 @@ OFA_EXPORT int64_t ofa_get_page_size(void) {
 }
 
 OFA_EXPORT int32_t ofa_mux_adaptive_files(const char* video_path, const char* audio_path,
-                                          const char* output_path, int32_t is_webm) {
+                                          const char* output_path, int32_t /*is_webm*/) {
   try {
     if (video_path == nullptr || video_path[0] == '\0' || audio_path == nullptr ||
         audio_path[0] == '\0' || output_path == nullptr || output_path[0] == '\0') {
       return -EINVAL;
     }
-    return oneforall::MediaMuxerEngine::MuxAdaptiveFiles(
-        std::string(video_path), std::string(audio_path), std::string(output_path), is_webm != 0);
+    const FfmpegMuxFn fn = ResolveFfmpegMuxFn();
+    if (fn == nullptr) {
+      return -ENOSYS;
+    }
+    return fn(video_path, audio_path, output_path, nullptr, 1, nullptr, nullptr, nullptr, nullptr);
   } catch (...) {
     return -EIO;
   }
@@ -911,7 +936,7 @@ Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeGetPageSizeBytes
 JNIEXPORT jint JNICALL
 Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeMuxAdaptiveFiles(
     JNIEnv* env, jclass /*clazz*/, jstring jvideo_path, jstring jaudio_path, jstring joutput_path,
-    jboolean is_webm) {
+    jboolean /*is_webm*/) {
   try {
     if (env == nullptr || jvideo_path == nullptr || jaudio_path == nullptr ||
         joutput_path == nullptr) {
@@ -929,8 +954,20 @@ Java_com_oneforall_oneforall_nativebridge_NativeCppBridge_nativeMuxAdaptiveFiles
       return -EINVAL;
     }
 
-    return static_cast<jint>(oneforall::MediaMuxerEngine::MuxAdaptiveFiles(
-        video_path.ToString(), audio_path.ToString(), output_path.ToString(), is_webm == JNI_TRUE));
+    const FfmpegMuxFn fn = ResolveFfmpegMuxFn();
+    if (fn == nullptr) {
+      return -ENOSYS;
+    }
+    return static_cast<jint>(fn(
+        video_path.ToString().c_str(),
+        audio_path.ToString().c_str(),
+        output_path.ToString().c_str(),
+        nullptr,
+        1,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr));
   } catch (...) {
     __android_log_print(ANDROID_LOG_ERROR, kTag, "Exception in nativeMuxAdaptiveFiles");
     return -EIO;

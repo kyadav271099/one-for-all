@@ -8,6 +8,11 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val ffmpegThirdPartyDir = layout.projectDirectory.dir("src/main/cpp/third_party/ffmpeg")
+val ffmpegJniLibsDir = layout.buildDirectory.dir("generated/jniLibs/ffmpeg")
+val ffmpegTargetAbis = listOf("arm64-v8a", "armeabi-v7a")
+val ffmpegSharedLibs = listOf("libavformat.so", "libavcodec.so", "libavutil.so", "libswresample.so")
+
 android {
   namespace = "com.oneforall.oneforall"
   compileSdk = 37
@@ -97,10 +102,13 @@ android {
 
   packaging {
     jniLibs {
-      // Required so embedded CPython (libpython.so) and QuickJS (libqjs.so) from
-      // youtubedl-android:library:0.18.1 extract with execute permission into nativeLibraryDir;
-      // all native .so binaries remain 16 KB ELF page-aligned via Rust build.rs and CMakeLists.txt.
-      useLegacyPackaging = true
+      // Required for Android 16 KB page-size compliance: store all .so binaries uncompressed
+      // and page-aligned directly inside the APK.
+      useLegacyPackaging = false
+      // Prevent duplicate merge errors when CMake IMPORTED SHARED targets also emit runtime libs.
+      pickFirsts += ffmpegSharedLibs.map { "**/$it" }
+      // Preserve pre-stripped unversioned FFmpeg 8.1.4 SONAMEs and 16 KB alignment as built.
+      keepDebugSymbols += ffmpegSharedLibs.map { "**/$it" }
     }
     resources {
       excludes += setOf(
@@ -161,6 +169,69 @@ val cargoExecutable = resolveCargoExecutable()
 val hasCargoToolchain = cargoExecutable != null
 val rustProjectDir = layout.projectDirectory.dir("src/main/rust")
 val jniLibsOutputDir = layout.projectDirectory.dir("src/main/jniLibs")
+
+abstract class SyncFfmpegJniLibsTask : org.gradle.api.DefaultTask() {
+  @get:org.gradle.api.tasks.InputFiles
+  @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+  abstract val ffmpegLibFiles: org.gradle.api.file.ConfigurableFileCollection
+
+  @get:org.gradle.api.tasks.Input
+  abstract val ffmpegSourceDirPath: org.gradle.api.provider.Property<String>
+
+  @get:org.gradle.api.tasks.Input
+  abstract val targetAbis: org.gradle.api.provider.ListProperty<String>
+
+  @get:org.gradle.api.tasks.Input
+  abstract val sharedLibs: org.gradle.api.provider.ListProperty<String>
+
+  @get:org.gradle.api.tasks.OutputDirectory
+  abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+  @org.gradle.api.tasks.TaskAction
+  fun sync() {
+    val outRoot = outputDir.get().asFile
+    outRoot.deleteRecursively()
+    outRoot.mkdirs()
+    val thirdPartyRoot = File(ffmpegSourceDirPath.get())
+    for (abi in targetAbis.get()) {
+      val srcLibDir = File(thirdPartyRoot, "$abi/lib")
+      if (!srcLibDir.isDirectory) {
+        logger.warn(
+          "FFmpeg 8.1.4 libs not found for $abi at ${srcLibDir.absolutePath}; " +
+            "run scripts/build_ffmpeg_android.sh."
+        )
+        continue
+      }
+      val dstLibDir = File(outRoot, abi)
+      dstLibDir.mkdirs()
+      for (soName in sharedLibs.get()) {
+        val srcSo = File(srcLibDir, soName)
+        if (srcSo.isFile) {
+          srcSo.copyTo(File(dstLibDir, soName), overwrite = true)
+        }
+      }
+    }
+  }
+}
+
+val syncFfmpegJniLibs = tasks.register<SyncFfmpegJniLibsTask>("syncFfmpegJniLibs") {
+  group = "build"
+  description = "Copies prebuilt unversioned FFmpeg 8.1.4 .so libraries per ABI into generated jniLibs."
+  ffmpegLibFiles.from(fileTree(ffmpegThirdPartyDir) { include("*/lib/*.so") })
+  ffmpegSourceDirPath.set(ffmpegThirdPartyDir.asFile.absolutePath)
+  targetAbis.set(ffmpegTargetAbis)
+  sharedLibs.set(ffmpegSharedLibs)
+  outputDir.set(ffmpegJniLibsDir)
+}
+
+androidComponents {
+  onVariants { variant ->
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(
+      syncFfmpegJniLibs,
+      SyncFfmpegJniLibsTask::outputDir,
+    )
+  }
+}
 
 val buildRustNativeLibs by tasks.registering(Exec::class) {
   group = "build"
@@ -236,9 +307,11 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.serialization.json)
+  // BoringSSL/Conscrypt HTTP/2 + HTTP/1.1 ALPN streaming client for Stage 2 non-YouTube 403 recovery
+  implementation(libs.okhttp)
 
   // YTDLnis YouTube engine: embedded CPython + yt-dlp + QuickJS (libqjs.so) ONLY.
-  // Intentionally omits ffmpeg and aria2c artifacts (muxing uses AndroidMediaMuxerBridge,
+  // Intentionally omits ffmpeg and aria2c artifacts (muxing uses native liboneforall_ffmpeg.so,
   // downloading uses our native Rust engine).
   implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 

@@ -65,13 +65,14 @@ const ONION_STEAL_STALL_SECS: u64 = 15;
 const ONION_STEAL_LARGE_REMAINING_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
 /// Per-worker reusable write-coalescing buffer reducing pwrite64 syscalls on 4–16 KB TLS frames.
 const WRITE_COALESCE_BYTES: usize = 128 * 1024; // 128 KiB
-/// Lock-free atomic speed/progress tick interval (125ms = 8 Hz); SQLite commits batch every 16 ticks (2.0s).
-const TELEMETRY_TICK_MS: u64 = 125;
-const SQLITE_CHECKPOINT_TICKS: u32 = 16;
+/// Lock-free atomic speed/progress tick interval (150ms); SQLite commits batch every 13 ticks (~1.95s).
+/// Task-scoped ticker exits cleanly when the task stops so idle CPU usage is 0%.
+const TELEMETRY_TICK_MS: u64 = 150;
+const SQLITE_CHECKPOINT_TICKS: u32 = 13;
 /// Minimum interval (ms) between non-terminal `yt-dlp` external progress snapshot bumps.
 const EXTERNAL_PROGRESS_COALESCE_MS: u64 = 120;
-/// 2.0-second sliding window ring buffer (16 intervals @ 125ms + 1) blended with EWMA (alpha = 0.35).
-const SPEED_WINDOW_MAX_SAMPLES: usize = 17;
+/// 2.0-second sliding window ring buffer (14 intervals @ 150ms + 1) blended with EWMA (alpha = 0.35).
+const SPEED_WINDOW_MAX_SAMPLES: usize = 15;
 const SPEED_WINDOW_SECS: f64 = 2.0;
 const SPEED_EWMA_ALPHA: f64 = 0.35;
 /// Rolling 120-sample (15s @ 125ms) aggregate speed ring buffer for live Statistics graphs.
@@ -901,8 +902,12 @@ struct TaskState {
     /// Monotonic timestamp of the most recent yt-dlp metadata/URL resolution (prevents duplicate
     /// 4-5s yt-dlp fetches within 30s of initial resolution).
     resolved_by_ytdlp_at: Mutex<Option<Instant>>,
-    /// Flipped true when GVS rejects `&range=&rn=` query params with HTTP 403 but accepts standard
-    /// HTTP `Range: bytes=start-end` headers on the unmodified URL.
+    /// Client tag (`TVHTML5`, `TVHTML5_SIMPLY`, `VISIONOS`, etc.) that signed the active GVS URL.
+    resolved_client: RwLock<Option<String>>,
+    /// Guards against repeating `alt_client=true` refresh loops on the same task.
+    yt_tried_alt_client: AtomicBool,
+    /// True when GVS uses standard HTTP `Range: bytes=start-end` headers on the unmodified URL
+    /// (default for `c=TVHTML5` and `yt-dlp`-resolved GVS URLs not proven query-safe).
     gvs_use_http_range_header: AtomicBool,
     serialized_gvs_pair: AtomicBool,
     total_downloaded: AtomicU64,
@@ -964,7 +969,7 @@ struct TaskState {
     ///   global Orbot ON mid-download never breaks IP-bound GVS URLs.
     /// - Other clearnet tasks snapshot `network.is_orbot_enabled()` at task start.
     pinned_use_tor: AtomicBool,
-    /// Guarantees adaptive MediaMuxer handoff (`set_pending_mux`) is dispatched at most once per
+    /// Guarantees adaptive FFmpeg 8.1.4 muxing is dispatched at most once per
     /// parent task across concurrent parent/child completions and resume recovery paths.
     mux_handoff_dispatched: AtomicBool,
 }
@@ -1045,7 +1050,12 @@ impl TaskState {
             needs_ytdlp_resolve: AtomicBool::new(needs_ytdlp_resolve),
             yt_refreshed_from_ytdlp: AtomicBool::new(false),
             resolved_by_ytdlp_at: Mutex::new(None),
-            gvs_use_http_range_header: AtomicBool::new(false),
+            resolved_client: RwLock::new(extract_gvs_client_tag(&task.url)),
+            yt_tried_alt_client: AtomicBool::new(false),
+            gvs_use_http_range_header: AtomicBool::new(should_start_gvs_in_http_range_mode(
+                &task.url,
+                false,
+            )),
             serialized_gvs_pair: AtomicBool::new(false),
             total_downloaded: AtomicU64::new(downloaded),
             live_downloaded_bytes: Arc::new(AtomicU64::new(downloaded)),
@@ -2085,8 +2095,8 @@ impl SegmentEngine {
 
     /// Re-verifies partner task state from persisted task records whenever either half of an
     /// adaptive video/audio pair completes or is resumed. If both tracks are `Completed` and
-    /// their staging files exist, deterministically persists `PendingMux` so `AndroidMediaMuxerBridge`
-    /// executes even if the original enqueue watcher coroutine already exited after a prior failure.
+    /// their staging files exist, transitions to `PendingMuxStatus::Muxing` and executes
+    /// `ffmpeg_bridge::mux_adaptive` natively on a blocking worker thread.
     /// If the audio child is missing/failed while parent is complete, auto-recovers by resuming it.
     pub fn try_finalize_adaptive_pair(
         self: &Arc<Self>,
@@ -2184,10 +2194,10 @@ impl SegmentEngine {
                     let pending = PendingMux {
                         video_path: v_path.clone(),
                         audio_path: a_path.clone(),
-                        output_path: non_colliding_out,
+                        output_path: non_colliding_out.clone(),
                         video_task_id: parent_id.clone(),
                         audio_task_id: child_id.clone(),
-                        status: PendingMuxStatus::Pending,
+                        status: PendingMuxStatus::Muxing,
                         error_message: None,
                     };
                     if let Err(err) = self.set_pending_mux(&parent_id, pending) {
@@ -2197,21 +2207,130 @@ impl SegmentEngine {
                                 .store(false, Ordering::Release);
                         }
                         error!(
-                            "Adaptive pair {} failed persisting pending_mux for {}: {}",
+                            "Adaptive pair {} failed persisting muxing state for {}: {}",
                             if is_recovery { "recovery" } else { "completion" },
                             parent_id,
                             err
                         );
-                    } else if is_recovery {
-                        info!(
-                            "Adaptive pair recovery triggered Android MediaMuxer handoff for parent={} + child={} (video={}B, audio={}B)",
-                            parent_id, child_id, v_len, a_len
-                        );
                     } else {
                         info!(
-                            "Adaptive pair ready -> Android MediaMuxer handoff for parent={} + child={} (video={}B, audio={}B)",
-                            parent_id, child_id, v_len, a_len
+                            "Adaptive pair {} -> spawning native FFmpeg 8.1.4 mux for parent={} + child={} (video={}B, audio={}B) -> '{}'",
+                            if is_recovery { "recovery" } else { "ready" },
+                            parent_id,
+                            child_id,
+                            v_len,
+                            a_len,
+                            non_colliding_out
                         );
+                        let engine_arc = Arc::clone(self);
+                        let rt_handle = rt.clone();
+                        let p_id = parent_id.clone();
+                        let out_path = non_colliding_out;
+                        let title_stem = Path::new(&out_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string());
+                        let cancel_state = parent_state_opt.clone();
+
+                        rt_handle.spawn(async move {
+                            let mux_v = v_path;
+                            let mux_a = a_path;
+                            let mux_out = out_path.clone();
+                            let mux_title = title_stem;
+                            let mux_task_id = p_id.clone();
+                            let cancel_holder = cancel_state.clone();
+                            let fallback_cancel = AtomicBool::new(false);
+
+                            let join_res = tokio::task::spawn_blocking(move || {
+                                let cancel_flag: &AtomicBool = cancel_holder
+                                    .as_ref()
+                                    .map(|s| &s.cancelled)
+                                    .unwrap_or(&fallback_cancel);
+                                let last_emit_ms = AtomicU64::new(0);
+                                let last_pct = std::sync::atomic::AtomicU32::new(0);
+                                let start = Instant::now();
+                                crate::ffmpeg_bridge::mux_adaptive(
+                                    &mux_v,
+                                    &mux_a,
+                                    &mux_out,
+                                    mux_title.as_deref(),
+                                    true,
+                                    cancel_flag,
+                                    |progress, _muxed_us, _total_us| {
+                                        let now_ms = start.elapsed().as_millis() as u64;
+                                        let pct = (progress.clamp(0.0, 1.0) * 100.0) as u32;
+                                        let prev_ms = last_emit_ms.load(Ordering::Relaxed);
+                                        let prev_pct = last_pct.load(Ordering::Relaxed);
+                                        if now_ms.saturating_sub(prev_ms) >= 150
+                                            || pct >= prev_pct.saturating_add(5)
+                                        {
+                                            last_emit_ms.store(now_ms, Ordering::Relaxed);
+                                            last_pct.store(pct, Ordering::Relaxed);
+                                            crate::bump_state_version();
+                                        }
+                                    },
+                                )
+                            })
+                            .await;
+
+                            match join_res {
+                                Ok(Ok(report)) => {
+                                    info!(
+                                        "FFmpeg 8.1.4 mux succeeded for {} ({}B, vpkts={}, apkts={}, mode={}, {}ms) -> '{}'",
+                                        mux_task_id,
+                                        report.output_bytes,
+                                        report.video_packets,
+                                        report.audio_packets,
+                                        report.path_mode,
+                                        report.elapsed_ms,
+                                        out_path
+                                    );
+                                    if let Err(err) = engine_arc.mark_mux_finished(
+                                        &mux_task_id,
+                                        Some(&out_path),
+                                        true,
+                                        None,
+                                    ) {
+                                        error!(
+                                            "Failed finalizing muxed task {}: {}",
+                                            mux_task_id, err
+                                        );
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    let was_cancelled = cancel_state
+                                        .as_ref()
+                                        .is_some_and(|s| s.cancelled.load(Ordering::Acquire));
+                                    if was_cancelled {
+                                        info!("FFmpeg 8.1.4 mux cancelled for {}", mux_task_id);
+                                        let _ = engine_arc.mark_mux_finished(
+                                            &mux_task_id,
+                                            None,
+                                            false,
+                                            Some("Cancelled by user".to_string()),
+                                        );
+                                    } else {
+                                        error!("FFmpeg 8.1.4 mux failed for {}: {}", mux_task_id, err);
+                                        let _ = engine_arc.mark_mux_finished(
+                                            &mux_task_id,
+                                            None,
+                                            false,
+                                            Some(err),
+                                        );
+                                    }
+                                }
+                                Err(join_err) => {
+                                    let msg = format!("FFmpeg mux worker panicked: {join_err}");
+                                    error!("{msg}");
+                                    let _ = engine_arc.mark_mux_finished(
+                                        &mux_task_id,
+                                        None,
+                                        false,
+                                        Some(msg),
+                                    );
+                                }
+                            }
+                        });
                     }
                 } else {
                     if let Some(ref p_state) = parent_state_opt {
@@ -2582,14 +2701,14 @@ impl SegmentEngine {
         state
             .last_published_live_bytes
             .store(clamped_dl, Ordering::Relaxed);
-        crate::bump_state_version();
+        crate::ui_snapshot::bump_downloads_telemetry_version_coalesced();
     }
 
     /// Atomically cancels + `.abort()`s active workers on BOTH the visible adaptive parent and
     /// hidden companion child when a track fails, marks the parent `DownloadStatus::Failed` in
     /// memory AND SQLite with exact `reason`, and **preserves `child_task_id` plus any completed
     /// (or partial) hidden audio child and its `.audio.part` staging file** so retrying the parent
-    /// later still triggers `AndroidMediaMuxerBridge` muxing cleanly. The hidden child stays
+    /// later still triggers native FFmpeg 8.1.4 muxing cleanly. The hidden child stays
     /// `internal_hidden = true`, so the UI always shows **exactly 1 failed entry**.
     pub fn fail_adaptive_parent_and_cleanup_child(
         &self,
@@ -3399,8 +3518,8 @@ impl SegmentEngine {
         Ok(true)
     }
 
-    /// Persists pending Android `MediaMuxer` handoff metadata on the primary video task when
-    /// adaptive video + audio tracks both finish and no bundled `ffmpeg` binary is present.
+    /// Persists active native FFmpeg 8.1.4 muxing metadata on the primary video task so UI
+    /// snapshots reflect `is_muxing = true` and crash recovery can re-dispatch safely.
     pub fn set_pending_mux(
         &self,
         task_id: &str,
@@ -3442,7 +3561,7 @@ impl SegmentEngine {
             return Ok(());
         }
         // Guarantee non-colliding output path is written into BOTH task.final_path AND pending_mux
-        // in memory and SQLite BEFORE Kotlin reads the snapshot for AndroidMediaMuxerBridge.
+        // in memory and SQLite BEFORE FFmpeg 8.1.4 writes the final output file.
         let auth_out = if !pending_mux.output_path.trim().is_empty() {
             let resolved = if Path::new(&pending_mux.output_path).exists() {
                 resolve_non_colliding_public_path(&pending_mux.output_path)
@@ -3475,9 +3594,10 @@ impl SegmentEngine {
         Ok(())
     }
 
-    /// Updates task metadata after Kotlin's `MediaMuxer` (or `ffmpeg`) completes muxing,
+    /// Updates task metadata after native FFmpeg 8.1.4 completes muxing,
     /// deterministically deletes BOTH private staging `.video.part`/`.audio.part` files on
-    /// both success and failure, and removes the hidden companion audio task.
+    /// both success and failure, removes the hidden companion audio task, and notifies Kotlin
+    /// solely to invoke `MediaScannerConnection.scanFile`.
     pub fn mark_mux_finished(
         &self,
         task_id: &str,
@@ -3571,6 +3691,13 @@ impl SegmentEngine {
             let _ = self.delete_task(&cid, true);
         }
         crate::bump_state_version();
+        if ok {
+            let notify_path = state.task.read().final_path.clone();
+            if !notify_path.is_empty() {
+                let mime = crate::ffmpeg_bridge::guess_media_mime_type(&notify_path);
+                crate::jni_bridge::notify_download_file_completed(task_id, &notify_path, mime);
+            }
+        }
         Ok(())
     }
 
@@ -3997,6 +4124,8 @@ impl SegmentEngine {
                     fid_opt.as_deref(),
                     is_audio,
                     &initial_task.url,
+                    false,
+                    None,
                 ) => res,
             };
 
@@ -4132,6 +4261,19 @@ impl SegmentEngine {
             if !came_from_innertube {
                 *state.resolved_by_ytdlp_at.lock() = Some(Instant::now());
             }
+            let resolved_client_tag = extract_gvs_client_tag(&final_resolved_url);
+            *state.resolved_client.write() = resolved_client_tag.clone();
+            let start_http_range =
+                should_start_gvs_in_http_range_mode(&final_resolved_url, !came_from_innertube);
+            state
+                .gvs_use_http_range_header
+                .store(start_http_range, Ordering::Release);
+            if is_googlevideo_url(&final_resolved_url) {
+                info!(
+                    "Task {} resolved GVS client={:?} (from_ytdlp={}, range_header_mode={})",
+                    initial_task.id, resolved_client_tag, !came_from_innertube, start_http_range
+                );
+            }
 
             {
                 let mut task = state.task.write();
@@ -4238,13 +4380,25 @@ impl SegmentEngine {
             initial_task.custom_headers.clone()
         };
 
-        if is_googlevideo_url(&active_url)
-            && (active_url != initial_task.url || active_headers != initial_task.custom_headers)
-        {
-            let mut task = state.task.write();
-            task.url = active_url.clone();
-            task.custom_headers = active_headers.clone();
-            let _ = self.storage.update_existing_task(&task);
+        if is_googlevideo_url(&active_url) {
+            let client_tag = extract_gvs_client_tag(&active_url);
+            if client_tag.is_some() {
+                *state.resolved_client.write() = client_tag;
+            }
+            if should_start_gvs_in_http_range_mode(
+                &active_url,
+                state.yt_refreshed_from_ytdlp.load(Ordering::Acquire),
+            ) {
+                state
+                    .gvs_use_http_range_header
+                    .store(true, Ordering::Release);
+            }
+            if active_url != initial_task.url || active_headers != initial_task.custom_headers {
+                let mut task = state.task.write();
+                task.url = active_url.clone();
+                task.custom_headers = active_headers.clone();
+                let _ = self.storage.update_existing_task(&task);
+            }
         }
 
         let mut initial_response_for_seg0: Option<Response> = None;
@@ -4359,13 +4513,30 @@ impl SegmentEngine {
                                 }
                             }
                             if !handled_via_http_range {
-                                if !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
-                                    && !state.recently_resolved_by_ytdlp()
-                                {
+                                let fresh_ytdlp = state.recently_resolved_by_ytdlp();
+                                let use_alt_client = (fresh_ytdlp
+                                    || state.yt_refreshed_from_ytdlp.load(Ordering::Acquire))
+                                    && !state.yt_tried_alt_client.load(Ordering::Acquire);
+                                let can_try_initial_refresh = (!state
+                                    .yt_refreshed_from_ytdlp
+                                    .load(Ordering::Acquire)
+                                    && !fresh_ytdlp)
+                                    || use_alt_client;
+                                if can_try_initial_refresh {
+                                    let prev_client = state
+                                        .resolved_client
+                                        .read()
+                                        .clone()
+                                        .or_else(|| extract_gvs_client_tag(&active_url));
+                                    if use_alt_client {
+                                        state.yt_tried_alt_client.store(true, Ordering::Release);
+                                    }
                                     warn!(
-                                        "Task {} GVS initial probe returned HTTP {}; refreshing signed URL in-place via pinned yt-dlp",
+                                        "Task {} GVS initial probe returned HTTP {}; refreshing signed URL in-place (alt_client={}, failed_client={:?})",
                                         initial_task.id,
-                                        code.as_u16()
+                                        code.as_u16(),
+                                        use_alt_client,
+                                        prev_client
                                     );
                                     match self
                                         .try_refresh_gvs_url_in_place(
@@ -4373,6 +4544,8 @@ impl SegmentEngine {
                                             &mut active_url,
                                             &mut active_headers,
                                             &cancel_rx,
+                                            use_alt_client,
+                                            prev_client.as_deref(),
                                         )
                                         .await
                                     {
@@ -4701,76 +4874,105 @@ impl SegmentEngine {
                     }
                 };
 
-                // Fast Path B HTTP 403 recovery for non-YouTube direct files:
-                //   (a) exact Referer + Origin (synthesized if missing) + UA + Cookie + Sec-Fetch-*
-                //   (b) Referer + UA + Cookie without Origin
-                //   (c) bare minimal headers (no Referer / Origin / Sec-Fetch-*)
-                //   (d) Android Conscrypt/BoringSSL redirect/TLS-fingerprint probe
-                //   (e) Single automatic retry over Orbot SOCKS5h if reachable (onion=true)
+                // 3-Stage Non-YouTube HTTP 403 Recovery Engine:
+                //   Stage 1: Exact Chromium `<video>` header profile ladder (NO fabricated `Origin`):
+                //     1) exact captured headers verbatim + Sec-Fetch-Dest: video / Mode: no-cors / Site: cross-site
+                //     2) Referer trimmed to scheme://host/ + Cookie + NO Origin
+                //     3) Referer stripped + User-Agent + Cookie + NO Origin
+                //     4) HTTP/2 adaptive-window client + Range: bytes=0-65535
+                //   Stage 2: Real Android BoringSSL/Conscrypt streaming handoff into `.part` file
+                //            (strictly honoring `task_use_tor` via Orbot proxy when true, NO_PROXY when false)
+                //   Stage 3: Single embedded `yt-dlp` fallback (strictly honoring `task_use_tor`)
                 let mut resp = resp;
-                let mut conscrypt_saw_success = false;
+                let mut stage2_error: Option<String> = None;
+                let mut stage3_error: Option<String> = None;
                 if resp.status() == StatusCode::FORBIDDEN
-                    && !task_use_tor
                     && !is_googlevideo_url(&active_url)
+                    && !is_youtube_or_googlevideo_host(&active_url)
                 {
                     let mut recovered = false;
+
+                    // Merge any richer stored WebView headers from universal_fetcher before retrying.
+                    if let Some((uf_hdrs, uf_page, _, _)) =
+                        crate::universal_fetcher::lookup_asset_headers(None, &active_url)
+                    {
+                        let has_ref = active_headers
+                            .iter()
+                            .any(|(k, v)| k.eq_ignore_ascii_case("referer") && !v.trim().is_empty());
+                        crate::universal_fetcher::merge_browser_headers(
+                            &mut active_headers,
+                            &uf_hdrs,
+                            !has_ref,
+                        );
+                        if let Some(pg) = uf_page {
+                            let mut wp_guard = state.yt_webpage_url.write();
+                            if wp_guard.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                *wp_guard = Some(pg);
+                            }
+                        }
+                    }
+
                     let referer_val = active_headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
                         .map(|(_, v)| v.trim().to_string())
                         .filter(|v| !v.is_empty());
-                    let synthesized_origin = active_headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
-                        .map(|(_, v)| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| {
-                            referer_val
-                                .as_deref()
-                                .and_then(|r| Url::parse(r).ok())
-                                .and_then(|u| {
-                                    u.host_str().map(|h| {
-                                        if let Some(port) = u.port() {
-                                            format!("{}://{h}:{port}", u.scheme())
-                                        } else {
-                                            format!("{}://{h}", u.scheme())
-                                        }
-                                    })
-                                })
+                    let trimmed_referer_origin_slash = referer_val
+                        .as_deref()
+                        .and_then(|r| Url::parse(r).ok())
+                        .and_then(|u| {
+                            u.host_str().map(|h| {
+                                if let Some(port) = u.port() {
+                                    format!("{}://{h}:{port}/", u.scheme())
+                                } else {
+                                    format!("{}://{h}/", u.scheme())
+                                }
+                            })
                         });
 
-                    // (a) Exact Referer + Origin + Sec-Fetch-Mode: cors / Sec-Fetch-Site: cross-site
-                    let mut hdrs_with_origin = active_headers.clone();
-                    if let Some(ref orig) = synthesized_origin {
-                        hdrs_with_origin.insert("Origin".to_string(), orig.clone());
+                    // Profile 1: Exact captured headers verbatim + `<video>` Sec-Fetch-* (NO fabricated Origin).
+                    let mut hdrs_video_exact = active_headers.clone();
+                    if !hdrs_video_exact
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
+                    {
+                        hdrs_video_exact.insert("Sec-Fetch-Dest".to_string(), "video".to_string());
                     }
-                    hdrs_with_origin
-                        .entry("Sec-Fetch-Mode".to_string())
-                        .or_insert_with(|| "cors".to_string());
-                    hdrs_with_origin
-                        .entry("Sec-Fetch-Site".to_string())
-                        .or_insert_with(|| "cross-site".to_string());
-                    hdrs_with_origin
-                        .entry("Sec-Fetch-Dest".to_string())
-                        .or_insert_with(|| "empty".to_string());
+                    if !hdrs_video_exact
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("sec-fetch-mode"))
+                    {
+                        hdrs_video_exact.insert("Sec-Fetch-Mode".to_string(), "no-cors".to_string());
+                    }
+                    if !hdrs_video_exact
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("sec-fetch-site"))
+                    {
+                        hdrs_video_exact
+                            .insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
+                    }
 
-                    // (b) Referer without Origin
-                    let mut hdrs_no_origin = active_headers.clone();
-                    hdrs_no_origin.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
+                    // Profile 2: Referer trimmed to scheme://host/ + Cookie + NO Origin.
+                    let mut hdrs_ref_root = hdrs_video_exact.clone();
+                    hdrs_ref_root.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
+                    if let Some(ref ref_root) = trimmed_referer_origin_slash {
+                        hdrs_ref_root.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                        hdrs_ref_root.insert("Referer".to_string(), ref_root.clone());
+                    }
 
-                    // (c) Bare minimal headers (no Referer / Origin / Sec-Fetch-*)
-                    let mut hdrs_bare = active_headers.clone();
-                    hdrs_bare.retain(|k, _| {
+                    // Profile 3: Referer stripped + User-Agent + Cookie + NO Origin.
+                    let mut hdrs_no_referer = active_headers.clone();
+                    hdrs_no_referer.retain(|k, _| {
                         let lower = k.to_ascii_lowercase();
-                        lower != "referer"
-                            && lower != "origin"
-                            && !lower.starts_with("sec-fetch-")
+                        lower != "referer" && lower != "origin"
                     });
 
+                    let mut best_stage1_hdrs = hdrs_video_exact.clone();
+
                     for (label, candidate_hdrs) in [
-                        ("origin+sec-fetch", hdrs_with_origin.clone()),
-                        ("referer-no-origin", hdrs_no_origin),
-                        ("bare-minimal", hdrs_bare),
+                        ("video-exact-no-fab-origin", hdrs_video_exact.clone()),
+                        ("referer-root-no-origin", hdrs_ref_root),
+                        ("referer-stripped-cookie", hdrs_no_referer),
                     ] {
                         if let Ok(r_retry) = self
                             .send_initial_probe(
@@ -4778,12 +4980,12 @@ impl SegmentEngine {
                                 &settings,
                                 &candidate_hdrs,
                                 false,
-                                false,
+                                task_use_tor,
                             )
                             .await
                         {
                             info!(
-                                "Task {} Fast Path B 403 header retry ({}) -> HTTP {} for {}",
+                                "Task {} Stage 1 403 retry ({}) -> HTTP {} for {}",
                                 initial_task.id,
                                 label,
                                 r_retry.status().as_u16(),
@@ -4798,67 +5000,208 @@ impl SegmentEngine {
                         }
                     }
 
-                    // (d) Android Conscrypt/BoringSSL TLS-fingerprint & redirect check
-                    // (preserves captured Referer/Origin/Cookie/User-Agent headers).
+                    // Profile 4: HTTP/2 adaptive-window client + Range: bytes=0-65535 (clearnet or Tor).
                     if !recovered {
-                        let fb_url = active_url.clone();
-                        let mut fb_hdrs = hdrs_with_origin;
-                        fb_hdrs.insert("Range".to_string(), "bytes=0-0".to_string());
-                        if let Ok(Ok(fb)) = tokio::task::spawn_blocking(move || {
-                            crate::jni_bridge::invoke_android_http_fallback(&fb_url, &fb_hdrs, true)
-                        })
-                        .await
-                        {
-                            let new_url = fb.final_url.trim();
-                            if !new_url.is_empty()
-                                && new_url != active_url
-                                && (new_url.starts_with("https://")
-                                    || new_url.starts_with("http://"))
+                        let h2_client_opt = if task_use_tor {
+                            self.network.tor_client_for_worker(0, 1).await.ok().map(|(c, _)| c)
+                        } else {
+                            Some(self.network.clearnet_client())
+                        };
+                        if let Some(h2_client) = h2_client_opt {
+                            let mut h2_hdrs = self.build_effective_headers(
+                                &active_url,
+                                &settings,
+                                &hdrs_video_exact,
+                                Some("bytes=0-65535"),
+                            );
+                            h2_hdrs.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                            if let Ok(r_h2) = h2_client.get(&active_url).headers(h2_hdrs).send().await
                             {
                                 info!(
-                                    "Task {} Conscrypt 403 fallback resolved redirect (status={}): '{}' -> '{}'",
+                                    "Task {} Stage 1 403 retry (h2-range-64k) -> HTTP {} for {}",
                                     initial_task.id,
-                                    fb.status,
-                                    truncate_url_for_log(&active_url),
-                                    truncate_url_for_log(new_url)
+                                    r_h2.status().as_u16(),
+                                    truncate_url_for_log(&active_url)
                                 );
-                                active_url = new_url.to_string();
-                                {
-                                    let mut task = state.task.write();
-                                    task.url = active_url.clone();
-                                    let _ = self.storage.update_existing_task(&task);
-                                }
-                                crate::bump_state_version();
-                                if let Ok(r_redir) = self
-                                    .send_initial_probe(
+                                if r_h2.status().is_success() {
+                                    // Follow up with live Range: bytes=0- stream on the same winning profile.
+                                    let mut stream_hdrs = self.build_effective_headers(
                                         &active_url,
                                         &settings,
-                                        &active_headers,
-                                        false,
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    if r_redir.status().is_success() {
-                                        resp = r_redir;
+                                        &hdrs_video_exact,
+                                        Some("bytes=0-"),
+                                    );
+                                    stream_hdrs
+                                        .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                                    if let Ok(r_full) =
+                                        h2_client.get(&active_url).headers(stream_hdrs).send().await
+                                    {
+                                        if r_full.status().is_success() {
+                                            active_headers = hdrs_video_exact.clone();
+                                            best_stage1_hdrs = hdrs_video_exact.clone();
+                                            resp = r_full;
+                                            recovered = true;
+                                        }
+                                    }
+                                    if !recovered {
+                                        active_headers = hdrs_video_exact.clone();
+                                        best_stage1_hdrs = hdrs_video_exact.clone();
+                                        resp = r_h2;
+                                        recovered = true;
                                     }
                                 }
-                            } else if fb.ok && (fb.status == 200 || fb.status == 206) {
-                                conscrypt_saw_success = true;
+                            }
+                        }
+                    }
+
+                    // Stage 2: Real BoringSSL/Conscrypt streaming download directly into `.part` file.
+                    if !recovered && !self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                        let stream_task_id = initial_task.id.clone();
+                        let stream_url = active_url.clone();
+                        let stream_hdrs = best_stage1_hdrs.clone();
+                        let stream_dest = initial_task.active_disk_path().to_string();
+                        let stream_force_tor = task_use_tor;
+                        info!(
+                            "Task {} Stage 2 escalating to BoringSSL/Conscrypt stream (hdrs={}, force_tor={}) for {}",
+                            stream_task_id,
+                            stream_hdrs.len(),
+                            stream_force_tor,
+                            truncate_url_for_log(&stream_url)
+                        );
+                        let cs_res = tokio::task::spawn_blocking(move || {
+                            crate::jni_bridge::invoke_conscrypt_download_to_file(
+                                &stream_task_id,
+                                &stream_url,
+                                &stream_hdrs,
+                                &stream_dest,
+                                0,
+                                stream_force_tor,
+                            )
+                        })
+                        .await;
+                        match cs_res {
+                            Ok(Ok(cs)) if cs.ok && cs.bytes_written > 0 => {
+                                let part_path = initial_task.active_disk_path().to_string();
+                                let disk_size = std::fs::metadata(&part_path)
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                if disk_size > 0 {
+                                    let is_hidden_onion_staging = is_onion
+                                        && initial_task
+                                            .storage_path
+                                            .as_deref()
+                                            .is_some_and(|p| p.ends_with(".ofapart"));
+                                    let mut final_out_path = initial_task.final_path.clone();
+                                    let mut final_name = initial_task.name.clone();
+                                    let mut cleared_storage = false;
+                                    if is_hidden_onion_staging {
+                                        if let Ok(published) = publish_staged_file_atomically(
+                                            &part_path,
+                                            &final_out_path,
+                                        ) {
+                                            final_name = Path::new(&published)
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .filter(|s| !s.is_empty())
+                                                .map(|s| s.to_string())
+                                                .unwrap_or_else(|| final_name.clone());
+                                            final_out_path = published;
+                                            cleared_storage = true;
+                                        }
+                                    }
+                                    let final_size = disk_size.max(cs.total_bytes.min(disk_size));
+                                    state
+                                        .estimated_total_bytes
+                                        .store(final_size, Ordering::Relaxed);
+                                    state.sync_downloaded_bytes(final_size);
+                                    {
+                                        let mut task = state.task.write();
+                                        if !cs.final_url.trim().is_empty() {
+                                            task.url = cs.final_url.trim().to_string();
+                                        }
+                                        task.final_path = final_out_path;
+                                        task.name = final_name.clone();
+                                        if cleared_storage {
+                                            task.storage_path = None;
+                                        }
+                                        task.total_bytes = final_size;
+                                        task.downloaded_bytes = final_size;
+                                        task.speed_bps = 0;
+                                        task.eta_seconds = None;
+                                        task.duration_secs = state.current_duration_secs();
+                                        task.status = DownloadStatus::Completed;
+                                        task.completed_at_epoch = Some(now_epoch_secs());
+                                        task.error_message = None;
+                                        if let Some(first_file) = task.files.first_mut() {
+                                            first_file.relative_path = final_name;
+                                            first_file.size_bytes = final_size;
+                                            first_file.downloaded_bytes = final_size;
+                                        }
+                                        let _ = self.storage.update_existing_task(&task);
+                                    }
+                                    crate::bump_state_version();
+                                    info!(
+                                        "Task {} completed via Stage 2 BoringSSL/Conscrypt stream ({} bytes, HTTP {})",
+                                        initial_task.id, final_size, cs.status
+                                    );
+                                    return Ok(());
+                                }
+                                stage2_error = Some("Conscrypt returned ok but output file was empty".to_string());
+                            }
+                            Ok(Ok(cs)) => {
+                                let msg = if cs.error.trim().is_empty() {
+                                    format!("HTTP {}", cs.status)
+                                } else {
+                                    format!("HTTP {} ({})", cs.status, cs.error.trim())
+                                };
                                 info!(
-                                    "Task {} Conscrypt/BoringSSL accepted HTTP {} directly (TLS fingerprint mismatch on rustls) for {}",
+                                    "Task {} Stage 2 Conscrypt failed ({}) for {}",
                                     initial_task.id,
-                                    fb.status,
+                                    msg,
                                     truncate_url_for_log(&active_url)
                                 );
-                            } else {
+                                stage2_error = Some(msg);
+                            }
+                            Ok(Err(err)) => {
                                 info!(
-                                    "Task {} Conscrypt 403 fallback returned HTTP {} (err='{}') for {}",
+                                    "Task {} Stage 2 Conscrypt bridge error ({}) for {}",
                                     initial_task.id,
-                                    fb.status,
-                                    fb.error,
+                                    err,
                                     truncate_url_for_log(&active_url)
                                 );
+                                stage2_error = Some(err);
+                            }
+                            Err(je) => {
+                                stage2_error = Some(format!("join_error:{je}"));
+                            }
+                        }
+                    }
+
+                    // Stage 3: Single automatic embedded `yt-dlp` fallback (strictly honoring `task_use_tor`).
+                    if !recovered && !self.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                        {
+                            let mut task = state.task.write();
+                            task.custom_headers = best_stage1_hdrs.clone();
+                            let _ = self.storage.update_existing_task(&task);
+                        }
+                        let part_path = initial_task.active_disk_path().to_string();
+                        info!(
+                            "Task {} Stage 3 escalating to embedded yt-dlp fallback (force_tor={}) for {}",
+                            initial_task.id,
+                            task_use_tor,
+                            truncate_url_for_log(&active_url)
+                        );
+                        match self
+                            .run_ytdlp_native_track_fallback(&state, &part_path, &cancel_rx)
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(err) => {
+                                info!(
+                                    "Task {} Stage 3 yt-dlp fallback failed: {}",
+                                    initial_task.id, err
+                                );
+                                stage3_error = Some(err.to_string());
                             }
                         }
                     }
@@ -4885,10 +5228,12 @@ impl SegmentEngine {
                                     "Mirror expired or rejected even over Orbot/Tor (HTTP {}) — switch mirror and retry",
                                     status.as_u16()
                                 )
-                            } else if conscrypt_saw_success {
+                            } else if stage2_error.is_some() || stage3_error.is_some() {
                                 format!(
-                                    "HTTP {} Forbidden (native TLS fingerprint blocked) — switch mirror or turn ON the top Tor/Orbot switch and retry",
-                                    status.as_u16()
+                                    "HTTP {} Forbidden after Rust, Conscrypt ({}), and yt-dlp ({}) recovery — refresh the page in Browser and retry",
+                                    status.as_u16(),
+                                    stage2_error.as_deref().unwrap_or("skipped"),
+                                    stage3_error.as_deref().unwrap_or("skipped")
                                 )
                             } else {
                                 "HTTP 403 Forbidden (geo-blocked or expired mirror) — switch mirror or turn ON the top Tor/Orbot switch and retry".to_string()
@@ -6478,6 +6823,7 @@ impl SegmentEngine {
         // Rename `.ts` -> `.mp4` automatically if stream was fMP4 (init segment + `.m4s`)
         let mut final_path = state.task.read().final_path.clone();
         let mut final_name = state.task.read().name.clone();
+        let mut final_bytes = summary.total_bytes_written;
         if summary.is_fmp4 && final_path.to_ascii_lowercase().ends_with(".ts") {
             let mp4_path = format!("{}.mp4", &final_path[..final_path.len() - 3]);
             if std::fs::rename(&final_path, &mp4_path).is_ok() {
@@ -6488,45 +6834,126 @@ impl SegmentEngine {
             }
         }
 
-        let mut task = state.task.write();
-        task.final_path = final_path;
-        task.name = final_name.clone();
-        task.total_bytes = summary.total_bytes_written;
-        task.downloaded_bytes = summary.total_bytes_written;
-        state
-            .estimated_total_bytes
-            .store(summary.total_bytes_written, Ordering::Relaxed);
-        state
-            .total_downloaded
-            .store(summary.total_bytes_written, Ordering::Release);
-        task.duration_secs = state.current_duration_secs();
-        task.speed_bps = 0;
-        task.active_connections = 0;
+        // Remux HLS MPEG-TS streams into faststart MP4/MKV natively via FFmpeg 8.1.4 when target
+        // container is MP4/MKV/M4A (automatic `aac_adtstoasc`, zero temp list files, atomic write).
+        let lower_final = final_path.to_ascii_lowercase();
+        let target_wants_remux = lower_final.ends_with(".mp4")
+            || lower_final.ends_with(".mkv")
+            || lower_final.ends_with(".m4a");
+        if !summary.is_fmp4
+            && target_wants_remux
+            && crate::ffmpeg_bridge::looks_like_mpeg_ts(&final_path)
+            && crate::ffmpeg_bridge::is_available()
         {
-            let slots = state.slots.read();
-            for s in slots.iter() {
-                s.pending_bytes.store(0, Ordering::Release);
-                s.speed_bps.store(0, Ordering::Release);
+            let task_id_remux = initial_task.id.clone();
+            {
+                let mut t = state.task.write();
+                t.pending_mux = Some(PendingMux {
+                    video_path: String::new(),
+                    audio_path: String::new(),
+                    output_path: final_path.clone(),
+                    video_task_id: task_id_remux.clone(),
+                    audio_task_id: String::new(),
+                    status: PendingMuxStatus::Muxing,
+                    error_message: None,
+                });
+                let _ = self.storage.update_existing_task(&t);
             }
-            task.segments = slots.iter().map(|s| s.snapshot()).collect();
+            crate::bump_state_version();
+
+            let remux_in = final_path.clone();
+            let remux_out = final_path.clone();
+            let remux_state = Arc::clone(&state);
+            let remux_res = tokio::task::spawn_blocking(move || {
+                crate::ffmpeg_bridge::remux_file(
+                    &remux_in,
+                    &remux_out,
+                    true,
+                    &remux_state.cancelled,
+                    |_progress, _muxed_us, _total_us| {},
+                )
+            })
+            .await;
+
+            match remux_res {
+                Ok(Ok(report)) => {
+                    info!(
+                        "HLS FFmpeg 8.1.4 remux complete for {} ({}B, mode={}, {}ms)",
+                        task_id_remux, report.output_bytes, report.path_mode, report.elapsed_ms
+                    );
+                    if report.output_bytes > 0 {
+                        final_bytes = report.output_bytes;
+                    } else if let Ok(meta) = std::fs::metadata(&final_path) {
+                        final_bytes = meta.len();
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "HLS FFmpeg 8.1.4 remux skipped for {} ({err}); keeping raw stream",
+                        task_id_remux
+                    );
+                }
+                Err(join_err) => {
+                    warn!(
+                        "HLS FFmpeg 8.1.4 remux worker panicked for {}: {join_err}",
+                        task_id_remux
+                    );
+                }
+            }
+            if state.cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
         }
-        state.record_speed_history_sample(0);
-        task.speed_history_bps = state.speed_history_bps.lock().iter().copied().collect();
-        task.status = DownloadStatus::Completed;
-        task.completed_at_epoch = Some(now_epoch_secs());
-        task.error_message = None;
-        let final_total_bytes = task.total_bytes;
-        let final_downloaded_bytes = task.downloaded_bytes;
-        if let Some(first_file) = task.files.first_mut() {
-            first_file.relative_path = final_name;
-            first_file.size_bytes = final_total_bytes;
-            first_file.downloaded_bytes = final_downloaded_bytes;
-        }
-        let _ = self.storage.update_existing_task(&task)?;
-        crate::bump_state_version();
-        info!(
-            "HLS task {} completed ({} segments, {} bytes, path='{}')",
-            task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
+
+        let (notify_task_id, notify_final_path) = {
+            let mut task = state.task.write();
+            task.pending_mux = None;
+            task.final_path = final_path;
+            task.name = final_name.clone();
+            task.total_bytes = final_bytes;
+            task.downloaded_bytes = final_bytes;
+            state
+                .estimated_total_bytes
+                .store(final_bytes, Ordering::Relaxed);
+            state
+                .total_downloaded
+                .store(final_bytes, Ordering::Release);
+            task.duration_secs = state.current_duration_secs();
+            task.speed_bps = 0;
+            task.active_connections = 0;
+            {
+                let slots = state.slots.read();
+                for s in slots.iter() {
+                    s.pending_bytes.store(0, Ordering::Release);
+                    s.speed_bps.store(0, Ordering::Release);
+                }
+                task.segments = slots.iter().map(|s| s.snapshot()).collect();
+            }
+            state.record_speed_history_sample(0);
+            task.speed_history_bps = state.speed_history_bps.lock().iter().copied().collect();
+            task.status = DownloadStatus::Completed;
+            task.completed_at_epoch = Some(now_epoch_secs());
+            task.error_message = None;
+            let final_total_bytes = task.total_bytes;
+            let final_downloaded_bytes = task.downloaded_bytes;
+            if let Some(first_file) = task.files.first_mut() {
+                first_file.relative_path = final_name;
+                first_file.size_bytes = final_total_bytes;
+                first_file.downloaded_bytes = final_downloaded_bytes;
+            }
+            let _ = self.storage.update_existing_task(&task)?;
+            crate::bump_state_version();
+            info!(
+                "HLS task {} completed ({} segments, {} bytes, path='{}')",
+                task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
+            );
+            (task.id.clone(), task.final_path.clone())
+        };
+        let mime = crate::ffmpeg_bridge::guess_media_mime_type(&notify_final_path);
+        crate::jni_bridge::notify_download_file_completed(
+            &notify_task_id,
+            &notify_final_path,
+            mime,
         );
         Ok(())
     }
@@ -6582,7 +7009,7 @@ impl SegmentEngine {
     /// Executes an automatic embedded `yt-dlp` track download directly to `output_part_path`
     /// (`mux_staging/<task_id>.video.part` or `.audio.part` or final path for single-track
     /// downloads). Live progress flows back into Rust's `SpeedEstimator` via
-    /// `nativeUpdateExternalTaskProgress`, and completion hands off cleanly to `AndroidMediaMuxerBridge`.
+    /// `nativeUpdateExternalTaskProgress`, and completion triggers native FFmpeg 8.1.4 muxing.
     async fn run_ytdlp_native_track_fallback(
         self: &Arc<Self>,
         state: &Arc<TaskState>,
@@ -6599,7 +7026,8 @@ impl SegmentEngine {
         };
         let is_audio = state.is_audio_track.load(Ordering::Acquire)
             || is_youtube_audio_stream_url(&task_url);
-        let is_non_yt_hls = !is_youtube_or_googlevideo_host(&task_url)
+        let is_non_yt_http = !is_youtube_or_googlevideo_host(&task_url);
+        let is_non_yt_hls = is_non_yt_http
             && (task_protocol == DownloadProtocol::Hls
                 || task_url.to_ascii_lowercase().contains(".m3u8")
                 || is_hls_url(&task_url));
@@ -6624,6 +7052,22 @@ impl SegmentEngine {
             }
             // Never pass an unsupported host page URL (e.g., `vidara.to/v/...`) to yt-dlp when
             // we already have a non-403 direct `.m3u8` manifest URL.
+            distinct_wp
+                .filter(|wp| !self.media_fetcher.is_ytdlp_host_unsupported(wp))
+                .unwrap_or_else(|| task_url.clone())
+        } else if is_non_yt_http {
+            // Non-YouTube direct HTTP Stage 3 fallback: prefer page_url if supported by yt-dlp,
+            // otherwise pass the direct media URL with captured Referer/User-Agent/Cookie headers.
+            let distinct_wp = state
+                .yt_webpage_url
+                .read()
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s != &task_url
+                        && !self.media_fetcher.is_ytdlp_host_unsupported(s)
+                });
             distinct_wp.unwrap_or_else(|| task_url.clone())
         } else {
             state
@@ -6655,19 +7099,23 @@ impl SegmentEngine {
                 HLS_FORBIDDEN_USER_ERROR.to_string(),
             ));
         }
-        let format_id = state
-            .yt_format_id
-            .read()
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| extract_gvs_itag(&task_url).map(|i| i.to_string()))
-            .unwrap_or_else(|| {
-                if is_audio {
-                    "bestaudio".to_string()
-                } else {
-                    "bestvideo+bestaudio/best".to_string()
-                }
-            });
+        let format_id = if is_non_yt_http && !is_non_yt_hls {
+            "best".to_string()
+        } else {
+            state
+                .yt_format_id
+                .read()
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| extract_gvs_itag(&task_url).map(|i| i.to_string()))
+                .unwrap_or_else(|| {
+                    if is_audio {
+                        "bestaudio".to_string()
+                    } else {
+                        "bestvideo+bestaudio/best".to_string()
+                    }
+                })
+        };
 
         // Remove any partial Rust staging bytes before `yt-dlp` writes a clean track file
         let _ = std::fs::remove_file(output_part_path);
@@ -6823,6 +7271,8 @@ impl SegmentEngine {
         active_url: &mut String,
         active_headers: &mut HashMap<String, String>,
         cancel_rx: &watch::Receiver<bool>,
+        alt_client: bool,
+        failed_client: Option<&str>,
     ) -> GvsInPlaceRefreshOutcome {
         if self.is_task_cancelled_or_terminal(state, cancel_rx) {
             return GvsInPlaceRefreshOutcome::Cancelled;
@@ -6854,6 +7304,8 @@ impl SegmentEngine {
                 fid_opt.as_deref(),
                 is_audio,
                 &hint_url,
+                alt_client,
+                failed_client,
             ) => res,
         };
 
@@ -6946,16 +7398,53 @@ impl SegmentEngine {
             return GvsInPlaceRefreshOutcome::UseYtDlpTrackFallback;
         }
 
-        let mut next_headers = merge_resolved_stream_headers(
-            &next_url,
-            active_headers,
-            &resolved.required_headers,
-            &resolved.http_headers_json,
-        );
-        attach_youtube_session_cookie_if_needed(
-            &next_url,
-            vid_opt.as_deref(),
-            &mut next_headers,
+        let refreshed_client_tag = extract_gvs_client_tag(&next_url);
+        *state.resolved_client.write() = refreshed_client_tag.clone();
+        let use_http_range_now =
+            should_start_gvs_in_http_range_mode(&next_url, !refreshed_from_innertube);
+        state
+            .gvs_use_http_range_header
+            .store(use_http_range_now, Ordering::Release);
+
+        // Replace headers/cookies completely on refresh so stale cookies (e.g. from TVHTML5)
+        // never pollute an alternate-client cookieless GVS URL.
+        let mut next_headers = if alt_client {
+            replace_resolved_stream_headers(
+                &next_url,
+                &resolved.required_headers,
+                &resolved.http_headers_json,
+            )
+        } else {
+            merge_resolved_stream_headers(
+                &next_url,
+                active_headers,
+                &resolved.required_headers,
+                &resolved.http_headers_json,
+            )
+        };
+        let refreshed_has_cookie = next_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"));
+        if !alt_client || refreshed_has_cookie {
+            attach_youtube_session_cookie_if_needed(
+                &next_url,
+                vid_opt.as_deref(),
+                &mut next_headers,
+            );
+        }
+        let cookie_len = next_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.len())
+            .unwrap_or(0);
+        info!(
+            "Task {} in-place GVS refresh prepared (alt_client={}, client={:?}, cookies={}, cookie_len={}, range_header_mode={})",
+            state.task.read().id,
+            alt_client,
+            refreshed_client_tag,
+            cookie_len > 0,
+            cookie_len,
+            use_http_range_now
         );
         let resolved_bytes = parse_gvs_clen(&next_url).unwrap_or(0).max(if is_audio {
             resolved.content_length_bytes.max(resolved.total_bytes)
@@ -7078,19 +7567,38 @@ impl SegmentEngine {
             let can_use_ytdlp = state.yt_webpage_url.read().is_some()
                 || state.source_video_id.read().is_some();
 
-            // Level 1.5: If the current URL came from InnerTube or browser `playerResponse` (not
-            // yet resolved by `yt-dlp` + QuickJS within the last 30s), evict any failing InnerTube
-            // entry and refresh the signed URL in-place with top-priority pinning.
-            if can_use_ytdlp
-                && !state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
-                && !state.recently_resolved_by_ytdlp()
-            {
+            // Level 1.5: If the current URL came from InnerTube/browser OR was freshly resolved by
+            // `yt-dlp` (< 30s) and hasn't tried an alternate client yet, refresh in-place!
+            // When `fresh_ytdlp` is true, set `alt_client=true` immediately to skip `strategy=0`.
+            let fresh_ytdlp = state.recently_resolved_by_ytdlp();
+            let use_alt_client = (fresh_ytdlp
+                || state.yt_refreshed_from_ytdlp.load(Ordering::Acquire))
+                && !state.yt_tried_alt_client.load(Ordering::Acquire);
+            let can_refresh = (!state.yt_refreshed_from_ytdlp.load(Ordering::Acquire)
+                && !fresh_ytdlp)
+                || use_alt_client;
+            if can_use_ytdlp && can_refresh {
+                let prev_client = state
+                    .resolved_client
+                    .read()
+                    .clone()
+                    .or_else(|| extract_gvs_client_tag(active_url));
+                if use_alt_client {
+                    state.yt_tried_alt_client.store(true, Ordering::Release);
+                }
                 warn!(
-                    "Task {} GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place (InnerTube -> yt-dlp fallback)",
-                    task_id, contiguous_resume_offset, current_total
+                    "Task {} GVS URL hit HTTP 403/410 at offset={}/{}; refreshing signed URL in-place (alt_client={}, failed_client={:?})",
+                    task_id, contiguous_resume_offset, current_total, use_alt_client, prev_client
                 );
                 match self
-                    .try_refresh_gvs_url_in_place(state, active_url, active_headers, cancel_rx)
+                    .try_refresh_gvs_url_in_place(
+                        state,
+                        active_url,
+                        active_headers,
+                        cancel_rx,
+                        use_alt_client,
+                        prev_client.as_deref(),
+                    )
                     .await
                 {
                     GvsInPlaceRefreshOutcome::Cancelled => return Ok(GvsFallbackOutcome::Cancelled),
@@ -7108,8 +7616,8 @@ impl SegmentEngine {
                             current_total = new_total;
                         }
                         info!(
-                            "Task {} in-place GVS refresh succeeded (total={}); resuming parallel HTTP/1.1 GVS download",
-                            task_id, current_total
+                            "Task {} in-place GVS refresh succeeded (alt_client={}, total={}); resuming GVS download",
+                            task_id, use_alt_client, current_total
                         );
                         continue;
                     }
@@ -7375,9 +7883,21 @@ impl SegmentEngine {
                         _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
                     }
                 }
+                if w_hit_403.load(Ordering::Acquire)
+                    || w_hit_410.load(Ordering::Acquire)
+                    || w_hit_429.load(Ordering::Acquire)
+                {
+                    w_slot.set_status(SegmentStatus::Idle);
+                    return Ok::<(), EngineError>(());
+                }
                 let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
                 loop {
-                    if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
+                    if *w_cancel.borrow()
+                        || w_state.cancelled.load(Ordering::Acquire)
+                        || w_hit_403.load(Ordering::Acquire)
+                        || w_hit_410.load(Ordering::Acquire)
+                        || w_hit_429.load(Ordering::Acquire)
+                    {
                         w_slot.set_status(SegmentStatus::Idle);
                         return Ok::<(), EngineError>(());
                     }
@@ -7407,7 +7927,12 @@ impl SegmentEngine {
                     let mut tried_h2_fallback = false;
 
                     while offset <= chunk_end {
-                        if *w_cancel.borrow() || w_state.cancelled.load(Ordering::Acquire) {
+                        if *w_cancel.borrow()
+                            || w_state.cancelled.load(Ordering::Acquire)
+                            || w_hit_403.load(Ordering::Acquire)
+                            || w_hit_410.load(Ordering::Acquire)
+                            || w_hit_429.load(Ordering::Acquire)
+                        {
                             w_slot.set_status(SegmentStatus::Idle);
                             return Ok(());
                         }
@@ -10729,7 +11254,7 @@ impl SegmentEngine {
             || total_speed != prev_agg
             || new_eta != prev_eta
         {
-            crate::bump_state_version();
+            crate::ui_snapshot::bump_downloads_telemetry_version_coalesced();
         }
 
         if persist_to_sqlite {
@@ -11736,6 +12261,53 @@ fn merge_resolved_stream_headers(
     } else {
         strip_poisoned_browser_headers(&merged)
     }
+}
+
+/// Completely replaces task headers with resolved format headers (used on `alt_client=true`
+/// refresh so stale cookies/headers from the failed client are never carried over).
+fn replace_resolved_stream_headers(
+    url: &str,
+    resolved_required: &HashMap<String, String>,
+    resolved_json: &str,
+) -> HashMap<String, String> {
+    let empty = HashMap::new();
+    merge_resolved_stream_headers(url, &empty, resolved_required, resolved_json)
+}
+
+fn extract_gvs_client_tag(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "c" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when GVS requests should start directly in HTTP `Range:` header mode from
+/// chunk #0 (`c=TVHTML5`, `c=TVHTML5_SIMPLY`, or `yt-dlp`-resolved GVS URLs not proven query-safe).
+/// Query-preferring direct InnerTube clients (`VISIONOS`, `IOS`, `ANDROID`) keep `&range=` mode.
+fn should_start_gvs_in_http_range_mode(url: &str, from_ytdlp: bool) -> bool {
+    if !is_googlevideo_url(url) {
+        return false;
+    }
+    let client = extract_gvs_client_tag(url);
+    if !from_ytdlp
+        && matches!(
+            client.as_deref(),
+            Some("VISIONOS") | Some("IOS") | Some("ANDROID")
+        )
+    {
+        return false;
+    }
+    from_ytdlp
+        || matches!(
+            client.as_deref(),
+            Some("TVHTML5") | Some("TVHTML5_SIMPLY")
+        )
 }
 
 /// Attaches the cached YouTube session `Cookie` header to resolved `WEB`/`MWEB`/`TVHTML5`/

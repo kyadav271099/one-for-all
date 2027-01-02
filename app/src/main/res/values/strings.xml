@@ -307,7 +307,7 @@
     <string name="action_retry">Retry</string>
     <string name="error_download_failed_generic">Download failed</string>
     <string name="error_orbot_required_retry">Orbot is offline. Start Orbot to retry this .onion download.</string>
-    <string name="media_fetcher_mux_badge">MediaMuxer</string>
+    <string name="media_fetcher_mux_badge">FFmpeg</string>
     <string name="media_fetcher_capped_fallback_badge">60s cap</string>
     <string name="banner_download_started">Download started</string>
     <string name="banner_action_view">View</string>
