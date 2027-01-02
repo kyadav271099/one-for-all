@@ -1208,6 +1208,7 @@ int32_t MuxAdaptiveImpl(const char* video_path,
       .out_stream = v_dst,
       .bsf_ctx = nullptr,
       .pkt = ScopedPacket(av_packet_alloc()),
+      .norm = {},
   };
   SingleStreamPump a_pump{
       .in_ctx = a_in.get(),
@@ -1215,6 +1216,7 @@ int32_t MuxAdaptiveImpl(const char* video_path,
       .out_stream = a_dst,
       .bsf_ctx = a_bsf.get(),
       .pkt = ScopedPacket(av_packet_alloc()),
+      .norm = {},
   };
   if (!v_pump.pkt || !a_pump.pkt) {
     return FinishResult(out_result, -ENOMEM, start_ms, mode_label, "av_packet_alloc failed");
@@ -1723,6 +1725,7 @@ int32_t ExtractAudioImpl(const char* input_path,
         .out_stream = a_dst,
         .bsf_ctx = bsf.get(),
         .pkt = ScopedPacket(av_packet_alloc()),
+        .norm = {},
     };
     if (!pump.pkt) {
       return FinishResult(out_result, -ENOMEM, start_ms, mode_label, "av_packet_alloc failed");

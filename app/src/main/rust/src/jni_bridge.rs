@@ -1163,7 +1163,7 @@ pub fn invoke_conscrypt_download_to_file(
             let j_url = env.new_string(clean_url)?;
             let j_headers = env.new_string(&headers_json)?;
             let j_dest = env.new_string(dest_path)?;
-            let j_offset: jlong = resume_offset as jlong;
+            let j_offset: jlong = resume_offset.min(i64::MAX as u64) as jlong;
             let j_tor: jboolean = if force_tor { JNI_TRUE } else { JNI_FALSE };
             let args = [
                 jvalue { l: j_task_id.as_raw() },

@@ -6236,7 +6236,7 @@ impl SegmentEngine {
                         &cs_url,
                         &cs_hdrs,
                         &cs_dest,
-                        resume_offset as i64,
+                        resume_offset,
                         task_use_tor_flag,
                     )
                 })

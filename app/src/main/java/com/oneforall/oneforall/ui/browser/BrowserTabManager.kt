@@ -926,7 +926,7 @@ class BrowserTabManager {
     val clearCacheNow = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
     val destroyInactiveNow =
       level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-        level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        level == 15 // legacy TRIM_MEMORY_RUNNING_CRITICAL (API < 34)
     if (clearCacheNow) {
       webViews[activeId]?.let { activeWv ->
         runCatching { activeWv.clearCache(false) }
