@@ -95,9 +95,10 @@ all_outputs_valid() {
 }
 
 verify_so_elf() {
-  local so_path="$1"
-  local expected_name="$2"
-  local objdump="$3"
+  local abi="$1"
+  local so_path="$2"
+  local expected_name="$3"
+  local objdump="$4"
 
   [ -f "${so_path}" ] || die "Missing expected shared library: ${so_path}"
 
@@ -114,13 +115,21 @@ verify_so_elf() {
   load_lines="$(printf '%s\n' "${phdrs}" | grep -E '^[[:space:]]*LOAD[[:space:]]' || true)"
   [ -n "${load_lines}" ] || die "No PT_LOAD segments found in ${so_path}"
 
-  while IFS= read -r line; do
-    if ! printf '%s' "${line}" | grep -qE 'align 2\*\*(14|15|16)'; then
-      die "16 KB alignment check failed for ${so_path}: ${line}"
-    fi
-  done <<< "${load_lines}"
-
-  log "Verified ${expected_name} (${so_path}): SONAME=${soname}, all LOAD segments >= 16 KB aligned"
+  case "${abi}" in
+    arm64-v8a|x86_64)
+      while IFS= read -r line; do
+        if ! printf '%s' "${line}" | grep -qE 'align 2\*\*(14|15|16)'; then
+          die "16 KB alignment check failed for ${so_path}: ${line}"
+        fi
+      done <<< "${load_lines}"
+      log "Verified ${expected_name} (${abi}, ${so_path}): SONAME=${soname}, all LOAD segments >= 16 KB aligned"
+      ;;
+    *)
+      local first_align
+      first_align="$(printf '%s\n' "${load_lines}" | awk 'NR==1 { print $NF }')"
+      log "Verified ${expected_name} (${abi}, ${so_path}): SONAME=${soname}, 32-bit LOAD align=${first_align} (16 KB check applies to 64-bit ABIs)"
+      ;;
+  esac
 }
 
 fetch_ffmpeg_source() {
@@ -285,7 +294,7 @@ build_abi() {
   local lib
   for lib in "${REQUIRED_LIBS[@]}"; do
     "${llvm_strip}" --strip-unneeded "${install_dir}/lib/${lib}"
-    verify_so_elf "${install_dir}/lib/${lib}" "${lib}" "${objdump}"
+    verify_so_elf "${abi}" "${install_dir}/lib/${lib}" "${lib}" "${objdump}"
   done
 
   log "Installed FFmpeg ${FFMPEG_VERSION} for ${abi}:"
@@ -319,7 +328,7 @@ main() {
     local abi lib
     for abi in ${TARGET_ABIS}; do
       for lib in "${REQUIRED_LIBS[@]}"; do
-        verify_so_elf "${OUT_ROOT}/${abi}/lib/${lib}" "${lib}" "${llvm_objdump}"
+        verify_so_elf "${abi}" "${OUT_ROOT}/${abi}/lib/${lib}" "${lib}" "${llvm_objdump}"
       done
     done
     log "All cached FFmpeg ${FFMPEG_VERSION} libraries passed verification."

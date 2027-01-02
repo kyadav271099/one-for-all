@@ -202,23 +202,165 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          test -x "$OBJDUMP"
+
+          ZIPALIGN="$(find "$SDK_ROOT/build-tools" -mindepth 2 -maxdepth 2 -type f -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
+            echo "ERROR: zipalign not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+          echo "Using objdump=$OBJDUMP"
+          echo "Using zipalign=$ZIPALIGN"
+
+          FFMPEG_LIBS=(libavformat.so libavcodec.so libavutil.so libswresample.so)
+
           test -f app/src/main/jniLibs/arm64-v8a/liboneforall_rust.so
           test -f app/src/main/jniLibs/armeabi-v7a/liboneforall_rust.so
           for abi in arm64-v8a armeabi-v7a; do
-            for lib in libavformat.so libavcodec.so libavutil.so libswresample.so; do
+            for lib in "${FFMPEG_LIBS[@]}"; do
               test -f "app/src/main/cpp/third_party/ffmpeg/${abi}/lib/${lib}"
             done
           done
-          OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
-          for so in $(find app/src/main/jniLibs app/src/main/cpp/third_party/ffmpeg app/build/intermediates/cxx -name "*.so" 2>/dev/null); do
-            echo "Checking $so"
-            "$OBJDUMP" -p "$so" | grep -E 'SONAME|LOAD'
+
+          is_ffmpeg_lib() {
+            local base="$1"
+            for flib in "${FFMPEG_LIBS[@]}"; do
+              if [ "$base" = "$flib" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          verify_so_64bit() {
+            local so="$1"
+            local base
+            base="$(basename "$so")"
+            local phdrs
+            phdrs="$("$OBJDUMP" -p "$so")"
+            local soname
+            soname="$(printf '%s\n' "$phdrs" | awk '/SONAME/ { print $2; exit }')"
+            echo "Checking [64-bit 16KB] $so (SONAME=${soname:-<none>})"
+            printf '%s\n' "$phdrs" | grep -E 'SONAME|^[[:space:]]*LOAD[[:space:]]' || true
+
+            if is_ffmpeg_lib "$base" && [ "$soname" != "$base" ]; then
+              echo "ERROR: $so has unexpected FFmpeg SONAME '${soname:-<none>}', expected unversioned '$base'"
+              exit 1
+            fi
+
+            local load_lines
+            load_lines="$(printf '%s\n' "$phdrs" | grep -E '^[[:space:]]*LOAD[[:space:]]' || true)"
+            if [ -z "$load_lines" ]; then
+              echo "ERROR: $so has no PT_LOAD segments"
+              exit 1
+            fi
+
             while IFS= read -r load_line; do
               echo "$load_line" | grep -qE 'align 2\*\*(14|15|16)' || {
                 echo "ERROR: $so failed 16 KB alignment: $load_line"
                 exit 1
               }
-            done < <("$OBJDUMP" -p "$so" | grep -E '^[[:space:]]*LOAD[[:space:]]')
+            done <<< "$load_lines"
+          }
+
+          verify_so_32bit_soname() {
+            local so="$1"
+            local base
+            base="$(basename "$so")"
+            local phdrs
+            phdrs="$("$OBJDUMP" -p "$so")"
+            local soname
+            soname="$(printf '%s\n' "$phdrs" | awk '/SONAME/ { print $2; exit }')"
+            echo "Checking [32-bit SONAME only] $so (SONAME=${soname:-<none>})"
+            if is_ffmpeg_lib "$base" && [ "$soname" != "$base" ]; then
+              echo "ERROR: $so has unexpected FFmpeg SONAME '${soname:-<none>}', expected unversioned '$base'"
+              exit 1
+            fi
+          }
+
+          # 1. Verify workspace & CMake intermediate .so artifacts (strict 16 KB on 64-bit ABIs only)
+          ARM64_TREE_COUNT=0
+          for abi in arm64-v8a x86_64; do
+            for root in \
+              "app/src/main/jniLibs/${abi}" \
+              "app/src/main/cpp/third_party/ffmpeg/${abi}/lib"; do
+              if [ -d "$root" ]; then
+                while IFS= read -r -d '' so; do
+                  verify_so_64bit "$so"
+                  if [ "$abi" = "arm64-v8a" ]; then
+                    ARM64_TREE_COUNT=$((ARM64_TREE_COUNT + 1))
+                  fi
+                done < <(find "$root" -type f -name '*.so' -print0 | sort -z)
+              fi
+            done
+            if [ -d "app/build/intermediates/cxx" ]; then
+              while IFS= read -r -d '' so; do
+                verify_so_64bit "$so"
+                if [ "$abi" = "arm64-v8a" ]; then
+                  ARM64_TREE_COUNT=$((ARM64_TREE_COUNT + 1))
+                fi
+              done < <(find app/build/intermediates/cxx -type f -path "*/obj/${abi}/*.so" -print0 | sort -z)
+            fi
+          done
+
+          if [ "$ARM64_TREE_COUNT" -eq 0 ]; then
+            echo "ERROR: Found zero arm64-v8a/*.so files in build/source trees"
+            exit 1
+          fi
+          echo "Verified ${ARM64_TREE_COUNT} arm64-v8a .so artifact(s) in workspace/build trees."
+
+          # For 32-bit armeabi-v7a, skip 16 KB LOAD assertion (NDK r28+ ships libc++_shared.so with 2**12)
+          # and strictly validate unversioned SONAMEs for FFmpeg shared libraries.
+          for lib in "${FFMPEG_LIBS[@]}"; do
+            verify_so_32bit_soname "app/src/main/cpp/third_party/ffmpeg/armeabi-v7a/lib/${lib}"
+          done
+
+          # 2. Extract and verify packaged .so files + zipalign -c -P 16 directly on every built APK
+          APKS=()
+          [ -f "app/build/outputs/apk/debug/app-debug.apk" ] && APKS+=("app/build/outputs/apk/debug/app-debug.apk")
+          [ -f "app/build/outputs/apk/release/app-release.apk" ] && APKS+=("app/build/outputs/apk/release/app-release.apk")
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: No built APK found under app/build/outputs/apk/{debug,release}/"
+            exit 1
+          fi
+
+          TMP_EXTRACT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_EXTRACT"' EXIT
+
+          for apk in "${APKS[@]}"; do
+            echo "=== Verifying APK packaging: $apk ==="
+            "$ZIPALIGN" -c -P 16 -v 4 "$apk"
+
+            apk_dir="${TMP_EXTRACT}/$(basename "$apk" .apk)"
+            mkdir -p "$apk_dir"
+            unzip -q -o "$apk" 'lib/*.so' -d "$apk_dir"
+
+            ARM64_APK_COUNT=0
+            for abi in arm64-v8a x86_64; do
+              if [ -d "${apk_dir}/lib/${abi}" ]; then
+                while IFS= read -r -d '' so; do
+                  verify_so_64bit "$so"
+                  if [ "$abi" = "arm64-v8a" ]; then
+                    ARM64_APK_COUNT=$((ARM64_APK_COUNT + 1))
+                  fi
+                done < <(find "${apk_dir}/lib/${abi}" -type f -name '*.so' -print0 | sort -z)
+              fi
+            done
+            if [ "$ARM64_APK_COUNT" -eq 0 ]; then
+              echo "ERROR: APK $apk contains zero lib/arm64-v8a/*.so files"
+              exit 1
+            fi
+
+            if [ -d "${apk_dir}/lib/armeabi-v7a" ]; then
+              for lib in "${FFMPEG_LIBS[@]}"; do
+                if [ -f "${apk_dir}/lib/armeabi-v7a/${lib}" ]; then
+                  verify_so_32bit_soname "${apk_dir}/lib/armeabi-v7a/${lib}"
+                fi
+              done
+            fi
+            echo "APK $apk passed: ${ARM64_APK_COUNT} lib/arm64-v8a/*.so files >= 16 KB aligned & zipalign -P 16 OK"
           done
 
       - name: Publish Debug APK to Rolling Release
