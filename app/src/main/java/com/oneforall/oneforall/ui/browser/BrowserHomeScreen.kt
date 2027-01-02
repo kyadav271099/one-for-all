@@ -57,11 +57,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.BrowserFavoriteDto
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.io.File
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
@@ -274,7 +274,7 @@ private fun FavoriteShortcutTile(
       val path = favorite.faviconPath
       value =
         if (!path.isNullOrBlank()) {
-          withContext(Dispatchers.IO) {
+          withContext(AppExecutors.thumbDispatcher) {
             if (File(path).isFile) {
               runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
             } else {

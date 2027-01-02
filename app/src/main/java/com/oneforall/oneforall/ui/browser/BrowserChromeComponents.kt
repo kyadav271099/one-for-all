@@ -5,22 +5,11 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,11 +48,9 @@ import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -94,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.oneforall.oneforall.R
+import com.oneforall.oneforall.ui.components.FlatProgressBar
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 
 /**
@@ -124,7 +112,7 @@ internal fun BrowserTopAddressBar(
 
   Surface(
     color = MaterialTheme.colorScheme.surface,
-    tonalElevation = 2.dp,
+    tonalElevation = 0.dp,
     modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
   ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -285,9 +273,10 @@ private fun BrowserLoadProgressLeaf(
   if (!isLoading || loadProgress >= 100) return
   val targetProgress =
     if (loadProgress > 0) (loadProgress / 100f).coerceIn(0.05f, 1f) else 0.08f
-  LinearProgressIndicator(
+  FlatProgressBar(
     progress = { targetProgress },
-    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+    height = 2.5.dp,
+    modifier = Modifier.fillMaxWidth(),
   )
 }
 
@@ -360,216 +349,173 @@ internal fun BrowserFloatingDownloadPill(
   thumbnailUrl: String? = null,
   torEnabled: Boolean = false,
 ) {
+  if (!visible) return
   val interactionSource = remember { MutableInteractionSource() }
-  val isPressed by interactionSource.collectIsPressedAsState()
-  val fabScale by
-    animateFloatAsState(
-      targetValue = if (isPressed) 0.92f else 1f,
-      animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
-      label = "browser_fab_press_scale",
-    )
   val thumbBitmap = rememberThumbnailBitmap(url = thumbnailUrl, torEnabled = torEnabled)
-
   val showBadgeCluster = !detectedFileSizeText.isNullOrBlank() || !detectedFileExtension.isNullOrBlank()
 
-  AnimatedVisibility(
-    visible = visible,
-    enter = fadeIn(tween(180)) + scaleIn(spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)),
-    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.85f),
-    modifier = modifier,
+  Row(
+    modifier = modifier.padding(16.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    Row(
-      modifier = Modifier.padding(16.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      AnimatedVisibility(
-        visible = showBadgeCluster,
-        enter = fadeIn(tween(180)) + scaleIn(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)),
-        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.9f),
+    if (showBadgeCluster) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.testTag("browser_fab_badge_cluster"),
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          modifier = Modifier.testTag("browser_fab_badge_cluster"),
-        ) {
-          if (!detectedFileExtension.isNullOrBlank()) {
-            Surface(
-              onClick = onOpenSheet,
-              shape = RoundedCornerShape(10.dp),
-              color = MaterialTheme.colorScheme.tertiaryContainer,
-              contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-              tonalElevation = 3.dp,
-              shadowElevation = 0.dp,
-              modifier =
-                Modifier.minimumInteractiveComponentSize()
-                  .testTag("browser_fab_format_card"),
-            ) {
-              Text(
-                text = detectedFileExtension,
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-              )
-            }
-          }
-
-          if (!detectedFileSizeText.isNullOrBlank()) {
-            Surface(
-              onClick = onOpenSheet,
-              shape = RoundedCornerShape(10.dp),
-              color = MaterialTheme.colorScheme.secondaryContainer,
-              contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-              tonalElevation = 3.dp,
-              shadowElevation = 0.dp,
-              modifier =
-                Modifier.minimumInteractiveComponentSize()
-                  .testTag("browser_fab_size_card"),
-            ) {
-              Text(
-                text = detectedFileSizeText,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-              )
-            }
-          }
-        }
-      }
-
-      AnimatedVisibility(
-        visible = isProbingAny && !showBadgeCluster && totalDetectedQualities == 0,
-        enter = fadeIn(tween(180)) + scaleIn(spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)),
-        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.9f),
-      ) {
-        Surface(
-          shape = CircleShape,
-          color = MaterialTheme.colorScheme.secondaryContainer,
-          tonalElevation = 2.dp,
-          modifier = Modifier.testTag("browser_detecting_qualities_pill"),
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-          ) {
-            CircularProgressIndicator(
-              strokeWidth = 2.dp,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.size(13.dp),
-            )
-            Text(
-              text =
-                stringResource(
-                  if (isYouTubeVideoPage) R.string.media_fetcher_fetching_youtube
-                  else R.string.media_fetcher_detecting_pill
-                ),
-              style = MaterialTheme.typography.labelSmall,
-              fontWeight = FontWeight.Medium,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-          }
-        }
-      }
-
-      if (thumbBitmap != null) {
-        val maglevShape = RoundedCornerShape(16.dp)
-        Box(
-          modifier =
-            Modifier.size(56.dp)
-              .graphicsLayer {
-                scaleX = fabScale
-                scaleY = fabScale
-              },
-        ) {
+        if (!detectedFileExtension.isNullOrBlank()) {
           Surface(
             onClick = onOpenSheet,
-            interactionSource = interactionSource,
-            shape = maglevShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
-            tonalElevation = 3.dp,
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            tonalElevation = 0.dp,
             shadowElevation = 0.dp,
             modifier =
-              Modifier.fillMaxSize()
-                .testTag("browser_media_fetcher_fab"),
+              Modifier.minimumInteractiveComponentSize()
+                .testTag("browser_fab_format_card"),
           ) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-              Image(
-                bitmap = thumbBitmap,
-                contentDescription = stringResource(R.string.media_fetcher_fab_cd),
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().clip(maglevShape),
-              )
-              Box(
-                modifier =
-                  Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.35f)),
-              )
-              Icon(
-                imageVector = Icons.Rounded.Download,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(24.dp),
-              )
-            }
+            Text(
+              text = detectedFileExtension,
+              style = MaterialTheme.typography.labelMedium,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              softWrap = false,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
           }
-          if (totalDetectedQualities > 0) {
-            Badge(
-              containerColor = MaterialTheme.colorScheme.primary,
-              contentColor = MaterialTheme.colorScheme.onPrimary,
-              modifier = Modifier.align(Alignment.TopEnd),
+        }
+
+        if (!detectedFileSizeText.isNullOrBlank()) {
+          Surface(
+            onClick = onOpenSheet,
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            modifier =
+              Modifier.minimumInteractiveComponentSize()
+                .testTag("browser_fab_size_card"),
+          ) {
+            Text(
+              text = detectedFileSizeText,
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              softWrap = false,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+          }
+        }
+      }
+    }
+
+    if (isProbingAny && !showBadgeCluster && totalDetectedQualities == 0) {
+      Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier.testTag("browser_detecting_qualities_pill"),
+      ) {
+        Text(
+          text =
+            stringResource(
+              if (isYouTubeVideoPage) R.string.media_fetcher_fetching_youtube
+              else R.string.media_fetcher_detecting_pill
+            ),
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.Medium,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+      }
+    }
+
+    if (thumbBitmap != null) {
+      val maglevShape = RoundedCornerShape(16.dp)
+      Box(modifier = Modifier.size(56.dp)) {
+        Surface(
+          onClick = onOpenSheet,
+          interactionSource = interactionSource,
+          shape = maglevShape,
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+          tonalElevation = 0.dp,
+          shadowElevation = 0.dp,
+          modifier =
+            Modifier.fillMaxSize()
+              .testTag("browser_media_fetcher_fab"),
+        ) {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Image(
+              bitmap = thumbBitmap,
+              contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize().clip(maglevShape),
+            )
+            // Opaque dark center pill behind icon (zero blur, zero gradient, zero translucent scrim)
+            Surface(
+              shape = CircleShape,
+              color = Color(0xFF0F172A),
+              tonalElevation = 0.dp,
+              shadowElevation = 0.dp,
+              modifier = Modifier.size(30.dp),
             ) {
-              Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities")
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.Download,
+                  contentDescription = null,
+                  tint = Color.White,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
             }
           }
         }
-      } else {
-        FloatingActionButton(
-          onClick = onOpenSheet,
-          interactionSource = interactionSource,
-          shape = CircleShape,
-          containerColor =
-            if (hasDetectedDownload) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.secondaryContainer,
-          contentColor =
-            if (hasDetectedDownload) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onSecondaryContainer,
-          modifier =
-            Modifier.size(56.dp)
-              .graphicsLayer {
-                scaleX = fabScale
-                scaleY = fabScale
-              }
-              .testTag("browser_media_fetcher_fab"),
-        ) {
-          if (isProbingAny && !hasDetectedDownload) {
-            CircularProgressIndicator(
-              strokeWidth = 2.5.dp,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              modifier = Modifier.size(22.dp),
-            )
-          } else {
-            BadgedBox(
-              badge = {
-                if (totalDetectedQualities > 0) {
-                  Badge { Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities") }
-                }
-              }
-            ) {
-              Icon(
-                imageVector = Icons.Filled.Download,
-                contentDescription = stringResource(R.string.media_fetcher_fab_cd),
-              )
+        if (totalDetectedQualities > 0) {
+          Badge(
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.align(Alignment.TopEnd),
+          ) {
+            Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities")
+          }
+        }
+      }
+    } else {
+      FloatingActionButton(
+        onClick = onOpenSheet,
+        interactionSource = interactionSource,
+        shape = CircleShape,
+        containerColor =
+          if (hasDetectedDownload) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.secondaryContainer,
+        contentColor =
+          if (hasDetectedDownload) MaterialTheme.colorScheme.onPrimary
+          else MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier =
+          Modifier.size(56.dp)
+            .testTag("browser_media_fetcher_fab"),
+      ) {
+        BadgedBox(
+          badge = {
+            if (totalDetectedQualities > 0) {
+              Badge { Text(if (totalDetectedQualities > 99) "99+" else "$totalDetectedQualities") }
             }
           }
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Download,
+            contentDescription = stringResource(R.string.media_fetcher_fab_cd),
+          )
         }
       }
     }
@@ -598,7 +544,7 @@ internal fun BrowserBottomNavBar(
 ) {
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainer,
-    tonalElevation = 2.dp,
+    tonalElevation = 0.dp,
     modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars),
   ) {
     Row(

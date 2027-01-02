@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import org.json.JSONArray
 import org.json.JSONObject
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
@@ -36,8 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -52,6 +53,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Immutable root UI state snapshot exposed to Compose and `ReportDrawnWhen`.
@@ -134,26 +136,15 @@ data class BrowserSettingsSlice(
 )
 
 /**
- * `@Immutable` pre-warmed Settings UI state rendered instantaneously on Frame 1 when opening
- * Settings. All directory size calculations, SQLite task counts, Orbot reachability checks,
- * Binder permission checks, and cached `yt-dlp` version reads execute off the Main thread.
+ * `@Immutable` Settings UI state holding only functional user settings and system permission flags.
  */
 @Immutable
 data class SettingsUiState(
   val settings: AppSettingsDto = AppSettingsDto(),
   val quicEnabled: Boolean = false,
   val torSocks5hEnabled: Boolean = false,
-  val orbotReachable: Boolean = false,
-  val adblockRulesLoaded: Int = 0,
-  val muxStagingBytes: Long = 0L,
-  val playerJsBytes: Long = 0L,
-  val ejsBundlesBytes: Long = 0L,
-  val cacheDirBytes: Long = 0L,
-  val sqliteTaskCount: Long = 0L,
-  val ytDlpVersion: String = "",
   val isBatteryExempt: Boolean = true,
   val hasAllFilesAccess: Boolean = true,
-  val isMetricsLoaded: Boolean = false,
 )
 
 @Immutable
@@ -361,10 +352,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private val _mediaSheetState = MutableStateFlow(MediaSheetSlice())
   val mediaSheetState: StateFlow<MediaSheetSlice> = _mediaSheetState.asStateFlow()
 
-  @OptIn(ExperimentalCoroutinesApi::class)
-  private val defaultBoundedDispatcher = Dispatchers.Default.limitedParallelism(2)
-
-  // Pre-partitioned off Main on bounded Dispatchers.Default so scrolling DownloadsScreen never filters tasks on Main.
+  // Pre-partitioned off Main on bounded AppExecutors.computeDispatcher so scrolling DownloadsScreen never filters tasks on Main.
   val categorizedDownloads: StateFlow<CategorizedDownloadsUi> =
     _snapshot
       .map { snap ->
@@ -391,7 +379,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         )
       }
       .distinctUntilChanged()
-      .flowOn(defaultBoundedDispatcher)
+      .flowOn(AppExecutors.computeDispatcher)
       .stateIn(viewModelScope, SharingStarted.Eagerly, CategorizedDownloadsUi())
 
   @Volatile private var lastAppliedOrbotProxyKey: String = ""
@@ -460,6 +448,9 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private var clipboardRefreshJob: Job? = null
 
   private val engineStarted = AtomicBoolean(false)
+  private val isAppInForeground = AtomicBoolean(true)
+  private val isDownloadsTabVisible = AtomicBoolean(true)
+  private val pollWakeupChannel = Channel<Unit>(Channel.CONFLATED)
 
   private val snapshotReader = NativeSnapshotReader()
   @Volatile private var lastRenderedVersion: Long = Long.MIN_VALUE
@@ -473,7 +464,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun loadBatteryBannerDismissedAsync() {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val dismissed =
         runCatching { uiPrefs.getBoolean(KEY_BATTERY_OPT_BANNER_DISMISSED, false) }
           .getOrDefault(false)
@@ -483,7 +474,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun dismissBatteryOptBanner() {
     _batteryOptBannerDismissed.value = true
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       runCatching {
         uiPrefs.edit().putBoolean(KEY_BATTERY_OPT_BANNER_DISMISSED, true).apply()
       }
@@ -502,7 +493,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun refreshClipboardCacheAsync() {
     if (clipboardRefreshJob?.isActive == true) return
     clipboardRefreshJob =
-      viewModelScope.launch(Dispatchers.Default) {
+      viewModelScope.launch(AppExecutors.computeDispatcher) {
         val candidate =
           runCatching {
             val ctx = getApplication<Application>()
@@ -527,7 +518,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   suspend fun readClipboardTextAsync(): String? =
-    withContext(Dispatchers.Default) {
+    withContext(AppExecutors.computeDispatcher) {
       runCatching {
         val ctx = getApplication<Application>()
         val cm =
@@ -612,7 +603,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       _observedTaskStats.value = buildFallbackLiveStats(task)
     }
     observedStatsJob =
-      viewModelScope.launch(Dispatchers.IO) {
+      viewModelScope.launch(AppExecutors.ioDispatcher) {
         while (isActive && observedStatsTaskId == cleanId) {
           val live =
             if (NativeRustBridge.isLoaded) {
@@ -672,7 +663,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private fun startYouTubeBrowserObserver(manager: BrowserTabManager) {
     ytObserverJob?.cancel()
     ytObserverJob =
-      viewModelScope.launch(Dispatchers.Default) {
+      viewModelScope.launch(AppExecutors.computeDispatcher) {
         manager.currentYouTubeUrl
           .map { ytUrl -> ytUrl?.let(BrowserTabManager::extractYouTubeVideoId)?.trim()?.takeIf(String::isNotEmpty) }
           .distinctUntilChanged()
@@ -688,7 +679,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
     ytPlayerCaptureJob?.cancel()
     ytPlayerCaptureJob =
-      viewModelScope.launch(Dispatchers.IO) {
+      viewModelScope.launch(AppExecutors.ioDispatcher) {
         manager.youtubePlayerCaptures.collect { cap ->
           startEngineAfterFirstFrame()
           val preview =
@@ -811,7 +802,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   private fun startBrowserTabBadgeObserver(manager: BrowserTabManager) {
     tabBadgeObserverJob?.cancel()
     tabBadgeObserverJob =
-      viewModelScope.launch(Dispatchers.IO) {
+      viewModelScope.launch(AppExecutors.ioDispatcher) {
         manager.state
           .map { tabsState ->
             val activeTab = tabsState.activeTab ?: return@map null
@@ -932,7 +923,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
           directFileProbeJob?.cancel()
           directFileProbeJob =
-            viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch(AppExecutors.ioDispatcher) {
               startEngineAfterFirstFrame()
               (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
 
@@ -1153,7 +1144,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     if (cleanUrl.isEmpty() || cleanVid.isEmpty()) {
       ytFetchJob?.cancel()
       ytFetchJob = null
-      viewModelScope.launch(Dispatchers.IO) { YtDlpEngineBridge.cancelActiveFetch() }
+      viewModelScope.launch(AppExecutors.ioDispatcher) { YtDlpEngineBridge.cancelActiveFetch() }
       _browserYouTubeState.value = BrowserYouTubeUiState()
       return
     }
@@ -1195,7 +1186,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     ytFetchJob =
-      viewModelScope.launch(Dispatchers.IO) {
+      viewModelScope.launch(AppExecutors.ioDispatcher) {
         try {
           if (forceRefresh) {
             YtDlpEngineBridge.cancelActiveFetch()
@@ -1283,6 +1274,24 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       }
   }
 
+  fun setAppInForeground(inForeground: Boolean) {
+    val changed = isAppInForeground.getAndSet(inForeground) != inForeground
+    if (changed && inForeground) {
+      wakeSnapshotLoop()
+    }
+  }
+
+  fun setDownloadsTabVisible(visible: Boolean) {
+    val changed = isDownloadsTabVisible.getAndSet(visible) != visible
+    if (changed && visible) {
+      wakeSnapshotLoop()
+    }
+  }
+
+  private fun wakeSnapshotLoop() {
+    pollWakeupChannel.trySend(Unit)
+  }
+
   /**
    * Non-blocking lifecycle hook called when [MainActivity] pauses.
    * Performs zero synchronous JNI, zero `pauseTimers()`, and zero `CookieManager.flush()` on the
@@ -1298,9 +1307,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   /**
    * Non-blocking lifecycle hook called when [MainActivity] moves to background.
    * Deduplicates against `onActivityPaused()` and runs debounced `CookieManager.flush()` strictly
-   * on `Dispatchers.IO` (only if the browser was opened).
+   * on `AppExecutors.ioDispatcher` (only if the browser was opened).
    */
   fun onActivityBackgrounded() {
+    isAppInForeground.set(false)
     val manager = browserTabManager ?: return
     if (manager.state.value.initialized) {
       manager.pauseForBackground()
@@ -1330,7 +1340,10 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun publishSnapshot(next: EngineSnapshotDto, markInitialized: Boolean = true) {
-    val locked = next.copy(settings = next.settings.copy(continueDownloadsScreenOff = true))
+    val lockedSettings =
+      if (next.settings.continueDownloadsScreenOff) next.settings
+      else next.settings.copy(continueDownloadsScreenOff = true)
+    val locked = if (lockedSettings === next.settings) next else next.copy(settings = lockedSettings)
     val proxyKey =
       "${locked.torSocks5hEnabled}|${locked.settings.orbotSocksHost}|${locked.settings.orbotSocksPort}"
     if (proxyKey != lastAppliedOrbotProxyKey) {
@@ -1341,30 +1354,37 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
         socksPort = locked.settings.orbotSocksPort,
       )
     }
-    val nextBrowserSlice =
-      BrowserSettingsSlice(
-        settings = locked.settings,
-        torSocks5hEnabled = locked.torSocks5hEnabled,
-        quicEnabled = locked.quicEnabled,
-        adblockRulesLoaded = locked.adblockRulesLoaded,
-      )
-    if (_browserSettingsSlice.value != nextBrowserSlice) {
-      _browserSettingsSlice.value = nextBrowserSlice
-      _settingsSnapshot.value =
-        EngineSnapshotDto(
-          initialized = locked.initialized,
-          quicEnabled = locked.quicEnabled,
-          torSocks5hEnabled = locked.torSocks5hEnabled,
-          adblockRulesLoaded = locked.adblockRulesLoaded,
+    val prevBrowser = _browserSettingsSlice.value
+    val settingsUnchangedFast =
+      prevBrowser.settings === locked.settings &&
+        prevBrowser.torSocks5hEnabled == locked.torSocks5hEnabled &&
+        prevBrowser.quicEnabled == locked.quicEnabled &&
+        prevBrowser.adblockRulesLoaded == locked.adblockRulesLoaded
+    if (!settingsUnchangedFast) {
+      val nextBrowserSlice =
+        BrowserSettingsSlice(
           settings = locked.settings,
-        )
-      _settingsUiState.update { prev ->
-        prev.copy(
-          settings = locked.settings,
-          quicEnabled = locked.quicEnabled,
           torSocks5hEnabled = locked.torSocks5hEnabled,
+          quicEnabled = locked.quicEnabled,
           adblockRulesLoaded = locked.adblockRulesLoaded,
         )
+      if (prevBrowser != nextBrowserSlice) {
+        _browserSettingsSlice.value = nextBrowserSlice
+        _settingsSnapshot.value =
+          EngineSnapshotDto(
+            initialized = locked.initialized,
+            quicEnabled = locked.quicEnabled,
+            torSocks5hEnabled = locked.torSocks5hEnabled,
+            adblockRulesLoaded = locked.adblockRulesLoaded,
+            settings = locked.settings,
+          )
+        _settingsUiState.update { prev ->
+          prev.copy(
+            settings = locked.settings,
+            quicEnabled = locked.quicEnabled,
+            torSocks5hEnabled = locked.torSocks5hEnabled,
+          )
+        }
       }
     }
     _snapshot.value = locked
@@ -1404,7 +1424,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
    */
   private fun refreshDownloadsProjectionAsync() {
     if (!downloadsProjectionInFlight.compareAndSet(false, true)) return
-    viewModelScope.launch(Dispatchers.Default) {
+    viewModelScope.launch(AppExecutors.computeDispatcher) {
       try {
         val lastVer = lastDownloadsProjectionVersion.get()
         val rawJson = NativeRustBridge.safeGetDownloadsSnapshotIfChanged(lastVer) ?: return@launch
@@ -1495,8 +1515,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       snapshotReader.markVersionSeen(version)
     }
     publishSnapshot(next, markInitialized = true)
+    val active = hasActiveDownloads(next)
     if (syncService) {
-      syncForegroundService(hasActiveDownloads(next))
+      syncForegroundService(active)
+    }
+    if (active) {
+      wakeSnapshotLoop()
     }
     return next
   }
@@ -1525,15 +1549,15 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun startSnapshotLoop() {
-    viewModelScope.launch(Dispatchers.Default) {
+    viewModelScope.launch(AppExecutors.computeDispatcher) {
       val nativeReady =
-        withContext(Dispatchers.IO) {
+        withContext(AppExecutors.ioDispatcher) {
           (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady() ?: false
         }
       if (!nativeReady) {
         publishSnapshot(_snapshot.value, markInitialized = true)
       } else {
-        withContext(Dispatchers.IO) {
+        withContext(AppExecutors.ioDispatcher) {
           val initialVersion = NativeRustBridge.safeGetDownloadsVersion()
           val initialSnap = NativeRustBridge.safeGetSnapshot()
           val migratedHttpUa =
@@ -1575,13 +1599,20 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             publishSnapshot(initialSnap, markInitialized = true)
             syncForegroundService(hasActiveDownloads(initialSnap))
           }
-          // Pre-warm Settings metrics off Main after first snapshot settles so opening Settings
-          // renders full cache/storage/engine info with zero delay on Frame 1.
-          refreshSettingsMetricsAsync()
         }
       }
 
       while (isActive) {
+        val foreground = isAppInForeground.get()
+        val downloadsVisible = isDownloadsTabVisible.get()
+        val hasActiveWork = hasActiveDownloads(_snapshot.value)
+
+        // Zero polling while backgrounded OR when idle and Downloads tab is hidden.
+        if (!foreground || (!hasActiveWork && !downloadsVisible)) {
+          pollWakeupChannel.receive()
+          continue
+        }
+
         val currentVersion = NativeRustBridge.safeGetDownloadsVersion()
         val snap =
           if (
@@ -1595,7 +1626,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
             when {
               frame == null || frame.contendedRetry -> _snapshot.value
               !_uiState.value.isInitialized -> {
-                withContext(Dispatchers.IO) {
+                withContext(AppExecutors.ioDispatcher) {
                   fetchAndPublishSnapshot(syncService = true)
                 }
               }
@@ -1604,7 +1635,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
                 if (merged == null) {
                   // Structural change (task added/removed/status/mux transition): fetch full DTO once
                   // so isMuxing, checksums, segments, and settings stay completely in sync.
-                  withContext(Dispatchers.IO) {
+                  withContext(AppExecutors.ioDispatcher) {
                     fetchAndPublishSnapshot(syncService = true)
                   }
                 } else if (merged !== _snapshot.value) {
@@ -1619,15 +1650,16 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
               }
             }
           } else if (!_uiState.value.isInitialized) {
-            withContext(Dispatchers.IO) {
+            withContext(AppExecutors.ioDispatcher) {
               fetchAndPublishSnapshot(syncService = true)
             }
           } else {
             _snapshot.value
           }
 
-        val hasActiveWork = hasActiveDownloads(snap)
-        delay(if (hasActiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS)
+        val activeNow = hasActiveDownloads(snap)
+        val waitMs = if (activeNow && downloadsVisible) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS
+        withTimeoutOrNull(waitMs) { pollWakeupChannel.receive() }
       }
     }
   }
@@ -1639,7 +1671,8 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun refreshNow() {
-    viewModelScope.launch(Dispatchers.IO) {
+    wakeSnapshotLoop()
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       fetchAndPublishSnapshot(syncService = true)
     }
   }
@@ -1702,7 +1735,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
     _urlProbeState.value = UrlProbeUiState(url = trimmed, isLoading = true, result = null)
     urlProbeJob =
-      viewModelScope.launch(Dispatchers.IO) {
+      viewModelScope.launch(AppExecutors.ioDispatcher) {
         if (!immediate) {
           delay(URL_PROBE_DEBOUNCE_MS)
         }
@@ -1767,7 +1800,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun renameTask(taskId: String, newBaseName: String, lockedExtension: String) {
     val combined = Formatters.combineFilenameWithLockedExtension(newBaseName, lockedExtension)
     if (combined.isBlank()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val rc = NativeRustBridge.safeRenameTask(taskId, combined)
       if (rc == 0) {
         publishToast("Renamed to $combined")
@@ -1861,7 +1894,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
    */
   fun refreshUniversalBrowserAssets(tabId: String) {
     if (tabId.isBlank()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val lastVer = lastBrowserAssetsVersionByTab[tabId] ?: 0L
       val rawJson =
         NativeRustBridge.safeGetTabAssetsSnapshotIfChanged(
@@ -1957,7 +1990,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun enqueueBatchBrowserDownloads(tabId: String, assetIds: List<String>) {
     val cleanIds = assetIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     if (tabId.isBlank() || cleanIds.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val currentSnap = _snapshot.value
       val forceTor = currentSnap.torSocks5hEnabled || currentSnap.settings.orbotEnabled
       val payload =
@@ -2131,7 +2164,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   ) {
     val optimisticBannerId =
       if (browserBanner != null) publishBrowserDownloadBanner(browserBanner) else null
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       val finalRequest =
@@ -2193,7 +2226,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun pauseOrResume(taskId: String) {
     val task = _snapshot.value.tasks.firstOrNull { it.id == taskId }
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       if (task != null && task.isFailed) {
         retryFailedTaskInternal(task)
       } else {
@@ -2251,7 +2284,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun pauseOrResumeTasks(taskIds: Collection<String>) {
     if (taskIds.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val tasksById = _snapshot.value.tasks.associateBy { it.id }
       var touchedPauseResume = false
       taskIds.forEach { id ->
@@ -2272,7 +2305,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun deleteTasks(taskIds: Collection<String>, deleteFiles: Boolean) {
     if (taskIds.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       taskIds.forEach { id ->
         YtDlpEngineBridge.cancelProcess("dl_$id")
         NativeRustBridge.cancelConscryptDownload(id)
@@ -2289,7 +2322,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       cookie?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
       referer?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Referer", it) }
     }
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val rc = NativeRustBridge.safeUpdateTaskUrl(taskId, cleanUrl, headers)
       if (rc == 0) {
         DownloadForegroundService.startOrSync(getApplication<Application>())
@@ -2303,7 +2336,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun setExpectedChecksum(taskId: String, algo: String, expectedHex: String) {
     val cleanHex = expectedHex.trim()
     if (cleanHex.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val accepted = NativeRustBridge.safeSetExpectedChecksum(taskId, algo, cleanHex)
       if (accepted) {
         DownloadForegroundService.startOrSync(getApplication<Application>())
@@ -2320,7 +2353,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun triggerChecksumVerifyAndRepair(taskId: String) {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       val started = NativeRustBridge.safeTriggerChecksumVerifyAndRepair(taskId)
       if (started) {
         DownloadForegroundService.startOrSync(getApplication<Application>())
@@ -2345,7 +2378,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       ),
       markInitialized = false,
     )
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeSetOrbotEnabled(enabled)
       fetchAndPublishSnapshot()
     }
@@ -2356,13 +2389,12 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   /**
-   * Asynchronously refreshes all Settings screen metrics (directory sizes, SQLite task count,
-   * AdBlock rules, Orbot reachability, `yt-dlp` cached version, battery optimization exemption,
-   * and all-files storage access) strictly on [Dispatchers.IO].
+   * Lightweight off-main check for battery optimization and all-files storage permissions only
+   * (zero disk scanning, zero blocking native telemetry snapshot).
    */
-  fun refreshSettingsMetricsAsync() {
+  fun refreshSettingsPermissionsAsync() {
     if (!settingsMetricsRefreshing.compareAndSet(false, true)) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       try {
         val app = getApplication<Application>()
         val isBatteryExempt =
@@ -2374,37 +2406,11 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
           } else {
             true
           }
-        val ytDlpVersion =
-          runCatching { YtDlpEngineBridge.readCachedVersionForUi(app) }.getOrDefault("")
-        val rawJson = NativeRustBridge.safeGetSettingsSnapshotJson(refreshBlocking = true)
-        val jsonObj =
-          if (!rawJson.isNullOrBlank()) {
-            runCatching { JSONObject(rawJson) }.getOrNull()
-          } else {
-            null
-          }
         _settingsUiState.update { prev ->
-          if (jsonObj != null) {
-            prev.copy(
-              quicEnabled = jsonObj.optBoolean("quic_enabled", prev.quicEnabled),
-              torSocks5hEnabled =
-                jsonObj.optBoolean("tor_socks5h_enabled", prev.torSocks5hEnabled),
-              orbotReachable = jsonObj.optBoolean("orbot_reachable", prev.orbotReachable),
-              adblockRulesLoaded =
-                jsonObj.optInt("adblock_rules_loaded", prev.adblockRulesLoaded),
-              muxStagingBytes = jsonObj.optLong("mux_staging_bytes", prev.muxStagingBytes),
-              playerJsBytes = jsonObj.optLong("player_js_bytes", prev.playerJsBytes),
-              ejsBundlesBytes = jsonObj.optLong("ejs_bundles_bytes", prev.ejsBundlesBytes),
-              cacheDirBytes = jsonObj.optLong("cache_dir_bytes", prev.cacheDirBytes),
-              sqliteTaskCount = jsonObj.optLong("sqlite_task_count", prev.sqliteTaskCount),
-              ytDlpVersion = ytDlpVersion.ifEmpty { prev.ytDlpVersion },
-              isBatteryExempt = isBatteryExempt,
-              hasAllFilesAccess = hasAllFilesAccess,
-              isMetricsLoaded = true,
-            )
+          if (prev.isBatteryExempt == isBatteryExempt && prev.hasAllFilesAccess == hasAllFilesAccess) {
+            prev
           } else {
             prev.copy(
-              ytDlpVersion = ytDlpVersion.ifEmpty { prev.ytDlpVersion },
               isBatteryExempt = isBatteryExempt,
               hasAllFilesAccess = hasAllFilesAccess,
             )
@@ -2413,7 +2419,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
       } catch (e: CancellationException) {
         throw e
       } catch (t: Throwable) {
-        Log.w(TAG, "refreshSettingsMetricsAsync failed: ${t.message}")
+        Log.w(TAG, "refreshSettingsPermissionsAsync failed: ${t.message}")
       } finally {
         settingsMetricsRefreshing.set(false)
       }
@@ -2446,7 +2452,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch(Dispatchers.Main.immediate) {
       browserTabManager?.syncSettings(normalized)
     }
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeSaveSettings(normalized)
       fetchAndPublishSnapshot(syncService = true)
     }
@@ -2455,7 +2461,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun setSiteAdblock(domain: String, enabled: Boolean) {
     val clean = domain.trim().lowercase(Locale.US)
     if (clean.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeSetSiteAdblock(clean, enabled)
       fetchAndPublishSnapshot()
     }
@@ -2463,7 +2469,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun refreshAdblockFilters() {
     if (_isRefreshingFilters.value) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       _isRefreshingFilters.value = true
       _uiState.update { it.copy(isRefreshingFilters = true) }
       val count = NativeRustBridge.safeRefreshAdblockFilters()
@@ -2478,7 +2484,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun refreshTrackers() {
     if (_isRefreshingTrackers.value) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       _isRefreshingTrackers.value = true
       _uiState.update { it.copy(isRefreshingTrackers = true) }
       val summary = NativeRustBridge.safeRefreshTrackers()
@@ -2494,28 +2500,28 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun addTrackerSub(url: String) {
     val clean = url.trim()
     if (clean.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeAddTrackerSub(clean)
       fetchAndPublishSnapshot()
     }
   }
 
   fun removeTrackerSub(urlOrId: String) {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeRemoveTrackerSub(urlOrId)
       fetchAndPublishSnapshot()
     }
   }
 
   fun toggleTrackerSub(urlOrId: String, enabled: Boolean) {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeToggleTrackerSub(urlOrId, enabled)
       fetchAndPublishSnapshot()
     }
   }
 
   fun saveCustomTrackers(rawText: String) {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeSaveCustomTrackers(rawText)
       fetchAndPublishSnapshot()
       publishToast("Custom trackers saved")
@@ -2523,7 +2529,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   suspend fun fetchTaskDetails(taskId: String): DownloadTaskDto? =
-    withContext(Dispatchers.IO) {
+    withContext(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeGetTaskDetails(taskId)
         ?: _snapshot.value.tasks.firstOrNull { it.id == taskId }
     }
@@ -2532,7 +2538,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     pageUrl: String,
     sniffedEntries: List<SniffedMediaInputDto>,
   ): MediaFetchResultDto? =
-    withContext(Dispatchers.IO) {
+    withContext(AppExecutors.ioDispatcher) {
       startEngineAfterFirstFrame()
       (getApplication<Application>() as? OneForAllApp)?.awaitNativeCoreReady()
       NativeRustBridge.safeFetchMediaFormats(pageUrl, sniffedEntries)
@@ -2540,7 +2546,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun cancelActiveMediaFetch(tabId: String) {
     if (tabId.isBlank()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       YtDlpEngineBridge.cancelActiveFetch()
       NativeRustBridge.safeCancelActiveMediaFetch(tabId)
     }
@@ -2549,7 +2555,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun addFavorite(title: String, url: String) {
     val cleanUrl = url.trim()
     if (cleanUrl.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeAddFavorite(title.trim().ifEmpty { cleanUrl }, cleanUrl)
       fetchAndPublishSnapshot()
     }
@@ -2558,14 +2564,14 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
   fun removeFavorite(url: String) {
     val cleanUrl = url.trim()
     if (cleanUrl.isEmpty()) return
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeRemoveFavorite(cleanUrl)
       fetchAndPublishSnapshot()
     }
   }
 
   fun updateFavorite(oldUrl: String, newTitle: String, newUrl: String) {
-    viewModelScope.launch(Dispatchers.IO) {
+    viewModelScope.launch(AppExecutors.ioDispatcher) {
       NativeRustBridge.safeRemoveFavorite(oldUrl.trim())
       NativeRustBridge.safeAddFavorite(newTitle.trim().ifEmpty { newUrl.trim() }, newUrl.trim())
       fetchAndPublishSnapshot()
@@ -2576,7 +2582,7 @@ class OneForAllViewModel(application: Application) : AndroidViewModel(applicatio
     private const val TAG = "OneForAllViewModel"
     private const val UI_PREFS_NAME = "oneforall_ui_prefs"
     private const val KEY_BATTERY_OPT_BANNER_DISMISSED = "battery_opt_banner_dismissed"
-    private const val ACTIVE_POLL_INTERVAL_MS = 350L
+    private const val ACTIVE_POLL_INTERVAL_MS = 250L
     private const val IDLE_POLL_INTERVAL_MS = 2000L
     private const val LIVE_STATS_POLL_INTERVAL_MS = 250L
     private const val LIVE_STATS_IDLE_POLL_INTERVAL_MS = 1000L

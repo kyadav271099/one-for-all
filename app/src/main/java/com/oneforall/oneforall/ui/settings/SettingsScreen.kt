@@ -1,12 +1,11 @@
 package com.oneforall.oneforall.ui.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,7 +38,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,14 +48,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.service.BatteryOptimizationHelper
-import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.SettingsUiState
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 
@@ -85,30 +79,18 @@ enum class SettingsCategory(val titleRes: Int, val descRes: Int, val icon: Image
 }
 
 /**
- * Categorized Settings Hub — never dumps all settings onto one screen.
- * Surfaces the Screen-Off Download Continuation card directly alongside the 4 focused categories.
+ * Categorized Settings Hub — clean, flat Material 3 categories without runtime telemetry pills
+ * or automatic disk-size scanning.
  * Zero presets: always reads and persists the user's exact last saved settings via Rust SQLite.
  */
 @Composable
 fun SettingsHubScreen(
   settingsState: SettingsUiState,
-  onRefreshMetrics: () -> Unit,
   onSelectCategory: (SettingsCategory) -> Unit,
   @Suppress("UNUSED_PARAMETER") onSaveSettings: (AppSettingsDto) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
-  val lifecycleOwner = LocalLifecycleOwner.current
-
-  DisposableEffect(lifecycleOwner, onRefreshMetrics) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        onRefreshMetrics()
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-  }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -122,21 +104,6 @@ fun SettingsHubScreen(
     ) {
       item(key = "battery_opt_status_card", contentType = "status") {
         BatteryOptimizationStatusCard(isBatteryExempt = settingsState.isBatteryExempt)
-      }
-
-      item(key = "engine_metrics_summary_card", contentType = "metrics") {
-        EngineMetricsSummaryCard(
-          cacheDirBytes = settingsState.cacheDirBytes,
-          muxStagingBytes = settingsState.muxStagingBytes,
-          playerJsBytes = settingsState.playerJsBytes,
-          ejsBundlesBytes = settingsState.ejsBundlesBytes,
-          sqliteTaskCount = settingsState.sqliteTaskCount,
-          adblockRulesLoaded = settingsState.adblockRulesLoaded,
-          orbotEnabled = settingsState.torSocks5hEnabled,
-          orbotReachable = settingsState.orbotReachable,
-          ytDlpVersion = settingsState.ytDlpVersion,
-          isMetricsLoaded = settingsState.isMetricsLoaded,
-        )
       }
 
       SettingsCategory.entries.forEach { category ->
@@ -264,92 +231,6 @@ fun BatteryOptimizationStatusCard(
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EngineMetricsSummaryCard(
-  cacheDirBytes: Long,
-  muxStagingBytes: Long,
-  playerJsBytes: Long,
-  ejsBundlesBytes: Long,
-  sqliteTaskCount: Long,
-  adblockRulesLoaded: Int,
-  orbotEnabled: Boolean,
-  orbotReachable: Boolean,
-  ytDlpVersion: String,
-  isMetricsLoaded: Boolean,
-  modifier: Modifier = Modifier,
-) {
-  val spacing = LocalOneForAllSpacing.current
-  val cacheLabel =
-    if (isMetricsLoaded) Formatters.formatBytes(cacheDirBytes) else "…"
-  val stagingLabel =
-    if (isMetricsLoaded) Formatters.formatBytes(muxStagingBytes) else "…"
-  val jsLabel =
-    if (isMetricsLoaded) Formatters.formatBytes(playerJsBytes + ejsBundlesBytes) else "…"
-  val orbotLabel =
-    when {
-      !orbotEnabled -> "Orbot OFF"
-      !isMetricsLoaded -> "Orbot ON"
-      orbotReachable -> "Orbot Ready"
-      else -> "Orbot Unreachable"
-    }
-
-  Card(
-    shape = MaterialTheme.shapes.medium,
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    modifier = modifier.fillMaxWidth().testTag("settings_engine_metrics_card"),
-  ) {
-    Column(
-      modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        SettingsMetricPill(label = "Cache", value = cacheLabel)
-        SettingsMetricPill(label = "Staging", value = stagingLabel)
-        SettingsMetricPill(label = "JS/EJS", value = jsLabel)
-        SettingsMetricPill(label = "Tasks", value = if (isMetricsLoaded) sqliteTaskCount.toString() else "…")
-        SettingsMetricPill(label = "AdBlock", value = "$adblockRulesLoaded")
-        SettingsMetricPill(label = "Tor", value = orbotLabel)
-        if (ytDlpVersion.isNotEmpty()) {
-          SettingsMetricPill(label = "yt-dlp", value = ytDlpVersion)
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun SettingsMetricPill(
-  label: String,
-  value: String,
-) {
-  Surface(
-    shape = MaterialTheme.shapes.small,
-    color = MaterialTheme.colorScheme.surfaceContainer,
-  ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-      horizontalArrangement = Arrangement.spacedBy(4.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      Text(
-        text = value,
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurface,
-      )
-    }
-  }
-}
-
 @Composable
 private fun SettingsCategoryCard(
   category: SettingsCategory,
@@ -361,6 +242,7 @@ private fun SettingsCategoryCard(
   Card(
     shape = MaterialTheme.shapes.medium,
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     modifier =
       Modifier.fillMaxWidth()
         .testTag("settings_category_${category.name.lowercase()}")
@@ -432,7 +314,6 @@ fun SettingsSubScreenHost(
   category: SettingsCategory,
   snapshot: EngineSnapshotDto,
   hasAllFilesAccess: Boolean = true,
-  onRefreshMetrics: () -> Unit = {},
   isRefreshingTrackers: Boolean,
   isRefreshingFilters: Boolean,
   onBack: () -> Unit,
@@ -447,23 +328,12 @@ fun SettingsSubScreenHost(
   modifier: Modifier = Modifier,
 ) {
   val spacing = LocalOneForAllSpacing.current
-  val lifecycleOwner = LocalLifecycleOwner.current
   BackHandler(onBack = onBack)
-
-  DisposableEffect(lifecycleOwner, onRefreshMetrics) {
-    val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_RESUME) {
-        onRefreshMetrics()
-      }
-    }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-  }
 
   Column(modifier = modifier.fillMaxSize()) {
     Surface(
       color = MaterialTheme.colorScheme.surface,
-      tonalElevation = 1.dp,
+      tonalElevation = 0.dp,
       modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
     ) {
       Row(

@@ -35,7 +35,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -1012,16 +1011,11 @@ fun TorrentProtocolsSettingsSubScreen(
               enabled = !isRefreshingTrackers,
               modifier = Modifier.testTag("tracker_refresh_now_button"),
             ) {
-              if (isRefreshingTrackers) {
-                CircularProgressIndicator(
-                  strokeWidth = 2.dp,
-                  modifier = Modifier.size(16.dp),
-                )
-              } else {
+              if (!isRefreshingTrackers) {
                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
               }
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(stringResource(R.string.action_refresh_now))
+              Text(if (isRefreshingTrackers) "Refreshing…" else stringResource(R.string.action_refresh_now))
             }
             FilledTonalButton(
               onClick = { showAddSubDialog = true },
@@ -1250,13 +1244,11 @@ fun BrowserAdblockSettingsSubScreen(
             enabled = !isRefreshingFilters,
             modifier = Modifier.testTag("setting_refresh_filters_button"),
           ) {
-            if (isRefreshingFilters) {
-              CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-            } else {
+            if (!isRefreshingFilters) {
               Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
             }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(stringResource(R.string.action_refresh_filters))
+            Text(if (isRefreshingFilters) "Refreshing…" else stringResource(R.string.action_refresh_filters))
           }
         }
       }

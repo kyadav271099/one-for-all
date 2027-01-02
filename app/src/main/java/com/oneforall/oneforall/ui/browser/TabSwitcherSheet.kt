@@ -1,13 +1,6 @@
 package com.oneforall.oneforall.ui.browser
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -115,36 +108,18 @@ fun TabSwitcherSheet(
         .testTag("tab_switcher_sheet"),
     contentAlignment = Alignment.BottomCenter,
   ) {
-    AnimatedVisibility(
-      visible = sheetVisible,
-      enter = fadeIn(animationSpec = tween(160, easing = FastOutSlowInEasing)),
-      exit = fadeOut(animationSpec = tween(150, easing = FastOutSlowInEasing)),
-    ) {
+    if (sheetVisible) {
       Box(
         modifier =
           Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.44f))
+            .background(Color(0x70000000))
             .clickable(
               interactionSource = remember { MutableInteractionSource() },
               indication = null,
               onClick = dismissWithAnimation,
             ),
       )
-    }
 
-    AnimatedVisibility(
-      visible = sheetVisible,
-      enter =
-        slideInVertically(
-          animationSpec = tween(180, easing = FastOutSlowInEasing),
-          initialOffsetY = { it / 2 },
-        ) + fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
-      exit =
-        slideOutVertically(
-          animationSpec = tween(160, easing = FastOutSlowInEasing),
-          targetOffsetY = { it },
-        ) + fadeOut(animationSpec = tween(130, easing = FastOutSlowInEasing)),
-    ) {
       Surface(
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -170,7 +145,7 @@ fun TabSwitcherSheet(
                 .width(36.dp)
                 .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+                .background(MaterialTheme.colorScheme.outlineVariant),
           )
       Row(
         modifier = Modifier.fillMaxWidth(),

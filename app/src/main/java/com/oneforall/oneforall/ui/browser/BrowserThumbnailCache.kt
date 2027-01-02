@@ -11,9 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 
@@ -24,13 +23,11 @@ import okhttp3.Request
  * Uses the singleton bounded [okhttp3.OkHttpClient] from [NativeRustBridge] and strictly honors
  * the top Tor/Orbot switch (`forceTor = true` never touches direct clearnet).
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 object BrowserThumbnailCache {
   private const val MAX_ENTRIES = 12
   private const val TARGET_PX = 128
   private const val MAX_IMAGE_BYTES = 1_500_000L
 
-  private val ioDispatcher = Dispatchers.IO.limitedParallelism(2)
   private val memoryCache = LruCache<String, ImageBitmap>(MAX_ENTRIES)
 
   fun get(url: String?, torEnabled: Boolean): ImageBitmap? {
@@ -51,7 +48,7 @@ object BrowserThumbnailCache {
     val key = cacheKey(clean, torEnabled)
     synchronized(memoryCache) { memoryCache.get(key) }?.let { return it }
 
-    return withContext(ioDispatcher) {
+    return withContext(AppExecutors.thumbDispatcher) {
       synchronized(memoryCache) { memoryCache.get(key) }?.let { return@withContext it }
       val bytes = fetchThumbnailBytes(clean, torEnabled) ?: return@withContext null
       val decoded = decodeDownsampledBitmap(bytes) ?: return@withContext null

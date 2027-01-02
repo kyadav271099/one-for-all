@@ -356,15 +356,15 @@ pub(crate) extern "system" fn native_init_jni(
         let tools_pb = PathBuf::from(&tools_str);
         let _ = std::fs::create_dir_all(&cache_pb);
 
-        // Mobile-tuned Tokio runtime: cap worker threads to 2..=6 and blocking threads to 8
-        // to eliminate context-switching thrashing on Android big.LITTLE CPUs.
+        // Mobile-tuned Tokio runtime: cap worker threads to 2..=4 and blocking threads to 6
+        // to cut thread footprint well below 60 while keeping full 150 Mbps throughput.
         let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 6);
+            .clamp(2, 4);
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(worker_threads)
-            .max_blocking_threads(8)
+            .max_blocking_threads(6)
             .on_thread_start(attach_worker_thread_permanently)
             .enable_all()
             .thread_name("oneforall-rust")
@@ -473,7 +473,7 @@ pub(crate) extern "system" fn native_init_jni(
         let _ = ENGINE.set(app_engine);
         bump_state_version();
         info!(
-            "One for all unified Rust AppEngine initialized (tokio_workers={worker_threads}, max_blocking=8)"
+            "One for all unified Rust AppEngine initialized (tokio_workers={worker_threads}, max_blocking=6)"
         );
         0
     }));

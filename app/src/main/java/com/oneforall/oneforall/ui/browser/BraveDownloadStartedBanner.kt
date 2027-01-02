@@ -1,15 +1,6 @@
 package com.oneforall.oneforall.ui.browser
 
 import android.os.SystemClock
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -37,10 +28,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,7 +54,6 @@ import com.oneforall.oneforall.ui.BrowserDownloadBannerState
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import kotlin.math.abs
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private const val BANNER_AUTO_DISMISS_MS = 3500L
 private const val HORIZONTAL_FLING_THRESHOLD_PX_PER_SEC = 900f
@@ -106,42 +96,21 @@ fun BraveDownloadStartedBanner(
   onViewDownloads: (Long) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  var lastBanner by remember { mutableStateOf(banner) }
-  if (banner != null) {
-    lastBanner = banner
-  }
-
-  AnimatedVisibility(
-    visible = banner != null,
-    enter =
-      slideInVertically(
-        animationSpec =
-          spring(
-            dampingRatio = 0.78f,
-            stiffness = Spring.StiffnessMediumLow,
-          ),
-        initialOffsetY = { -it },
-      ) + fadeIn(animationSpec = tween(durationMillis = 180)),
-    exit =
-      slideOutVertically(
-        animationSpec = tween(durationMillis = 160),
-        targetOffsetY = { -it },
-      ) + fadeOut(animationSpec = tween(durationMillis = 140)),
+  val active = banner ?: return
+  Box(
     modifier =
       modifier
         .fillMaxWidth()
         .zIndex(20f)
         .padding(horizontal = 12.dp, vertical = 8.dp),
+    contentAlignment = Alignment.TopCenter,
   ) {
-    val active = banner ?: lastBanner ?: return@AnimatedVisibility
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-      BraveDownloadStartedBannerCard(
-        banner = active,
-        isLive = banner != null,
-        onDismiss = onDismiss,
-        onViewDownloads = onViewDownloads,
-      )
-    }
+    BraveDownloadStartedBannerCard(
+      banner = active,
+      isLive = true,
+      onDismiss = onDismiss,
+      onViewDownloads = onViewDownloads,
+    )
   }
 }
 
@@ -153,14 +122,11 @@ private fun BraveDownloadStartedBannerCard(
   onViewDownloads: (Long) -> Unit,
 ) {
   val density = LocalDensity.current
-  val scope = rememberCoroutineScope()
   val dismissThresholdXPx = with(density) { 72.dp.toPx() }
   val dismissThresholdYPx = with(density) { 36.dp.toPx() }
-  val flyOffXPx = with(density) { 360.dp.toPx() }
-  val flyOffYPx = with(density) { -120.dp.toPx() }
 
-  val offsetX = remember(banner.id) { Animatable(0f) }
-  val offsetY = remember(banner.id) { Animatable(0f) }
+  val offsetX = remember(banner.id) { mutableFloatStateOf(0f) }
+  val offsetY = remember(banner.id) { mutableFloatStateOf(0f) }
   var isDragging by remember(banner.id) { mutableStateOf(false) }
   var isDismissing by remember(banner.id) { mutableStateOf(false) }
   var remainingMs by remember(banner.id) { mutableLongStateOf(BANNER_AUTO_DISMISS_MS) }
@@ -187,9 +153,9 @@ private fun BraveDownloadStartedBannerCard(
   Surface(
     shape = RoundedCornerShape(16.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    tonalElevation = 4.dp,
+    tonalElevation = 0.dp,
     shadowElevation = 0.dp,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     modifier =
       Modifier.widthIn(max = 520.dp)
         .fillMaxWidth()
@@ -197,9 +163,6 @@ private fun BraveDownloadStartedBannerCard(
         .graphicsLayer {
           translationX = offsetX.value
           translationY = offsetY.value.coerceAtMost(0f)
-          val xProgress = (abs(offsetX.value) / (dismissThresholdXPx * 1.8f)).coerceIn(0f, 1f)
-          val yProgress = (abs(offsetY.value.coerceAtMost(0f)) / (dismissThresholdYPx * 2.0f)).coerceIn(0f, 1f)
-          alpha = (1f - maxOf(xProgress, yProgress)).coerceIn(0.15f, 1f)
         }
         .pointerInput(banner.id) {
           val velocityTracker = VelocityTracker()
@@ -210,14 +173,14 @@ private fun BraveDownloadStartedBannerCard(
             },
             onDragCancel = {
               isDragging = false
-              scope.launch { offsetX.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)) }
-              scope.launch { offsetY.animateTo(0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)) }
+              offsetX.value = 0f
+              offsetY.value = 0f
             },
             onDrag = { change, dragAmount ->
               change.consume()
               velocityTracker.addPosition(change.uptimeMillis, change.position)
-              scope.launch { offsetX.snapTo(offsetX.value + dragAmount.x) }
-              scope.launch { offsetY.snapTo((offsetY.value + dragAmount.y).coerceAtMost(0f)) }
+              offsetX.value += dragAmount.x
+              offsetY.value = (offsetY.value + dragAmount.y).coerceAtMost(0f)
             },
             onDragEnd = {
               isDragging = false
@@ -236,28 +199,10 @@ private fun BraveDownloadStartedBannerCard(
 
               if ((dismissHorizontal || dismissUpward) && !isDismissing) {
                 isDismissing = true
-                scope.launch {
-                  if (dismissHorizontal) {
-                    val targetX = if (curX != 0f) if (curX > 0f) flyOffXPx else -flyOffXPx else if (vx >= 0f) flyOffXPx else -flyOffXPx
-                    offsetX.animateTo(targetX, tween(durationMillis = 120))
-                  } else {
-                    offsetY.animateTo(flyOffYPx, tween(durationMillis = 120))
-                  }
-                  onDismiss(banner.id)
-                }
+                onDismiss(banner.id)
               } else {
-                scope.launch {
-                  offsetX.animateTo(
-                    0f,
-                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
-                  )
-                }
-                scope.launch {
-                  offsetY.animateTo(
-                    0f,
-                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
-                  )
-                }
+                offsetX.value = 0f
+                offsetY.value = 0f
               }
             },
           )

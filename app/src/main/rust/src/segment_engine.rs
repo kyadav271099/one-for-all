@@ -185,8 +185,18 @@ const TLS_CLOSE_NOTIFY_SWITCH_OFF_ERROR: &str = "Blocked by network/ISP TLS rese
 const TOR_SWITCH_OFF_ONION_ERROR: &str = "Tor/Orbot switch is OFF — turn ON the top Tor/Orbot switch to access .onion links";
 const TOR_SWITCH_ON_UNREACHABLE_ERROR: &str = "Tor/Orbot switch is ON, but Orbot is not running/reachable — start Orbot or turn OFF the Tor switch";
 
-fn learned_host_concurrency_cache() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (usize, Instant)>>> = OnceLock::new();
+const HOST_CAP_CACHE_MAX_ENTRIES: usize = 32;
+const DYNAMIC_LOW_CONC_CHUNK_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB dynamic work-stealing slices
+
+#[derive(Clone, Copy)]
+struct LearnedHostProfile {
+    conns_cap: usize,
+    use_http2: bool,
+    updated_at: Instant,
+}
+
+fn learned_host_concurrency_cache() -> &'static Mutex<HashMap<String, LearnedHostProfile>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, LearnedHostProfile>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -220,41 +230,132 @@ fn extract_shared_cdn_wildcard_key(host: &str) -> Option<String> {
     Some(format!("*.{}", parts[1..].join(".")))
 }
 
-fn get_cached_host_concurrency_cap(url: &str) -> Option<usize> {
+fn get_cached_host_profile(url: &str) -> Option<LearnedHostProfile> {
     let host = extract_normalized_host(url)?;
     let now = Instant::now();
     let mut cache = learned_host_concurrency_cache().lock();
-    cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
-    if let Some((cap, _)) = cache.get(&host) {
-        return Some((*cap).max(1));
+    cache.retain(|_, profile| now.saturating_duration_since(profile.updated_at) < HOST_CAP_CACHE_TTL);
+    if let Some(profile) = cache.get_mut(&host) {
+        profile.updated_at = now;
+        return Some(*profile);
     }
     if let Some(wildcard) = extract_shared_cdn_wildcard_key(&host) {
-        if let Some((cap, _)) = cache.get(&wildcard) {
-            return Some((*cap).max(1));
+        if let Some(profile) = cache.get_mut(&wildcard) {
+            profile.updated_at = now;
+            return Some(*profile);
         }
     }
     None
 }
 
-fn record_host_concurrency_cap(url: &str, cap: usize) {
+fn get_cached_host_concurrency_cap(url: &str) -> Option<usize> {
+    get_cached_host_profile(url).map(|profile| profile.conns_cap.max(1))
+}
+
+fn record_host_profile(url: &str, cap: usize, use_http2: bool) {
     let Some(host) = extract_normalized_host(url) else {
         return;
     };
     let wildcard = extract_shared_cdn_wildcard_key(&host);
     let now = Instant::now();
     let mut cache = learned_host_concurrency_cache().lock();
-    if cache.len() >= 128 && !cache.contains_key(&host) {
-        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < HOST_CAP_CACHE_TTL);
-        if cache.len() >= 128 {
-            if let Some(evict) = cache.keys().next().cloned() {
-                cache.remove(&evict);
-            }
+    cache.retain(|_, profile| now.saturating_duration_since(profile.updated_at) < HOST_CAP_CACHE_TTL);
+    if cache.len() >= HOST_CAP_CACHE_MAX_ENTRIES && !cache.contains_key(&host) {
+        if let Some(evict) = cache
+            .iter()
+            .min_by_key(|(_, profile)| profile.updated_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&evict);
         }
     }
     let clamped = cap.max(1);
-    cache.insert(host, (clamped, now));
+    let profile = LearnedHostProfile {
+        conns_cap: clamped,
+        use_http2,
+        updated_at: now,
+    };
+    cache.insert(host, profile);
     if let Some(wc) = wildcard {
-        cache.insert(wc, (clamped, now));
+        if cache.len() >= HOST_CAP_CACHE_MAX_ENTRIES && !cache.contains_key(&wc) {
+            if let Some(evict) = cache
+                .iter()
+                .min_by_key(|(_, p)| p.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&evict);
+            }
+        }
+        cache.insert(wc, profile);
+    }
+}
+
+fn record_host_concurrency_cap(url: &str, cap: usize) {
+    let existing_h2 = get_cached_host_profile(url)
+        .map(|p| p.use_http2)
+        .unwrap_or(true);
+    record_host_profile(url, cap, existing_h2);
+}
+
+fn extract_media_scanner_notification(task: &DownloadTask) -> Option<(String, String, &'static str)> {
+    if task.internal_hidden || task.storage_path.is_some() || task.final_path.trim().is_empty() {
+        return None;
+    }
+    let path = task.final_path.clone();
+    let mime = match crate::ffmpeg_bridge::guess_media_mime_type(&path) {
+        "*/*" => match Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => "*/*",
+        },
+        guessed => guessed,
+    };
+    Some((task.id.clone(), path, mime))
+}
+
+fn push_chunked_repair_order(
+    queue: &Mutex<VecDeque<RepairOrder>>,
+    start_byte: u64,
+    end_byte: u64,
+    reason: String,
+    override_mirror_url: Option<String>,
+    chunk_size_bytes: u64,
+) {
+    if end_byte < start_byte {
+        return;
+    }
+    let mut q = queue.lock();
+    if chunk_size_bytes == 0 || end_byte.saturating_sub(start_byte).saturating_add(1) <= chunk_size_bytes {
+        q.push_back(RepairOrder {
+            start_byte,
+            end_byte,
+            reason,
+            override_mirror_url,
+        });
+        return;
+    }
+    let mut cursor = start_byte;
+    while cursor <= end_byte {
+        let slice_end = cursor
+            .saturating_add(chunk_size_bytes.saturating_sub(1))
+            .min(end_byte);
+        q.push_back(RepairOrder {
+            start_byte: cursor,
+            end_byte: slice_end,
+            reason: reason.clone(),
+            override_mirror_url: override_mirror_url.clone(),
+        });
+        if slice_end == u64::MAX {
+            break;
+        }
+        cursor = slice_end.saturating_add(1);
     }
 }
 
@@ -4010,6 +4111,50 @@ impl SegmentEngine {
                     && (t.parent_task_id.is_some()
                         || state.is_audio_track.load(Ordering::Acquire))
             };
+            // Pre-resolve queued `ytdlp://resolve/...` URLs on the warm worker pool BEFORE
+            // acquiring the active download-slot semaphore so queued YouTube tasks start with
+            // 0ms metadata latency as soon as an earlier download frees a slot.
+            let pre_resolve_args = {
+                let t = state.task.read();
+                if is_ytdlp_resolve_uri(&t.url) || state.needs_ytdlp_resolve.load(Ordering::Acquire)
+                {
+                    Some((
+                        t.url.clone(),
+                        state.source_video_id.read().clone(),
+                        state.yt_webpage_url.read().clone(),
+                        state.yt_format_id.read().clone(),
+                        state.is_audio_track.load(Ordering::Acquire),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((raw_url, vid_opt, webpage_opt, fid_opt, is_audio)) = pre_resolve_args {
+                if engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                    return;
+                }
+                let mut pre_cancel = cancel_rx.clone();
+                tokio::select! {
+                    _ = pre_cancel.changed() => return,
+                    res = engine.media_fetcher.await_resolved_youtube_format(
+                        vid_opt.as_deref(),
+                        webpage_opt.as_deref(),
+                        fid_opt.as_deref(),
+                        is_audio,
+                        &raw_url,
+                        false,
+                        None,
+                    ) => {
+                        if let Err(err) = res {
+                            warn!("Background ytdlp pre-resolve deferred to slot execution: {err}");
+                        }
+                    }
+                }
+                if engine.is_task_cancelled_or_terminal(&state, &cancel_rx) {
+                    return;
+                }
+            }
+
             let _permit = if is_hidden_audio_child {
                 match Arc::clone(&engine.hidden_audio_semaphore)
                     .acquire_owned()
@@ -4873,10 +5018,18 @@ impl SegmentEngine {
                     is_onion,
                 );
                 if !is_onion && !is_googlevideo_url(&active_url) {
-                    if let Some(host_cap) = get_cached_host_concurrency_cap(&active_url) {
+                    if let Some(profile) = get_cached_host_profile(&active_url) {
                         effective_conns = effective_conns
-                            .min(host_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
+                            .min(profile.conns_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
                             .max(1);
+                        if profile.use_http2 && state.winning_http_profile.read().is_none() {
+                            let hdrs = state.task.read().custom_headers.clone();
+                            *state.winning_http_profile.write() = Some(WinningHttpProfile {
+                                use_http2: true,
+                                winning_headers: hdrs,
+                                prefer_ranged_chunks: true,
+                            });
+                        }
                     }
                 }
                 info!(
@@ -5136,7 +5289,8 @@ impl SegmentEngine {
 
                     let mut best_stage1_hdrs = hdrs_video_exact.clone();
                     let prioritize_h2_first =
-                        is_video_cdn_target(&active_url, &initial_task.name, &hdrs_video_exact);
+                        get_cached_host_profile(&active_url).is_some_and(|p| p.use_http2)
+                        || is_video_cdn_target(&active_url, &initial_task.name, &hdrs_video_exact);
                     let mut winning_profile_opt: Option<WinningHttpProfile> = None;
 
                     let h2_probe_fn = || async {
@@ -5268,6 +5422,11 @@ impl SegmentEngine {
                             wp.winning_headers.len(),
                             wp.prefer_ranged_chunks
                         );
+                        if !is_onion && !is_googlevideo_url(&active_url) && wp.use_http2 {
+                            let cap = get_cached_host_concurrency_cap(&active_url)
+                                .unwrap_or_else(|| usize::from(initial_task.max_connections).max(1));
+                            record_host_profile(&active_url, cap, true);
+                        }
                         {
                             let mut task = state.task.write();
                             task.custom_headers = wp.winning_headers.clone();
@@ -5336,7 +5495,7 @@ impl SegmentEngine {
                                         .estimated_total_bytes
                                         .store(final_size, Ordering::Relaxed);
                                     state.sync_downloaded_bytes(final_size);
-                                    {
+                                    let media_notify = {
                                         let mut task = state.task.write();
                                         if !cs.final_url.trim().is_empty() {
                                             task.url = cs.final_url.trim().to_string();
@@ -5360,8 +5519,12 @@ impl SegmentEngine {
                                             first_file.downloaded_bytes = final_size;
                                         }
                                         let _ = self.storage.update_existing_task(&task);
-                                    }
+                                        extract_media_scanner_notification(&task)
+                                    };
                                     crate::bump_state_version();
+                                    if let Some((nid, npath, nmime)) = media_notify {
+                                        crate::jni_bridge::notify_download_file_completed(&nid, &npath, nmime);
+                                    }
                                     info!(
                                         "Task {} completed via Stage 2 BoringSSL/Conscrypt stream ({} bytes, HTTP {})",
                                         initial_task.id, final_size, cs.status
@@ -5596,10 +5759,18 @@ impl SegmentEngine {
                     is_onion,
                 );
                 if !is_onion && !is_googlevideo_url(&active_url) {
-                    if let Some(host_cap) = get_cached_host_concurrency_cap(&active_url) {
+                    if let Some(profile) = get_cached_host_profile(&active_url) {
                         effective_conns = effective_conns
-                            .min(host_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
+                            .min(profile.conns_cap.clamp(1, usize::from(MAX_CONNECTIONS)) as u8)
                             .max(1);
+                        if profile.use_http2 && state.winning_http_profile.read().is_none() {
+                            let hdrs = state.task.read().custom_headers.clone();
+                            *state.winning_http_profile.write() = Some(WinningHttpProfile {
+                                use_http2: true,
+                                winning_headers: hdrs,
+                                prefer_ranged_chunks: true,
+                            });
+                        }
                     }
                 }
                 info!(
@@ -5895,14 +6066,19 @@ impl SegmentEngine {
                                 || idx >= worker_state.max_target_concurrency.load(Ordering::Acquire)
                             {
                                 if let Some((cur, end)) = worker_slot.drain_remaining_range() {
-                                    worker_state.repair_queue.lock().push_back(RepairOrder {
-                                        start_byte: cur,
-                                        end_byte: end,
-                                        reason: format!(
-                                            "Halted ramp-up worker #{idx} before launch"
-                                        ),
-                                        override_mirror_url: None,
-                                    });
+                                    let chunk_sz = if !is_gvs_launch && !is_onion_task {
+                                        DYNAMIC_LOW_CONC_CHUNK_BYTES
+                                    } else {
+                                        0
+                                    };
+                                    push_chunked_repair_order(
+                                        &worker_state.repair_queue,
+                                        cur,
+                                        end,
+                                        format!("Halted ramp-up worker #{idx} before launch"),
+                                        None,
+                                        chunk_sz,
+                                    );
                                 }
                                 worker_slot.pending_bytes.store(0, Ordering::Release);
                                 worker_slot.speed_bps.store(0, Ordering::Release);
@@ -5913,14 +6089,21 @@ impl SegmentEngine {
                             if Instant::now() >= wait_deadline {
                                 // Do not flood a slow/rate-limiting host when prior stage hasn't proven healthy.
                                 if let Some((cur, end)) = worker_slot.drain_remaining_range() {
-                                    worker_state.repair_queue.lock().push_back(RepairOrder {
-                                        start_byte: cur,
-                                        end_byte: end,
-                                        reason: format!(
+                                    let chunk_sz = if !is_gvs_launch && !is_onion_task {
+                                        DYNAMIC_LOW_CONC_CHUNK_BYTES
+                                    } else {
+                                        0
+                                    };
+                                    push_chunked_repair_order(
+                                        &worker_state.repair_queue,
+                                        cur,
+                                        end,
+                                        format!(
                                             "Deferred ramp-up worker #{idx} (healthy<{required_healthy_workers})"
                                         ),
-                                        override_mirror_url: None,
-                                    });
+                                        None,
+                                        chunk_sz,
+                                    );
                                 }
                                 worker_slot.pending_bytes.store(0, Ordering::Release);
                                 worker_slot.speed_bps.store(0, Ordering::Release);
@@ -6272,7 +6455,7 @@ impl SegmentEngine {
                             .estimated_total_bytes
                             .store(final_size, Ordering::Relaxed);
                         state.sync_downloaded_bytes(final_size);
-                        {
+                        let media_notify = {
                             let mut task = state.task.write();
                             if !cs.final_url.trim().is_empty() {
                                 task.url = cs.final_url.trim().to_string();
@@ -6296,8 +6479,12 @@ impl SegmentEngine {
                                 first_file.downloaded_bytes = final_size;
                             }
                             let _ = self.storage.update_existing_task(&task);
-                        }
+                            extract_media_scanner_notification(&task)
+                        };
                         crate::bump_state_version();
+                        if let Some((nid, npath, nmime)) = media_notify {
+                            crate::jni_bridge::notify_download_file_completed(&nid, &npath, nmime);
+                        }
                         info!(
                             "Task {} completed via Stage 2 Conscrypt resume ({} bytes from offset {}, HTTP {})",
                             resume_task_id, final_size, resume_offset, cs.status
@@ -6868,6 +7055,7 @@ impl SegmentEngine {
             first_file.downloaded_bytes = final_downloaded_bytes;
         }
         let completed_task_id = task.id.clone();
+        let media_notify = extract_media_scanner_notification(&task);
         let _ = self.storage.update_existing_task(&task)?;
         crate::bump_state_version();
         let elapsed_ms = state.launch_instant.read().elapsed().as_millis();
@@ -6881,8 +7069,11 @@ impl SegmentEngine {
             zero_reread_ok || report_zero_reread,
             report_status
         );
-        // Release write lock before re-reading partner/self snapshots in try_finalize_adaptive_pair.
+        // Release write lock before JNI MediaScanner notification and adaptive pair finalization.
         drop(task);
+        if let Some((nid, npath, nmime)) = media_notify {
+            crate::jni_bridge::notify_download_file_completed(&nid, &npath, nmime);
+        }
         self.try_finalize_adaptive_pair(
             &tokio::runtime::Handle::current(),
             &completed_task_id,
@@ -7255,7 +7446,7 @@ impl SegmentEngine {
             }
         }
 
-        let (notify_task_id, notify_final_path) = {
+        let media_notify = {
             let mut task = state.task.write();
             task.pending_mux = None;
             task.final_path = final_path;
@@ -7297,14 +7488,11 @@ impl SegmentEngine {
                 "HLS task {} completed ({} segments, {} bytes, path='{}')",
                 task.id, summary.segments_downloaded, task.downloaded_bytes, task.final_path
             );
-            (task.id.clone(), task.final_path.clone())
+            extract_media_scanner_notification(&task)
         };
-        let mime = crate::ffmpeg_bridge::guess_media_mime_type(&notify_final_path);
-        crate::jni_bridge::notify_download_file_completed(
-            &notify_task_id,
-            &notify_final_path,
-            mime,
-        );
+        if let Some((nid, npath, nmime)) = media_notify {
+            crate::jni_bridge::notify_download_file_completed(&nid, &npath, nmime);
+        }
         Ok(())
     }
 
@@ -7586,7 +7774,7 @@ impl SegmentEngine {
         let final_size = disk_size.max(initial_total.min(disk_size));
         state.estimated_total_bytes.store(final_size, Ordering::Relaxed);
         state.sync_downloaded_bytes(final_size);
-        {
+        let media_notify = {
             let mut task = state.task.write();
             task.total_bytes = final_size;
             task.downloaded_bytes = final_size;
@@ -7601,8 +7789,16 @@ impl SegmentEngine {
                 first_file.downloaded_bytes = final_size;
             }
             let _ = self.storage.update_existing_task(&task);
-        }
+            if task.child_task_id.is_none() {
+                extract_media_scanner_notification(&task)
+            } else {
+                None
+            }
+        };
         crate::bump_state_version();
+        if let Some((nid, npath, nmime)) = media_notify {
+            crate::jni_bridge::notify_download_file_completed(&nid, &npath, nmime);
+        }
         info!(
             "Task {} completed via automatic yt-dlp fallback ({} bytes, path='{}')",
             task_id, final_size, output_part_path
@@ -9825,8 +10021,37 @@ impl SegmentEngine {
                     slot.set_status(SegmentStatus::Idle);
                     return Ok(());
                 }
-                // 1. Prioritize pinpoint repair orders (16 KiB / 180 KiB / mirror-rotated piece / flaky block)
-                let repair_order = state.repair_queue.lock().pop_front();
+                // 1. Prioritize pinpoint repair orders; when running non-YouTube/non-Tor CDNs at
+                //    low concurrency (cap <= 2), slice oversized orders into dynamic 8 MiB chunks
+                //    so both keep-alive HTTP/2 workers share the queue without 57s single-range stalls.
+                let repair_order = {
+                    let mut q = state.repair_queue.lock();
+                    q.pop_front().map(|mut order| {
+                        let active_cap = state.target_concurrency.load(Ordering::Acquire);
+                        let order_len = order.end_byte.saturating_sub(order.start_byte).saturating_add(1);
+                        if !is_gvs_task
+                            && !is_onion_task
+                            && supports_range
+                            && active_cap <= 2
+                            && order_len > DYNAMIC_LOW_CONC_CHUNK_BYTES
+                        {
+                            let slice_end = order
+                                .start_byte
+                                .saturating_add(DYNAMIC_LOW_CONC_CHUNK_BYTES - 1)
+                                .min(order.end_byte);
+                            if slice_end < order.end_byte {
+                                q.push_front(RepairOrder {
+                                    start_byte: slice_end.saturating_add(1),
+                                    end_byte: order.end_byte,
+                                    reason: order.reason.clone(),
+                                    override_mirror_url: order.override_mirror_url.clone(),
+                                });
+                                order.end_byte = slice_end;
+                            }
+                        }
+                        order
+                    })
+                };
                 if let Some(order) = repair_order {
                     info!(
                         "Worker {} executing pinpoint repair [{}..{}] ({})",
@@ -11203,28 +11428,35 @@ impl SegmentEngine {
                         task.max_connections = rollback_cap.min(u8::MAX as usize) as u8;
                         let _ = self.storage.update_existing_task(&task);
                     }
-                    record_host_concurrency_cap(&task_url_log, rollback_cap);
+                    record_host_profile(&task_url_log, rollback_cap, true);
                     let host_label = extract_normalized_host(&task_url_log)
                         .unwrap_or_else(|| "unknown".to_string());
                     let wc_suffix = extract_shared_cdn_wildcard_key(&host_label)
                         .map(|w| format!(", wildcard={w}"))
                         .unwrap_or_default();
                     warn!(
-                        "Ramp rollback: cap {cur_target} -> {rollback_cap} for task {task_id_log} (worker={}, healthy={healthy_worker_count}, host={host_label}{wc_suffix}, {reason}); cached host cap={rollback_cap} for 30m",
+                        "Ramp rollback: cap {cur_target} -> {rollback_cap} for task {task_id_log} (worker={}, healthy={healthy_worker_count}, host={host_label}{wc_suffix}, {reason}); cached host cap={rollback_cap} (h2=true) for 30m",
                         slot.connection_index
                     );
                 }
                 if supports_range {
                     if let Some((cur, end)) = slot.drain_remaining_range() {
-                        state.repair_queue.lock().push_back(RepairOrder {
-                            start_byte: cur,
-                            end_byte: end,
-                            reason: format!(
+                        let chunk_sz = if !is_googlevideo_url(&task_url_log) && !is_onion {
+                            DYNAMIC_LOW_CONC_CHUNK_BYTES
+                        } else {
+                            0
+                        };
+                        push_chunked_repair_order(
+                            &state.repair_queue,
+                            cur,
+                            end,
+                            format!(
                                 "Ramp rollback {cur_target} -> {rollback_cap} ({reason}) from worker {}",
                                 slot.connection_index
                             ),
-                            override_mirror_url: None,
-                        });
+                            None,
+                            chunk_sz,
+                        );
                     }
                     warn!(
                         "Worker #{} retired (active_cap={rollback_cap}); chunk requeued",

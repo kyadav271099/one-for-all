@@ -1,8 +1,5 @@
 package com.oneforall.oneforall.ui.browser
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -267,11 +264,7 @@ fun BrowserBatchAssetsSection(
       }
     }
 
-    AnimatedVisibility(
-      visible = selectMode && selectedIds.isNotEmpty(),
-      enter = fadeIn(),
-      exit = fadeOut(),
-    ) {
+    if (selectMode && selectedIds.isNotEmpty()) {
       Button(
         onClick = {
           val toEnqueue = selectedIds.toList()
@@ -313,9 +306,9 @@ private fun BrowserAssetRow(
   val shape = RoundedCornerShape(14.dp)
   val borderColor =
     if (isSelected) MaterialTheme.colorScheme.primary
-    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+    else MaterialTheme.colorScheme.outlineVariant
   val containerColor =
-    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+    if (isSelected) MaterialTheme.colorScheme.primaryContainer
     else MaterialTheme.colorScheme.surfaceContainerLow
   val thumbBitmap = rememberThumbnailBitmap(url = item.thumbnailUrl, torEnabled = torEnabled)
 

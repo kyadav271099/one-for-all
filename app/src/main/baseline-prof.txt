@@ -3,22 +3,30 @@
 #
 # Compiled by AGP into assets/dexopt/baseline.prof (+ R8-rewritten for release)
 # and installed at app install time by androidx.profileinstaller for near-instant
-# cold launch and 120 FPS live download rendering on Android 17 (API 37).
+# cold launch, zero AppSettingsDto.equals() JIT stalls, and smooth 120 Hz rendering.
 #
 # Intentionally excludes lazy WebView/Browser classes from startup (S) rules.
 # ==============================================================================
 
-# --- Startup & Post-Startup Core Application / Activity Classes ---
+# --- Startup & Post-Startup Core Application / Activity / Shared Pool Classes ---
 Lcom/oneforall/oneforall/OneForAllApp;
+Lcom/oneforall/oneforall/AppExecutors;
 Lcom/oneforall/oneforall/ui/MainActivity;
 Lcom/oneforall/oneforall/ui/AppScaffoldKt;
 Lcom/oneforall/oneforall/ui/OneForAllViewModel;
 Lcom/oneforall/oneforall/ui/UiState;
+Lcom/oneforall/oneforall/ui/DownloadsSlice;
+Lcom/oneforall/oneforall/ui/DownloadItemUi;
+Lcom/oneforall/oneforall/ui/BrowserSettingsSlice;
+Lcom/oneforall/oneforall/ui/SettingsUiState;
+Lcom/oneforall/oneforall/ui/CategorizedDownloadsUi;
 Lcom/oneforall/oneforall/ui/Formatters;
+Lcom/oneforall/oneforall/ui/components/FlatProgressBarKt;
 Lcom/oneforall/oneforall/ui/downloads/DownloadsScreenKt;
 Lcom/oneforall/oneforall/ui/downloads/TaskDetailsScreenKt;
 Lcom/oneforall/oneforall/nativebridge/NativeRustBridge;
 Lcom/oneforall/oneforall/nativebridge/NativeCppBridge;
+Lcom/oneforall/oneforall/nativebridge/NativeSnapshotReader;
 Lcom/oneforall/oneforall/nativebridge/EngineSnapshotDto;
 Lcom/oneforall/oneforall/nativebridge/DownloadTaskDto;
 Lcom/oneforall/oneforall/nativebridge/SegmentProgressDto;
@@ -31,23 +39,34 @@ Lcom/oneforall/oneforall/nativebridge/PendingMuxDto;
 
 # --- Hot + Startup + Post-Startup Cold-Start & Root Compose Path ---
 HSPLcom/oneforall/oneforall/OneForAllApp**;->**(**)**
+HSPLcom/oneforall/oneforall/AppExecutors**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/MainActivity**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/AppScaffoldKt**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/RootDestination;->**(**)**
 HSPLcom/oneforall/oneforall/ui/OneForAllViewModel**;->**(**)**
-HSPLcom/oneforall/oneforall/ui/UiState;->**(**)**
+HSPLcom/oneforall/oneforall/ui/UiState**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/DownloadsSlice**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/DownloadItemUi**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/BrowserSettingsSlice**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/SettingsUiState**;->**(**)**
+HSPLcom/oneforall/oneforall/ui/CategorizedDownloadsUi**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/Formatters;->**(**)**
+HSPLcom/oneforall/oneforall/ui/components/FlatProgressBarKt**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/theme/**;->**(**)**
 
-# --- Hot + Startup + Post-Startup Downloads List & Live Progress Cards ---
+# --- Hot + Startup + Post-Startup Downloads List, Task Details & Settings ---
 HSPLcom/oneforall/oneforall/ui/downloads/DownloadsScreenKt**;->**(**)**
 HSPLcom/oneforall/oneforall/ui/downloads/DownloadsTab;->**(**)**
 HPLcom/oneforall/oneforall/ui/downloads/TaskDetailsScreenKt**;->**(**)**
 HPLcom/oneforall/oneforall/ui/downloads/DetailsTab;->**(**)**
+HPLcom/oneforall/oneforall/ui/settings/SettingsScreenKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/settings/SettingsSubScreensKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/settings/SettingsCategory;->**(**)**
 
 # --- Hot + Startup + Post-Startup Thin JNI Bridges & Immutable Snapshot DTOs ---
 HSPLcom/oneforall/oneforall/nativebridge/NativeRustBridge**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/NativeCppBridge**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/NativeSnapshotReader**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/EngineSnapshotDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/DownloadTaskDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/SegmentProgressDto**;->**(**)**
@@ -55,6 +74,9 @@ HSPLcom/oneforall/oneforall/nativebridge/IntegrityTelemetryDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/PostChecksumReportDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/ComputedChecksumsDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/TaskFileEntryDto**;->**(**)**
+HSPLcom/oneforall/oneforall/nativebridge/AppSettingsDto;->equals(Ljava/lang/Object;)Z
+HSPLcom/oneforall/oneforall/nativebridge/AppSettingsDto;->hashCode()I
+HSPLcom/oneforall/oneforall/nativebridge/AppSettingsDto;->copy**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/AppSettingsDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/PendingMuxDto**;->**(**)**
 HSPLcom/oneforall/oneforall/nativebridge/CustomUserAgentDto**;->**(**)**
@@ -65,14 +87,20 @@ HPLcom/oneforall/oneforall/nativebridge/EnqueueResponseDto**;->**(**)**
 HPLcom/oneforall/oneforall/nativebridge/MediaStreamFormatDto**;->**(**)**
 HPLcom/oneforall/oneforall/nativebridge/MediaFetchResultDto**;->**(**)**
 
-# --- Hot + Post-Startup Foreground Service ---
+# --- Hot + Post-Startup yt-dlp Bridge & Foreground Service (no startup S) ---
+HPLcom/oneforall/oneforall/bridge/YtDlpEngineBridge**;->**(**)**
 HPLcom/oneforall/oneforall/service/DownloadForegroundService**;->**(**)**
+HPLcom/oneforall/oneforall/service/BatteryOptimizationHelper**;->**(**)**
 
-# --- Hot + Post-Startup Lazy Browser Chrome, Thumbnail Cache & Tab Manager (no startup S) ---
+# --- Hot + Post-Startup Lazy Browser Chrome, Sheets, Thumbnail Cache & Tab Manager ---
 HPLcom/oneforall/oneforall/ui/browser/BrowserScreenKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BrowserHomeScreenKt**;->**(**)**
 HPLcom/oneforall/oneforall/ui/browser/BrowserChromeComponentsKt**;->**(**)**
 HPLcom/oneforall/oneforall/ui/browser/BrowserThumbnailCache**;->**(**)**
 HPLcom/oneforall/oneforall/ui/browser/BrowserBatchAssetsSectionKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/BraveDownloadStartedBannerKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/MediaFetcherBottomSheetKt**;->**(**)**
+HPLcom/oneforall/oneforall/ui/browser/TabSwitcherSheetKt**;->**(**)**
 HPLcom/oneforall/oneforall/ui/browser/BrowserTabManager**;->**(**)**
 
 # --- Hot + Startup + Post-Startup Kotlinx Serialization JSON Snapshot Decoders ---

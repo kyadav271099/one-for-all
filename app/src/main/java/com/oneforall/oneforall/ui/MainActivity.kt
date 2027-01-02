@@ -30,9 +30,9 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.ui.theme.OneForAllTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
                 }
               }
             )
-            withContext(Dispatchers.IO) {
+            withContext(AppExecutors.ioDispatcher) {
               viewModel.startEngineAfterFirstFrame()
             }
           }
@@ -136,6 +136,11 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    attachedViewModel?.setAppInForeground(true)
+  }
+
   override fun onPause() {
     // Call pauseAll() strictly on Main thread (never Dispatchers.IO) to prevent
     // WebViewMethodCalledOnWrongThreadViolation. Zero JNI, disk, SQLite, or flush work here.
@@ -147,12 +152,13 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onStop() {
-    // Strictly non-blocking: dispatch deferred background pause (which posts onto Main) +
-    // async cookie flush on Dispatchers.IO.
+    // Strictly non-blocking: stop background polling immediately, then dispatch deferred
+    // background pause + async cookie flush on bounded AppExecutors.ioDispatcher.
     val vm = attachedViewModel
     super.onStop()
     if (vm != null && !isDestroyed) {
-      lifecycleScope.launch(Dispatchers.IO) {
+      vm.setAppInForeground(false)
+      lifecycleScope.launch(AppExecutors.ioDispatcher) {
         vm.onActivityBackgrounded()
       }
     }

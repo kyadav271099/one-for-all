@@ -39,6 +39,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.AppSettingsDto
 import com.oneforall.oneforall.nativebridge.BrowserFavoriteDto
@@ -52,7 +53,6 @@ import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.MediaSheetSlice
 import com.oneforall.oneforall.ui.OneForAllViewModel
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -197,7 +197,7 @@ fun BrowserScreen(
                 if (rawSniffed.isEmpty()) {
                   emptyList()
                 } else {
-                  withContext(Dispatchers.IO) {
+                  withContext(AppExecutors.ioDispatcher) {
                     rawSniffed.map { entry ->
                       val resolvedCookie =
                         entry.cookie?.takeIf { it.isNotBlank() }
@@ -747,35 +747,12 @@ private fun BrowserTopBarHost(
   val activeTabUrl = activeTab?.url.orEmpty()
   val addressFieldState: TextFieldState = rememberTextFieldState(initialText = activeTabUrl)
   var isAddressBarFocused by remember { mutableStateOf(false) }
-  var pendingSelectAllOnTapUp by remember { mutableStateOf(false) }
+  var hasSelectedOnFocus by remember { mutableStateOf(false) }
   val addressFocusRequester = remember { FocusRequester() }
 
   LaunchedEffect(activeTab?.id, activeTabUrl) {
     if (!isAddressBarFocused && addressFieldState.text.toString() != activeTabUrl) {
       addressFieldState.setTextAndPlaceCursorAtEnd(activeTabUrl)
-    }
-  }
-
-  LaunchedEffect(pendingSelectAllOnTapUp) {
-    if (pendingSelectAllOnTapUp) {
-      val targetText = addressFieldState.text.toString()
-      val selJob =
-        launch {
-          snapshotFlow { addressFieldState.selection to addressFieldState.text.toString() }
-            .collect { (sel, txt) ->
-              if (pendingSelectAllOnTapUp && txt == targetText && txt.isNotEmpty()) {
-                if (sel.start != 0 || sel.end != txt.length) {
-                  pendingSelectAllOnTapUp = false
-                  addressFieldState.edit { selectAll() }
-                }
-              } else if (txt != targetText) {
-                pendingSelectAllOnTapUp = false
-              }
-            }
-        }
-      delay(220L)
-      selJob.cancel()
-      pendingSelectAllOnTapUp = false
     }
   }
 
@@ -801,26 +778,25 @@ private fun BrowserTopBarHost(
     onFocusChanged = { focused ->
       if (focused && !isAddressBarFocused) {
         isAddressBarFocused = true
-        pendingSelectAllOnTapUp = true
-        addressFieldState.edit {
-          replace(0, length, activeTabUrl)
-          selectAll()
+        if (!hasSelectedOnFocus && addressFieldState.text.isNotEmpty()) {
+          hasSelectedOnFocus = true
+          addressFieldState.edit { selectAll() }
         }
       } else if (!focused && isAddressBarFocused) {
         isAddressBarFocused = false
-        pendingSelectAllOnTapUp = false
+        hasSelectedOnFocus = false
       }
     },
     onSubmitAddress = {
       val queryToSubmit = addressFieldState.text.toString().trim()
       isAddressBarFocused = false
-      pendingSelectAllOnTapUp = false
+      hasSelectedOnFocus = false
       focusManager.clearFocus()
       if (queryToSubmit.isNotEmpty()) {
         tabManager.loadUrlOrSearch(queryToSubmit)
       }
     },
-    onClearAddress = { pendingSelectAllOnTapUp = false },
+    onClearAddress = { hasSelectedOnFocus = true },
     onToggleAdblock = {
       if (currentDomain.isNotEmpty()) {
         val nextEnabled = !isSiteAdblockActive
@@ -1067,7 +1043,7 @@ private fun BrowserMediaSheetHost(
         if (isYouTubeVideoPage) {
           rustMediaResult
         } else {
-          withContext(Dispatchers.IO) {
+          withContext(AppExecutors.ioDispatcher) {
             mergeSniffedAssetsIntoMediaResult(
               tabManager = tabManager,
               pageUrl = currentUrl,

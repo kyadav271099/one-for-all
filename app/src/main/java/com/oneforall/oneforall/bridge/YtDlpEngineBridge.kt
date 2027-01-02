@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.util.Log
 import android.webkit.CookieManager
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.nativebridge.NativeRustBridge
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
 import com.yausername.youtubedl_android.YoutubeDL
@@ -31,7 +32,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -2085,7 +2085,7 @@ if __name__ == "__main__":
   )
 
   private val bgScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
-    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    CoroutineScope(SupervisorJob() + AppExecutors.ioDispatcher)
   }
   private val initMutex by lazy(LazyThreadSafetyMode.PUBLICATION) { Mutex() }
   private val slotLock = Any()
@@ -2362,7 +2362,7 @@ if __name__ == "__main__":
     if (failAtFast > 0L && (SystemClock.elapsedRealtime() - failAtFast) < INIT_FAILURE_COOLDOWN_MS) {
       return false
     }
-    return withContext(Dispatchers.IO) {
+    return withContext(AppExecutors.ioDispatcher) {
       initMutex.withLock {
         if (initialized) {
           scheduleBackgroundUpdate(ctx)
@@ -2425,7 +2425,7 @@ if __name__ == "__main__":
   fun ensureInitializedBlocking(context: Context? = appContext): Boolean {
     if (initialized) return true
     val ctx = context ?: appContext ?: return false
-    return runBlocking(Dispatchers.IO) { ensureInitialized(ctx) }
+    return runBlocking(AppExecutors.ioDispatcher) { ensureInitialized(ctx) }
   }
 
   private fun parseVersionFromPythonText(text: String): String {

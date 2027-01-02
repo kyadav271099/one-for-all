@@ -24,10 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -45,9 +42,8 @@ import kotlinx.coroutines.launch
  *   [Dispatchers.IO] at background priority (or lazily on first YouTube fetch).
  */
 class OneForAllApp : Application() {
-  @OptIn(ExperimentalCoroutinesApi::class)
   val appScope: CoroutineScope by lazy(LazyThreadSafetyMode.PUBLICATION) {
-    CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(4))
+    CoroutineScope(SupervisorJob() + AppExecutors.ioDispatcher)
   }
 
   private val rustInitStarted = AtomicBoolean(false)
@@ -144,7 +140,7 @@ class OneForAllApp : Application() {
     val appCtx = applicationContext
     runCatching {
       val config =
-        WebViewStartUpConfig.Builder(Dispatchers.IO.asExecutor())
+        WebViewStartUpConfig.Builder(AppExecutors.ioExecutor)
           .setShouldRunUiThreadStartUpTasks(false)
           .build()
       WebViewCompat.startUpWebView(

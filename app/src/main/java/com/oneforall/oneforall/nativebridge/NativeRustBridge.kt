@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -1052,16 +1053,33 @@ object NativeRustBridge {
   private val activeConscryptCalls = ConcurrentHashMap<String, Call>()
   private val cancelledConscryptTasks = ConcurrentHashMap.newKeySet<String>()
 
-  private fun newBoundedDispatcher(): Dispatcher =
+  // Bounded dispatchers & connection pools: strictly isolated between direct (NO_PROXY) and Tor
+  // (lazy — zero threads or sockets allocated when Tor is OFF).
+  private val directDispatcher: Dispatcher by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     Dispatcher().apply {
       maxRequests = 16
       maxRequestsPerHost = 4
     }
+  }
+  private val directConnectionPool: ConnectionPool by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    ConnectionPool(4, 30, TimeUnit.SECONDS)
+  }
+
+  private val torDispatcher: Dispatcher by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    Dispatcher().apply {
+      maxRequests = 8
+      maxRequestsPerHost = 4
+    }
+  }
+  private val torConnectionPool: ConnectionPool by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    ConnectionPool(4, 30, TimeUnit.SECONDS)
+  }
 
   // Strictly separated singleton OkHttpClients: direct NEVER touches Orbot; Tor NEVER touches NO_PROXY.
   private val directOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
-      .dispatcher(newBoundedDispatcher())
+      .dispatcher(directDispatcher)
+      .connectionPool(directConnectionPool)
       .proxy(Proxy.NO_PROXY)
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)
@@ -1075,7 +1093,8 @@ object NativeRustBridge {
 
   private val torSocksOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
-      .dispatcher(newBoundedDispatcher())
+      .dispatcher(torDispatcher)
+      .connectionPool(torConnectionPool)
       .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 9050)))
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)
@@ -1089,7 +1108,8 @@ object NativeRustBridge {
 
   private val torHttpOkHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     OkHttpClient.Builder()
-      .dispatcher(newBoundedDispatcher())
+      .dispatcher(torDispatcher)
+      .connectionPool(torConnectionPool)
       .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 8118)))
       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
       .followRedirects(false)

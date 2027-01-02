@@ -1,13 +1,5 @@
 package com.oneforall.oneforall.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -142,6 +134,13 @@ fun AppScaffold(
     viewModel.setObservedStatsTask(if (!isBrowserOpen) selectedTaskId else null)
   }
 
+  // Suspend Downloads snapshot polling whenever Downloads tab is hidden behind Browser/Settings/Details.
+  LaunchedEffect(activeRoot, isBrowserOpen, selectedTaskId) {
+    viewModel.setDownloadsTabVisible(
+      !isBrowserOpen && activeRoot == RootDestination.DOWNLOADS && selectedTaskId == null
+    )
+  }
+
   val shouldMountBrowser = browserMounted || isBrowserOpen
   val useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact
   val openTaskId = selectedTaskId
@@ -211,24 +210,8 @@ fun AppScaffold(
               )
             }
 
-            AnimatedContent(
-              targetState = activeRoot,
-              transitionSpec = {
-                val movingForward = targetState.ordinal > initialState.ordinal
-                val offsetSign = if (movingForward) 1 else -1
-                (fadeIn(animationSpec = tween(150, easing = FastOutSlowInEasing)) +
-                  slideInHorizontally(animationSpec = tween(150, easing = FastOutSlowInEasing)) {
-                    offsetSign * (it / 24)
-                  }) togetherWith
-                  (fadeOut(animationSpec = tween(120, easing = FastOutSlowInEasing)) +
-                    slideOutHorizontally(animationSpec = tween(120, easing = FastOutSlowInEasing)) {
-                      -offsetSign * (it / 24)
-                    })
-              },
-              label = "root_destination_transition",
-              modifier = Modifier.weight(1f).fillMaxSize(),
-            ) { destination ->
-              when (destination) {
+            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+              when (activeRoot) {
                 RootDestination.DOWNLOADS ->
                   DownloadsTabHost(
                     viewModel = viewModel,
@@ -418,12 +401,11 @@ private fun SettingsTabHost(
   val settingsState by viewModel.settingsUiState.collectAsStateWithLifecycle()
 
   LaunchedEffect(viewModel) {
-    viewModel.refreshSettingsMetricsAsync()
+    viewModel.refreshSettingsPermissionsAsync()
   }
 
   SettingsHubScreen(
     settingsState = settingsState,
-    onRefreshMetrics = viewModel::refreshSettingsMetricsAsync,
     onSelectCategory = onSelectCategory,
     onSaveSettings = viewModel::saveSettings,
   )
@@ -479,7 +461,6 @@ private fun SettingsSubScreenLeafHost(
     category = category,
     snapshot = snapshot,
     hasAllFilesAccess = settingsState.hasAllFilesAccess,
-    onRefreshMetrics = viewModel::refreshSettingsMetricsAsync,
     isRefreshingTrackers = isRefreshingTrackers,
     isRefreshingFilters = isRefreshingFilters,
     onBack = onBack,
@@ -662,7 +643,7 @@ private fun CompactMainTopBar(
 
   Surface(
     color = MaterialTheme.colorScheme.surface,
-    tonalElevation = 1.dp,
+    tonalElevation = 0.dp,
     modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
   ) {
     Row(
@@ -765,7 +746,7 @@ private fun CompactBottomNavBar(
 
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainer,
-    tonalElevation = 2.dp,
+    tonalElevation = 0.dp,
     modifier =
       Modifier.fillMaxWidth()
         .windowInsetsPadding(WindowInsets.navigationBars)

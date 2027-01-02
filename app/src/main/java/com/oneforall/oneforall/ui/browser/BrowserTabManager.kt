@@ -34,6 +34,7 @@ import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.BuildConfig
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
@@ -53,13 +54,10 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
@@ -209,10 +207,9 @@ class OneForAllWebView(context: Context) : WebView(context) {
  */
 class BrowserTabManager {
   private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-  private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val ioScope = CoroutineScope(SupervisorJob() + AppExecutors.ioDispatcher)
 
   private val proxyLock = Any()
-  private var proxyExecutor: ExecutorService? = null
   private var lastAppliedOrbotEnabled: Boolean? = null
   private var lastAppliedHost: String = ""
   private var lastAppliedPort: Int = 0
@@ -626,13 +623,18 @@ class BrowserTabManager {
     if (prevId != null && prevId != tabId) {
       webViews[prevId]?.let { prev ->
         runCatching { prev.evaluateJavascript(PAUSE_MEDIA_JS, null) }
-        // Wait one Choreographer frame so Chromium flushes the final frame before
-        // c2.qti.av1.decoder releases its ImageReader mailbox.
+        // Wait one Choreographer frame + 100ms so Chromium Viz completes its Skia flush before
+        // hiding and pausing the background WebView (avoids SharedImageManager::ProduceSkia errors).
         prev.postOnAnimation {
           if (_state.value.activeTabId != prevId && webViews[prevId] === prev) {
             runCatching { prev.visibility = View.INVISIBLE }
           }
         }
+        mainHandler.postDelayed({
+          if (_state.value.activeTabId != prevId && webViews[prevId] === prev) {
+            runCatching { prev.onPause() }
+          }
+        }, TAB_SWITCH_PAUSE_DELAY_MS)
       }
     }
     _state.value = _state.value.copy(activeTabId = tabId)
@@ -658,7 +660,13 @@ class BrowserTabManager {
     val idx = currentTabs.indexOfFirst { it.id == tabId }
     if (idx < 0) return
 
-    webViews.remove(tabId)?.let { destroyWebViewSafely(it) }
+    webViews.remove(tabId)?.let { closingWv ->
+      runCatching { closingWv.evaluateJavascript(PAUSE_MEDIA_JS, null) }
+      runCatching { closingWv.stopLoading() }
+      closingWv.postOnAnimation {
+        destroyWebViewSafely(closingWv)
+      }
+    }
     synchronized(sniffedLock) {
       sniffedEntriesByTab.remove(tabId)
       sniffedTotalBytesByTab.remove(tabId)
@@ -1039,8 +1047,6 @@ class BrowserTabManager {
     } finally {
       ioScope.cancel()
       synchronized(proxyLock) {
-        proxyExecutor?.shutdown()
-        proxyExecutor = null
         lastAppliedOrbotEnabled = null
         lastAppliedHost = ""
         lastAppliedPort = 0
@@ -1068,32 +1074,30 @@ class BrowserTabManager {
     val cleanSocksPort = socksPort.coerceIn(1, 65535)
     val cleanHttpPort = httpPort.coerceIn(1, 65535)
 
-    val executor: ExecutorService =
-      synchronized(proxyLock) {
-        if (lastAppliedOrbotEnabled == null && !enabled) {
-          lastAppliedOrbotEnabled = false
-          return
-        }
-        val unchanged =
-          lastAppliedOrbotEnabled == enabled &&
-            (!enabled ||
-              (lastAppliedHost == cleanHost &&
-                lastAppliedPort == cleanSocksPort &&
-                lastAppliedHttpPort == cleanHttpPort))
-        if (unchanged) return
-
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-          Log.w(TAG, "PROXY_OVERRIDE unsupported by system WebView")
-          return
-        }
-
-        lastAppliedOrbotEnabled = enabled
-        lastAppliedHost = if (enabled) cleanHost else ""
-        lastAppliedPort = if (enabled) cleanSocksPort else 0
-        lastAppliedHttpPort = if (enabled) cleanHttpPort else 0
-
-        proxyExecutor ?: Executors.newSingleThreadExecutor().also { proxyExecutor = it }
+    synchronized(proxyLock) {
+      if (lastAppliedOrbotEnabled == null && !enabled) {
+        lastAppliedOrbotEnabled = false
+        return
       }
+      val unchanged =
+        lastAppliedOrbotEnabled == enabled &&
+          (!enabled ||
+            (lastAppliedHost == cleanHost &&
+              lastAppliedPort == cleanSocksPort &&
+              lastAppliedHttpPort == cleanHttpPort))
+      if (unchanged) return
+
+      if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        Log.w(TAG, "PROXY_OVERRIDE unsupported by system WebView")
+        return
+      }
+
+      lastAppliedOrbotEnabled = enabled
+      lastAppliedHost = if (enabled) cleanHost else ""
+      lastAppliedPort = if (enabled) cleanSocksPort else 0
+      lastAppliedHttpPort = if (enabled) cleanHttpPort else 0
+    }
+    val executor = AppExecutors.ioExecutor
 
     val controller = ProxyController.getInstance()
     if (enabled) {
@@ -3531,6 +3535,7 @@ class BrowserTabManager {
     private const val DOWNLOAD_START_DEBOUNCE_MS = 2000L
     private const val MAX_DOWNLOAD_DEBOUNCE_ENTRIES = 64
     private const val DEFERRED_PAUSE_TIMERS_MS = 250L
+    private const val TAB_SWITCH_PAUSE_DELAY_MS = 100L
     private const val COOKIE_FLUSH_DEBOUNCE_MS = 1000L
     private const val ADBLOCK_TOGGLE_RELOAD_DELAY_MS = 60L
     private const val UNIVERSAL_BATCH_FLUSH_MS = 350L

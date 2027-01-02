@@ -364,9 +364,42 @@ fn clean_title_stem(raw: &str, max_chars: usize) -> String {
     let trimmed = s
         .trim()
         .trim_matches(|c: char| c == '.' || c == '-' || c == '_' || c == ' ');
-    let out: String = trimmed.chars().take(max_chars).collect();
+    let total_chars = trimmed.chars().count();
+    let out: String = if total_chars <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut chars = trimmed.chars();
+        let prefix: String = chars.by_ref().take(max_chars).collect();
+        let next_char = chars.next();
+        let at_word_boundary = next_char.is_none()
+            || next_char.is_some_and(|c| c.is_ascii_whitespace() || c == '-' || c == '_');
+        if at_word_boundary {
+            prefix
+        } else {
+            // Trim back cleanly to the last ASCII whitespace / '-' / '_' boundary when stem stays >= 32 chars.
+            let min_stem_chars = 32usize.min(max_chars);
+            let last_boundary_byte = prefix
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_ascii_whitespace() || *c == '-' || *c == '_')
+                .map(|(idx, _)| idx);
+            if let Some(byte_idx) = last_boundary_byte {
+                let candidate = &prefix[..byte_idx];
+                if candidate.trim_end().chars().count() >= min_stem_chars {
+                    candidate.to_string()
+                } else {
+                    prefix
+                }
+            } else {
+                prefix
+            }
+        }
+    };
     out.trim()
-        .trim_matches(|c: char| c == '.' || c == ' ')
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '-' | '_' | ',' | ';' | ':' | '(' | '[')
+        })
+        .trim()
         .to_string()
 }
 

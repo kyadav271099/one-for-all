@@ -2,14 +2,6 @@ package com.oneforall.oneforall.ui.downloads
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -72,7 +64,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,7 +72,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
@@ -118,6 +108,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.nativebridge.DownloadTaskDto
 import com.oneforall.oneforall.nativebridge.MediaStreamFormatDto
@@ -127,6 +118,7 @@ import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.LocalSniffedAssetUi
 import com.oneforall.oneforall.ui.UrlProbeUiState
 import com.oneforall.oneforall.ui.browser.BrowserTabManager
+import com.oneforall.oneforall.ui.components.FlatProgressBar
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -184,7 +176,7 @@ fun DownloadsScreen(
     // Defer PowerManager Binder IPC past initial cold-start frames
     delay(600L)
     isBatteryExempt =
-      withContext(Dispatchers.IO) {
+      withContext(AppExecutors.ioDispatcher) {
         BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
       }
     initialBatteryCheckCompleted = true
@@ -193,7 +185,7 @@ fun DownloadsScreen(
   DisposableEffect(lifecycleOwner, context) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME && initialBatteryCheckCompleted) {
-        coroutineScope.launch(Dispatchers.IO) {
+        coroutineScope.launch(AppExecutors.ioDispatcher) {
           val exempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
           withContext(Dispatchers.Main.immediate) { isBatteryExempt = exempt }
         }
@@ -275,10 +267,10 @@ fun DownloadsScreen(
 
   Column(modifier = modifier.fillMaxSize()) {
     // Multi-select contextual toolbar with all 6 actions
-    AnimatedVisibility(visible = selectionMode) {
+    if (selectionMode) {
       Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
-        tonalElevation = 2.dp,
+        tonalElevation = 0.dp,
         modifier = Modifier.fillMaxWidth().testTag("multi_select_action_bar"),
       ) {
         Row(
@@ -414,12 +406,10 @@ fun DownloadsScreen(
 
     // Non-intrusive battery optimization reminder shown ONLY while a download is actively
     // running AND Android still restricts background activity for the app.
-    AnimatedVisibility(
-      visible = hasActiveDownload && !isBatteryExempt && !batteryOptBannerDismissed,
-    ) {
+    if (hasActiveDownload && !isBatteryExempt && !batteryOptBannerDismissed) {
       Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
-        tonalElevation = 1.dp,
+        tonalElevation = 0.dp,
         modifier =
           Modifier.fillMaxWidth()
             .padding(horizontal = spacing.screenHorizontal, vertical = 6.dp)
@@ -1006,33 +996,29 @@ private fun TaskProgressIndicatorLeaf(
   hasTotalBytes: Boolean,
   targetProgress: Float,
 ) {
-  if (isMuxing) {
-    LinearProgressIndicator(
-      modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
-    )
-  } else if (isActive) {
-    if (hasTotalBytes) {
-      LinearProgressIndicator(
-        progress = { targetProgress },
-        modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
-      )
-    } else {
-      LinearProgressIndicator(
-        modifier = Modifier.fillMaxWidth().testTag("task_progress_$taskId"),
-      )
+  val barColor =
+    when {
+      isMuxing -> MaterialTheme.colorScheme.secondary
+      isActive -> MaterialTheme.colorScheme.primary
+      isFailed -> MaterialTheme.colorScheme.error
+      isCompleted -> MaterialTheme.colorScheme.tertiary
+      else -> MaterialTheme.colorScheme.outline
     }
-  } else {
-    LinearProgressIndicator(
-      progress = { targetProgress },
-      modifier = Modifier.fillMaxWidth(),
-      color =
-        when {
-          isFailed -> MaterialTheme.colorScheme.error
-          isCompleted -> MaterialTheme.colorScheme.tertiary
-          else -> MaterialTheme.colorScheme.outline
-        },
-    )
-  }
+  val effectiveProgress: () -> Float =
+    if (isMuxing || (isActive && !hasTotalBytes)) {
+      { 0f }
+    } else {
+      { targetProgress }
+    }
+  FlatProgressBar(
+    progress = effectiveProgress,
+    color = barColor,
+    height = 4.dp,
+    modifier =
+      Modifier.fillMaxWidth().let {
+        if (isMuxing || isActive) it.testTag("task_progress_$taskId") else it
+      },
+  )
 }
 
 @Composable
@@ -1415,36 +1401,18 @@ fun AddDownloadBottomSheet(
         .testTag("add_download_bottom_sheet"),
     contentAlignment = Alignment.BottomCenter,
   ) {
-    AnimatedVisibility(
-      visible = sheetVisible,
-      enter = fadeIn(animationSpec = tween(160, easing = FastOutSlowInEasing)),
-      exit = fadeOut(animationSpec = tween(150, easing = FastOutSlowInEasing)),
-    ) {
+    if (sheetVisible) {
       Box(
         modifier =
           Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.44f))
+            .background(Color(0x70000000))
             .clickable(
               interactionSource = remember { MutableInteractionSource() },
               indication = null,
               onClick = dismissWithAnimation,
             ),
       )
-    }
 
-    AnimatedVisibility(
-      visible = sheetVisible,
-      enter =
-        slideInVertically(
-          animationSpec = tween(180, easing = FastOutSlowInEasing),
-          initialOffsetY = { it / 2 },
-        ) + fadeIn(animationSpec = tween(140, easing = FastOutSlowInEasing)),
-      exit =
-        slideOutVertically(
-          animationSpec = tween(160, easing = FastOutSlowInEasing),
-          targetOffsetY = { it },
-        ) + fadeOut(animationSpec = tween(130, easing = FastOutSlowInEasing)),
-    ) {
       Surface(
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1472,7 +1440,7 @@ fun AddDownloadBottomSheet(
                 .width(36.dp)
                 .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+                .background(MaterialTheme.colorScheme.outlineVariant),
           )
 
           Row(
@@ -1866,10 +1834,6 @@ private fun AddDownloadProbeStatusSection(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        CircularProgressIndicator(
-          modifier = Modifier.size(14.dp),
-          strokeWidth = 2.dp,
-        )
         Text(
           text = stringResource(R.string.probe_inspecting_link),
           style = MaterialTheme.typography.labelSmall,
@@ -1879,18 +1843,13 @@ private fun AddDownloadProbeStatusSection(
     }
   }
 
-  AnimatedVisibility(visible = isLoading) {
-    Column(
+  if (isLoading) {
+    Text(
+      text = stringResource(R.string.probe_fetching_info),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.fillMaxWidth().testTag("add_download_probe_loading"),
-      verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-      Text(
-        text = stringResource(R.string.probe_fetching_info),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-    }
+    )
   }
 
   if (!isLoading && probeResult != null && !probeResult.ok && url.isNotBlank()) {
@@ -2218,7 +2177,7 @@ private fun AddDownloadChecksumSection(
         )
       }
 
-      AnimatedVisibility(visible = expanded) {
+      if (expanded) {
         Column(
           modifier =
             Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp),

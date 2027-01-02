@@ -24,6 +24,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.OneForAllApp
 import com.oneforall.oneforall.R
 import com.oneforall.oneforall.bridge.YtDlpEngineBridge
@@ -35,7 +36,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -62,7 +62,7 @@ import kotlinx.coroutines.launch
  * [onDestroy] (locks + callbacks + receivers).
  */
 class DownloadForegroundService : Service() {
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val serviceScope = CoroutineScope(SupervisorJob() + AppExecutors.ioDispatcher)
   private val isInForeground = AtomicBoolean(false)
   private val idleTicksCounter = AtomicInteger(0)
   private val lastNetworkWakeNotifyMs = AtomicLong(0L)

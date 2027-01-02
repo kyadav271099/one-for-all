@@ -55,7 +55,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import com.oneforall.oneforall.ui.components.FlatProgressBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -93,11 +93,15 @@ import com.oneforall.oneforall.nativebridge.EngineSnapshotDto
 import com.oneforall.oneforall.nativebridge.TaskFileEntryDto
 import com.oneforall.oneforall.ui.Formatters
 import com.oneforall.oneforall.ui.LiveConnectionSlotUi
+import com.oneforall.oneforall.AppExecutors
 import com.oneforall.oneforall.ui.LiveTaskStatsUi
 import com.oneforall.oneforall.ui.theme.LocalOneForAllSpacing
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class DetailsTab(val titleRes: Int) {
   DETAILS(R.string.tab_details),
@@ -142,7 +146,7 @@ fun TaskDetailsScreen(
     // Compact Top Bar (50.dp + status bar insets)
     Surface(
       color = MaterialTheme.colorScheme.surface,
-      tonalElevation = 1.dp,
+      tonalElevation = 0.dp,
       modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars),
     ) {
       Row(
@@ -1025,6 +1029,7 @@ private fun ChecksumRow(context: Context, label: String, value: String?) {
 private fun TaskFilesTabContent(task: DownloadTaskDto) {
   val context = LocalContext.current
   val spacing = LocalOneForAllSpacing.current
+  val coroutineScope = rememberCoroutineScope()
 
   val displayFiles =
     remember(task.files, task.finalPath, task.name, task.totalBytes, task.downloadedBytes) {
@@ -1077,7 +1082,7 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
           modifier =
             Modifier.fillMaxWidth()
               .testTag("task_file_row_${entry.index}")
-              .clickable { openTaskFile(context, task, entry) },
+              .clickable { openTaskFile(coroutineScope, context, task, entry) },
         ) {
           Column(modifier = Modifier.fillMaxWidth().padding(spacing.cardPadding)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1110,7 +1115,7 @@ private fun TaskFilesTabContent(task: DownloadTaskDto) {
               )
             }
             Spacer(modifier = Modifier.height(6.dp))
-            LinearProgressIndicator(
+            FlatProgressBar(
               progress = { entry.progressFraction },
               modifier = Modifier.fillMaxWidth(),
             )
@@ -1248,7 +1253,7 @@ private fun TaskStatisticsTabContent(
               )
             }
 
-            LinearProgressIndicator(
+            FlatProgressBar(
               progress = { displayProgress },
               modifier = Modifier.fillMaxWidth().testTag("stats_overall_progress"),
             )
@@ -1693,28 +1698,18 @@ private fun SegmentProgressRow(segment: LiveConnectionSlotUi) {
         )
       }
 
-      if (isRunning) {
-        LinearProgressIndicator(
-          progress = { segment.progressFraction },
-          modifier = Modifier.fillMaxWidth(),
-        )
-      } else if (isConnecting) {
-        LinearProgressIndicator(
-          modifier = Modifier.fillMaxWidth(),
-          color = MaterialTheme.colorScheme.secondary,
-        )
-      } else {
-        LinearProgressIndicator(
-          progress = { segment.progressFraction },
-          modifier = Modifier.fillMaxWidth(),
-          color =
-            when (segment.status) {
-              "completed" -> MaterialTheme.colorScheme.tertiary
-              "retrying" -> MaterialTheme.colorScheme.error
-              else -> MaterialTheme.colorScheme.primary
-            },
-        )
-      }
+      FlatProgressBar(
+        progress = if (isConnecting) ({ 0f }) else ({ segment.progressFraction }),
+        color =
+          when {
+            isConnecting -> MaterialTheme.colorScheme.secondary
+            isRunning -> MaterialTheme.colorScheme.primary
+            segment.status == "completed" -> MaterialTheme.colorScheme.tertiary
+            segment.status == "retrying" -> MaterialTheme.colorScheme.error
+            else -> MaterialTheme.colorScheme.primary
+          },
+        modifier = Modifier.fillMaxWidth(),
+      )
 
       if (segment.status == "retrying" && !segment.lastError.isNullOrBlank()) {
         Text(
@@ -1735,36 +1730,54 @@ private fun copyTextToClipboard(context: Context, label: String, text: String) {
   Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
 }
 
-private fun openTaskFile(context: Context, task: DownloadTaskDto, entry: TaskFileEntryDto) {
-  val baseFile = File(task.finalPath)
-  val targetFile =
-    when {
-      baseFile.isFile -> baseFile
-      baseFile.isDirectory -> File(baseFile, entry.relativePath)
-      else -> File(baseFile.parentFile ?: File("/"), entry.relativePath)
+private fun openTaskFile(
+  scope: CoroutineScope,
+  context: Context,
+  task: DownloadTaskDto,
+  entry: TaskFileEntryDto,
+) {
+  val appCtx = context.applicationContext
+  scope.launch(AppExecutors.ioDispatcher) {
+    val baseFile = File(task.finalPath)
+    val targetFile =
+      when {
+        baseFile.isFile -> baseFile
+        baseFile.isDirectory -> File(baseFile, entry.relativePath)
+        else -> File(baseFile.parentFile ?: File("/"), entry.relativePath)
+      }
+
+    if (!targetFile.exists()) {
+      withContext(Dispatchers.Main.immediate) {
+        Toast.makeText(
+          appCtx,
+          appCtx.getString(R.string.error_file_not_found),
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
+      return@launch
     }
 
-  if (!targetFile.exists()) {
-    Toast.makeText(context, context.getString(R.string.error_file_not_found), Toast.LENGTH_SHORT)
-      .show()
-    return
-  }
+    val uri =
+      runCatching {
+        FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", targetFile)
+      }.getOrNull() ?: return@launch
 
-  val uri =
-    runCatching {
-      FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", targetFile)
-    }.getOrNull() ?: return
+    val ext = targetFile.extension.lowercase()
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    val intent =
+      Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
 
-  val ext = targetFile.extension.lowercase()
-  val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
-  val intent =
-    Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(uri, mime)
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    withContext(Dispatchers.Main.immediate) {
+      runCatching { context.startActivity(intent) }.onFailure {
+        Toast.makeText(
+          appCtx,
+          appCtx.getString(R.string.error_no_app_to_open),
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
     }
-
-  runCatching { context.startActivity(intent) }.onFailure {
-    Toast.makeText(context, context.getString(R.string.error_no_app_to_open), Toast.LENGTH_SHORT)
-      .show()
   }
 }
